@@ -147,8 +147,10 @@ describe("oneuptime observe", () => {
       expect(c.query).toEqual({ skip: "0", limit: String(PAGE_SIZE) });
     }
     expect(fake.calls[0]!.body).toMatchObject({ query: {}, select: { _id: true, name: true, description: true, monitorType: true, monitorSteps: true, monitoringInterval: true } });
-    expect(fake.calls[3]!.body.select).toEqual({ _id: true, monitorId: true, userId: true });
-    expect(fake.calls[4]!.body.select).toEqual({ _id: true, monitorId: true, probeId: true, isEnabled: true });
+    expect(fake.calls[3]!.body.select).toEqual({ _id: true, monitorId: true, userId: true, createdAt: true });
+    expect(fake.calls[4]!.body.select).toEqual({ _id: true, monitorId: true, probeId: true, isEnabled: true, createdAt: true });
+    // OneUptime 11.6.2 needs the sort field selected (DISTINCT paging with a relation select).
+    for (const c of fake.calls) expect((c.body.select as Record<string, unknown>)["createdAt"]).toBe(true);
   });
 
   it("pages through long lists", async () => {

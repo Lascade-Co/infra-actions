@@ -408,7 +408,19 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
       doc.section(`\n${heading}\n`, [...group].sort(order).map(ouItem));
     }
   }
-  if (!ops.length && info) doc.always("", "No OneUptime changes: the invites, on-call policies and monitors already match the droplet files.");
+  if (!ops.length && info) {
+    // "oneuptime-not-checked" is engine.ts's ONEUPTIME_NOT_CHECKED (a literal here, so output doesn't import the engine).
+    const notChecked = allDiagnostics(r).some((d) => d.code === "oneuptime-not-checked");
+    const failed = brokenStages(r).some((s) => s.stage.endsWith("oneuptime"));
+    doc.always(
+      "",
+      notChecked
+        ? "OneUptime wasn't checked in this run (see the warning above), so no OneUptime plan is shown."
+        : failed
+          ? "No OneUptime plan: reading OneUptime failed (see the errors above)."
+          : "No OneUptime changes: the invites, on-call policies and monitors already match the droplet files.",
+    );
+  }
 
   // People warnings and notes.
   const warnings = people.filter((d) => d.level === "warning");
