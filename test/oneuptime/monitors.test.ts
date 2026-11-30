@@ -412,7 +412,7 @@ describe("oneuptime plan: site monitors", () => {
     expect(crit(sent).map((c: any) => c.name)).toEqual([CRITERION.app404, CRITERION.online, CRITERION.offline]);
   });
 
-  it("reports owned monitors no file wants, duplicates and a wrong type; never deletes; ignores foreign ones", async () => {
+  it("deletes owned monitors no file wants and duplicates, reports a wrong type, ignores foreign ones", async () => {
     const d = await desired();
     fake.monitors.push(
       ownedRow(d, "shop.example.com/healthcheck/", { id: ids(10) }),
@@ -426,17 +426,34 @@ describe("oneuptime plan: site monitors", () => {
       ["create", "health:worker.example.com", null],
       ["create", "staging-shop.example.com/healthcheck/", null],
       ["create", "tools.example.net/api/health", null],
-      ["report", "old.example.com/", ids(13)],
-      ["report", "shop.example.com/healthcheck/", ids(11)],
+      ["delete", "old.example.com/", ids(13)],
+      ["delete", "shop.example.com/healthcheck/", ids(11)],
       ["report", "shop.example.net/healthcheck/", ids(12)],
     ]);
     expect(plan.unchanged).toBe(1);
-    const reasons = plan.ops.filter((o) => o.action === "report").map((o) => o.reason);
-    expect(reasons[0]).toContain("delete it by hand");
-    expect(reasons[1]).toContain("duplicate");
-    expect(reasons[2]).toContain("can't change a monitor's type");
-    expect(plan.ops.some((o) => o.action === "delete")).toBe(false);
+    const [gone, dup, wrongType] = plan.ops.slice(3).map((o) => o.reason);
+    expect(gone).toContain("no droplet file declares old.example.com/ any more");
+    expect(dup).toContain("duplicate");
+    expect(wrongType).toContain("can't change a monitor's type");
     expect(JSON.stringify(plan)).not.toContain(ids(14));
+  });
+
+  it("holds monitor deletes behind the delete guard", async () => {
+    const d = await desired();
+    const guarded = { ...d, account: { ...d.account, cloudflare: { ...d.account.cloudflare, guards: { max_deletes: 1, max_delete_fraction: 0.3 } } } };
+    fake.monitors.push(
+      { _id: ids(20), name: "old1.example.com/", description: "managed-by:infra-sync old1.example.com/ (droplets/old1.example.com.yaml)" },
+      { _id: ids(21), name: "old2.example.com/", description: "managed-by:infra-sync old2.example.com/ (droplets/old2.example.com.yaml)" },
+    );
+    const plan = planMonitors(guarded, await observe(guarded));
+    const held = plan.ops.filter((o) => o.key.startsWith("old"));
+    expect(held.map((o) => [o.action, o.heldAction])).toEqual([
+      ["report", "delete"],
+      ["report", "delete"],
+    ]);
+    expect(held[0]!.reason).toContain("refusing to delete 2 monitors (> guards.max_deletes=1)");
+    expect(plan.diagnostics).toContainEqual(expect.objectContaining({ level: "warning", code: "oneuptime-guard" }));
+    expect(plan.ops.some((o) => o.action === "delete")).toBe(false);
   });
 
   it("empty plan with an info diagnostic without account.oneuptime", async () => {
@@ -748,19 +765,37 @@ describe("oneuptime apply", () => {
     expect(fake.calls.length).toBe(before);
   });
 
-  it("stops at the first failure and skips report and delete ops", async () => {
+  it("stops at the first failure: later ops, deletes included, are skipped", async () => {
     const d = await desired();
     const plan = planMonitors(d, await observeMonitors(ctxFor(d, fake)));
     const [a, b, c] = plan.ops;
     const report: PlanOp = { ...a!, action: "report", reason: "test" };
     const del: PlanOp = { ...a!, action: "delete", reason: "test" };
     fake.failures.set("POST /api/monitor", 500);
-    const res = await applyMonitors(ctxFor(d, fake, "apply"), [report, del, a!, b!, c!], undefined, newId);
+    const res = await applyMonitors(ctxFor(d, fake, "apply"), [report, a!, b!, c!, del], undefined, newId);
     expect(res.applied).toEqual([]);
     expect(res.failed.map((f) => f.op.key)).toEqual([a!.key]);
     expect(res.failed[0]!.error).toBe("oneuptime POST /monitor: HTTP 500 (You do not have permission to do this)");
-    expect(res.skipped.map((s) => s.reason)).toEqual(["report only", "monitors are never deleted by the tool", "an earlier monitor change failed", "an earlier monitor change failed"]);
+    expect(res.skipped.map((s) => s.reason)).toEqual(["report only", "an earlier monitor change failed", "an earlier monitor change failed", "an earlier monitor change failed"]);
+    expect(fake.calls.some((x) => x.method === "DELETE")).toBe(false);
     expect(fake.calls.filter((x) => x.method === "POST" && x.path === "/api/monitor")).toHaveLength(1);
+  });
+
+  it("deletes an unwanted owned monitor, and counts one already gone as done", async () => {
+    const d = await desired();
+    fake.monitors.push(
+      { _id: ids(30), name: "old.example.com/", description: "managed-by:infra-sync old.example.com/ (droplets/old.example.com.yaml)" },
+      { _id: ids(31), name: "gone.example.com/", description: "managed-by:infra-sync gone.example.com/ (droplets/gone.example.com.yaml)" },
+    );
+    const plan = planMonitors(d, await observeMonitors(ctxFor(d, fake)));
+    const dels = plan.ops.filter((o) => o.action === "delete");
+    expect(dels.map((o) => o.ids?.["monitorId"])).toEqual([ids(31), ids(30)]);
+    fake.monitors = fake.monitors.filter((r) => r["_id"] !== ids(31)); // deleted by hand since the plan
+    const res = await applyMonitors(ctxFor(d, fake, "apply"), dels, undefined, newId);
+    expect(res.failed).toEqual([]);
+    expect(res.applied.map((o) => o.ids?.["monitorId"])).toEqual([ids(31), ids(30)]);
+    expect(fake.calls.filter((x) => x.method === "DELETE").map((x) => x.path)).toEqual([`/api/monitor/${ids(31)}`, `/api/monitor/${ids(30)}`]);
+    expect(fake.monitors.some((r) => r["_id"] === ids(30))).toBe(false);
   });
 
   it("never puts a secret in an error", async () => {

@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { DNS_COMMENT_MARKER, KNOWN_AFTER_CREATE } from "../core/constants.js";
 import type { DesiredDroplet, DesiredMonitor, DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { ApiClient } from "../core/http.js";
+import { ApiError, type ApiClient } from "../core/http.js";
 import type { ApplyResult, Json, ModulePlan, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import {
   CRITERION,
@@ -408,6 +408,20 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved,
     };
     return monitorView(m.raw as Record<string, unknown>, names, extras);
   };
+  const deletes: PlanOp[] = [];
+  const remove = (m: OneUptimeMonitor, reason: string, droplet?: string) =>
+    deletes.push({
+      provider: MODULE,
+      module: MODULE,
+      kind: "monitor",
+      key: m.key,
+      action: "delete",
+      before: viewJson(currentView(m, { owners: !!refs, probes: false })),
+      after: null,
+      reason,
+      ...(droplet ? { droplet } : {}),
+      ids: { monitorId: m.id },
+    });
   const report = (m: OneUptimeMonitor, reason: string, droplet?: string) =>
     reports.push({
       provider: MODULE,
@@ -494,13 +508,32 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved,
     const wanted = wants.get(key);
     // The first of a wanted key was taken above (shift); what is left is duplicates or unwanted.
     for (const m of left) {
-      report(
+      remove(
         m,
-        wanted
-          ? `another owned monitor already checks ${key}; delete this duplicate by hand in OneUptime`
-          : `no droplet file declares ${key} any more; delete it by hand in OneUptime (the tool never deletes monitors)`,
+        wanted ? `another owned monitor already checks ${key}: this duplicate is deleted` : `no droplet file declares ${key} any more`,
         wanted?.droplet.name,
       );
+    }
+  }
+
+  // Delete guard (decision 33), the same rails as Cloudflare's (account.cloudflare.guards): a bug
+  // that drops every monitor from the desired state must not delete them all. Blocked deletes
+  // become report ops that say what would have been deleted.
+  if (deletes.length) {
+    const g = desired.account.cloudflare.guards;
+    const owned = observed.owned.length;
+    const fraction = owned ? deletes.length / owned : 1;
+    const block =
+      deletes.length > g.max_deletes
+        ? `refusing to delete ${deletes.length} monitors (> guards.max_deletes=${g.max_deletes}); raise account.cloudflare.guards in its own pull request if this is intended`
+        : deletes.length > 6 && fraction > g.max_delete_fraction
+          ? `refusing to delete ${deletes.length} of ${owned} owned monitors (${Math.round(fraction * 100)}% > ${Math.round(g.max_delete_fraction * 100)}%); raise account.cloudflare.guards in its own pull request if this is intended`
+          : undefined;
+    if (block) {
+      diagnostics.push({ level: "warning", code: "oneuptime-guard", message: block });
+      for (const d of deletes) reports.push({ ...d, action: "report", heldAction: "delete", reason: `${d.reason}; not deleted: ${block}` });
+    } else {
+      reports.push(...deletes);
     }
   }
 
@@ -610,8 +643,9 @@ const rowsFromIds = <T>(ids: Record<string, string>, prefix: string, read: (id: 
   });
 
 /**
- * Creates and updates monitors (and their owner and probe rows) through the API, in plan order;
- * never deletes a monitor. `refs` must be fresh: the engine refreshes it after the policies (and
+ * Creates, updates and deletes owned monitors (and their owner and probe rows) through the API, in
+ * plan order (deletes come last: the plan puts them after the creates and updates). Deletes are
+ * only planned for monitors carrying the marker, behind the delete guard (decision 33). `refs` must be fresh: the engine refreshes it after the policies (and
  * members) were applied, so a policy created in this apply resolves here. Without refs (tests only)
  * an op that pages an owner set fails. Stops at the first failure: the ops after it are skipped.
  * `report` ops are skipped.
@@ -625,19 +659,33 @@ export async function applyMonitors(
   const result: ApplyResult = { module: MODULE, applied: [], failed: [], skipped: [] };
   const mine = ops.filter((op) => op.module === MODULE);
   let stopped: OpFailure | undefined;
-  const client = mine.some((op) => op.action === "create" || op.action === "update") ? clientFor(ctx) : undefined;
+  const client = mine.some((op) => op.action !== "report") ? clientFor(ctx) : undefined;
 
   for (const op of mine) {
     if (op.action === "report") {
       result.skipped.push({ op, reason: "report only" });
       continue;
     }
-    if (op.action === "delete") {
-      result.skipped.push({ op, reason: "monitors are never deleted by the tool" });
-      continue;
-    }
     if (stopped) {
       result.skipped.push({ op, reason: "an earlier monitor change failed" });
+      continue;
+    }
+    if (op.action === "delete") {
+      try {
+        if (!client) throw new Error("account.yaml has no oneuptime section");
+        const id = op.ids?.["monitorId"];
+        if (!id) throw new Error("delete op is missing ids.monitorId");
+        try {
+          await client.request("DELETE", PATHS.monitorDelete(id));
+        } catch (e) {
+          // Already gone (deleted by hand since the plan): the goal is reached.
+          if (!(e instanceof ApiError && e.status === 404)) throw e;
+        }
+        result.applied.push(op);
+      } catch (e) {
+        stopped = { op, error: ctx.secrets.redact(errText(e)) };
+        result.failed.push(stopped);
+      }
       continue;
     }
     try {
