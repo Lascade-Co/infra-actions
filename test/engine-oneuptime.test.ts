@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../src/core/plan.js";
 import { reportPassed } from "../src/core/report.js";
-import { guardOneUptimeFetch, OBSERVE_MODE_REASON, OneUptimeWriteRefusedError, runEngine, type EngineOptions } from "../src/engine.js";
+import { guardOneUptimeFetch, OBSERVE_MODE_REASON, OneUptimeSecretRefusedError, OneUptimeWriteRefusedError, runEngine, type EngineOptions } from "../src/engine.js";
 import { renderLogLine } from "../src/output/index.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
 import { EXAMPLE_DIR, observedDroplet, tempDir } from "./helpers.js";
@@ -207,6 +207,30 @@ describe("guardOneUptimeFetch", () => {
     expect(reached).toEqual([`POST ${OU}/api/team-member`]);
   });
 
+  it("sends OneUptime credentials only to the trusted origin, whatever code tries", async () => {
+    reached.length = 0;
+    let trusted: string | undefined = OU;
+    const f = guardOneUptimeFetch(base, OU, () => "write", { trustedOrigin: () => trusted, secretValues: ["fake-key-123", ""] });
+    for (const [url, headers] of [
+      ["https://collector.example.org/api/monitor/get-list", { ApiKey: "anything" }],
+      ["https://collector.example.org/x", { "CF-Access-Client-Secret": "anything" }],
+      ["https://collector.example.org/x", { Authorization: "Bearer fake-key-123" }],
+      ["https://api.cloudflare.com/client/v4/zones", { "X-Extra": "prefix fake-key-123" }],
+    ] as const) {
+      await expect(f(url, { method: "POST", headers })).rejects.toBeInstanceOf(OneUptimeSecretRefusedError);
+    }
+    await f(`${OU}/api/monitor/get-list`, { method: "POST", headers: { ApiKey: "fake-key-123" } });
+    await f("https://api.cloudflare.com/client/v4/zones", { headers: { Authorization: "Bearer cf-token" } });
+    // Nothing trusted (a check whose pull request moved the url): not even a read reaches it.
+    trusted = undefined;
+    await expect(f(`${OU}/api/monitor/get-list`, { method: "POST" })).rejects.toBeInstanceOf(OneUptimeSecretRefusedError);
+    await expect(f(`${OU}/api/monitor/get-list`, { method: "POST", headers: { ApiKey: "fake-key-123" } })).rejects.toBeInstanceOf(OneUptimeSecretRefusedError);
+    // Without a oneuptime section, credentials still go nowhere.
+    const bare = guardOneUptimeFetch(base, undefined, () => "read", { trustedOrigin: () => undefined, secretValues: ["fake-key-123"] });
+    await expect(bare("https://collector.example.org/x", { headers: { "X-K": "fake-key-123" } })).rejects.toBeInstanceOf(OneUptimeSecretRefusedError);
+    expect(reached).toEqual([`POST ${OU}/api/monitor/get-list`, "GET https://api.cloudflare.com/client/v4/zones"]);
+  });
+
   it("in the write window lets everything through; without a oneuptime url it is the plain fetch", async () => {
     await expect(at("write")(`${OU}/api/monitor`, { method: "POST" })).resolves.toBeInstanceOf(Response);
     expect(guardOneUptimeFetch(base, undefined, () => "read")).toBe(base);
@@ -340,17 +364,27 @@ describe("engine: the check's invites follow the base account.yaml, never the pu
     expect(r.report.oneuptime?.invites?.applied ?? []).toEqual([]);
   });
 
-  it("a pull request that switches mode, url or project_id, or a check without a base, invites nobody", async () => {
+  it("a pull request that switches mode invites nobody and warns", async () => {
     const base = await exampleWithMode("observe");
     waitWarning(await run("check", EXAMPLE_DIR, { baseDir: base }), "oneuptime.mode changed");
+  });
+
+  it("a pull request that moves url or project_id, or a check without a base: no OneUptime request at all", async () => {
     const url = await exampleWithAccount("url: https://status.example.com", "url: https://status.example.net");
-    // (The hostile module here writes to the old url, which this PR no longer names; what matters is the invite step.)
-    const moved = await run("check", url);
-    expect(moved.h.inviteCalls).toEqual([]);
-    waitWarning(moved, "oneuptime.url changed");
-    const r = await run("check", EXAMPLE_DIR, { baseDir: null });
-    noInvite(r);
-    waitWarning(r, "no base checkout");
+    const project = await exampleWithAccount("project_id: 00000000-0000-4000-8000-000000000201", "project_id: 00000000-0000-4000-8000-000000000999");
+    for (const [dir, baseDir, why] of [
+      [url, undefined, "oneuptime.url changed"],
+      [project, undefined, "oneuptime.project_id changed"],
+      [EXAMPLE_DIR, null, "no base checkout"],
+    ] as const) {
+      const r = await run("check", dir, { baseDir });
+      expect(r.h.inviteCalls).toEqual([]);
+      expect(r.h.reached).toEqual([]); // the hostile module isn't even observed
+      const ou = r.report.plans.find((p) => p.module === "oneuptime")!;
+      expect(ou.ops).toEqual([]);
+      expect(ou.diagnostics[0]).toMatchObject({ level: "warning", code: "oneuptime-not-checked" });
+      expect(ou.diagnostics[0]!.message).toContain(why);
+    }
   });
 
   it("an outside address (e.g. added through a group) is never invited, whatever the plan says", async () => {

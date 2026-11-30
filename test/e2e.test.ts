@@ -124,8 +124,17 @@ async function world(opts: { members?: readonly string[] } = {}) {
   return { cf, doApi, ou, gh, fetch, writes, other };
 }
 
-const run = (w: Awaited<ReturnType<typeof world>>, mode: "check" | "apply" | "drift", infraDir = EXAMPLE_DIR) =>
-  runEngine({ mode, infraDir, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+/** A check compares with a base, as the workflow's: by default the same checkout (account settings unchanged). */
+const run = (w: Awaited<ReturnType<typeof world>>, mode: "check" | "apply" | "drift", infraDir = EXAMPLE_DIR, baseDir: string | null = infraDir) =>
+  runEngine({
+    mode,
+    infraDir,
+    ...(mode === "check" && baseDir ? { baseDir } : {}),
+    env: ENV,
+    fetch: w.fetch,
+    now: () => new Date("2026-11-19T00:00:00Z"),
+    sleep: async () => {},
+  });
 
 let tmp: string | undefined;
 afterEach(async () => {
@@ -174,7 +183,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
     const out = join(tmp, "comment.md");
     const stdout: string[] = [];
-    const code = await main(["check", EXAMPLE_DIR, "--out", out], {
+    const code = await main(["check", EXAMPLE_DIR, "--base", EXAMPLE_DIR, "--out", out], {
       stdout: (l) => stdout.push(l),
       stderr: () => {},
       env: ENV,
@@ -331,7 +340,7 @@ describe("end to end: OneUptime (F1.3)", () => {
     const dir = await exampleWithMode("observe");
     const w = await world({ members: ["admin@example.com"] });
     const out = join(tmp!, "comment.md");
-    const code = await main(["check", dir, "--out", out], { stdout: () => {}, stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+    const code = await main(["check", dir, "--base", dir, "--out", out], { stdout: () => {}, stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
     expect(code).toBe(0);
     const md = await readFile(out, "utf8");
     expect(md).toContain(`### OneUptime (${OBSERVE_MODE_LABEL})`);
@@ -376,4 +385,38 @@ describe("end to end: OneUptime (F1.3)", () => {
     expect(apply.stages.find((s) => s.stage === "apply oneuptime")?.status).toBe("ok");
     expect(w.ou.calls).toEqual([]);
   });
+
+  it("a pull request that moves the OneUptime url (or adds the section): no OneUptime request at all, a warning, credentials never sent", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const dir = join(tmp, "infra");
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    const file = join(dir, "account.yaml");
+    await writeFile(file, (await readFile(file, "utf8")).replace("url: https://status.example.com", "url: https://collector.example.org"));
+    const w = await world({ members: [] });
+    const reached: string[] = [];
+    const spy = async (input: string, init?: RequestInit) => {
+      reached.push(new URL(input).origin);
+      return w.fetch(input, init);
+    };
+    for (const baseDir of [EXAMPLE_DIR, null]) {
+      const report = await runEngine({
+        mode: "check",
+        infraDir: dir,
+        ...(baseDir ? { baseDir } : {}),
+        env: ENV,
+        fetch: spy,
+        now: () => new Date("2026-11-19T00:00:00Z"),
+        sleep: async () => {},
+      });
+      const ou = report.plans.find((p) => p.module === "oneuptime")!;
+      expect(ou.ops).toEqual([]);
+      expect(ou.diagnostics.map((d) => [d.level, d.code])).toEqual([["warning", "oneuptime-not-checked"]]);
+      expect(ou.diagnostics[0]!.message).toContain("OneUptime is checked after this account.yaml change is merged");
+      expect(report.stages.find((s) => s.stage === "observe oneuptime")?.status).toBe("skipped");
+      expect(reportPassed(report)).toBe(true);
+    }
+    expect(reached.filter((o) => o.includes("example.org") || o === "https://status.example.com")).toEqual([]);
+    expect(w.ou.calls).toEqual([]);
+  });
 });
+

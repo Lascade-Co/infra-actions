@@ -139,29 +139,96 @@ export class OneUptimeWriteRefusedError extends Error {
 /** What the guarded fetch lets through to OneUptime right now. */
 export type OneUptimeWindow = "read" | "invite" | "write";
 
+export class OneUptimeSecretRefusedError extends Error {
+  constructor(why: string) {
+    super(`request refused: ${why}`);
+    this.name = "OneUptimeSecretRefusedError";
+  }
+}
+
+/** Header names that carry OneUptime credentials (the API key and the Access service token in front of it). */
+const ONEUPTIME_SECRET_HEADERS = ["apikey", "cf-access-client-id", "cf-access-client-secret"];
+
+/** The environment variables holding OneUptime credentials. */
+export const ONEUPTIME_SECRET_ENV = ["ONEUPTIME_API_KEY", "ONEUP_ACCESS_CLIENT_ID", "ONEUP_ACCESS_CLIENT_SECRET"] as const;
+
+const originOf = (url: string | undefined): string | undefined => {
+  if (!url) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+};
+
+export interface OneUptimeGuardOptions {
+  /**
+   * The only origin OneUptime credentials may go to; undefined = none (no OneUptime request at
+   * all). A check trusts the url only when the base checkout names the same one. Default: the
+   * oneUptimeUrl's origin.
+   */
+  trustedOrigin?: () => string | undefined;
+  /** The credential values: a request carrying one in any header goes to the trusted origin or nowhere. */
+  secretValues?: readonly string[];
+}
+
 /**
- * Wraps the run's fetch. Requests to the OneUptime origin (account.oneuptime.url) pass only when
- * they read (a POST to a `.../get-list` endpoint: the module reads nothing else, and OneUptime
- * also writes through GET `/:id/update-item` and `/:id/delete-item`), or when `window()` says so:
- * "invite" lets through exactly `POST <url>/api/team-member` without a query (the check's invite
- * step); "write" lets everything through (the oneuptime apply stage, apply run, mode apply). Every
- * other origin is untouched. A refused request never reaches the network.
+ * Wraps the run's fetch.
+ *
+ * Credentials: a request that carries a OneUptime credential (by header name or value) is refused
+ * unless it goes to the trusted origin; and while no origin is trusted (a check whose pull request
+ * adds or moves the oneuptime url), no request reaches the account.yaml OneUptime origin at all.
+ *
+ * Writes: requests to the OneUptime origin (account.oneuptime.url) pass only when they read (a
+ * POST to a `.../get-list` endpoint: the module reads nothing else, and OneUptime also writes
+ * through GET `/:id/update-item` and `/:id/delete-item`), or when `window()` says so: "invite"
+ * lets through exactly `POST <url>/api/team-member` without a query (the check's invite step);
+ * "write" lets everything through (the oneuptime apply stage, apply run, mode apply).
+ *
+ * Every other request is untouched. A refused request never reaches the network.
  */
-export function guardOneUptimeFetch(fetch: FetchFn, oneUptimeUrl: string | undefined, window: () => OneUptimeWindow): FetchFn {
-  if (!oneUptimeUrl) return fetch;
-  const base = new URL(oneUptimeUrl);
-  const invitePath = `${base.pathname.replace(/\/+$/, "")}/api/team-member`;
+export function guardOneUptimeFetch(fetch: FetchFn, oneUptimeUrl: string | undefined, window: () => OneUptimeWindow, opts: OneUptimeGuardOptions = {}): FetchFn {
+  const secrets = (opts.secretValues ?? []).filter((v) => v.length > 0);
+  if (!oneUptimeUrl && !secrets.length) return fetch;
+  const base = oneUptimeUrl ? new URL(oneUptimeUrl) : undefined;
+  const trusted = opts.trustedOrigin ?? (() => base?.origin);
+  const invitePath = base ? `${base.pathname.replace(/\/+$/, "")}/api/team-member` : "";
   return async (input, init) => {
     const url = new URL(input);
-    if (url.origin !== base.origin) return fetch(input, init);
+    const headers = new Headers(init?.headers);
+    let carries = false;
+    headers.forEach((value, name) => {
+      if (ONEUPTIME_SECRET_HEADERS.includes(name.toLowerCase()) || secrets.some((s) => value.includes(s))) carries = true;
+    });
+    const ok = trusted();
+    if (carries && url.origin !== ok) throw new OneUptimeSecretRefusedError("OneUptime credentials go only to the trusted OneUptime url");
+    if (!base || url.origin !== base.origin) return fetch(input, init);
+    if (url.origin !== ok) throw new OneUptimeSecretRefusedError("the OneUptime url is not trusted in this run");
     const method = (init?.method ?? "GET").toUpperCase();
     const read = method === "POST" && url.pathname.endsWith("/get-list");
     const w = window();
-    const ok = read || w === "write" || (w === "invite" && method === "POST" && url.pathname === invitePath && url.search === "");
-    if (!ok) throw new OneUptimeWriteRefusedError(method, url.pathname);
+    const allowed = read || w === "write" || (w === "invite" && method === "POST" && url.pathname === invitePath && url.search === "");
+    if (!allowed) throw new OneUptimeWriteRefusedError(method, url.pathname);
     return fetch(input, init);
   };
 }
+
+/**
+ * check only: why the pull request's OneUptime url can't be trusted with the credentials, or
+ * undefined when it can (the base checkout names the same url and project). Apply and drift run on
+ * main, so they trust main's account.yaml.
+ */
+export function oneUptimeUrlUntrusted(base: AccountConfig | undefined, head: AccountConfig): string | undefined {
+  if (!head.oneuptime) return undefined;
+  if (!base) return "no base checkout to compare with";
+  if (!base.oneuptime) return "the base has no oneuptime section";
+  if (base.oneuptime.url !== head.oneuptime.url) return "oneuptime.url changed";
+  if (base.oneuptime.project_id !== head.oneuptime.project_id) return "oneuptime.project_id changed";
+  return undefined;
+}
+
+/** Warning code when a check makes no OneUptime request because the url isn't trusted yet. */
+export const ONEUPTIME_NOT_CHECKED = "oneuptime-not-checked";
 
 /**
  * Why the check may not invite with the pull request's account.yaml: no base checkout, or the pull
@@ -222,11 +289,18 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   let ouWindow: OneUptimeWindow = "read";
   const ouWritable = oneUptimeWritable(config.account);
   if (config.account.oneuptime) report.oneuptime = { mode: config.account.oneuptime.mode };
+  // A check trusts the OneUptime url only once the base checkout is loaded and names the same one
+  // (below); apply and drift run on main and trust main's account.yaml.
+  let ouTrusted: string | undefined = mode === "check" ? undefined : originOf(config.account.oneuptime?.url);
+  let ouUntrusted: string | undefined;
   const ctx: RunContext = {
     mode,
     account: config.account,
     secrets,
-    fetch: guardOneUptimeFetch(opts.fetch, config.account.oneuptime?.url, () => ouWindow),
+    fetch: guardOneUptimeFetch(opts.fetch, config.account.oneuptime?.url, () => ouWindow, {
+      trustedOrigin: () => ouTrusted,
+      secretValues: ONEUPTIME_SECRET_ENV.map((k) => opts.env[k] ?? ""),
+    }),
     allowWrites: mode === "apply",
     now,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
@@ -242,6 +316,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     if (b.ok && b.value.config) base = b.value.config;
     else if (b.ok) stages.skip("checks against base", "the base checkout does not load");
   }
+  if (mode === "check") {
+    ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);
+    if (!ouUntrusted) ouTrusted = originOf(config.account.oneuptime?.url);
+  }
 
   // 3. Observe the droplets and build the desired state.
   const plans = async (): Promise<{ desired: DesiredState; droplets: Planned; others: Planned[] } | undefined> => {
@@ -255,6 +333,14 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const others: Planned[] = [];
     for (const provider of modules.providers) {
       const p: Planned = { provider };
+      if (provider.module === "oneuptime" && ouUntrusted) {
+        // The pull request adds or moves the OneUptime url: its credentials go nowhere it names.
+        const why = `OneUptime is checked after this account.yaml change is merged (${ouUntrusted}): this check makes no OneUptime request`;
+        stages.skip(`observe ${provider.module}`, why);
+        p.plan = { module: "oneuptime", ops: [], unchanged: 0, diagnostics: [{ level: "warning", code: ONEUPTIME_NOT_CHECKED, file: "account.yaml", message: why }] };
+        others.push(p);
+        continue;
+      }
       const o = await stages.run(`observe ${provider.module}`, () => provider.observe(desired));
       if (o.ok) {
         p.observed = o.value;
