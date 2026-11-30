@@ -283,3 +283,10 @@ export function peopleClient(ctx: RunContext): ApiClient {
   if (!cfg) throw new Error("account.yaml has no oneuptime section");
   return oneUptimeClient({ url: cfg.url, projectId: cfg.project_id, secrets: ctx.secrets, fetch: ctx.fetch, allowWrites: ctx.allowWrites });
 }
+
+/** A read-only client for this run (refuses every write, whatever the run): observing members and policies. */
+export function readOnlyPeopleClient(ctx: RunContext): ApiClient {
+  const cfg = ctx.account.oneuptime;
+  if (!cfg) throw new Error("account.yaml has no oneuptime section");
+  return oneUptimeClient({ url: cfg.url, projectId: cfg.project_id, secrets: ctx.secrets, fetch: ctx.fetch, allowWrites: false });
+}

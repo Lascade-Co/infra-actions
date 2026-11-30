@@ -5,7 +5,7 @@
 import { formatDiagnostic } from "../core/diagnostics.js";
 import { isChange, type PlanOp, type RunContext } from "../core/plan.js";
 import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
-import { allDiagnostics, allOps, applyStopped, brokenStages, byKind, credentialChecks, KIND_LABEL, opLabel, reportTime } from "./common.js";
+import { allDiagnostics, allOps, applyStopped, brokenStages, byKind, credentialChecks, isInvite, isObserveHeld, KIND_LABEL, opLabel, reportTime } from "./common.js";
 
 export const MESSAGE_MAX = 3800; // Telegram allows 4096; leaves room for the "(1/3) " prefix
 const BLOCK_MAX = 3400;
@@ -106,7 +106,10 @@ export function telegramBlocks(r: RunReport): string[] {
   const applied = r.applied.flatMap((a) => a.applied);
   const failed = r.applied.flatMap((a) => a.failed);
   const skipped = r.applied.flatMap((a) => a.skipped).filter((s) => s.op.action !== "report");
-  const changes = ops.filter(isChange);
+  // Invites are sent by the PR check only: never a hand-made change or something the apply does.
+  const changes = ops.filter((op) => isChange(op) && !isInvite(op));
+  const invitesLeft = ops.filter((op) => isInvite(op) && op.action === "create").length;
+  const observeHeld = ops.filter(isObserveHeld).length;
   const drift = r.mode === "drift";
 
   const hasErrors = !reportPassed(r) || !!stop || creds.some((x) => x.level === "error");
@@ -135,6 +138,8 @@ export function telegramBlocks(r: RunReport): string[] {
     if (stop?.notApplied.length) counts.push(`⏸ ${stop.notApplied.length} not applied`);
   }
   if (c.report) counts.push(`📋 ${c.report} report-only`);
+  if (r.oneuptime?.mode === "observe") counts.push(`👁 OneUptime observe mode: ${plural(observeHeld, "change")} not written`);
+  if (invitesLeft) counts.push(`✉️ ${invitesLeft} OneUptime invite(s) left for the next PR check`);
   const nothing = drift ? "No drift: the live accounts match the droplet files." : "No changes, nothing to report.";
   head.push("", counts.length ? counts.join("   ") : nothing);
 

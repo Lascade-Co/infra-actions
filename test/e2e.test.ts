@@ -15,7 +15,8 @@ import { runEngine } from "../src/engine.js";
 import { CF_TOKEN, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
 import { EXAMPLE_DIR, exampleFiles } from "./helpers.js";
-import { fakeOneUptime, SECRETS_ENV as OU_SECRETS } from "./oneuptime/fake-oneuptime.js";
+import { fakeOneUptimeAll } from "./oneuptime/fake-all.js";
+import { SECRETS_ENV as OU_SECRETS } from "./oneuptime/fake-oneuptime.js";
 
 const GH_TOKEN = "gh-test-token-value";
 const ENV = { CF_API_TOKEN: CF_TOKEN, DO_TOKEN: "do-test-token-value", INFRA_GH_TOKEN: GH_TOKEN, ...OU_SECRETS };
@@ -69,7 +70,11 @@ function fakeGitHub(repo: string, branch: string) {
   return { fetch, writes, file: (name: string) => (ref ? trees.get(commits.get(ref)!.tree)![name] : undefined) };
 }
 
-async function world() {
+/** Everyone the example's monitors need in the OneUptime project: owners and admins. */
+const NEEDED = ["admin@example.com", "dev@example.com", "ops@example.com", "tools-owner@example.com"];
+
+/** members: who is already in the OneUptime project (accepted). Default: everyone needed. */
+async function world(opts: { members?: readonly string[] } = {}) {
   const config = loadInfraFiles(await exampleFiles()).config!;
   const account = config.account;
   const cf = new FakeCloudflare();
@@ -85,7 +90,8 @@ async function world() {
       doDroplet(14, "worker.example.com"),
     ],
   });
-  const ou = fakeOneUptime();
+  const ou = fakeOneUptimeAll();
+  for (const email of opts.members ?? NEEDED) ou.people.addMember(email);
   const gh = fakeGitHub(account.github.infra_repo, account.github.ssh_config_branch);
   const other: string[] = [];
   const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -109,14 +115,14 @@ async function world() {
   const writes = () => ({
     digitalocean: doApi.writes().length,
     cloudflare: cf.writes().length,
-    oneuptime: ou.calls.filter((c) => c.method !== "GET" && !c.path.endsWith("/get-list")).length,
+    oneuptime: ou.writes().length,
     github: gh.writes.length,
   });
   return { cf, doApi, ou, gh, fetch, writes, other };
 }
 
-const run = (w: Awaited<ReturnType<typeof world>>, mode: "check" | "apply") =>
-  runEngine({ mode, infraDir: EXAMPLE_DIR, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+const run = (w: Awaited<ReturnType<typeof world>>, mode: "check" | "apply" | "drift", infraDir = EXAMPLE_DIR) =>
+  runEngine({ mode, infraDir, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
 
 let tmp: string | undefined;
 afterEach(async () => {
@@ -140,7 +146,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
       ["worker-2.example.com", "nyc1"],
     ]);
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
-    expect(w.ou.monitors.length).toBeGreaterThan(0);
+    expect(w.ou.monitors.monitors.length).toBeGreaterThan(0);
     expect(w.gh.file("ssh_config")).toContain("Host worker-2.example.com");
     const firstWrites = w.writes();
     expect(Object.values(firstWrites).every((n) => n > 0)).toBe(true);

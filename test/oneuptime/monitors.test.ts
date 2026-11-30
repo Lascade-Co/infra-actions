@@ -8,7 +8,7 @@ import { MissingSecretError, Secrets } from "../../src/core/secrets.js";
 import { CRITERION, monitorData, type MonitorWant, PAGE_SIZE, PROBE_SETTLE_MS } from "../../src/oneuptime/api.js";
 import {
   applyMonitors,
-  createOneUptimeProvider,
+  createMonitorsProvider,
   EMPTY_OBSERVED,
   monitorDescription,
   NO_REFS,
@@ -774,10 +774,10 @@ describe("oneuptime apply", () => {
     expect(res.failed[0]!.error).toBe("connect failed with ***");
   });
 
-  it("the provider wires observe, diff and apply, and asks for refs again at apply", async () => {
+  it("the monitors provider wires observe, diff and apply, and asks for refs again at apply", async () => {
     const d = await desired();
     let refs = refsFor(d, ["shop.example.com"]);
-    const p = createOneUptimeProvider(ctxFor(d, fake, "apply"), () => refs);
+    const p = createMonitorsProvider(ctxFor(d, fake, "apply"), () => refs);
     const o: OneUptimeObserved = await p.observe(d);
     const plan = p.diff(d, o);
     expect(plan.ops.find((x) => x.key === "shop.example.com/healthcheck/")!.reason).toContain("(policy created in this apply)");

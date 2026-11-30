@@ -94,12 +94,13 @@ describe("members: plan", () => {
     expect(plan.ops.some((o) => o.action === "delete")).toBe(false);
   });
 
-  it("plans no invites (error) when some member's email can't be read", async () => {
+  it("plans no invites (a warning, not an error) when some member's email can't be read", async () => {
     const d = await desired();
     const m = readMembers([{ _id: "a", teamId: TEAM_VIEWERS, userId: "u", hasAcceptedInvitation: true }]);
     const plan = planMembers(d, m);
     expect(plan.ops).toEqual([]);
-    expect(plan.diagnostics.map((x) => x.code)).toContain("oneuptime-members-unreadable");
+    expect(plan.diagnostics.find((x) => x.code === "oneuptime-members-unreadable")?.level).toBe("warning");
+    expect(plan.diagnostics.some((x) => x.level === "error")).toBe(false);
   });
 
   it("never invites outside email_domain", async () => {

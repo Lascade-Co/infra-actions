@@ -28,7 +28,9 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   tunnel-ingress    "<tunnel id> <hostname>[ <path>]"
  *  cloudflare   dns-record        "<type> <name>"
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
- *  oneuptime    monitor           "<hostname><path>"
+ *  oneuptime    monitor           "<hostname><path>" (a site monitor) or "health:<droplet>" (a health: monitor)
+ *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
+ *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
  *  github       ssh-config        "<repo>@<branch>:<file>"
  */
 export type ResourceKind =
@@ -43,6 +45,8 @@ export type ResourceKind =
   | "dns-record"
   | "waf-rule"
   | "monitor"
+  | "team-member"
+  | "on-call-policy"
   | "ssh-config";
 
 /**
@@ -83,6 +87,11 @@ export interface PlanOp {
    * ssh- app) is applied anyway. freezeOps (engine.ts) honours it only for those two kinds.
    */
   appliesWhenFrozen?: boolean;
+  /**
+   * A `report` op that would be a change if it weren't held (OneUptime in `mode: observe`, or a
+   * module holding its changes this run): the action apply would otherwise take. Shown, never applied.
+   */
+  heldAction?: Exclude<Action, "report">;
 }
 
 /** Who may SSH into a droplet through the infrastructure apps, and as which users. Sorted. */

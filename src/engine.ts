@@ -9,6 +9,14 @@
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped.
 //   apply and drift: always end with the Telegram summary (also when apply was blocked).
+//   check with account.oneuptime.mode apply: after the plan, send the planned OneUptime invites
+//        through the invite-only client (decision 23), only when the check otherwise passed.
+//
+// OneUptime writes are gated here, not in the module (F1.3). With `oneuptime.mode: observe` every
+// OneUptime change becomes a report op (observeModeOps), the module's apply is never called and no
+// invite is sent. Whatever the mode, the run's fetch refuses every write to the OneUptime origin
+// except inside the oneuptime apply stage of an apply run in mode apply, or the invite step of a
+// check in mode apply (only POST /api/team-member there). See guardOneUptimeFetch.
 //
 // Each stage is recorded in the report (ok / failed / not-implemented / skipped). Error text
 // is redacted of secret values and only ever reaches the detail file.
@@ -17,7 +25,7 @@ import { buildDesired, type DesiredState } from "./core/desired.js";
 import { hasErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
 import { loadInfraDir } from "./core/loader.js";
-import type { InfraConfig } from "./core/model.js";
+import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
 import { newReport, reportPassed, type RunReport } from "./core/report.js";
@@ -98,6 +106,60 @@ export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>): Module
   };
 }
 
+/** Reason prefix of a OneUptime change shown, but not applied, in `oneuptime.mode: observe`. */
+export const OBSERVE_MODE_REASON = "observe mode: nothing will be written";
+
+/** True when account.yaml lets the tool write to OneUptime (a oneuptime section in mode apply). */
+export const oneUptimeWritable = (account: AccountConfig): boolean => account.oneuptime?.mode === "apply";
+
+/**
+ * In `oneuptime.mode: observe` (anything but apply), every OneUptime change of the plan becomes a
+ * report op: shown with the action it would take (heldAction), never applied, not counted as a change.
+ */
+export function observeModeOps(plan: ModulePlan, account: AccountConfig): ModulePlan {
+  if (oneUptimeWritable(account)) return plan;
+  return {
+    ...plan,
+    ops: plan.ops.map((op) => {
+      if (op.provider !== "oneuptime" || op.action === "report") return op;
+      return { ...op, action: "report" as const, heldAction: op.action, reason: `${OBSERVE_MODE_REASON}, would ${op.action}: ${op.reason}` };
+    }),
+  };
+}
+
+export class OneUptimeWriteRefusedError extends Error {
+  constructor(method: string, path: string) {
+    super(`${method} ${path} refused: this run may not write to OneUptime here`);
+    this.name = "OneUptimeWriteRefusedError";
+  }
+}
+
+/** What the guarded fetch lets through to OneUptime right now. */
+export type OneUptimeWindow = "read" | "invite" | "write";
+
+/**
+ * Wraps the run's fetch. Requests to the OneUptime origin (account.oneuptime.url) pass only when
+ * they read (GET, HEAD, or a POST to a `.../get-list` endpoint), or when `window()` says so:
+ * "invite" lets through exactly `POST <url>/api/team-member` without a query (the check's invite
+ * step); "write" lets everything through (the oneuptime apply stage, apply run, mode apply). Every
+ * other origin is untouched. A refused request never reaches the network.
+ */
+export function guardOneUptimeFetch(fetch: FetchFn, oneUptimeUrl: string | undefined, window: () => OneUptimeWindow): FetchFn {
+  if (!oneUptimeUrl) return fetch;
+  const base = new URL(oneUptimeUrl);
+  const invitePath = `${base.pathname.replace(/\/+$/, "")}/api/team-member`;
+  return async (input, init) => {
+    const url = new URL(input);
+    if (url.origin !== base.origin) return fetch(input, init);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const read = method === "GET" || method === "HEAD" || (method === "POST" && url.pathname.endsWith("/get-list"));
+    const w = window();
+    const ok = read || w === "write" || (w === "invite" && method === "POST" && url.pathname === invitePath && url.search === "");
+    if (!ok) throw new OneUptimeWriteRefusedError(method, url.pathname);
+    return fetch(input, init);
+  };
+}
+
 interface Planned {
   provider: Provider<unknown>;
   observed?: unknown;
@@ -137,11 +199,14 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   if (opts.mode === "validate") return finish();
   const mode = opts.mode;
 
+  let ouWindow: OneUptimeWindow = "read";
+  const ouWritable = oneUptimeWritable(config.account);
+  if (config.account.oneuptime) report.oneuptime = { mode: config.account.oneuptime.mode };
   const ctx: RunContext = {
     mode,
     account: config.account,
     secrets,
-    fetch: opts.fetch,
+    fetch: guardOneUptimeFetch(opts.fetch, config.account.oneuptime?.url, () => ouWindow),
     allowWrites: mode === "apply",
     now,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
@@ -166,7 +231,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
     const droplets: Planned = { provider: modules.droplets, observed: obs.value };
     const dp = await stages.run("plan droplets", () => modules.droplets.diff(desired, obs.value));
-    if (dp.ok) droplets.plan = freezeOps(dp.value, frozen);
+    if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen), config.account);
     const others: Planned[] = [];
     for (const provider of modules.providers) {
       const p: Planned = { provider };
@@ -174,7 +239,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       if (o.ok) {
         p.observed = o.value;
         const d = await stages.run(`plan ${provider.module}`, () => provider.diff(desired, o.value));
-        if (d.ok) p.plan = freezeOps(d.value, frozen);
+        if (d.ok) p.plan = observeModeOps(freezeOps(d.value, frozen), config.account);
       } else {
         stages.skip(`plan ${provider.module}`, "observe failed");
       }
@@ -230,7 +295,16 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       }
       const ready = p.plan.ops.filter((op) => isChange(op) && !op.pending);
       const notReady: PlanOp[] = p.plan.ops.filter((op) => isChange(op) && op.pending);
-      const res = await stages.run(`apply ${p.provider.module}`, () => p.provider.apply(ready, p.observed));
+      const oneuptime = p.provider.module === "oneuptime";
+      if (oneuptime && !ouWritable) {
+        // observe mode: its changes are report ops already (observeModeOps); never call its apply.
+        stages.skip(`apply ${p.provider.module}`, `${OBSERVE_MODE_REASON} to OneUptime (account.yaml oneuptime.mode is not apply)`);
+        return true;
+      }
+      if (oneuptime) ouWindow = "write";
+      const res = await stages.run(`apply ${p.provider.module}`, () => p.provider.apply(ready, p.observed)).finally(() => {
+        ouWindow = "read";
+      });
       if (!res.ok) return false;
       res.value.skipped.push(...notReady.map((op) => ({ op, reason: "waiting for a droplet that isn't up yet" })));
       report.applied.push(res.value);
@@ -280,6 +354,39 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     }
   };
   await planAndApply();
+
+  // 4b. The check's one write (decision 23): invite the owners the plan says are missing, through
+  //     the invite-only client, before the merge makes their monitors live. Only in
+  //     oneuptime.mode apply (in observe the invites are report ops), and only when the check
+  //     otherwise passed: an invitation email can't be taken back.
+  if (mode === "check" && ouWritable && modules.invites) {
+    const invites = report.plans
+      .filter((p) => p.module === "oneuptime")
+      .flatMap((p) => p.ops)
+      .filter((op) => op.provider === "oneuptime" && op.kind === "team-member" && op.action === "create");
+    if (invites.length) {
+      if (!reportPassed(report)) {
+        const reason = "the check has errors: nobody is invited until it passes";
+        report.oneuptime!.invites = { module: "oneuptime", applied: [], failed: [], skipped: invites.map((op) => ({ op, reason })) };
+        stages.skip("invite oneuptime", reason);
+      } else {
+        ouWindow = "invite";
+        const sent = await stages.run("invite oneuptime", () => modules.invites!(ctx, invites)).finally(() => {
+          ouWindow = "read";
+        });
+        if (sent.ok) {
+          report.oneuptime!.invites = sent.value;
+          for (const f of sent.value.failed) {
+            report.diagnostics.push({
+              level: "error",
+              code: "oneuptime-invite-failed",
+              message: `the invitation to ${f.op.key} could not be sent (${f.error}); run the check again to retry`,
+            });
+          }
+        }
+      }
+    }
+  }
 
   // 5. Telegram summary (apply and drift; check results go to the PR comment instead).
   if (mode !== "check") {

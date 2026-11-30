@@ -10,11 +10,11 @@ import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { ApiClient } from "../core/http.js";
 import type { ApplyResult, ModulePlan, PlanOp, ResourceKind, RunContext } from "../core/plan.js";
-import { inDomain, inviteBody, inviteOnlyClient, PEOPLE_PATHS, readTeamMember, listRows, TEAM_MEMBER_SELECT, type TeamMemberRow } from "./api-people.js";
+import { inDomain, inviteBody, inviteOnlyClient, PEOPLE_PATHS, readOnlyPeopleClient, readTeamMember, listRows, TEAM_MEMBER_SELECT, type TeamMemberRow } from "./api-people.js";
 
 const MODULE = "oneuptime" as const;
-/** Plan op kind of an invite. Needs adding to ResourceKind in src/core/plan.ts (key: the email). */
-export const TEAM_MEMBER_KIND = "team-member" as ResourceKind;
+/** Plan op kind of an invite (key: the email). */
+export const TEAM_MEMBER_KIND = "team-member" satisfies ResourceKind;
 /** The account.yaml group paged at level 2 of every policy (decision 30). */
 export const ADMINS_GROUP = "admins";
 
@@ -31,7 +31,7 @@ export interface MembersObserved {
 export async function observeMembers(ctx: RunContext, client?: ApiClient): Promise<MembersObserved> {
   const cfg = ctx.account.oneuptime;
   if (!cfg) return { rows: [], unreadable: 0 };
-  const c = client ?? inviteOnlyClient(ctx);
+  const c = client ?? readOnlyPeopleClient(ctx);
   return readMembers(await listRows(c, PEOPLE_PATHS.teamMemberList, TEAM_MEMBER_SELECT));
 }
 
@@ -120,7 +120,7 @@ const whyNeeded = (p: NeededPerson): string =>
 /**
  * Pure: one `create` op (kind team-member, key the email) per needed person who is in no team of
  * the project; warnings for needed people who haven't accepted; info for members of the owners'
- * team who are needed by nothing any more. Never a delete. No invites at all (error) when some
+ * team who are needed by nothing any more. Never a delete. No invites at all (warning) when some
  * member's email can't be read, since a duplicate invite still emails.
  */
 export function planMembers(desired: DesiredState, observed: MembersObserved): ModulePlan {
@@ -134,8 +134,10 @@ export function planMembers(desired: DesiredState, observed: MembersObserved): M
   let unchanged = 0;
 
   if (observed.unreadable > 0) {
+    // A warning, not an error (F1.3): it must not block the rest of the apply. Nobody is invited
+    // this run, and the policies and monitors hold their changes (see planOneUptime).
     diagnostics.push({
-      level: "error",
+      level: "warning",
       code: "oneuptime-members-unreadable",
       message: `${observed.unreadable} OneUptime team member row(s) have no readable email: nobody is invited until every member can be read (a repeated invite still sends an email)`,
     });
@@ -162,7 +164,7 @@ export function planMembers(desired: DesiredState, observed: MembersObserved): M
       });
       continue;
     }
-    if (observed.unreadable > 0) continue; // error above
+    if (observed.unreadable > 0) continue; // warning above: nobody is invited this run
     ops.push({
       provider: MODULE,
       module: MODULE,

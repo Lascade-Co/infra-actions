@@ -32,10 +32,11 @@ import {
   ruleUserData,
 } from "./api-people.js";
 import { adminEmails, isMonitored, type MembersObserved, userIdsByEmail } from "./members.js";
+import type { OneUptimeRefs } from "./refs.js";
 
 const MODULE = "oneuptime" as const;
-/** Plan op kind of a policy. Needs adding to ResourceKind in src/core/plan.ts (key: the owner set id). */
-export const POLICY_KIND = "on-call-policy" as ResourceKind;
+/** Plan op kind of a policy (key: the owner set id). */
+export const POLICY_KIND = "on-call-policy" satisfies ResourceKind;
 
 /**
  * Each rule's escalateAfterInMinutes: OneUptime waits this long after running a rule before it
@@ -122,12 +123,6 @@ export function readPolicies(policies: Record<string, unknown>[], rules: Record<
 }
 
 // ---------- refs (for monitors) ----------
-
-/** What the monitors need from members and policies (structurally the same as refs.ts's). */
-export interface OneUptimeRefs {
-  policyIdForSet(ownerSetId: string): string | undefined;
-  userIdForEmail(email: string): string | undefined;
-}
 
 export interface MutableOneUptimeRefs extends OneUptimeRefs {
   /** Records a policy apply just created (applyPolicies calls it). */

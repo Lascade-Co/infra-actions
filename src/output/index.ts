@@ -29,6 +29,9 @@ export function renderLogLine(r: RunReport): string {
     `unmanaged droplets ${c.unmanaged}`,
   ];
   if (r.mode === "apply") parts.push(`applied ${c.applied} failed ${c.failed}`);
+  if (r.oneuptime?.mode === "observe") parts.push("oneuptime observe");
+  const inv = r.oneuptime?.invites;
+  if (inv) parts.push(`invites sent ${inv.applied.length} failed ${inv.failed.length} not sent ${inv.skipped.length}`);
   if (failedStages) parts.push(`failed stages ${failedStages}`);
   if (notImpl) parts.push(`stages not implemented ${notImpl}`);
   return parts.join(" | ");
