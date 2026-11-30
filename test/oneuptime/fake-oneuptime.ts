@@ -145,6 +145,12 @@ export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
       return json(200, row);
     }
     const m = /^\/api\/monitor\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && m) {
+      const i = state.monitors.findIndex((r) => r["_id"] === m[1]);
+      if (i < 0) return json(404, { message: "Monitor not found" });
+      state.monitors.splice(i, 1);
+      return json(200, {});
+    }
     if (method === "PUT" && m) {
       const i = state.monitors.findIndex((r) => r["_id"] === m[1]);
       if (i < 0) return json(404, { message: "Monitor not found" });

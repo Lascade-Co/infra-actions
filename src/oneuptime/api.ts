@@ -74,6 +74,7 @@ export const PATHS = {
   monitorList: "/monitor/get-list",
   monitorCreate: "/monitor",
   monitorUpdate: (id: string): string => `/monitor/${enc(id)}`,
+  monitorDelete: (id: string): string => `/monitor/${enc(id)}`,
   monitorStatusList: "/monitor-status/get-list",
   incidentSeverityList: "/incident-severity/get-list",
   onCallPolicyList: "/on-call-duty-policy/get-list",
