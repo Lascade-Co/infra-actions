@@ -553,6 +553,29 @@ describe("oneuptime plan and apply: health monitors", () => {
     ]);
   });
 
+  it("create: never touches another monitor's probe rows, even if the server ignored the monitorId query", async () => {
+    const d = await desired();
+    fake.ignoreQuery = true;
+    fake.monitorProbes.push(
+      { _id: ids(940), monitorId: oid(ids(941)), probeId: oid(PROBE_OTHER), isEnabled: true },
+      { _id: ids(942), monitorId: oid(ids(941)), probeId: oid(PROBE_NYC1), isEnabled: true },
+    );
+    const op = planMonitors(d, await observe(d), refsFor(d)).ops.find((o) => o.key === "health:worker.example.com")!;
+    expect((await applyMonitors(ctxFor(d, fake, "apply"), [op], refsFor(d), newId)).failed).toEqual([]);
+    expect(fake.monitorProbes.slice(0, 2).map((r) => r["isEnabled"])).toEqual([true, true]);
+    // Its own pin was created, not mistaken for the other monitor's row.
+    expect(fake.calls.filter((c) => c.method === "POST" && c.path === "/api/monitor-probe")).toHaveLength(1);
+  });
+
+  it("apply fails rather than drop a planned owner who no longer resolves", async () => {
+    const d = await desired();
+    const op = planMonitors(d, await observe(d), refsFor(d)).ops.find((o) => o.key === "health:worker.example.com")!;
+    const noUsers = refsFrom({ [setOf(d, "worker.example.com")]: policyId(1) }, {});
+    const res = await applyMonitors(ctxFor(d, fake, "apply"), [op], noUsers, newId);
+    expect(res.failed[0]!.error).toBe("2 planned owner(s) are not OneUptime users at apply (admin@example.com, ops@example.com); the refs must include the members");
+    expect(fake.monitors).toEqual([]);
+  });
+
   it("update: an other probe enabled again by hand is disabled, without touching the monitor", async () => {
     const d = await desired();
     await applyMonitors(ctxFor(d, fake, "apply"), planMonitors(d, await observe(d), refsFor(d)).ops, refsFor(d), newId);

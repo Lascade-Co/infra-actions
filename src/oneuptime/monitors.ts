@@ -563,9 +563,15 @@ function policyIds(ids: Record<string, string>, refs: OneUptimeRefs | undefined)
   return [pid];
 }
 
-/** Owner emails to user ids. One that no longer resolves is left out; the next plan shows it. */
-const ownerUserIds = (emails: readonly string[], refs: OneUptimeRefs | undefined): string[] =>
-  [...new Set(emails.flatMap((e) => (refs?.userIdForEmail(e) ? [refs.userIdForEmail(e)!] : [])))];
+/**
+ * The planned owners' user ids. One that resolved at plan time but not now fails the op: syncing
+ * without it would delete that owner's row (e.g. if apply were handed refs without the users).
+ */
+function ownerUserIds(emails: readonly string[], refs: OneUptimeRefs | undefined): string[] {
+  const missing = emails.filter((e) => !refs?.userIdForEmail(e));
+  if (missing.length) throw new Error(`${missing.length} planned owner(s) are not OneUptime users at apply (${missing.join(", ")}); the refs must include the members`);
+  return [...new Set(emails.map((e) => refs!.userIdForEmail(e)!))];
+}
 
 /** Pins a monitor to one probe: that probe's row enabled (created when missing) first, then every other row disabled. */
 async function pinProbe(client: ApiClient, monitorId: string, probeId: string, rows: readonly MonitorProbeRow[]): Promise<void> {
@@ -652,7 +658,10 @@ export async function applyMonitors(
           if (!monitorId) throw new Error("the monitor create answered no id; pin its probe by hand or let the next apply do it");
           // OneUptime attaches its default probes after answering (un-awaited): let it, then pin.
           await ctx.sleep(PROBE_SETTLE_MS);
-          const rows = (await listAll(client, PATHS.monitorProbeList, MONITOR_PROBE_SELECT, { monitorId })).map(readMonitorProbe).filter((r): r is MonitorProbeRow => !!r);
+          // Filtered again here: a server that ignored the query must not let this touch other monitors' rows.
+          const rows = (await listAll(client, PATHS.monitorProbeList, MONITOR_PROBE_SELECT, { monitorId }))
+            .map(readMonitorProbe)
+            .filter((r): r is MonitorProbeRow => !!r && r.monitorId === monitorId);
           await pinProbe(client, monitorId, probeId!, rows);
         }
       } else {

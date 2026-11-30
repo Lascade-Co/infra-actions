@@ -12,6 +12,8 @@ export interface FakeMonitorRows {
   monitorProbes: Row[];
   /** Probes OneUptime attaches to every new monitor (shouldAutoEnableProbeOnNewMonitors). */
   autoProbes: string[];
+  /** Answer get-list queries unfiltered (a server that ignores `query`). */
+  ignoreQuery: boolean;
 }
 
 let counter = 0;
@@ -21,8 +23,8 @@ const plain = (v: unknown) => (v && typeof v === "object" && "value" in v ? (v a
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-function list(rows: Row[], q: Record<string, string>, body: { select?: Record<string, boolean>; query?: Record<string, unknown> } | undefined) {
-  const match = rows.filter((r) => Object.entries(body?.query ?? {}).every(([k, v]) => plain(r[k]) === v));
+function list(rows: Row[], q: Record<string, string>, body: { select?: Record<string, boolean>; query?: Record<string, unknown> } | undefined, ignoreQuery = false) {
+  const match = ignoreQuery ? rows : rows.filter((r) => Object.entries(body?.query ?? {}).every(([k, v]) => plain(r[k]) === v));
   const skip = Number(q["skip"] ?? 0);
   const limit = Number(q["limit"] ?? 10);
   const fields = Object.keys(body?.select ?? { _id: true });
@@ -36,6 +38,7 @@ export function withMonitorRows<T extends FakeOneUptime>(f: T): T & FakeMonitorR
   state.ownerUsers = [];
   state.monitorProbes = [];
   state.autoProbes = [];
+  state.ignoreQuery = false;
   const base = f.fetch;
   state.fetch = async (input, init) => {
     const res = await base(input, init);
@@ -56,8 +59,8 @@ export function withMonitorRows<T extends FakeOneUptime>(f: T): T & FakeMonitorR
     }
     if (res.status !== 404 || !String(((await res.clone().json()) as Row)["message"]).startsWith("no route")) return res;
 
-    if (method === "POST" && path === "/api/monitor-owner-user/get-list") return list(state.ownerUsers, q, body);
-    if (method === "POST" && path === "/api/monitor-probe/get-list") return list(state.monitorProbes, q, body);
+    if (method === "POST" && path === "/api/monitor-owner-user/get-list") return list(state.ownerUsers, q, body, state.ignoreQuery);
+    if (method === "POST" && path === "/api/monitor-probe/get-list") return list(state.monitorProbes, q, body, state.ignoreQuery);
     if (method === "POST" && path === "/api/monitor-owner-user") {
       const row = { _id: newId(), monitorId: oid(body.data.monitorId), userId: oid(body.data.userId), isOwnerNotified: body.data.isOwnerNotified ?? false };
       state.ownerUsers.push(row);
