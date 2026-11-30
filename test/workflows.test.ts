@@ -73,3 +73,15 @@ describe("drift.yml", () => {
     expect(v.env?.TELEGRAM_CHAT_ID).toBe("${{ secrets.TELEGRAM_CHAT_ID }}");
   });
 });
+
+describe("check.yml", () => {
+  it("runs the tool's check (never apply) and names the one OneUptime write in its header", async () => {
+    const all = await steps("check.yml");
+    const runs = all.map((s) => s.run ?? "").join("\n");
+    expect(runs).toContain("node dist/cli.js check ");
+    expect(runs).not.toMatch(/cli\.js apply/);
+    const path = fileURLToPath(new URL("../.github/workflows/check.yml", import.meta.url));
+    const text = await readFile(path, "utf8");
+    expect(text).toContain("invites missing monitor");
+  });
+});

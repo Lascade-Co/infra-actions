@@ -114,7 +114,10 @@ export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean 
     .filter(Boolean)
     .join(" ");
   const change = changeText(op);
-  const line = `- ${head}: ${mdText(op.reason)}`;
+  // A held op's reason starts "<why held>, would <action>: "; the head already says "would <action>".
+  const marker = op.heldAction && opts.action !== false ? `, would ${op.heldAction}: ` : "";
+  const reason = marker && op.reason.includes(marker) ? op.reason.slice(op.reason.indexOf(marker) + marker.length) : op.reason;
+  const line = `- ${head}: ${mdText(reason)}`;
   if (!change) return line;
   if (change.length <= INLINE_CHANGE_MAX) return `${line}<br>${code(change)}`;
   return [
@@ -348,7 +351,7 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
   const waiting = invites.filter((op) => !tried.has(op.key));
   const pending = people.filter((d) => d.code === "oneuptime-invite-pending");
   const inviteLines = [
-    ...(sent.length ? [`- **Invited by this check (${sent.length}):** ${emails(sent)}. They are paged once they accept.`] : []),
+    ...(sent.length ? [`- **Invited by this check (${sent.length}):** ${emails(sent)}. The apply after the merge puts them on their on-call policies and monitors; they are paged once they accept.`] : []),
     ...(waiting.length
       ? [
           observe

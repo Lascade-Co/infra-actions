@@ -1,12 +1,29 @@
-# oneuptime (B5): uptime monitors in OneUptime
+# oneuptime: monitors, on-call policies and owners in OneUptime
 
-OneUptime handles ongoing health (decision 3). The tool creates each site's monitors in OneUptime from the droplet files. Kuma is not used, because it has no supported API for creating monitors.
+OneUptime handles ongoing health (decision 3). From the droplet files the tool keeps, in one dedicated OneUptime project (decision 22): a monitor per site name and per `health:` entry, an on-call policy per owner set that the monitors page, and the owners as project members (invited from the pull request check). Kuma is not used, because it has no supported API for creating monitors. Decisions 22–32; built in F1 (F1.1 inputs, F1.2 the parts, F1.3 the wiring below).
 
-**F1 (in progress).** Monitors move to a dedicated project, each droplet's `owners:` are paged through an on-call policy per owner set, and droplets without a site can declare `health:` (decisions 22–32). F1.1 added the inputs; F1.2a (this file's monitor sections, `monitors.ts`) plans and applies the monitors; the policies and members are F1.2b; the engine wires them together in F1.3.
+## How a run goes
+
+One provider (`createOneUptimeProvider` in `index.ts`) is the engine's `oneuptime` module. Inside it:
+
+| Step | Order |
+| --- | --- |
+| observe (reads only, a read-only client) | members (`/team-member`) → on-call policies, their rules and rule users → monitors, statuses, severities, owner and probe rows |
+| plan (pure) | invites (`team-member`) → policies (`on-call-policy`) → monitors (`monitor`), in one plan. The monitors are planned with refs built from the observed members and policies (`buildRefs`). |
+| apply (`mode: apply` only) | ops routed by kind: `applyPolicies` gets only policy ops, `applyMonitors` only monitor ops. Policies first; each one created is recorded in the refs (`recordPolicy`), and the monitors are then applied with those refreshed refs (the `RefsSource`), so a monitor pages the policy created a moment earlier. If a policy write fails, no monitor is changed (all skipped). Invite ops are skipped: only the check sends invites. |
+| the check's invite step | the engine, not this module: after the plan of a passing check in `mode: apply`, `sendInvites` sends the plan's invites through the invite-only client. |
+
+**`account.yaml` `oneuptime.mode`.** The engine enforces it (`src/engine.ts`), so nothing in this folder can get around it:
+- **`observe`:** OneUptime is read and planned in every run. Every OneUptime change becomes a report op (`heldAction` = what `apply` mode would do, reason `observe mode: nothing will be written, would …`), so the PR comment shows the full plan under "OneUptime (observe mode: nothing will be written)". The apply never calls this module's apply (stage skipped), the check sends no invites, and the run's fetch refuses every OneUptime write anyway. Cloudflare, DigitalOcean and the ssh config are applied as usual. A OneUptime read that fails, or an error in its plan, still fails the run and blocks the whole apply (all-or-nothing, decision 16), as in `mode: apply`.
+- **`apply`:** the apply writes policies and monitors; the check invites.
+- **Fetch guard (both modes):** the engine wraps the run's fetch. A request to the OneUptime origin passes only when it reads (GET, or POST to a `…/get-list`), inside the `apply oneuptime` stage of an apply run in `mode: apply`, or inside the check's invite step (then exactly `POST /api/team-member` with no query). Drift never writes.
+- `applyPolicies` and `sendInvites` also refuse `mode: observe` themselves (defense in depth).
+
+**Frozen droplets.** Their monitor changes become report ops (as every frozen droplet's change). Policies and invites are per owner set and per person, not per droplet, so a frozen droplet's owners are still invited and its owner set still gets a policy.
 
 ## Inputs from the files (F1.1)
 
-- **`account.yaml` `oneuptime`:** `url`, `project_id`, `mode` (`observe`: read and show the plan, write nothing, invite no one; `apply`: write), `team_id` (the hand-made team new owners are invited to) and `probes` (region slug → probe id). `on_call_policy_ids` is gone. The section's presence also makes two checks errors (owners, monitored paths; see `src/checks/README.md`). `mode` is read by the engine wiring in F1.3; nothing reads it yet.
+- **`account.yaml` `oneuptime`:** `url`, `project_id`, `mode` (`observe` or `apply`, above), `team_id` (the hand-made team new owners are invited to) and `probes` (region slug → probe id). `on_call_policy_ids` is gone. The section's presence also makes two checks errors (owners, monitored paths; see `src/checks/README.md`).
 - **`DesiredDroplet` (`src/core/desired.ts`):**
   - `monitors`: the site monitors, one per name (decision 24 as amended): the droplet's own name (`role: "origin"`, title `<droplet>: origin down`) and each extra hostname (`role: "brand"`, title `<droplet>: <brand> failed`), at the health path; an explicit `monitors:` list replaces them, `[]` means none.
   - `healthMonitor`: from `health:` (droplets without `web:` only): `http` port and path, or `tcp` port, with the droplet's `region`, its region's `probeId` and its `privateIpv4` when known.
@@ -14,7 +31,10 @@ OneUptime handles ongoing health (decision 3). The tool creates each site's moni
 
 ## Files
 
-- `api.ts`: everything specific to OneUptime's API (endpoints, headers, the `monitorSteps` wire format, how a monitor is read back), written for **OneUptime 11.6.2** from its source. If a live run disagrees, fix that one file.
+- `api.ts`: everything specific to OneUptime's monitor API (endpoints, headers, the `monitorSteps` wire format, how a monitor is read back), written for **OneUptime 11.6.2** from its source. If a live run disagrees, fix that one file.
+- `api-people.ts`: the same for members, invites, on-call policies, escalation rules and rule users, plus the invite-only client.
+- `members.ts`: observe members, plan invites, `sendInvites`.
+- `policies.ts`: observe, plan and apply on-call policies; `buildRefs`.
 - `monitors.ts`: observe, plan and apply the monitors.
 - `refs.ts`: `OneUptimeRefs`, how the monitors find the ids they point at without building them:
   ```ts
@@ -23,7 +43,7 @@ OneUptime handles ongoing health (decision 3). The tool creates each site's moni
     userIdForEmail(email: string): string | undefined;      // undefined = not a project member yet
   }
   ```
-- `index.ts`: the provider. `createOneUptimeProvider(ctx, refs?)` takes a `RefsSource` (`() => OneUptimeRefs`), called once by `diff` and again by `apply`. **The engine must apply the policies (and members) first and make the source return refs refreshed after that**, so a policy created in this apply resolves when the monitors are written. Without a source (until F1.3 wires one) the monitors page no policy and their owners are left as they are (info `oneuptime-owners-not-wired`); everything else is managed.
+- `index.ts`: the provider (above). `createMonitorsProvider(ctx, refs)` is the monitors alone with a `RefsSource` (`() => OneUptimeRefs`), called once by `diff` and again by `apply`; `planMonitors` called without refs (tests only) pages no policy and leaves owners alone (info `oneuptime-owners-not-wired`).
 
 ## Monitors (decisions 24, 25, 27)
 
@@ -66,9 +86,10 @@ A create is not atomic in 11.6.2: after answering, OneUptime attaches its auto-e
 - `report` for an owned monitor that no file wants, an owned duplicate of a key, or one whose type isn't the wanted one (OneUptime can't change a type: delete it by hand and the next apply creates it).
 - No monitor deletes. Apply stops at the first failure and skips the ops after it.
 - The plan compares a normalised view (`MonitorView`: URL, interval, redirects, criteria as text, incident title, on-call, owners, enabled probes, status and severity names), never raw JSON.
-- Diagnostics: error `duplicate-monitor`, `oneuptime-project` (the project lacks an operational status, an offline status or a severity); warning `monitor-owners-not-users`, `health-monitor-no-ip`; info `oneuptime-not-configured`, `oneuptime-owners-not-wired`.
+- While some member's email can't be read, every monitor change is held (a report op with `heldAction`, warning `oneuptime-monitors-held`): no policy is created or changed then, so a monitor could page a policy that doesn't exist, or lose an owner whose email couldn't be matched.
+- Diagnostics: error `duplicate-monitor`, `oneuptime-project` (the project lacks an operational status, an offline status or a severity); warning `monitor-owners-not-users`, `health-monitor-no-ip`, `oneuptime-monitors-held`; info `oneuptime-not-configured`.
 
-## Requests
+## Requests (monitors)
 
 Base `account.oneuptime.url` + `/api`. Every request carries `CF-Access-Client-Id`, `CF-Access-Client-Secret` (OneUptime sits behind the staff login) and `ApiKey`. It also sends `ProjectID`, which 11.6.2 ignores for API keys (the project is the key's own). Lists are `POST .../get-list?skip=N&limit=100` with `{ query, select, sort: { createdAt: "ASC" } }`, reads that are allowed in read-only runs.
 
@@ -81,14 +102,8 @@ Base `account.oneuptime.url` + `/api`. Every request carries `CF-Access-Client-I
 | Owner rows | `POST /api/monitor-owner-user` `{ data: { monitorId, userId, isOwnerNotified: true } }`; `DELETE /api/monitor-owner-user/<row id>` |
 | Probe rows | `POST /api/monitor-probe` `{ data: { monitorId, probeId, isEnabled: true } }`; `PUT /api/monitor-probe/<row id>` `{ data: { isEnabled } }` |
 
-**First live run (observe): confirm these.**
-- `requestTimeoutInMs`, `retryCount`, `evaluateOverTime`, criteria descriptions and `monitorDestinationPort` come back from the list endpoint as written; otherwise every plan shows an update forever (fix `api.ts`).
-- The owner-user and probe lists answer the API key, and a `get-list` `query` on `monitorId` filters.
-- A test outage pages once, after 3 minutes, and recovers once.
 
-Tests are in `test/oneuptime/` (fake data only; `fake-monitor-rows.ts` adds the owner and probe rows to the in-memory OneUptime).
-
-## Members, invites and on-call policies (F1.2b)
+## Members, invites and on-call policies
 
 `members.ts` and `policies.ts`, with their endpoints and wire shapes in `api-people.ts`. Written from OneUptime 11.6.2's source (the version that runs); the first live `mode: observe` run must confirm the list shapes.
 
@@ -98,12 +113,12 @@ Tests are in `test/oneuptime/` (fake data only; `fake-monitor-rows.ts` adds the 
 - Observes by listing `/team-member` with `user { email, name }` (an API key can't use `/user`). Rows are grouped by email across teams.
 - A needed person in no team at all gets a `create` op, kind `team-member`, key the email: an invite to `oneuptime.team_id` (the hand-made Viewers team).
 - Never for an address outside `email_domain` (error `oneuptime-invite-domain`).
-- If any member row has no readable email, nobody is invited (error `oneuptime-members-unreadable`). OneUptime sends the invitation email before it rejects a duplicate, so the tool must know every member first.
+- If any member row has no readable email, nobody is invited that run (warning `oneuptime-members-unreadable`; a warning so it doesn't block the rest of the apply). OneUptime sends the invitation email before it rejects a duplicate, so the tool must know every member first.
 - Warning `oneuptime-invite-pending` per needed person who hasn't accepted: their monitors run, but they are not paged until they accept.
 - Info `oneuptime-member-unneeded` per member of the Viewers team whom nothing needs any more. Nobody is ever removed.
 - No "no contact method" warning (decision 23 asked for one). In 11.6.2 an API key appears to read every member's phone and Telegram chat id, which looks like a OneUptime bug, so the tool doesn't rely on it. Owners set up their phone, Telegram and on-call rules in the project themselves.
 
-**Invites (`sendInvites`).** The check sends the invites, so the email goes out before the merge (decision 23).
+**Invites (`sendInvites`).** The check sends the invites, so the email goes out before the merge (decision 23). The engine calls it only in a check, only in `mode: apply`, and only when the check otherwise passed (an invitation email can't be taken back); a failed invite is an error (`oneuptime-invite-failed`), and running the check again retries it. The apply never invites: its invite ops are skipped ("sent by the pull request check only"). The PR comment lists who this check invited, who wasn't invited and why, and who hasn't accepted yet.
 - They go through `InviteOnlyClient`. It allows exactly `POST /team-member/get-list` (marked read) and `POST /team-member` with the body `{ data: { teamId: <oneuptime.team_id> }, miscDataProps: { email: <an email_domain address> } }` and nothing else. Every other method, path, query or body is refused before a request is made. This includes OneUptime's write aliases `/:id/update-item` and `/:id/delete-item`.
 - Nothing is sent in `mode: observe` or in drift.
 - The members are listed again just before sending, and anyone already in any team is skipped.
@@ -122,11 +137,34 @@ Tests are in `test/oneuptime/` (fake data only; `fake-monitor-rows.ts` adds the 
 - `create` and `update` only touch owned policies, and include their rules and rule users. An update may delete parts of an owned policy: rule users who are no longer wanted, and rule 2 when it is no longer wanted (highest order first, since OneUptime renumbers the rules above a deleted one). A policy is never deleted.
 - `report` covers three cases: an owned policy no droplet needs, an owned duplicate of a set, and an owned policy whose rules aren't numbered 1, 2, … (renumbered by hand). In the last case, fix the numbering by hand, or delete the policy and the next apply recreates it.
 - Policies the tool doesn't own are counted and never changed (their rules are listed with everyone else's, then ignored).
-- Apply stops at the first failure. `mode: observe` writes nothing.
+- Apply stops at the first failure, and then no monitor is changed. `mode: observe` writes nothing.
 - Teams or schedules added by hand to a managed rule are not read or changed.
 
-**Refs for the monitors.** `buildRefs(members, policies)` returns `policyIdForSet(setId)` and `userIdForEmail(email)`. `applyPolicies(ctx, ops, { refs })` records the policies it creates, so the monitors applied after it can page them.
+**Refs for the monitors.** `buildRefs(members, policies)` returns `policyIdForSet(setId)` and `userIdForEmail(email)` (an invited person who hasn't accepted is a user already). `applyPolicies(ctx, ops, { refs })` records the policies it creates, so the monitors applied after it can page them.
 
 **Wire bodies (unconfirmed live).** `mode: observe` only exercises the list calls. The first real invite and the first apply are the first test of the write bodies. Ids are sent as plain strings: `BaseModel.fromJSON` assigns them as they are, and `ObjectID.toDatabase` accepts strings. The `_id` of a created object is read from the create answer (`BaseModel.toJSON`).
 
-**Op kinds.** `team-member` (key: email) and `on-call-policy` (key: owner set id) are not yet in `ResourceKind` (`src/core/plan.ts`).
+**Op kinds** (`ResourceKind`, `src/core/plan.ts`): `monitor` (key `<hostname><path>` or `health:<droplet>`), `team-member` (key: the email), `on-call-policy` (key: the owner set id).
+
+## Output
+
+The PR comment has one OneUptime section (`src/output/markdown.ts`): invites (sent by this check, not sent with the reason, would be or still to be invited, not accepted yet), on-call policies, monitors grouped by droplet, then the people warnings and notes (`ONEUPTIME_PEOPLE_CODES` in `src/output/common.ts`). In observe mode its heading says "observe mode: nothing will be written" and each item reads "would create" / "would update". The apply summary, the drift report and Telegram note observe mode and invites still to send; the log line adds `oneuptime observe` and, after a check's invite step, `invites sent N failed N not sent N`. Invites are never counted as changes the apply makes or as hand-made drift.
+
+## OneUptime 11.6.2: what to know
+
+- **A create is not atomic.** The project's auto-enabled probes and the `miscDataProps` owners are attached after the answer, in an un-awaited chain. Health monitors wait 5 s and then pin their probe; whatever arrives late shows as an update in the next plan and the next apply repairs it.
+- **A new monitor can page on its first failure.** 11.6.2's "evaluate over time" has no window-coverage check, so the 3-minute rule does not hold for a brand-new monitor or after a gap in its samples. OneUptime 16.0.0 fixes it.
+- **Multi-step monitors** are judged on step 1 only, hence one monitor per name (decision 24 as amended).
+- **Invites always email**, even a duplicate (rejected only afterwards), so the tool lists every member first and invites only people in no team.
+- **Every rule-user add or remove notifies the person**, so only differing rows are changed; the first apply sends each admin one "added to on-call policy" notice per policy.
+- **The paging timing** (above): owners at 0/30/60/90 min, admins at 15/45/75/105 for a two-level policy, until someone acknowledges.
+- **Contact methods** appear readable by an API key (a probable OneUptime bug); the tool doesn't use them.
+
+## First live run (`mode: observe`): confirm these
+
+- The list shapes: team members with `user.email`, policies, rules (`order`, `escalateAfterInMinutes`), rule users, monitors, owner-user and probe rows; a `get-list` `query` on `monitorId` filters.
+- `requestTimeoutInMs`, `retryCount`, `evaluateOverTime`, criteria descriptions and `monitorDestinationPort` come back from the list endpoint as written; otherwise every plan shows an update forever (fix `api.ts`).
+- No warning `oneuptime-members-unreadable` (every member's email reads), and the plan is the same on two runs.
+- Then, in `mode: apply`: the first invite (the write body), the first policy and monitor creates (their bodies, the `_id` in the answer), and a second check with no OneUptime change. A test outage pages once after 3 minutes, escalates after 15 more, and recovers once.
+
+Tests are in `test/oneuptime/` (fake data only: `fake-oneuptime.ts` and `fake-monitor-rows.ts` for monitors, `fake-policies-members.ts` for people and policies, `fake-all.ts` both behind one fetch) and `test/engine-oneuptime.test.ts` (the engine's gates).

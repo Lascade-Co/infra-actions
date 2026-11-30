@@ -48,12 +48,12 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
 
 - **`owners`** (one-off, for the owners pull request before `account.yaml` gets its `oneuptime` section): adds `owners: [admins]` to every droplet file that gets a monitor, and `monitors: []` to every site whose monitors all need a login (the check's rule, decision 29). It inserts lines only, so comments and formatting stay; a site the check would still reject is listed in the notes for a person. See [`src/export/owners.ts`](src/export/owners.ts).
 - **`validate`:** load and schema only. Makes no API calls and needs no secrets. With `--notify apply` or `--notify drift` (the workflows' secret-free first pass), a checkout that doesn't load also gets the load-failure alert on Telegram, as that run would send it; that needs `TELEGRAM_BOT_TOKEN` only.
-- **`check`:** read-only. Runs the checks, observes every API and plans. Its `--out` file is the PR comment, "What happens when this is merged": counts per provider, errors, warnings (awaiting cutover, held droplets and routes the tool doesn't build each have their own heading), the changes grouped by droplet, then the report-only items (the firewall report collapsed per droplet, frozen droplets). `--base` is a checkout of the PR's base: with it, the check also compares the two (a removed droplet file whose droplet still exists is an error, decision 15).
+- **`check`:** read-only, with one exception: in `oneuptime.mode: apply`, a passing check invites the owners the plan says are missing to the OneUptime project (decision 23), through a client that can send nothing else. Runs the checks, observes every API and plans. Its `--out` file is the PR comment, "What happens when this is merged": counts per provider, errors, warnings (awaiting cutover, held droplets and routes the tool doesn't build each have their own heading), the changes grouped by droplet, the OneUptime section (invites, on-call policies, monitors, people), then the report-only items (the firewall report collapsed per droplet, frozen droplets). `--base` is a checkout of the PR's base: with it, the check also compares the two (a removed droplet file whose droplet still exists is an error, decision 15).
 - **`apply`:** all-or-nothing (decision 16).
   1. Runs everything `check` runs. If any check, read or plan has an error, it writes nothing.
   2. Creates droplets from their profiles, each with the old firewall tag of its `env` (create-only: it never resizes, rebuilds or deletes one, and never writes a tag on an existing droplet; decision 20).
   3. Waits for the new droplets' IPs, then plans again. The new plan must be as clean as the first, or nothing else is applied.
-  4. Applies Cloudflare, firewall (report-only), OneUptime and the ssh config, in that order. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied.
+  4. Applies Cloudflare, firewall (report-only), OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config, in that order. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
   5. Sends the Telegram summary, also when apply was blocked or stopped.
 
   `--base` is the commit `main` was at before the push, so the decision-15 check also stops the apply. It catches a removed file only on the merge that removes it.
@@ -91,7 +91,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a new droplet is created with its env's firewall tag), firewalls (read) |
 | `INFRA_GH_TOKEN` | sshconfig, drift | the ssh-config branch of the `infra` repo; its expiry is in the drift report |
-| `ONEUPTIME_API_KEY` | oneuptime | monitors (when `account.yaml` has a `oneuptime` section) |
+| `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
 | `TELEGRAM_CHAT_ID` | load-failure alert | optional fallback chat id when `account.yaml` is missing or unreadable; the workflows pass the repository **secret** `TELEGRAM_CHAT_ID` (a secret because GitHub prints each step's env in the public log and masks only secrets) |
@@ -117,7 +117,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `droplets` (B4) | creates droplets from profiles, with the env's old firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` routes, one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
 | `firewall` (B3) | what `allow:` and `swarm:` imply for the DigitalOcean firewalls | report-only until migration Phase 5 |
-| `oneuptime` (B5) | one HTTP monitor per site hostname (or per `monitors:` entry); owners, on-call policies and `health:` monitors come in F1.2 | down only after 3 failing minutes; owned monitors are never deleted, only reported |
+| `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one on-call policy per owner set (owners, then `admins` after 15 minutes), owners invited to the project from the check | `oneuptime.mode: observe` plans and writes nothing; down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
 | `output` (B7) | the log line, PR comment, apply summary, drift report and Telegram | |
 
@@ -376,7 +376,7 @@ src/cloudflare/      B1  Cloudflare reconcile (port of the Worker)
 src/checks/          B2  cross-file and account checks
 src/firewall/        B3  DigitalOcean firewall plan (report-only)
 src/droplets/        B4  droplet creation (create-only, with the env's firewall tag)
-src/oneuptime/       B5  OneUptime monitors
+src/oneuptime/       B5  OneUptime monitors, on-call policies, members and invites (F1)
 src/sshconfig/       B6  ssh config on the ssh-config branch
 src/output/          B7  PR comment, log line, Telegram, drift report, load-failure alert
 src/export/          phase D export of the Worker's live state
@@ -414,10 +414,11 @@ A plan is a list of ops:
 
 ## Safety rules
 
-- **`check` and `drift` can't write.** Their API clients refuse every write before it is sent (`ApiClient` with `allowWrites: false`). The only non-GET requests they allow are OneUptime's list endpoints, which are POST reads marked `read: true`.
+- **`check` and `drift` can't write,** with one narrow exception. Their API clients refuse every write before it is sent (`ApiClient` with `allowWrites: false`); the only non-GET requests they allow are OneUptime's list endpoints, which are POST reads marked `read: true`. The exception (decision 23): a passing check in `oneuptime.mode: apply` invites missing owners through `InviteOnlyClient`, which permits only listing team members and `POST /team-member` to the configured team for an `email_domain` address.
+- **OneUptime writes are gated by the engine.** The run's fetch refuses every OneUptime write except inside the `apply oneuptime` stage of an apply in `oneuptime.mode: apply`, or the check's invite step (then only `POST /api/team-member`). In `mode: observe` every OneUptime change is shown as report-only and the module's apply is never called.
 - **Apply is all-or-nothing.** `apply` writes nothing if any check fails, any read fails or any plan has an error, and the first module that fails stops the run.
 - **Create-only droplets.** The tool creates droplets but never resizes, rebuilds or deletes one.
-- **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`); everything else is left alone. Owned monitors are never deleted.
+- **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`); everything else is left alone. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
 - **Firewalls are report-only.** `firewall` ops are always `report` until migration Phase 5, and `applyFirewall` refuses anything else.
 - **Frozen droplets** (`frozen: true`) are planned but never applied, except their SSH access (the `ssh-access` tag on the existing target and the people on the existing `ssh-` app; see "SSH access").
 - **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/` and `profiles/`, so a pull request can't make the tool read other files.
