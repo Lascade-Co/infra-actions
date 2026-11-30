@@ -104,7 +104,7 @@ const diagLine = (d: Diagnostic): string => {
 };
 
 /** One op as a list item; a long change goes in a collapsed block under it. */
-export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean } = {}): string {
+export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean; change?: string } = {}): string {
   const head = [
     opts.action === false ? "" : op.heldAction ? `**would ${op.heldAction}**` : `**${op.action}**`,
     opts.provider ? PROVIDER_LABEL[op.provider] : "",
@@ -113,7 +113,7 @@ export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean 
   ]
     .filter(Boolean)
     .join(" ");
-  const change = changeText(op);
+  const change = opts.change ?? changeText(op);
   // A held op's reason starts "<why held>, would <action>: "; the head already says "would <action>".
   const marker = op.heldAction && opts.action !== false ? `, would ${op.heldAction}: ` : "";
   const reason = marker && op.reason.includes(marker) ? op.reason.slice(op.reason.indexOf(marker) + marker.length) : op.reason;
@@ -321,6 +321,36 @@ export const OBSERVE_MODE_LABEL = "observe mode: nothing will be written";
 
 const emails = (ops: readonly PlanOp[]): string => ops.map((op) => code(op.key)).join(", ");
 
+const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/**
+ * A OneUptime create in one short line instead of the whole object (a first run creates a monitor
+ * per site name and a policy per owner set, and the full views would not fit in a comment).
+ * Updates keep the usual field-by-field change.
+ */
+function oneUptimeChange(op: PlanOp): string | undefined {
+  const created = op.action === "create" || op.heldAction === "create";
+  const a = op.after as Record<string, unknown> | null;
+  if (!created || !a || typeof a !== "object") return undefined;
+  const list = (xs: string[]) => (xs.length ? xs.join(", ") : "nobody yet");
+  if (op.kind === "monitor") {
+    const parts = [String(a["url"] ?? ""), `pages ${list(strs(a["onCall"]))}`];
+    if (Array.isArray(a["owners"])) parts.push(`owners ${list(strs(a["owners"]))}`);
+    if (Array.isArray(a["probes"])) parts.push(`probe ${list(strs(a["probes"]))}`);
+    return `→ ${parts.join("; ")}`;
+  }
+  if (op.kind === "on-call-policy" && Array.isArray(a["rules"])) {
+    const rules = (a["rules"] as Array<Record<string, unknown>>).map((r) => `${String(r["order"])}. ${String(r["name"])}: ${list(strs(r["users"]))}`);
+    return `→ ${rules.join("; ")}; next level or repeat after ${String((a["rules"] as Array<Record<string, unknown>>)[0]?.["escalateAfterInMinutes"] ?? "?")} min, ${String(a["repeatTimes"] ?? "?")} repeats`;
+  }
+  return undefined;
+}
+
+const ouItem = (op: PlanOp): string => {
+  const change = oneUptimeChange(op);
+  return opItem(op, change === undefined ? {} : { change });
+};
+
 /**
  * The PR comment's OneUptime section: invites (sent by this check, not sent, would be sent),
  * on-call policies, monitors grouped by droplet, and the people warnings and notes. All OneUptime
@@ -369,13 +399,13 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
   // On-call policies and monitors (changes first, then report-only items).
   const order = (a: PlanOp, b: PlanOp) => Number(a.action === "report" && !a.heldAction) - Number(b.action === "report" && !b.heldAction);
   const policies = ops.filter((op) => op.kind === "on-call-policy").sort(order);
-  if (policies.length) doc.section(`\n#### On-call policies (${policies.length})\n`, policies.map((op) => opItem(op)));
+  if (policies.length) doc.section(`\n#### On-call policies (${policies.length})\n`, policies.map(ouItem));
   const monitors = ops.filter((op) => op.kind === "monitor");
   if (monitors.length) {
     doc.always("", `#### Monitors (${monitors.length})`);
     for (const [droplet, group] of byDroplet(monitors)) {
       const heading = droplet ? `##### ${code(droplet)} (${group.length})` : `##### Not tied to one droplet (${group.length})`;
-      doc.section(`\n${heading}\n`, [...group].sort(order).map((op) => opItem(op)));
+      doc.section(`\n${heading}\n`, [...group].sort(order).map(ouItem));
     }
   }
   if (!ops.length && info) doc.always("", "No OneUptime changes: the invites, on-call policies and monitors already match the droplet files.");
@@ -442,11 +472,14 @@ export function renderPrComment(r: RunReport): string {
   warningsSections(doc, r, { except: ONEUPTIME_PEOPLE_CODES });
   const notOneUptime = (op: PlanOp) => op.provider !== "oneuptime";
   opsByDroplet(doc, "Changes the apply will make", changes.filter(notOneUptime), { provider: true });
-  oneUptimeSection(doc, r);
   reportOnlySections(doc, ops.filter(notOneUptime));
   unmanagedSection(doc, r, "Droplets in DigitalOcean that have no droplet file. The tool never touches them; add a file to manage one.");
-  // Last: it is by far the largest section, so when the comment hits its size limit only firewall
-  // detail is cut, never a change, a frozen or other report-only item, or a droplet with no file.
+  // OneUptime next (a first run plans a monitor per site name), then the firewall report: when the
+  // comment hits its size limit, firewall detail is cut first, then OneUptime detail, never another
+  // provider's change, a frozen or other report-only item, or a droplet with no file. Its counts
+  // (the table) and errors are above and never cut.
+  oneUptimeSection(doc, r);
+  // Last: it is by far the largest section.
   firewallSection(doc, ops);
   return doc.text();
 }

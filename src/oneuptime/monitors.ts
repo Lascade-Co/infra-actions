@@ -268,8 +268,8 @@ function healthWant(d: DesiredDroplet): Wanted | { skip: "no-probe" | "no-ip" } 
 /**
  * Pure: one Website monitor per name of each site (decision 24 as amended) and one monitor per
  * health: entry (decision 25). Each pages its droplet's owner-set policy and has the owners as
- * monitor owners, resolved through `refs`. Without refs (the module not yet wired to the policies
- * and members, F1.3) monitors page no policy and owners are left as they are.
+ * monitor owners, resolved through `refs` (the provider in index.ts always passes them). Without
+ * refs (tests only) monitors page no policy and owners are left as they are.
  *
  * Create and update owned monitors only; an owned monitor no file wants, a duplicate or one of the
  * wrong type is a `report` op (delete by hand). Foreign monitors never appear.
@@ -289,7 +289,7 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved,
     diagnostics.push({
       level: "info",
       code: "oneuptime-owners-not-wired",
-      message: "monitor owners and on-call policies are not wired into this run: monitors page no policy and their owners are left as they are",
+      message: "monitor owners and on-call policies were not passed to the monitors: they page no policy and their owners are left as they are",
     });
   }
 
@@ -612,7 +612,7 @@ const rowsFromIds = <T>(ids: Record<string, string>, prefix: string, read: (id: 
 /**
  * Creates and updates monitors (and their owner and probe rows) through the API, in plan order;
  * never deletes a monitor. `refs` must be fresh: the engine refreshes it after the policies (and
- * members) were applied, so a policy created in this apply resolves here. Without refs (not wired)
+ * members) were applied, so a policy created in this apply resolves here. Without refs (tests only)
  * an op that pages an owner set fails. Stops at the first failure: the ops after it are skipped.
  * `report` ops are skipped.
  */

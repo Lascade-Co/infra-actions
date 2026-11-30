@@ -16,7 +16,8 @@
 // OneUptime change becomes a report op (observeModeOps), the module's apply is never called and no
 // invite is sent. Whatever the mode, the run's fetch refuses every write to the OneUptime origin
 // except inside the oneuptime apply stage of an apply run in mode apply, or the invite step of a
-// check in mode apply (only POST /api/team-member there). See guardOneUptimeFetch.
+// check in mode apply (only POST /api/team-member there); reads are POST .../get-list only. See
+// guardOneUptimeFetch.
 //
 // Each stage is recorded in the report (ok / failed / not-implemented / skipped). Error text
 // is redacted of secret values and only ever reaches the detail file.
@@ -139,7 +140,8 @@ export type OneUptimeWindow = "read" | "invite" | "write";
 
 /**
  * Wraps the run's fetch. Requests to the OneUptime origin (account.oneuptime.url) pass only when
- * they read (GET, HEAD, or a POST to a `.../get-list` endpoint), or when `window()` says so:
+ * they read (a POST to a `.../get-list` endpoint: the module reads nothing else, and OneUptime
+ * also writes through GET `/:id/update-item` and `/:id/delete-item`), or when `window()` says so:
  * "invite" lets through exactly `POST <url>/api/team-member` without a query (the check's invite
  * step); "write" lets everything through (the oneuptime apply stage, apply run, mode apply). Every
  * other origin is untouched. A refused request never reaches the network.
@@ -152,7 +154,7 @@ export function guardOneUptimeFetch(fetch: FetchFn, oneUptimeUrl: string | undef
     const url = new URL(input);
     if (url.origin !== base.origin) return fetch(input, init);
     const method = (init?.method ?? "GET").toUpperCase();
-    const read = method === "GET" || method === "HEAD" || (method === "POST" && url.pathname.endsWith("/get-list"));
+    const read = method === "POST" && url.pathname.endsWith("/get-list");
     const w = window();
     const ok = read || w === "write" || (w === "invite" && method === "POST" && url.pathname === invitePath && url.search === "");
     if (!ok) throw new OneUptimeWriteRefusedError(method, url.pathname);
@@ -296,7 +298,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       const ready = p.plan.ops.filter((op) => isChange(op) && !op.pending);
       const notReady: PlanOp[] = p.plan.ops.filter((op) => isChange(op) && op.pending);
       const oneuptime = p.provider.module === "oneuptime";
-      if (oneuptime && !ouWritable) {
+      if (oneuptime && config.account.oneuptime && !ouWritable) {
         // observe mode: its changes are report ops already (observeModeOps); never call its apply.
         stages.skip(`apply ${p.provider.module}`, `${OBSERVE_MODE_REASON} to OneUptime (account.yaml oneuptime.mode is not apply)`);
         return true;

@@ -58,10 +58,12 @@ describe("renderPrComment", () => {
     const frozen = md.indexOf("<details><summary>Frozen droplets");
     expect(frozen).toBeGreaterThan(md.indexOf("### Changes the apply will make (7)"));
     expect(fw).toBeGreaterThan(frozen);
+    // OneUptime after the other report-only items, before the firewall report (cut first).
+    expect(ou).toBeGreaterThan(frozen);
     expect(fw).toBeGreaterThan(ou);
     const noFile = md.indexOf("<details><summary>Droplets with no file, left alone");
     if (noFile > -1) expect(fw).toBeGreaterThan(noFile);
-    const changes = md.slice(md.indexOf("### Changes the apply will make"), ou);
+    const changes = md.slice(md.indexOf("### Changes the apply will make"), frozen);
     expect(changes).not.toContain("data.example.com");
     expect(changes).not.toContain("old.example.com");
   });

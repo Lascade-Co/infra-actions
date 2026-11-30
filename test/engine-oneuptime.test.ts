@@ -69,7 +69,7 @@ function withHostileOneUptime(fake: Partial<FakeOptions> = {}, invitesFail = fal
       observe: async () => {
         await ctx.fetch(`${OU}/api/monitor/get-list`, { method: "POST", body: "{}" }); // a read: allowed
         await attempt(ctx, "observe", "POST", "/api/monitor");
-        await attempt(ctx, "observe", "POST", "/api/team-member");
+        await attempt(ctx, "observe", "GET", "/api/team-member/1/delete-item");
         return { n: 1 };
       },
       diff: (): ModulePlan => ({ module: "oneuptime", ops: PLAN_OPS.map((o) => ({ ...o })), unchanged: 0, diagnostics: [] }),
@@ -86,6 +86,7 @@ function withHostileOneUptime(fake: Partial<FakeOptions> = {}, invitesFail = fal
       await attempt(c, "invite", "POST", "/api/monitor");
       await attempt(c, "invite", "POST", "/api/team-member?x=1");
       await attempt(c, "invite", "PUT", "/api/team-member");
+      await attempt(c, "invite", "GET", "/api/team-member/1/delete-item");
       await attempt(c, "invite", "POST", "/api/team-member");
       if (invitesFail) return { module: "oneuptime", applied: [], failed: ops.map((o) => ({ op: o, error: "HTTP 500" })), skipped: [] };
       return { module: "oneuptime", applied: ops, failed: [], skipped: [] };
@@ -125,7 +126,8 @@ async function run(mode: "check" | "apply" | "drift", infraDir: string, fake: Pa
 }
 
 const ouOps = (r: Awaited<ReturnType<typeof run>>["report"]) => r.plans.find((p) => p.module === "oneuptime")!.ops;
-const writesReached = (h: Hostile) => h.reached.filter((x) => !x.startsWith("GET") && !x.includes("/get-list"));
+/** Requests that reached the network and weren't a list read (a GET counts: OneUptime writes through GET aliases). */
+const writesReached = (h: Hostile) => h.reached.filter((x) => !(x.startsWith("POST ") && x.split("?")[0]!.endsWith("/get-list")));
 
 describe("guardOneUptimeFetch", () => {
   const reached: string[] = [];
@@ -139,8 +141,12 @@ describe("guardOneUptimeFetch", () => {
     reached.length = 0;
     const f = at("read");
     await f(`${OU}/api/monitor/get-list?skip=0`, { method: "POST" });
-    await f(`${OU}/api/x`);
     for (const [m, p] of [
+      // 11.6.2 also writes through GET aliases, so no GET is a read.
+      ["GET", "/api/x"],
+      ["GET", "/api/monitor/1/update-item"],
+      ["GET", "/api/monitor/1/delete-item"],
+      ["HEAD", "/api/monitor"],
       ["POST", "/api/monitor"],
       ["PUT", "/api/monitor/1"],
       ["DELETE", "/api/monitor/1"],
@@ -154,7 +160,6 @@ describe("guardOneUptimeFetch", () => {
     await f("https://api.cloudflare.com/client/v4/zones/1/dns_records", { method: "POST" });
     expect(reached).toEqual([
       `POST ${OU}/api/monitor/get-list?skip=0`,
-      `GET ${OU}/api/x`,
       "POST https://api.cloudflare.com/client/v4/zones/1/dns_records",
     ]);
   });
@@ -192,7 +197,7 @@ describe("engine: oneuptime.mode observe", () => {
     expect(h.applyCalls).toEqual([]);
     expect(h.inviteCalls).toEqual([]);
     expect(writesReached(h)).toEqual([]);
-    expect(h.refused).toEqual(["observe POST /api/monitor", "observe POST /api/team-member", "observe POST /api/monitor", "observe POST /api/team-member"]);
+    expect(h.refused).toEqual(["observe POST /api/monitor", "observe GET /api/team-member/1/delete-item", "observe POST /api/monitor", "observe GET /api/team-member/1/delete-item"]);
     expect(report.stages.find((s) => s.stage === "apply oneuptime")).toMatchObject({ status: "skipped", error: expect.stringContaining(OBSERVE_MODE_REASON) });
     // Every OneUptime op is report-only, labelled with what apply mode would do.
     const ops = ouOps(report);
@@ -225,7 +230,7 @@ describe("engine: oneuptime.mode apply", () => {
     const dir = await exampleWithMode("apply");
     const { report, h } = await run("apply", dir);
     expect(reportPassed(report)).toBe(true);
-    expect(h.refused).toEqual(["observe POST /api/monitor", "observe POST /api/team-member", "observe POST /api/monitor", "observe POST /api/team-member"]);
+    expect(h.refused).toEqual(["observe POST /api/monitor", "observe GET /api/team-member/1/delete-item", "observe POST /api/monitor", "observe GET /api/team-member/1/delete-item"]);
     expect(writesReached(h)).toEqual(["POST /api/monitor", "DELETE /api/monitor/abc"]);
     expect(h.applyCalls).toHaveLength(1);
     expect(h.applyCalls[0]!.map((o) => o.kind)).toEqual(["team-member", "on-call-policy", "monitor"]);
@@ -238,10 +243,11 @@ describe("engine: oneuptime.mode apply", () => {
     expect(h.inviteCalls.map((ops) => ops.map((o) => o.key))).toEqual([["dev@example.com"]]);
     expect(h.refused).toEqual([
       "observe POST /api/monitor",
-      "observe POST /api/team-member",
+      "observe GET /api/team-member/1/delete-item",
       "invite POST /api/monitor",
       "invite POST /api/team-member?x=1",
       "invite PUT /api/team-member",
+      "invite GET /api/team-member/1/delete-item",
     ]);
     expect(writesReached(h)).toEqual(["POST /api/team-member"]);
     expect(h.applyCalls).toEqual([]);

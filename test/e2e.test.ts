@@ -352,5 +352,28 @@ describe("end to end: OneUptime (F1.3)", () => {
       expect(ou.filter(isChange)).toEqual([]);
     }
   });
-});
 
+  it("without a oneuptime section (infra main today): no OneUptime request, no OneUptime section, nothing skipped as observe", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const dir = join(tmp, "infra");
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    const file = join(dir, "account.yaml");
+    const text = await readFile(file, "utf8");
+    const bare = text.replace(/\noneuptime:\n(?:  .*\n)+/, "\n");
+    expect(bare).not.toContain("oneuptime:");
+    await writeFile(file, bare);
+    const w = await world();
+    const out = join(tmp, "comment.md");
+    const stdout: string[] = [];
+    const io = { stdout: (l: string) => stdout.push(l), stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} };
+    expect(await main(["check", dir, "--out", out], io)).toBe(0);
+    const md = await readFile(out, "utf8");
+    expect(md).not.toContain("### OneUptime");
+    expect(stdout[0]).not.toMatch(/oneuptime|invites/);
+    const apply = await run(w, "apply", dir);
+    expect(reportPassed(apply)).toBe(true);
+    expect(apply.oneuptime).toBeUndefined();
+    expect(apply.stages.find((s) => s.stage === "apply oneuptime")?.status).toBe("ok");
+    expect(w.ou.calls).toEqual([]);
+  });
+});

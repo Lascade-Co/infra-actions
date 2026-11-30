@@ -196,9 +196,9 @@ export function planMembers(desired: DesiredState, observed: MembersObserved): M
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**
- * Sends the plan's invites through the invite-only client (the check, decision 23; the apply may
- * call it too). Nothing is sent in `mode: observe`, in drift, or when the members can't all be
- * read. Lists the members again first and skips anyone already in any team. Each invite is sent
+ * Sends the plan's invites through the invite-only client. Only the engine's check step calls it
+ * (decision 23; the apply never invites). Nothing is sent in `mode: observe`, in drift, or when
+ * the members can't all be read. Lists the members again first and skips anyone already in any team. Each invite is sent
  * once: a failure is recorded, never retried, and the others still go out.
  */
 export async function sendInvites(ctx: RunContext, ops: PlanOp[], client?: ApiClient): Promise<ApplyResult> {
