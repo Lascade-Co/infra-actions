@@ -6,6 +6,7 @@ description: Storefront staging (example)
 profile: ubuntu-6
 env: staging
 ssh: [admins, shop-team, token:ci-staging]
+owners: [shop-team, admins]
 web:
   origin: http://{ip}:80
   access:

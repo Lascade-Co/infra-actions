@@ -5,12 +5,14 @@ env: internal
 ssh:
   - admins
   - tools-owner@example.com   # a single person, without a group
+owners: [tools-owner@example.com]
 web:
   health_path: /status
   health_accept_app_404: true
   access:
     /: [staff]
     /api: [token:uptime]
+    /api/health: [everyone]   # the monitored path must not need a login (decision 29)
     /reports: [shop-team, tools-owner@example.com]
 monitors:
   - hostname: tools.example.net

@@ -45,15 +45,28 @@
         "$ref": "#/definitions/whoEntry"
       }
     },
+    "owners": {
+      "description": "Who is alerted when this droplet's monitors fail (decision 26): group names from account.yaml groups and email addresses in account.yaml email_domain; groups expand to their members. Required whenever the droplet gets a monitor (web: without monitors: [], or health:). Not allowed: staff, everyone, token:<name>, ip:<range>. Droplets with the same people share one OneUptime on-call policy.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-error": "owners must list at least one group or email, each once",
+      "items": {
+        "$ref": "#/definitions/whoEntry"
+      }
+    },
     "web": {
       "$ref": "#/definitions/web"
     },
     "monitors": {
-      "description": "OneUptime monitors. Leave out for the default (one HTTP monitor per site hostname when web is set); [] for none.",
+      "description": "OneUptime monitors of the site. Leave out for the default: one Website monitor for the droplet's own name and one per extra hostname in web.hostnames, at web.health_path; [] for none (e.g. a staff site whose health path needs a login). Needs web; a droplet without web gets a monitor only from health.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/monitor"
       }
+    },
+    "health": {
+      "$ref": "#/definitions/health"
     },
     "allow": {
       "$ref": "#/definitions/allow"
@@ -343,6 +356,27 @@
           "description": "The overlay network is encrypted (ESP, IP protocol 50). Every member of the cluster must say the same.",
           "type": "boolean",
           "default": false
+        }
+      }
+    },
+    "health": {
+      "description": "A health check for a droplet without web (decision 25): OneUptime checks it on its private IP through the probe of its region (account.yaml oneuptime.probes). http: <port><path> (an HTTP GET, e.g. 8080/healthz) or tcp: <port> (a TCP connect). Nothing is published for it.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "maxProperties": 1,
+      "x-error": "health takes exactly one of http: <port><path> (e.g. 8080/healthz) or tcp: <port>",
+      "properties": {
+        "http": {
+          "description": "<port><path>, e.g. 8080/healthz or 9000/ (an HTTP GET on the private IP; healthy on 2xx/3xx).",
+          "type": "string",
+          "pattern": "^[0-9]{1,5}/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$"
+        },
+        "tcp": {
+          "description": "A port, e.g. 5432 (a TCP connect on the private IP).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
         }
       }
     }

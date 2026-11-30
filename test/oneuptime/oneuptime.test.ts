@@ -33,7 +33,7 @@ import {
 // The example checkout's monitors (defaults applied):
 //   shop.example.com/healthcheck/, shop.example.net/healthcheck/ ("/" open to everyone; /healthcheck/ too)
 //   staging-shop.example.com/healthcheck/ (staff site, "/healthcheck/": [everyone])
-//   tools.example.net/api/health (staff site, /api open to a service token only: weak; accept app 404)
+//   tools.example.net/api/health (staff site, /api/health open to everyone; accept app 404)
 const EXAMPLE_KEYS = ["shop.example.com/healthcheck/", "shop.example.net/healthcheck/", "staging-shop.example.com/healthcheck/", "tools.example.net/api/health"];
 
 async function config(changes: Record<string, string | null> = {}): Promise<InfraConfig> {
@@ -73,7 +73,7 @@ function ownedRow(d: DesiredState, key: string, over: { acceptApp404?: boolean; 
       description: monitorDescription(key, droplet.source),
       url: over.url ?? `https://${key}`,
       acceptApp404: over.acceptApp404 ?? droplet.monitors.find((m) => `${m.hostname}${m.path}` === key)!.acceptApp404,
-      onCallPolicyIds: over.policies ?? [POLICY_ID],
+      onCallPolicyIds: over.policies ?? [],
     },
     { operationalStatusId: STATUS_OPERATIONAL, offlineStatusId: STATUS_OFFLINE, incidentSeverityId: SEVERITY_CRITICAL },
     {},
@@ -96,7 +96,6 @@ describe("oneuptime observe", () => {
       "POST /api/monitor/get-list",
       "POST /api/monitor-status/get-list",
       "POST /api/incident-severity/get-list",
-      "POST /api/on-call-duty-policy/get-list",
     ]);
     for (const c of fake.calls) {
       expect(c.headers).toMatchObject({
@@ -135,7 +134,6 @@ describe("oneuptime observe", () => {
     expect(o.owned[0]!.url).toBe("https://shop.example.com/healthcheck/");
     expect(o.foreignCount).toBe(3);
     expect(o.statuses.map((s) => s.name).sort()).toEqual(["Degraded", "Offline", "Operational"]);
-    expect(o.onCallPolicyIds).toEqual([POLICY_ID]);
   });
 
   it("does nothing without account.oneuptime", async () => {
@@ -144,15 +142,6 @@ describe("oneuptime observe", () => {
     const o = await observeMonitors({ ...ctxFor(d, fake), account, secrets: new Secrets({}) });
     expect(o).toEqual({ owned: [], foreignCount: 0, statuses: [], severities: [] });
     expect(fake.calls).toEqual([]);
-  });
-
-  it("keeps going when the key may not read on-call policies", async () => {
-    const d = await desired();
-    fake.failures.set("POST /api/on-call-duty-policy/get-list", 403);
-    const o = await observeMonitors(ctxFor(d, fake));
-    expect(o.onCallPolicyIds).toBeUndefined();
-    expect(o.onCallPolicyReadError).toContain("HTTP 403");
-    expect(planMonitors(d, o).diagnostics).toContainEqual(expect.objectContaining({ level: "warning", code: "oneuptime-on-call-policy" }));
   });
 
   it("fails naming the missing variable, never a value", async () => {
@@ -202,12 +191,12 @@ describe("oneuptime plan", () => {
       requestTimeoutMs: 10000,
       retryCount: 2,
       acceptApp404: false,
-      onCallPolicyIds: [POLICY_ID],
+      onCallPolicyIds: [],
       defaultStatus: "Operational",
       steps: 1,
       criteria: [
         `${CRITERION.online} [All]: Is Online True; Response Status Code Greater Than Or Equal To 200; Response Status Code Less Than 400 -> status Operational`,
-        `${CRITERION.offline} [Any]: Is Online False (All Values over 3 min); Response Status Code Greater Than Or Equal To 400 (All Values over 3 min); Response Status Code Less Than 200 (All Values over 3 min) -> status Offline -> incident "shop.example.com/healthcheck/ is down" (Critical Incident, auto-resolve, on-call ${POLICY_ID})`,
+        `${CRITERION.offline} [Any]: Is Online False (All Values over 3 min); Response Status Code Greater Than Or Equal To 400 (All Values over 3 min); Response Status Code Less Than 200 (All Values over 3 min) -> status Offline -> incident "shop.example.com/healthcheck/ is down" (Critical Incident, auto-resolve, on-call none)`,
       ],
     });
     expect(plan.unchanged).toBe(0);
@@ -225,146 +214,6 @@ describe("oneuptime plan", () => {
     expect(tools.criteria[2]).toMatch(new RegExp(`^${CRITERION.offline}`));
   });
 
-  it("warns when a monitor's path is open only to a service token (the example's tools /api/health)", async () => {
-    const d = await desired();
-    const weak = planMonitors(d, await observe(d)).diagnostics.filter((x) => x.code === "monitor-health-weak");
-    expect(weak).toEqual([expect.objectContaining({ level: "warning", droplet: "tools.example.net", file: "droplets/tools.example.net.yaml" })]);
-    expect(weak[0]!.message).toBe(
-      "/api/health on tools.example.net is open only to service tokens or IP ranges (web.access /api): the monitor is refused whatever the app does",
-    );
-  });
-
-  it("warns when a monitor can only see the staff login: a health path under a login rule; not under a rule open to everyone", async () => {
-    const d = await desired({
-      "droplets/shop.example.com.yaml": [
-        "name: shop.example.com",
-        "ssh: [admins]",
-        "env: prod",
-        "web:",
-        "  health_path: /admin/health",
-        "  access:",
-        "    /: [everyone]",
-        "    /admin: [staff]",
-        "monitors:",
-        "  - hostname: shop.example.com",
-        "  - hostname: shop.example.com",
-        "    path: /",
-      ].join("\n"),
-      "droplets/tools.example.net.yaml": [
-        "name: tools.example.net",
-        "ssh: [admins]",
-        "env: internal",
-        "web:",
-        "  health_path: /status",
-        "  access:",
-        "    /: [staff]",
-        "    /status: [everyone]",
-      ].join("\n"),
-    });
-    const weak = planMonitors(d, await observe(d)).diagnostics.filter((x) => x.code === "monitor-health-weak");
-    expect(weak.map((w) => [w.droplet, w.message])).toEqual([
-      [
-        "shop.example.com",
-        "/admin/health on shop.example.com needs a login (web.access /admin): the monitor only sees the staff login (302), so it stays up while the app is down",
-      ],
-    ]);
-  });
-
-  it("warns on a staff site's root, and on a group or email rule: both need a login", async () => {
-    const d = await desired({
-      "droplets/tools.example.net.yaml": [
-        "name: tools.example.net",
-        "ssh: [admins]",
-        "env: internal",
-        "web:",
-        "  access:",
-        "    /: [staff]",
-        "    /reports: [shop-team, tools-owner@example.com]",
-        "monitors:",
-        "  - hostname: tools.example.net",
-        "  - hostname: tools.example.net",
-        "    path: /reports/daily",
-      ].join("\n"),
-    });
-    const weak = planMonitors(d, await observe(d)).diagnostics.filter((x) => x.code === "monitor-health-weak" && x.droplet === "tools.example.net");
-    expect(weak.map((w) => w.message)).toEqual([
-      expect.stringMatching(/^\/ on tools\.example\.net needs a login \(web\.access \/\): .*staff login \(302\)/),
-      expect.stringMatching(/^\/reports\/daily on tools\.example\.net needs a login \(web\.access \/reports\)/),
-    ]);
-  });
-
-  it("warns on a path open only to IP ranges, and on a token rule mixed with an IP", async () => {
-    const d = await desired({
-      "droplets/tools.example.net.yaml": [
-        "name: tools.example.net",
-        "ssh: [admins]",
-        "env: internal",
-        "web:",
-        "  health_path: /partner/health",
-        "  access:",
-        "    /: [everyone]",
-        "    /partner: [ip:198.51.100.0/24, token:uptime]",
-        "    /office: [ip:192.0.2.10]",
-        "monitors:",
-        "  - hostname: tools.example.net",
-        "  - hostname: tools.example.net",
-        "    path: /office",
-      ].join("\n"),
-    });
-    const weak = planMonitors(d, await observe(d)).diagnostics.filter((x) => x.code === "monitor-health-weak" && x.droplet === "tools.example.net");
-    expect(weak.map((w) => w.message)).toEqual([
-      "/partner/health on tools.example.net is open only to service tokens or IP ranges (web.access /partner): the monitor is refused whatever the app does",
-      "/office on tools.example.net is open only to service tokens or IP ranges (web.access /office): the monitor is refused whatever the app does",
-    ]);
-  });
-
-  it("warns when a login path is monitored on an extra hostname of a site open to everyone: the tunnel answers 404 there", async () => {
-    const d = await desired({
-      "droplets/shop.example.com.yaml": [
-        "name: shop.example.com",
-        "ssh: [admins]",
-        "env: prod",
-        "web:",
-        "  hostnames: [shop.example.net]",
-        "  access:",
-        "    /: [everyone]",
-        "    /admin: [staff]",
-        "monitors:",
-        "  - hostname: shop.example.com",
-        "    path: /",
-        "  - hostname: shop.example.net",
-        "    path: /",
-        "  - hostname: shop.example.net",
-        "    path: /admin/health",
-      ].join("\n"),
-    });
-    const weak = planMonitors(d, await observe(d)).diagnostics.filter((x) => x.code === "monitor-health-weak" && x.droplet === "shop.example.com");
-    expect(weak.map((w) => w.message)).toEqual([
-      "/admin/health needs a login on shop.example.com, so the tunnel answers 404 for it on shop.example.net: the monitor never sees the app",
-    ]);
-  });
-
-  it("/healthcheck/ open to everyone counts on the droplet's own name only: on an extra hostname of a staff site it is weak", async () => {
-    const d = await desired({
-      "droplets/tools.example.net.yaml": [
-        "name: tools.example.net",
-        "ssh: [admins]",
-        "env: internal",
-        "web:",
-        "  hostnames: [tools-brand.example.com]",
-        "  access:",
-        "    /: [staff]",
-        "    /healthcheck/: [everyone]",
-      ].join("\n"),
-    });
-    const tools = d.droplets.find((x) => x.name === "tools.example.net")!;
-    expect(tools.monitors.map((m) => `${m.hostname}${m.path}`)).toEqual(["tools.example.net/healthcheck/", "tools-brand.example.com/healthcheck/"]);
-    const weak = planMonitors(d, await observe(d)).diagnostics.filter((x) => x.code === "monitor-health-weak" && x.droplet === "tools.example.net");
-    expect(weak.map((w) => w.message)).toEqual([
-      "/healthcheck/ on tools-brand.example.com needs a login (web.access /): the monitor only sees the staff login (302), so it stays up while the app is down",
-    ]);
-  });
-
   it("is unchanged after apply: plan, apply, observe again, plan shows no ops", async () => {
     const d = await desired();
     const first = planMonitors(d, await observe(d));
@@ -378,7 +227,8 @@ describe("oneuptime plan", () => {
 
   it("updates an owned monitor edited by hand, keeping its step, criteria and incident ids", async () => {
     const d = await desired();
-    const row = ownedRow(d, "shop.example.com/healthcheck/", { id: ids(900), url: "https://shop.example.com/other", policies: [] });
+    // A policy added by hand is removed: until F1.2 the tool's monitors page no policy.
+    const row = ownedRow(d, "shop.example.com/healthcheck/", { id: ids(900), url: "https://shop.example.com/other", policies: [POLICY_ID] });
     fake.monitors.push(row);
     const plan = planMonitors(d, await observe(d));
     const up = plan.ops.find((o) => o.action === "update")!;
@@ -465,18 +315,11 @@ describe("oneuptime plan", () => {
     expect(plan.diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "oneuptime-project" }));
   });
 
-  it("errors on an on-call policy id the project doesn't have", async () => {
-    const d = await desired();
-    fake.policies = [];
-    const plan = planMonitors(d, await observe(d));
-    expect(plan.diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "oneuptime-on-call-policy" }));
-  });
-
   it("errors when two droplet files declare the same monitor", async () => {
     // The loader and checks catch this earlier; the plan still never makes two.
     const d = await desired();
     const worker = d.droplets.find((x) => x.name === "worker.example.com")!;
-    worker.monitors = [{ type: "http", hostname: "shop.example.com", path: "/healthcheck/", acceptApp404: false }];
+    worker.monitors = [{ type: "http", hostname: "shop.example.com", path: "/healthcheck/", acceptApp404: false, role: "brand", title: "worker.example.com: shop.example.com failed" }];
     const plan = planMonitors(d, await observe(d));
     expect(plan.diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "duplicate-monitor", droplet: "worker.example.com" }));
     expect(plan.ops.filter((o) => o.key === "shop.example.com/healthcheck/")).toHaveLength(1);
@@ -516,7 +359,7 @@ describe("oneuptime apply", () => {
     // Healthy is judged first, so a check that is healthy now is never marked down.
     const [online, offline] = step.value.monitorCriteria.value.monitorCriteriaInstanceArray;
     expect(offline.value).toMatchObject({ monitorStatusId: STATUS_OFFLINE, createIncidents: true, createAlerts: false });
-    expect(offline.value.incidents[0]).toMatchObject({ incidentSeverityId: SEVERITY_CRITICAL, onCallPolicyIds: [POLICY_ID], autoResolveIncident: true });
+    expect(offline.value.incidents[0]).toMatchObject({ incidentSeverityId: SEVERITY_CRITICAL, onCallPolicyIds: [], autoResolveIncident: true });
     expect(online.value).toMatchObject({ monitorStatusId: STATUS_OPERATIONAL, createIncidents: false });
   });
 

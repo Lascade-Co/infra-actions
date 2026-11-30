@@ -141,6 +141,55 @@ describe("loader: droplet files", () => {
     expect(only(res.diagnostics).path).toBe("allow.droplet[0].from");
   });
 
+  describe("owners and health (decisions 25, 26)", () => {
+    it("loads owners as written, in file order", async () => {
+      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nowners: [shop-team, Tools-Owner@example.com]\nmonitors: []\n" });
+      expect(res.diagnostics).toEqual([]);
+      const x = res.config!.droplets.find((d) => d.file.name === "x.example.com")!.file;
+      expect(x.owners).toEqual(["shop-team", "Tools-Owner@example.com"]);
+    });
+
+    it("rejects an empty owners list and an entry that doesn't parse", async () => {
+      let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nowners: []\n" });
+      expect(only(res.diagnostics)).toMatchObject({ code: "schema", path: "owners", message: expect.stringContaining("owners must list at least one") });
+      res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nowners: [admins, ip:999.1.1.1]\n" });
+      expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: "owners[1]", line: 3 });
+    });
+
+    it("parses health http: <port><path> and tcp: <port>", async () => {
+      let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nhealth:\n  http: 8080/healthz\n" });
+      expect(res.diagnostics).toEqual([]);
+      const get = () => res.config!.droplets.find((d) => d.file.name === "x.example.com")!.file;
+      expect(get().health).toEqual({ type: "http", port: 8080, path: "/healthz", raw: "8080/healthz" });
+      res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nhealth:\n  http: 9000/\n" });
+      expect(get().health).toEqual({ type: "http", port: 9000, path: "/", raw: "9000/" });
+      res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nhealth: { tcp: 5432 }\n" });
+      expect(get().health).toEqual({ type: "tcp", port: 5432, raw: "5432" });
+    });
+
+    it.each([
+      ["health: {}\n", "health", "exactly one of"],
+      ["health: { http: 8080/healthz, tcp: 5432 }\n", "health", "exactly one of"],
+      ["health: { http: /healthz }\n", "health.http", "is not valid"],
+      ["health: { tcp: 70000 }\n", "health.tcp", ""],
+      ["health: { udp: 53 }\n", "health.udp", "unknown key"],
+    ])("rejects %j", async (body, path, msg) => {
+      const res = await loadWith({ [D("x.example.com")]: `name: x.example.com\nssh: [admins]\n${body}` });
+      expect(res.config).toBeUndefined();
+      expect(res.diagnostics.filter((d) => d.level === "error")).toContainEqual(expect.objectContaining({ code: "schema", path, message: expect.stringContaining(msg) }));
+    });
+
+    it("rejects an http health port outside 1-65535", async () => {
+      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nhealth:\n  http: 99999/healthz\n" });
+      expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: "health.http", line: 4, message: expect.stringContaining("1-65535") });
+    });
+
+    it("rejects health on a droplet with web (a site is monitored through its hostnames)", async () => {
+      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nweb:\n  access:\n    /: [staff]\nhealth: { tcp: 22 }\n" });
+      expect(only(res.diagnostics)).toMatchObject({ code: "health-with-web", path: "health", line: 6 });
+    });
+  });
+
   describe("web", () => {
     const web = (body: string) => ({ [D("x.example.com")]: `name: x.example.com\nssh: [admins]\nweb:\n${body}` });
 
@@ -308,6 +357,34 @@ describe("loader: account.yaml", () => {
         expect.objectContaining({ code: "schema", file: "account.yaml", path: "groups", message: expect.stringContaining("not staff or everyone") }),
       );
     }
+  });
+  it("oneuptime: requires mode and team_id, takes probes by region, and rejects the old on_call_policy_ids", async () => {
+    const files = await exampleFiles();
+    const section = (body: string) => files["account.yaml"]!.replace(/\noneuptime:\n(  .*\n)+/, `\noneuptime:\n${body}`);
+    const url = "  url: https://status.example.com\n  project_id: 00000000-0000-4000-8000-000000000201\n";
+    let res = loadInfraFiles({ ...files, "account.yaml": section(url) });
+    expect(res.diagnostics.map((d) => [d.path, d.message])).toEqual([
+      ["oneuptime", 'missing required key "mode"'],
+      ["oneuptime", 'missing required key "team_id"'],
+    ]);
+    res = loadInfraFiles({
+      ...files,
+      "account.yaml": section(`${url}  mode: observe\n  team_id: 00000000-0000-4000-8000-000000000203\n  on_call_policy_ids: [00000000-0000-4000-8000-000000000202]\n`),
+    });
+    expect(only(res.diagnostics)).toMatchObject({ path: "oneuptime.on_call_policy_ids", message: 'unknown key "on_call_policy_ids"' });
+    res = loadInfraFiles({ ...files, "account.yaml": section(`${url}  mode: watch\n  team_id: 00000000-0000-4000-8000-000000000203\n`) });
+    expect(only(res.diagnostics)).toMatchObject({ path: "oneuptime.mode", message: 'must be one of: "observe", "apply"' });
+    res = loadInfraFiles({ ...files, "account.yaml": section(`${url}  mode: apply\n  team_id: 00000000-0000-4000-8000-000000000203\n`) });
+    expect(res.diagnostics).toEqual([]);
+    expect(res.config!.account.oneuptime).toEqual({
+      url: "https://status.example.com",
+      project_id: "00000000-0000-4000-8000-000000000201",
+      mode: "apply",
+      team_id: "00000000-0000-4000-8000-000000000203",
+      probes: {},
+    });
+    res = loadInfraFiles({ ...files, "account.yaml": section(`${url}  mode: apply\n  team_id: 00000000-0000-4000-8000-000000000203\n  probes:\n    nyc1: not-a-uuid\n`) });
+    expect(only(res.diagnostics)).toMatchObject({ path: "oneuptime.probes.nyc1" });
   });
   it("rejects malformed ids", async () => {
     const files = await exampleFiles();

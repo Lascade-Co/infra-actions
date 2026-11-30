@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { accessFor, buildDesired, desiredWeb, pathUnder, resolvePeople, tokenNames, type DesiredWeb } from "../../src/core/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
+import { peopleSetId } from "../../src/core/naming.js";
 import { parseWhoList } from "../../src/core/values.js";
 import { exampleFiles, exampleWith, observedDroplet } from "../helpers.js";
 
@@ -104,8 +105,8 @@ describe("buildDesired", () => {
     const c = d.droplets.find((x) => x.name === "c.example.com")!;
     expect(c.web).toMatchObject({ publicHealthcheck: false, healthPath: "/" });
     expect(b.monitors).toEqual([
-      { type: "http", hostname: "b.example.com", path: "/healthcheck/", acceptApp404: false },
-      { type: "http", hostname: "b.example.net", path: "/healthcheck/", acceptApp404: false },
+      { type: "http", hostname: "b.example.com", path: "/healthcheck/", acceptApp404: false, role: "origin", title: "b.example.com: origin down" },
+      { type: "http", hostname: "b.example.net", path: "/healthcheck/", acceptApp404: false, role: "brand", title: "b.example.com: b.example.net failed" },
     ]);
   });
 
@@ -154,10 +155,55 @@ describe("buildDesired", () => {
   it("fills explicit monitors from web and keeps [] as none", async () => {
     const d = buildDesired(await example(), existing);
     expect(d.droplets.find((x) => x.name === "tools.example.net")!.monitors).toEqual([
-      { type: "http", hostname: "tools.example.net", path: "/api/health", acceptApp404: true },
+      { type: "http", hostname: "tools.example.net", path: "/api/health", acceptApp404: true, role: "origin", title: "tools.example.net: origin down" },
     ]);
     expect(d.droplets.find((x) => x.name === "db.example.com")!.monitors).toEqual([]);
     expect(d.droplets.find((x) => x.name === "worker.example.com")!.monitors).toEqual([]);
+  });
+
+  it("expands owners into the owner set: groups expanded, lowercased, deduplicated, sorted, with its id", async () => {
+    const files = await exampleWith({
+      "droplets/x.example.com.yaml": "name: x.example.com\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\nmonitors: []\n",
+    });
+    const d = buildDesired(loadInfraFiles(files).config!, [...existing, observedDroplet("x.example.com", { id: 9 })]);
+    const x = d.droplets.find((y) => y.name === "x.example.com")!;
+    expect(x.ownerEmails).toEqual(["admin@example.com", "dev@example.com", "ops@example.com"]);
+    expect(x.ownerSetId).toBe(peopleSetId(["admin@example.com", "dev@example.com", "ops@example.com"]));
+    // Droplets with the same people share the set, however their lists are written.
+    const staging = d.droplets.find((y) => y.name === "staging-shop.example.com")!;
+    expect(staging.ownerEmails).toEqual(x.ownerEmails);
+    expect(staging.ownerSetId).toBe(x.ownerSetId);
+    const tools = d.droplets.find((y) => y.name === "tools.example.net")!;
+    expect(tools.ownerEmails).toEqual(["tools-owner@example.com"]);
+    expect(tools.ownerSetId).not.toBe(x.ownerSetId);
+    // No owners: no set.
+    const db = d.droplets.find((y) => y.name === "db.example.com")!;
+    expect(db.ownerEmails).toEqual([]);
+    expect(db.ownerSetId).toBeUndefined();
+  });
+
+  it("gives a droplet with health one monitor on its private IP, through its region's probe", async () => {
+    const d = buildDesired(await example(), existing);
+    const worker = d.droplets.find((x) => x.name === "worker.example.com")!;
+    expect(worker.monitors).toEqual([]);
+    expect(worker.healthMonitor).toEqual({
+      type: "http",
+      port: 8080,
+      path: "/healthz",
+      region: "nyc1",
+      probeId: "00000000-0000-4000-8000-000000000204",
+      privateIpv4: "10.0.0.13",
+    });
+    expect(d.droplets.find((x) => x.name === "shop.example.com")!.healthMonitor).toBeUndefined();
+
+    // tcp, a region with no probe, and a droplet still to be created (no IP yet).
+    const files = await exampleWith({
+      "droplets/x.example.com.yaml": "name: x.example.com\nssh: [admins]\nowners: [admins]\nhealth: { tcp: 5432 }\n",
+      "droplets/y.example.com.yaml": "name: y.example.com\nprofile: ubuntu-4\nenv: staging\nssh: [admins]\nowners: [admins]\nhealth: { tcp: 22 }\n",
+    });
+    const d2 = buildDesired(loadInfraFiles(files).config!, [...existing, observedDroplet("x.example.com", { id: 9, region: "blr1", privateIpv4: "10.0.0.19" })]);
+    expect(d2.droplets.find((x) => x.name === "x.example.com")!.healthMonitor).toEqual({ type: "tcp", port: 5432, region: "blr1", privateIpv4: "10.0.0.19" });
+    expect(d2.droplets.find((x) => x.name === "y.example.com")!.healthMonitor).toEqual({ type: "tcp", port: 22, region: "blr1" });
   });
 
   it("reports a file with no droplet and no profile, and duplicate droplet names", async () => {

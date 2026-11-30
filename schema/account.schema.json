@@ -120,11 +120,14 @@
       }
     },
     "oneuptime": {
+      "description": "The OneUptime project the monitors live in (decision 22). While this section is absent no monitors are planned, and a monitor without owners or on a path that needs a login is a warning; with it, both are errors.",
       "type": "object",
       "additionalProperties": false,
       "required": [
         "url",
-        "project_id"
+        "project_id",
+        "mode",
+        "team_id"
       ],
       "properties": {
         "url": {
@@ -134,10 +137,24 @@
         "project_id": {
           "$ref": "#/definitions/uuid"
         },
-        "on_call_policy_ids": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
+        "mode": {
+          "description": "observe: read OneUptime and show the plan, write nothing and invite no one. apply: the apply writes the plan and the check invites missing owners. The first live runs are observe.",
+          "enum": [
+            "observe",
+            "apply"
+          ]
+        },
+        "team_id": {
+          "description": "The hand-made team new owners are invited to (Viewers: Viewer + Incident Member).",
+          "$ref": "#/definitions/uuid"
+        },
+        "probes": {
+          "description": "Installed OneUptime probes: DigitalOcean region slug -> probe id. A droplet with health: in a region without a probe is an error.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/definitions/region"
+          },
+          "additionalProperties": {
             "$ref": "#/definitions/uuid"
           }
         }

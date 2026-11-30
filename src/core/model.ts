@@ -28,6 +28,8 @@ export interface PortSpec {
 
 // ---------- account.yaml ----------
 
+export type OneUptimeMode = "observe" | "apply";
+
 export interface AccountConfig {
   cloudflare: {
     account_id: string;
@@ -48,12 +50,21 @@ export interface AccountConfig {
     /** Region a new droplet of each environment is created in (decision 10: prod -> nyc1, else blr1). */
     regions: Record<EnvName, string>;
   };
+  /**
+   * The OneUptime project the monitors live in (decision 22). Its presence also turns two checks
+   * from warnings into errors: a droplet with a monitor and no owners, and a monitored path that
+   * needs a login (src/checks).
+   */
   oneuptime?: {
     /** Base URL of the OneUptime instance (behind Access; reached with the ONEUP_ACCESS_* service token). */
     url: string;
     project_id: string;
-    /** Optional OneUptime ids the tool attaches to every monitor it creates (alerting to the Telegram chat). */
-    on_call_policy_ids?: string[];
+    /** observe: read and show the plan, write nothing, invite no one. apply: write. */
+    mode: OneUptimeMode;
+    /** The hand-made team new owners are invited to (Viewers, decision 23). */
+    team_id: string;
+    /** Installed probes: DigitalOcean region slug -> probe id ({} when the file lists none). */
+    probes: Record<string, string>;
   };
   github: {
     /** The private data repo, "owner/name". */
@@ -149,6 +160,14 @@ export interface MonitorSpec {
   accept_app_404?: boolean;
 }
 
+/**
+ * `health:` (decision 25): a check of a droplet without web, on its private IP through the probe of
+ * its region. http: an HTTP GET of <port><path>; tcp: a TCP connect to <port>.
+ */
+export type HealthSpec =
+  | { type: "http"; port: number; path: string; /** As written, e.g. 8080/healthz. */ raw: string }
+  | { type: "tcp"; port: number; raw: string };
+
 export interface AllowDroplet {
   /** Name of another droplet file (the caller). */
   from: string;
@@ -207,9 +226,16 @@ export interface DropletFile {
    * and still logs in with its own key). Who may SSH into this droplet, always as ubuntu.
    */
   ssh: string[];
+  /**
+   * Who is alerted when the droplet's monitors fail (decision 26), as written: groups and emails
+   * (desired.ts expands them). Required whenever the droplet gets a monitor (src/checks).
+   */
+  owners?: string[];
   web?: WebSpec;
-  /** undefined: default monitors (one per site hostname when web is set). [] : none. */
+  /** undefined: default site monitors (the droplet's own name and each web.hostnames entry, when web is set). [] : none. */
   monitors?: MonitorSpec[];
+  /** A droplet without web gets a monitor only from this. Not allowed together with web (the loader). */
+  health?: HealthSpec;
   allow: AllowSpec;
   swarm?: SwarmSpec;
 }

@@ -26,11 +26,16 @@ digitalocean:
     staging: blr1
     internal: blr1
 
+# With this section, a droplet with a monitor needs owners: and a monitored path must not need a
+# login (errors; warnings while the section is absent). mode: observe shows the plan and writes
+# nothing; apply writes it. probes: the installed OneUptime probe per region (for health:).
 oneuptime:
   url: https://status.example.com
   project_id: 00000000-0000-4000-8000-000000000201
-  on_call_policy_ids:
-    - 00000000-0000-4000-8000-000000000202
+  mode: apply
+  team_id: 00000000-0000-4000-8000-000000000203
+  probes:
+    nyc1: 00000000-0000-4000-8000-000000000204
 
 github:
   infra_repo: example-org/infra

@@ -4,9 +4,8 @@
 
 import { randomUUID } from "node:crypto";
 import { DNS_COMMENT_MARKER } from "../core/constants.js";
-import { accessFor, type DesiredDroplet, type DesiredMonitor, type DesiredState } from "../core/desired.js";
+import type { DesiredDroplet, DesiredMonitor, DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import { ApiError } from "../core/http.js";
 import type { ApplyResult, Json, ModulePlan, OpFailure, PlanOp, Provider, RunContext } from "../core/plan.js";
 import {
   CRITERION,
@@ -24,7 +23,6 @@ import {
   type PartIds,
   partIds,
   PATHS,
-  POLICY_SELECT,
   type ProjectIds,
   readSeverity,
   readStatus,
@@ -57,10 +55,6 @@ export interface OneUptimeObserved {
   /** The project's monitor statuses and incident severities (criteria refer to them by id). */
   statuses: MonitorStatusRef[];
   severities: SeverityRef[];
-  /** Ids of the project's on-call policies; undefined when not read (none configured, or no permission). */
-  onCallPolicyIds?: string[];
-  /** Why the on-call policies could not be read (API error text, no secrets). */
-  onCallPolicyReadError?: string;
 }
 
 const MODULE = "oneuptime" as const;
@@ -93,8 +87,7 @@ export function monitorDescription(key: string, source: string): string {
 // ---------- observe ----------
 
 /**
- * Read-only: list the project's monitors, monitor statuses and incident severities (and the
- * on-call policies when account.yaml names some). Requests go through Access with the service
+ * Read-only: list the project's monitors, monitor statuses and incident severities. Requests go through Access with the service
  * token (ONEUP_ACCESS_CLIENT_ID / ONEUP_ACCESS_CLIENT_SECRET headers) plus ONEUPTIME_API_KEY.
  */
 export async function observeMonitors(ctx: RunContext): Promise<OneUptimeObserved> {
@@ -128,17 +121,7 @@ export async function observeMonitors(ctx: RunContext): Promise<OneUptimeObserve
   const statuses = (await listAll(client, PATHS.monitorStatusList, STATUS_SELECT)).map(readStatus).filter((s): s is MonitorStatusRef => !!s);
   const severities = (await listAll(client, PATHS.incidentSeverityList, SEVERITY_SELECT)).map(readSeverity).filter((s): s is SeverityRef => !!s);
 
-  const observed: OneUptimeObserved = { owned, foreignCount, statuses, severities };
-  if (cfg.on_call_policy_ids?.length) {
-    // Only to check account.yaml's ids; the key may not be allowed to read policies.
-    try {
-      observed.onCallPolicyIds = (await listAll(client, PATHS.onCallPolicyList, POLICY_SELECT)).map(rowId).filter((x): x is string => !!x);
-    } catch (e) {
-      if (!(e instanceof ApiError)) throw e;
-      observed.onCallPolicyReadError = e.message;
-    }
-  }
-  return observed;
+  return { owned, foreignCount, statuses, severities };
 }
 
 // ---------- plan ----------
@@ -163,25 +146,6 @@ const namesOf = (observed: OneUptimeObserved): Names => ({
   severities: new Map(observed.severities.map((s) => [s.id, s.name])),
 });
 
-/**
- * Why a monitor can't tell the app is down, as the Worker's healthWeak flag: through Access, a path
- * whose web.access rule needs a login answers 302 to the login whatever its origin does (and the
- * tunnel's 404 on an extra hostname of a site open to everyone at "/"). A rule that lets a monitor
- * through without a login (everyone; /healthcheck/ only on the droplet's own name) is fine; tokens
- * and IP ranges are not the monitor's.
- */
-export function weakHealthReason(d: DesiredDroplet, m: DesiredMonitor): string | undefined {
-  const web = d.web;
-  if (!web || !web.hostnames.includes(m.hostname)) return undefined;
-  const rule = accessFor(web, m.path, m.hostname === d.name);
-  if (rule === "404") return `${m.path} needs a login on ${d.name}, so the tunnel answers 404 for it on ${m.hostname}: the monitor never sees the app`;
-  if (rule.everyone) return undefined;
-  if (rule.needsLogin) {
-    return `${m.path} on ${m.hostname} needs a login (web.access ${rule.path}): the monitor only sees the staff login (302), so it stays up while the app is down`;
-  }
-  return `${m.path} on ${m.hostname} is open only to service tokens or IP ranges (web.access ${rule.path}): the monitor is refused whatever the app does`;
-}
-
 const viewJson = (v: MonitorView): Json => v as unknown as Json;
 
 function changedFields(before: MonitorView, after: MonitorView): string[] {
@@ -198,8 +162,8 @@ function idsFor(project: ProjectIds, monitorId?: string, parts?: PartIds): Recor
 }
 
 /**
- * Pure: one HTTP monitor per DesiredDroplet.monitors entry (key "<hostname><path>"), alerting
- * through account.oneuptime.on_call_policy_ids. Create and update owned monitors only; an owned
+ * Pure: one HTTP monitor per DesiredDroplet.monitors entry (key "<hostname><path>"). No on-call
+ * policy yet: F1.2 pages each owner set's policy (decision 27). Create and update owned monitors only; an owned
  * monitor no longer in any file is a `report` op (delete by hand). Foreign monitors never appear.
  */
 export function planMonitors(desired: DesiredState, observed: OneUptimeObserved): ModulePlan {
@@ -213,18 +177,8 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved)
       diagnostics: [{ level: "info", code: "oneuptime-not-configured", message: "account.yaml has no oneuptime section: no monitors are planned" }],
     };
   }
-  const onCallPolicyIds = [...new Set(cfg.on_call_policy_ids ?? [])].sort();
-  if (observed.onCallPolicyIds) {
-    for (const id of onCallPolicyIds.filter((x) => !observed.onCallPolicyIds!.includes(x))) {
-      diagnostics.push({ level: "error", code: "oneuptime-on-call-policy", message: `on-call policy ${id} (account.yaml oneuptime.on_call_policy_ids) does not exist in the OneUptime project` });
-    }
-  } else if (observed.onCallPolicyReadError) {
-    diagnostics.push({
-      level: "warning",
-      code: "oneuptime-on-call-policy",
-      message: `could not read OneUptime's on-call policies to check account.yaml's ids (${observed.onCallPolicyReadError})`,
-    });
-  }
+  // The owner set's on-call policy replaces account-wide policy ids in F1.2 (decision 27).
+  const onCallPolicyIds: string[] = [];
 
   // What the files want, by key.
   const wants = new Map<string, { want: MonitorWant; droplet: DesiredDroplet }>();
@@ -242,8 +196,7 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved)
         });
         continue;
       }
-      const weak = weakHealthReason(d, m);
-      if (weak) diagnostics.push({ level: "warning", code: "monitor-health-weak", file: d.source, droplet: d.name, message: weak });
+      // A monitored path that needs a login is reported by src/checks (monitor-health-weak).
       wants.set(key, {
         droplet: d,
         want: { name: key, description: monitorDescription(key, d.source), url: `https://${key}`, acceptApp404: m.acceptApp404, onCallPolicyIds },
