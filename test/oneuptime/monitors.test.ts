@@ -31,6 +31,7 @@ import {
   reserialise,
   SECRETS_ENV,
   SEVERITY_CRITICAL,
+  SEVERITY_MINOR,
   STATUS_OFFLINE,
   STATUS_OPERATIONAL,
 } from "./fake-oneuptime.js";
@@ -222,6 +223,17 @@ describe("oneuptime plan: site monitors", () => {
     fake = fakeMonitors();
   });
   const observe = async (d: DesiredState) => observeMonitors(ctxFor(d, fake));
+
+  it("gives brand monitors the least severe incident severity and the origin the most severe", async () => {
+    const d = await desired();
+    const plan = planMonitors(d, await observe(d));
+    const sev = (key: string) => plan.ops.find((o) => o.key === key)!.ids!["incidentSeverityId"];
+    expect(sev("shop.example.com/healthcheck/")).toBe(SEVERITY_CRITICAL);
+    expect(sev("shop.example.net/healthcheck/")).toBe(SEVERITY_MINOR);
+    const brand = plan.ops.find((o) => o.key === "shop.example.net/healthcheck/")!;
+    expect(JSON.stringify(brand.after)).toContain("Minor Incident");
+    expect(Object.keys(brand.ids!)).not.toContain("minorSeverityId");
+  });
 
   it("creates one Website monitor per name, named and titled after the droplet and role", async () => {
     const d = await desired();
