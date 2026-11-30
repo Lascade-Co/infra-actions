@@ -267,6 +267,17 @@ describe("on-call policies: plan and apply", () => {
     expect((await plan(d, fake)).plan.ops).toEqual([]);
   });
 
+  it("changes no policy while some member's email can't be read (fails closed)", async () => {
+    const d = await desired();
+    const fake = fakeWith(EVERYONE);
+    await converge(d, fake);
+    const p = await plan(d, fake);
+    const blind = { ...p.members, rows: p.members.rows.map((r) => (r.email === "dev@example.com" ? { ...r, email: undefined } : r)), unreadable: 1 };
+    const again = planPolicies(d, p.policies, blind as typeof p.members);
+    expect(again.ops).toEqual([]);
+    expect(again.diagnostics.map((x) => [x.level, x.code])).toEqual([["warning", "oneuptime-policies-blocked"]]);
+  });
+
   it("plans nothing without the oneuptime section", async () => {
     const d = await desired();
     const { oneuptime: _o, ...rest } = d.account;

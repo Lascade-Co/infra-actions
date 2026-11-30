@@ -267,7 +267,8 @@ function idsFor(after: PolicyView, users: ReadonlyMap<string, string>, current?:
  * Pure: one policy per owner set of a monitored droplet (key: the set id). Creates and updates
  * owned policies; reports owned policies no droplet needs, owned duplicates and owned policies
  * whose rules were renumbered by hand. Foreign policies never appear. Owners and admins who are
- * no project member yet are left out of the rules (warning); a later apply adds them.
+ * no project member yet are left out of the rules (warning); a later apply adds them. Nothing is
+ * created or changed while some member's email can't be read (only reports).
  */
 export function planPolicies(desired: DesiredState, observed: PoliciesObserved, members: MembersObserved): ModulePlan {
   const diagnostics: Diagnostic[] = [];
@@ -296,11 +297,22 @@ export function planPolicies(desired: DesiredState, observed: PoliciesObserved, 
       ids: { policyId: p.id },
     });
 
+  // A member whose email can't be read would look like a stranger on a rule and be removed from it.
+  const blind = members.unreadable > 0;
+  if (blind && sets.size) {
+    diagnostics.push({
+      level: "warning",
+      code: "oneuptime-policies-blocked",
+      message: `${members.unreadable} OneUptime team member row(s) have no readable email: no on-call policy is created or changed until every member can be read`,
+    });
+  }
+
   for (const setId of [...sets.keys()].sort()) {
     const set = sets.get(setId)!;
     const { view: after, missing } = wantedPolicy(set, admins, users);
     const found = bySet.get(setId) ?? [];
     const current = found.shift();
+    if (blind) continue;
     for (const email of missing) {
       diagnostics.push({
         level: "warning",

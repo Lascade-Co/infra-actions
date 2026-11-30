@@ -115,8 +115,10 @@ From the infra-sync Worker, take the probe rules and target list from `src/healt
 - Rule 1 `Owners` (order 1): every owner. Rule 2 `Admins` (order 2): the `admins` group. Rule 2 is left out when the owners include every admin.
 - Both rules have `escalateAfterInMinutes: 15`. In 11.6.2 this is how long the worker waits after running a rule before it runs rule order+1. After the last rule, it is the wait before the chain repeats. So with null or 0 on the last rule, the owners would be paged again the next minute.
 - `repeatPolicyIfNoOneAcknowledges: true` and `repeatPolicyIfNoOneAcknowledgesNoOfTimes: 3`. The worker reads only the number: 3 means three passes after the first.
+- Unacknowledged, a two-level policy pages the owners at minutes 0, 30, 60 and 90, and admins at 15, 45, 75 and 105. A one-level policy pages at 0, 15, 30 and 45. Each rule user added gets OneUptime's "added to on-call policy" notice, so the first apply sends each admin one per policy.
 - Rule users go through `/on-call-duty-policy-escalation-rule-user`, both on create and on update (not `miscDataProps.users`). Only rows that differ are added or deleted, because OneUptime notifies a user on each add and each removal. A policy left half-made by a failed apply is completed by the next one.
 - An owner or admin who isn't a project member yet is left out of the rules (warning `oneuptime-policy-user-missing`). The next apply adds them.
+- While some member row has no readable email, no policy is created or changed (warning `oneuptime-policies-blocked`): that person would look like a stranger on a rule and be removed from it.
 - `create` and `update` only touch owned policies, and include their rules and rule users. An update may delete parts of an owned policy: rule users who are no longer wanted, and rule 2 when it is no longer wanted (highest order first, since OneUptime renumbers the rules above a deleted one). A policy is never deleted.
 - `report` covers three cases: an owned policy no droplet needs, an owned duplicate of a set, and an owned policy whose rules aren't numbered 1, 2, … (renumbered by hand). In the last case, fix the numbering by hand, or delete the policy and the next apply recreates it.
 - Policies the tool doesn't own are counted and never changed (their rules are listed with everyone else's, then ignored).
@@ -124,5 +126,7 @@ From the infra-sync Worker, take the probe rules and target list from `src/healt
 - Teams or schedules added by hand to a managed rule are not read or changed.
 
 **Refs for the monitors.** `buildRefs(members, policies)` returns `policyIdForSet(setId)` and `userIdForEmail(email)`. `applyPolicies(ctx, ops, { refs })` records the policies it creates, so the monitors applied after it can page them.
+
+**Wire bodies (unconfirmed live).** `mode: observe` only exercises the list calls. The first real invite and the first apply are the first test of the write bodies. Ids are sent as plain strings: `BaseModel.fromJSON` assigns them as they are, and `ObjectID.toDatabase` accepts strings. The `_id` of a created object is read from the create answer (`BaseModel.toJSON`).
 
 **Op kinds.** `team-member` (key: email) and `on-call-policy` (key: owner set id) are not yet in `ResourceKind` (`src/core/plan.ts`).
