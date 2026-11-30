@@ -87,3 +87,42 @@ From the infra-sync Worker, take the probe rules and target list from `src/healt
 **Diagnostics.**
 - error `duplicate-monitor` and `oneuptime-project`.
 - info `oneuptime-not-configured`.
+
+## Members, invites and on-call policies (F1.2b)
+
+`members.ts` and `policies.ts`, with their endpoints and wire shapes in `api-people.ts`. Written from OneUptime 11.6.2's source (the version that runs); the first live `mode: observe` run must confirm the list shapes.
+
+**Who must be in the project.** Every owner of a droplet with a monitor (site monitors or `health:`), plus every member of the `admins` group in `account.yaml` (they are level 2 of every policy). A person counts as a member when any team of the project has a row for them, accepted or not.
+
+**Members (`planMembers`).**
+- Observes by listing `/team-member` with `user { email, name }` (an API key can't use `/user`). Rows are grouped by email across teams.
+- A needed person in no team at all gets a `create` op, kind `team-member`, key the email: an invite to `oneuptime.team_id` (the hand-made Viewers team).
+- Never for an address outside `email_domain` (error `oneuptime-invite-domain`).
+- If any member row has no readable email, nobody is invited (error `oneuptime-members-unreadable`). OneUptime sends the invitation email before it rejects a duplicate, so the tool must know every member first.
+- Warning `oneuptime-invite-pending` per needed person who hasn't accepted: their monitors run, but they are not paged until they accept.
+- Info `oneuptime-member-unneeded` per member of the Viewers team whom nothing needs any more. Nobody is ever removed.
+- No "no contact method" warning (decision 23 asked for one). In 11.6.2 an API key appears to read every member's phone and Telegram chat id, which looks like a OneUptime bug, so the tool doesn't rely on it. Owners set up their phone, Telegram and on-call rules in the project themselves.
+
+**Invites (`sendInvites`).** The check sends the invites, so the email goes out before the merge (decision 23).
+- They go through `InviteOnlyClient`. It allows exactly `POST /team-member/get-list` (marked read) and `POST /team-member` with the body `{ data: { teamId: <oneuptime.team_id> }, miscDataProps: { email: <an email_domain address> } }` and nothing else. Every other method, path, query or body is refused before a request is made. This includes OneUptime's write aliases `/:id/update-item` and `/:id/delete-item`.
+- Nothing is sent in `mode: observe` or in drift.
+- The members are listed again just before sending, and anyone already in any team is skipped.
+- A failed invite is recorded, never retried, and the others still go out.
+
+**On-call policies (`planPolicies`, `applyPolicies`).** One policy per distinct owner set of a monitored droplet (key: the set id).
+- Name `infra-sync: owners <set id>`. The description starts with the marker and the set id, then lists the owners.
+- Ownership uses the monitors' rule: the marker must be the description's first word.
+- Rule 1 `Owners` (order 1): every owner. Rule 2 `Admins` (order 2): the `admins` group. Rule 2 is left out when the owners include every admin.
+- Both rules have `escalateAfterInMinutes: 15`. In 11.6.2 this is how long the worker waits after running a rule before it runs rule order+1. After the last rule, it is the wait before the chain repeats. So with null or 0 on the last rule, the owners would be paged again the next minute.
+- `repeatPolicyIfNoOneAcknowledges: true` and `repeatPolicyIfNoOneAcknowledgesNoOfTimes: 3`. The worker reads only the number: 3 means three passes after the first.
+- Rule users go through `/on-call-duty-policy-escalation-rule-user`, both on create and on update (not `miscDataProps.users`). Only rows that differ are added or deleted, because OneUptime notifies a user on each add and each removal. A policy left half-made by a failed apply is completed by the next one.
+- An owner or admin who isn't a project member yet is left out of the rules (warning `oneuptime-policy-user-missing`). The next apply adds them.
+- `create` and `update` only touch owned policies, and include their rules and rule users. An update may delete parts of an owned policy: rule users who are no longer wanted, and rule 2 when it is no longer wanted (highest order first, since OneUptime renumbers the rules above a deleted one). A policy is never deleted.
+- `report` covers three cases: an owned policy no droplet needs, an owned duplicate of a set, and an owned policy whose rules aren't numbered 1, 2, … (renumbered by hand). In the last case, fix the numbering by hand, or delete the policy and the next apply recreates it.
+- Policies the tool doesn't own are counted and never changed (their rules are listed with everyone else's, then ignored).
+- Apply stops at the first failure. `mode: observe` writes nothing.
+- Teams or schedules added by hand to a managed rule are not read or changed.
+
+**Refs for the monitors.** `buildRefs(members, policies)` returns `policyIdForSet(setId)` and `userIdForEmail(email)`. `applyPolicies(ctx, ops, { refs })` records the policies it creates, so the monitors applied after it can page them.
+
+**Op kinds.** `team-member` (key: email) and `on-call-policy` (key: owner set id) are not yet in `ResourceKind` (`src/core/plan.ts`).
