@@ -12,6 +12,7 @@ import {
   parseTokenExpiry,
   planSshConfig,
   renderBranchReadme,
+  knownHostsPath,
   renderFiles,
   renderSshConfig,
   sshHosts,
@@ -142,6 +143,13 @@ describe("renderSshConfig", () => {
     );
   });
 
+  it("adds UserKnownHostsFile to every host, and a header note, when knownHosts is set", () => {
+    const text = renderSshConfig(hosts, { title: "T", user: "ubuntu", knownHosts: "~/.ssh/example_known_hosts" });
+    expect(text).toContain("# The keys go to ~/.ssh/example_known_hosts, not your usual known_hosts");
+    expect(text).toContain("Host app.example.com\n  HostName 10.0.0.1\n  User ubuntu\n  HostKeyAlias app.example.com\n  UserKnownHostsFile ~/.ssh/example_known_hosts\n\n");
+    expect(text.match(/UserKnownHostsFile/g)).toHaveLength(2);
+  });
+
   it("is deterministic and order-independent", () => {
     const opts = { title: "T", user: "ubuntu" };
     expect(renderSshConfig(hosts, opts)).toBe(renderSshConfig([...hosts].reverse(), opts));
@@ -174,6 +182,14 @@ describe("branch README and paths", () => {
     expect(readme).toContain("Include ~/.ssh/example/ssh_config");
     expect(readme).toContain("git -C ~/.ssh/example pull");
     expect(renderFiles(d).content).toContain("`Include ~/.ssh/example/ssh_config`");
+  });
+
+  it("keeps the proxy host keys in a known_hosts file of their own, outside the clone", async () => {
+    const d = await desired();
+    expect(knownHostsPath(d.account)).toBe("~/.ssh/example_known_hosts");
+    const { content, readme } = renderFiles(d);
+    expect(content).toContain("  UserKnownHostsFile ~/.ssh/example_known_hosts\n");
+    expect(readme).toContain("`~/.ssh/example_known_hosts`");
   });
 });
 

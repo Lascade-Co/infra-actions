@@ -50,11 +50,18 @@ export interface SshConfigOptions {
   team?: string;
   /** The Include path people put in ~/.ssh/config, shown in the header. */
   include?: string;
+  /**
+   * A known_hosts file of its own (UserKnownHostsFile on every host). Cloudflare's SSH proxy
+   * presents its own key for each target; stored in the person's usual known_hosts under the
+   * droplet name, it clashes with the droplet's real key from earlier direct SSH ("REMOTE HOST
+   * IDENTIFICATION HAS CHANGED"). A separate file never meets those entries.
+   */
+  knownHosts?: string;
 }
 
 /**
- * Pure: the OpenSSH config, as the Worker's renderSshConfig (same body, byte for byte: Host /
- * HostName / User / HostKeyAlias, sorted by name, a blank line after each host). The header
+ * Pure: the OpenSSH config, as the Worker's renderSshConfig (Host / HostName / User / HostKeyAlias,
+ * sorted by name, a blank line after each host), plus UserKnownHostsFile when knownHosts is set. The header
  * comes from the account config. Deterministic: no timestamps, so an unchanged set means no commit.
  */
 export function renderSshConfig(hosts: SshHost[], opts: SshConfigOptions): string {
@@ -68,11 +75,19 @@ export function renderSshConfig(hosts: SshHost[], opts: SshConfigOptions): strin
     "# Access for Infrastructure, which presents Cloudflare's SSH proxy host key, not the",
     "# droplet's own key. HostKeyAlias stores that key under the droplet name, so it never",
     "# clashes with an old known_hosts entry for the private IP. Accept it on first connect.",
+    ...(opts.knownHosts
+      ? [
+          `# The keys go to ${opts.knownHosts}, not your usual known_hosts, so an old entry for a`,
+          "# droplet's name (its own key, from SSH before Cloudflare) never clashes with them.",
+        ]
+      : []),
     `# Hosts: ${sorted.length}`,
     "",
   ];
   for (const h of sorted) {
-    lines.push(`Host ${h.name}`, `  HostName ${h.privateIp}`, `  User ${opts.user}`, `  HostKeyAlias ${h.name}`, "");
+    lines.push(`Host ${h.name}`, `  HostName ${h.privateIp}`, `  User ${opts.user}`, `  HostKeyAlias ${h.name}`);
+    if (opts.knownHosts) lines.push(`  UserKnownHostsFile ${opts.knownHosts}`);
+    lines.push("");
   }
   return lines.join("\n");
 }
@@ -91,9 +106,18 @@ export function cloneDir(account: AccountConfig): string {
 
 export const includePath = (account: AccountConfig): string => `${cloneDir(account)}/${account.github.ssh_config_file}`;
 
+/** The config's own known_hosts file, next to the clone (outside it, so `git pull` never sees it). */
+export const knownHostsPath = (account: AccountConfig): string => `${cloneDir(account)}_known_hosts`;
+
 const configOptions = (account: AccountConfig): SshConfigOptions => {
   const team = teamName(account);
-  return { title: account.ssh_config.title, user: account.ssh_config.user, ...(team ? { team } : {}), include: includePath(account) };
+  return {
+    title: account.ssh_config.title,
+    user: account.ssh_config.user,
+    ...(team ? { team } : {}),
+    include: includePath(account),
+    knownHosts: knownHostsPath(account),
+  };
 };
 
 /** Pure: README.md for the branch, with the install and update steps. */
@@ -125,7 +149,9 @@ export function renderBranchReadme(account: AccountConfig): string {
     "   If `~/.ssh/config` still includes an older downloaded copy of this config, remove that line.",
     "",
     "4. Connect with the droplet's name, e.g. `ssh <droplet name>`. The first connection asks you to accept",
-    "   Cloudflare's SSH proxy host key; that is expected.",
+    `   Cloudflare's SSH proxy host key; that is expected. The config keeps these keys in \`${knownHostsPath(account)}\`,`,
+    "   apart from your usual `known_hosts`, so an old entry for a droplet's name doesn't cause a",
+    "   \"REMOTE HOST IDENTIFICATION HAS CHANGED\" warning.",
     "",
     "## Update",
     "",
