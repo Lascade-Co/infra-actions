@@ -2,6 +2,7 @@
 // fills it; src/output renders it (PR comment, log line, Telegram, drift report).
 
 import type { Diagnostic } from "./diagnostics.js";
+import type { OneUptimeMode } from "./model.js";
 import type { ApplyResult, ModuleName, ModulePlan, OpCounts, RunMode } from "./plan.js";
 import { countOps } from "./plan.js";
 
@@ -43,6 +44,18 @@ export interface RunReport {
   /** Droplets with no file (reported, left alone). */
   unmanaged: UnmanagedDroplet[];
   credentials: CredentialStatus[];
+  /** Set when account.yaml has a oneuptime section. */
+  oneuptime?: OneUptimeRunInfo;
+}
+
+export interface OneUptimeRunInfo {
+  /** account.yaml oneuptime.mode: observe plans and shows, writes nothing and invites nobody. */
+  mode: OneUptimeMode;
+  /**
+   * check only, `mode: apply`: the invites this check sent (applied), could not send (failed) and
+   * did not send (skipped, with the reason). Kept out of `applied`: the check applies nothing else.
+   */
+  invites?: ApplyResult;
 }
 
 export interface ReportCounts extends OpCounts {

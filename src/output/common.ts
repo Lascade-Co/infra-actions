@@ -27,6 +27,8 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "tunnel-ingress": "Tunnel routes",
   "dns-record": "DNS records",
   "waf-rule": "WAF custom rules",
+  "team-member": "OneUptime invites",
+  "on-call-policy": "On-call policies",
   monitor: "Monitors",
   "ssh-config": "ssh config",
   firewall: "Firewalls",
@@ -36,6 +38,29 @@ const KIND_ORDER = Object.keys(KIND_LABEL) as ResourceKind[];
 
 export const allOps = (r: RunReport): PlanOp[] => r.plans.flatMap((p) => p.ops);
 export const allDiagnostics = (r: RunReport): Diagnostic[] => [...r.diagnostics, ...r.plans.flatMap((p) => p.diagnostics)];
+
+/**
+ * A OneUptime invite (team-member). Only the PR check sends invites (decision 23): the apply skips
+ * them, so they are never listed as changes the apply makes or as hand-made drift.
+ */
+export const isInvite = (op: PlanOp): boolean => op.provider === "oneuptime" && op.kind === "team-member";
+
+/** OneUptime changes the run only shows because account.yaml has oneuptime.mode observe (engine observeModeOps). */
+export const isObserveHeld = (op: PlanOp): boolean => op.provider === "oneuptime" && op.action === "report" && !!op.heldAction && op.reason.startsWith("observe mode:");
+
+/**
+ * Diagnostic codes about OneUptime people (members, invites, policy users, monitor owners). The PR
+ * comment shows them in its OneUptime section instead of the general warnings and notes.
+ */
+export const ONEUPTIME_PEOPLE_CODES: ReadonlySet<string> = new Set([
+  "oneuptime-invite-pending",
+  "oneuptime-member-unneeded",
+  "oneuptime-members-unreadable",
+  "oneuptime-policies-blocked",
+  "oneuptime-policy-user-missing",
+  "oneuptime-monitors-held",
+  "monitor-owners-not-users",
+]);
 
 /** Report-only ops split the way people read them. */
 export const isFirewallReport = (op: PlanOp): boolean => op.action === "report" && op.module === "firewall";

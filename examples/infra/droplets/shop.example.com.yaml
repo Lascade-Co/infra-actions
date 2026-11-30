@@ -1,11 +1,13 @@
 # An adopted droplet (it existed before the repo; no profile): a public site with a brand
 # hostname, two paths behind the staff login, a webhook open to everyone, and an API path open to a
 # partner's addresses and a service token. CI deploys over SSH with its token and checks
-# /healthcheck/ afterwards.
+# /healthcheck/ afterwards. Monitors (the default): shop.example.com and shop.example.net at
+# /healthcheck/, both paging the shop-team owners.
 name: shop.example.com
 description: Storefront (example)
 env: prod
 ssh: [admins, shop-team, token:ci-prod]   # groups from account.yaml groups, CI's service token
+owners: [shop-team]                       # paged when a monitor fails (groups and emails only)
 web:
   origin: http://{ip}:80
   hostnames: [shop.example.net]

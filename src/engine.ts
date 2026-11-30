@@ -9,6 +9,15 @@
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped.
 //   apply and drift: always end with the Telegram summary (also when apply was blocked).
+//   check with account.oneuptime.mode apply: after the plan, send the planned OneUptime invites
+//        through the invite-only client (decision 23), only when the check otherwise passed.
+//
+// OneUptime writes are gated here, not in the module (F1.3). With `oneuptime.mode: observe` every
+// OneUptime change becomes a report op (observeModeOps), the module's apply is never called and no
+// invite is sent. Whatever the mode, the run's fetch refuses every write to the OneUptime origin
+// except inside the oneuptime apply stage of an apply run in mode apply, or the invite step of a
+// check in mode apply (only POST /api/team-member there); reads are POST .../get-list only. See
+// guardOneUptimeFetch.
 //
 // Each stage is recorded in the report (ok / failed / not-implemented / skipped). Error text
 // is redacted of secret values and only ever reaches the detail file.
@@ -17,11 +26,12 @@ import { buildDesired, type DesiredState } from "./core/desired.js";
 import { hasErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
 import { loadInfraDir } from "./core/loader.js";
-import type { InfraConfig } from "./core/model.js";
+import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
 import { newReport, reportPassed, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
+import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
@@ -98,6 +108,145 @@ export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>): Module
   };
 }
 
+/** Reason prefix of a OneUptime change shown, but not applied, in `oneuptime.mode: observe`. */
+export const OBSERVE_MODE_REASON = "observe mode: nothing will be written";
+
+/** True when account.yaml lets the tool write to OneUptime (a oneuptime section in mode apply). */
+export const oneUptimeWritable = (account: AccountConfig): boolean => account.oneuptime?.mode === "apply";
+
+/**
+ * In `oneuptime.mode: observe` (anything but apply), every OneUptime change of the plan becomes a
+ * report op: shown with the action it would take (heldAction), never applied, not counted as a change.
+ */
+export function observeModeOps(plan: ModulePlan, account: AccountConfig): ModulePlan {
+  if (oneUptimeWritable(account)) return plan;
+  return {
+    ...plan,
+    ops: plan.ops.map((op) => {
+      if (op.provider !== "oneuptime" || op.action === "report") return op;
+      return { ...op, action: "report" as const, heldAction: op.action, reason: `${OBSERVE_MODE_REASON}, would ${op.action}: ${op.reason}` };
+    }),
+  };
+}
+
+export class OneUptimeWriteRefusedError extends Error {
+  constructor(method: string, path: string) {
+    super(`${method} ${path} refused: this run may not write to OneUptime here`);
+    this.name = "OneUptimeWriteRefusedError";
+  }
+}
+
+/** What the guarded fetch lets through to OneUptime right now. */
+export type OneUptimeWindow = "read" | "invite" | "write";
+
+export class OneUptimeSecretRefusedError extends Error {
+  constructor(why: string) {
+    super(`request refused: ${why}`);
+    this.name = "OneUptimeSecretRefusedError";
+  }
+}
+
+/** Header names that carry OneUptime credentials (the API key and the Access service token in front of it). */
+const ONEUPTIME_SECRET_HEADERS = ["apikey", "cf-access-client-id", "cf-access-client-secret"];
+
+/** The environment variables holding OneUptime credentials. */
+export const ONEUPTIME_SECRET_ENV = ["ONEUPTIME_API_KEY", "ONEUP_ACCESS_CLIENT_ID", "ONEUP_ACCESS_CLIENT_SECRET"] as const;
+
+const originOf = (url: string | undefined): string | undefined => {
+  if (!url) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+};
+
+export interface OneUptimeGuardOptions {
+  /**
+   * The only origin OneUptime credentials may go to; undefined = none (no OneUptime request at
+   * all). A check trusts the url only when the base checkout names the same one. Default: the
+   * oneUptimeUrl's origin.
+   */
+  trustedOrigin?: () => string | undefined;
+  /** The credential values: a request carrying one in any header goes to the trusted origin or nowhere. */
+  secretValues?: readonly string[];
+}
+
+/**
+ * Wraps the run's fetch.
+ *
+ * Credentials: a request that carries a OneUptime credential (by header name or value) is refused
+ * unless it goes to the trusted origin; and while no origin is trusted (a check whose pull request
+ * adds or moves the oneuptime url), no request reaches the account.yaml OneUptime origin at all.
+ *
+ * Writes: requests to the OneUptime origin (account.oneuptime.url) pass only when they read (a
+ * POST to a `.../get-list` endpoint: the module reads nothing else, and OneUptime also writes
+ * through GET `/:id/update-item` and `/:id/delete-item`), or when `window()` says so: "invite"
+ * lets through exactly `POST <url>/api/team-member` without a query (the check's invite step);
+ * "write" lets everything through (the oneuptime apply stage, apply run, mode apply).
+ *
+ * Every other request is untouched. A refused request never reaches the network.
+ */
+export function guardOneUptimeFetch(fetch: FetchFn, oneUptimeUrl: string | undefined, window: () => OneUptimeWindow, opts: OneUptimeGuardOptions = {}): FetchFn {
+  const secrets = (opts.secretValues ?? []).filter((v) => v.length > 0);
+  if (!oneUptimeUrl && !secrets.length) return fetch;
+  const base = oneUptimeUrl ? new URL(oneUptimeUrl) : undefined;
+  const trusted = opts.trustedOrigin ?? (() => base?.origin);
+  const invitePath = base ? `${base.pathname.replace(/\/+$/, "")}/api/team-member` : "";
+  return async (input, init) => {
+    const url = new URL(input);
+    const headers = new Headers(init?.headers);
+    let carries = false;
+    headers.forEach((value, name) => {
+      if (ONEUPTIME_SECRET_HEADERS.includes(name.toLowerCase()) || secrets.some((s) => value.includes(s))) carries = true;
+    });
+    const ok = trusted();
+    if (carries && url.origin !== ok) throw new OneUptimeSecretRefusedError("OneUptime credentials go only to the trusted OneUptime url");
+    if (!base || url.origin !== base.origin) return fetch(input, init);
+    if (url.origin !== ok) throw new OneUptimeSecretRefusedError("the OneUptime url is not trusted in this run");
+    const method = (init?.method ?? "GET").toUpperCase();
+    const read = method === "POST" && url.pathname.endsWith("/get-list");
+    const w = window();
+    const allowed = read || w === "write" || (w === "invite" && method === "POST" && url.pathname === invitePath && url.search === "");
+    if (!allowed) throw new OneUptimeWriteRefusedError(method, url.pathname);
+    return fetch(input, init);
+  };
+}
+
+/**
+ * check only: why the pull request's OneUptime url can't be trusted with the credentials, or
+ * undefined when it can (the base checkout names the same url and project). Apply and drift run on
+ * main, so they trust main's account.yaml.
+ */
+export function oneUptimeUrlUntrusted(base: AccountConfig | undefined, head: AccountConfig): string | undefined {
+  if (!head.oneuptime) return undefined;
+  if (!base) return "no base checkout to compare with";
+  if (!base.oneuptime) return "the base has no oneuptime section";
+  if (base.oneuptime.url !== head.oneuptime.url) return "oneuptime.url changed";
+  if (base.oneuptime.project_id !== head.oneuptime.project_id) return "oneuptime.project_id changed";
+  return undefined;
+}
+
+/** Warning code when a check makes no OneUptime request because the url isn't trusted yet. */
+export const ONEUPTIME_NOT_CHECKED = "oneuptime-not-checked";
+
+/**
+ * Why the check may not invite with the pull request's account.yaml: no base checkout, or the pull
+ * request changes oneuptime mode, team_id, url, project_id or email_domain. undefined = same.
+ */
+export function inviteSettingsChange(base: AccountConfig | undefined, head: AccountConfig): string | undefined {
+  if (!base) return "no base checkout to compare with";
+  if (!base.oneuptime) return "the base has no oneuptime section";
+  const changed = [
+    base.oneuptime.mode !== head.oneuptime?.mode ? "oneuptime.mode" : "",
+    base.oneuptime.team_id !== head.oneuptime?.team_id ? "oneuptime.team_id" : "",
+    base.oneuptime.url !== head.oneuptime?.url ? "oneuptime.url" : "",
+    base.oneuptime.project_id !== head.oneuptime?.project_id ? "oneuptime.project_id" : "",
+    base.email_domain !== head.email_domain ? "email_domain" : "",
+  ].filter(Boolean);
+  return changed.length ? `${changed.join(", ")} changed` : undefined;
+}
+
 interface Planned {
   provider: Provider<unknown>;
   observed?: unknown;
@@ -137,11 +286,21 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   if (opts.mode === "validate") return finish();
   const mode = opts.mode;
 
+  let ouWindow: OneUptimeWindow = "read";
+  const ouWritable = oneUptimeWritable(config.account);
+  if (config.account.oneuptime) report.oneuptime = { mode: config.account.oneuptime.mode };
+  // A check trusts the OneUptime url only once the base checkout is loaded and names the same one
+  // (below); apply and drift run on main and trust main's account.yaml.
+  let ouTrusted: string | undefined = mode === "check" ? undefined : originOf(config.account.oneuptime?.url);
+  let ouUntrusted: string | undefined;
   const ctx: RunContext = {
     mode,
     account: config.account,
     secrets,
-    fetch: opts.fetch,
+    fetch: guardOneUptimeFetch(opts.fetch, config.account.oneuptime?.url, () => ouWindow, {
+      trustedOrigin: () => ouTrusted,
+      secretValues: ONEUPTIME_SECRET_ENV.map((k) => opts.env[k] ?? ""),
+    }),
     allowWrites: mode === "apply",
     now,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
@@ -157,6 +316,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     if (b.ok && b.value.config) base = b.value.config;
     else if (b.ok) stages.skip("checks against base", "the base checkout does not load");
   }
+  if (mode === "check") {
+    ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);
+    if (!ouUntrusted) ouTrusted = originOf(config.account.oneuptime?.url);
+  }
 
   // 3. Observe the droplets and build the desired state.
   const plans = async (): Promise<{ desired: DesiredState; droplets: Planned; others: Planned[] } | undefined> => {
@@ -166,15 +329,23 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
     const droplets: Planned = { provider: modules.droplets, observed: obs.value };
     const dp = await stages.run("plan droplets", () => modules.droplets.diff(desired, obs.value));
-    if (dp.ok) droplets.plan = freezeOps(dp.value, frozen);
+    if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen), config.account);
     const others: Planned[] = [];
     for (const provider of modules.providers) {
       const p: Planned = { provider };
+      if (provider.module === "oneuptime" && ouUntrusted) {
+        // The pull request adds or moves the OneUptime url: its credentials go nowhere it names.
+        const why = `OneUptime is checked after this account.yaml change is merged (${ouUntrusted}): this check makes no OneUptime request`;
+        stages.skip(`observe ${provider.module}`, why);
+        p.plan = { module: "oneuptime", ops: [], unchanged: 0, diagnostics: [{ level: "warning", code: ONEUPTIME_NOT_CHECKED, file: "account.yaml", message: why }] };
+        others.push(p);
+        continue;
+      }
       const o = await stages.run(`observe ${provider.module}`, () => provider.observe(desired));
       if (o.ok) {
         p.observed = o.value;
         const d = await stages.run(`plan ${provider.module}`, () => provider.diff(desired, o.value));
-        if (d.ok) p.plan = freezeOps(d.value, frozen);
+        if (d.ok) p.plan = observeModeOps(freezeOps(d.value, frozen), config.account);
       } else {
         stages.skip(`plan ${provider.module}`, "observe failed");
       }
@@ -230,7 +401,16 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       }
       const ready = p.plan.ops.filter((op) => isChange(op) && !op.pending);
       const notReady: PlanOp[] = p.plan.ops.filter((op) => isChange(op) && op.pending);
-      const res = await stages.run(`apply ${p.provider.module}`, () => p.provider.apply(ready, p.observed));
+      const oneuptime = p.provider.module === "oneuptime";
+      if (oneuptime && config.account.oneuptime && !ouWritable) {
+        // observe mode: its changes are report ops already (observeModeOps); never call its apply.
+        stages.skip(`apply ${p.provider.module}`, `${OBSERVE_MODE_REASON} to OneUptime (account.yaml oneuptime.mode is not apply)`);
+        return true;
+      }
+      if (oneuptime) ouWindow = "write";
+      const res = await stages.run(`apply ${p.provider.module}`, () => p.provider.apply(ready, p.observed)).finally(() => {
+        ouWindow = "read";
+      });
       if (!res.ok) return false;
       res.value.skipped.push(...notReady.map((op) => ({ op, reason: "waiting for a droplet that isn't up yet" })));
       report.applied.push(res.value);
@@ -280,6 +460,57 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     }
   };
   await planAndApply();
+
+  // 4b. The check's one write (decision 23): invite the owners the plan says are missing, through
+  //     the invite-only client, before the merge makes their monitors live. Only in
+  //     oneuptime.mode apply (in observe the invites are report ops), and only when the check
+  //     otherwise passed: an invitation email can't be taken back.
+  //     Where and whom it invites is never up to the pull request: the mode, team, OneUptime
+  //     project and email domain come from the base checkout's account.yaml (--base), and the run
+  //     invites nobody when the pull request changes any of them (inviteSettingsChange). Owners
+  //     may come from the pull request's files, but only addresses in the base email_domain are
+  //     ever invited.
+  if (mode === "check" && ouWritable && modules.invites) {
+    const invites = report.plans
+      .filter((p) => p.module === "oneuptime")
+      .flatMap((p) => p.ops)
+      .filter((op) => op.provider === "oneuptime" && op.kind === "team-member" && op.action === "create");
+    if (invites.length) {
+      const skipAll = (reason: string, ops: PlanOp[] = invites) => {
+        report.oneuptime!.invites = { module: "oneuptime", applied: [], failed: [], skipped: ops.map((op) => ({ op, reason })) };
+        stages.skip("invite oneuptime", reason);
+      };
+      const changed = inviteSettingsChange(base?.account, config.account);
+      if (!reportPassed(report)) {
+        skipAll("the check has errors: nobody is invited until it passes");
+      } else if (changed) {
+        const reason = `invites wait until this account.yaml change is merged (${changed})`;
+        report.diagnostics.push({ level: "warning", code: "oneuptime-invites-wait", file: "account.yaml", message: `${reason}: no OneUptime invite is sent by this check` });
+        skipAll(reason);
+      } else {
+        // From here the settings are the base's (equal to the pull request's, checked above).
+        const b = base!.account;
+        const outside = invites.filter((op) => !inDomain(op.key, b.email_domain));
+        const inside = invites.filter((op) => inDomain(op.key, b.email_domain));
+        const baseCtx: RunContext = { ...ctx, account: { ...ctx.account, email_domain: b.email_domain, oneuptime: b.oneuptime! } };
+        ouWindow = "invite";
+        const sent = await stages.run("invite oneuptime", () => modules.invites!(baseCtx, inside)).finally(() => {
+          ouWindow = "read";
+        });
+        if (sent.ok) {
+          report.oneuptime!.invites = sent.value;
+          sent.value.skipped.push(...outside.map((op) => ({ op, reason: "outside the base account.yaml email_domain: never invited" })));
+          for (const f of sent.value.failed) {
+            report.diagnostics.push({
+              level: "error",
+              code: "oneuptime-invite-failed",
+              message: `the invitation to ${f.op.key} could not be sent (${f.error}); run the check again to retry`,
+            });
+          }
+        }
+      }
+    }
+  }
 
   // 5. Telegram summary (apply and drift; check results go to the PR comment instead).
   if (mode !== "check") {

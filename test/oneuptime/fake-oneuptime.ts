@@ -3,6 +3,7 @@
 // { _type, value }, filter values as strings, ids filled in, extra default fields). Fake data only.
 
 import type { FetchFn } from "../../src/core/http.js";
+import { type FakeMonitorRows, withMonitorRows } from "./fake-monitor-rows.js";
 
 export const BASE = "https://status.example.com";
 export const PROJECT_ID = "00000000-0000-4000-8000-000000000201";
@@ -89,7 +90,7 @@ export function reserialise(data: Row): Row {
   };
 }
 
-export function fakeOneUptime(): FakeOneUptime {
+export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
   const state: FakeOneUptime = {
     fetch: undefined as unknown as FetchFn,
     calls: [],
@@ -153,5 +154,6 @@ export function fakeOneUptime(): FakeOneUptime {
     }
     return json(404, { message: `no route ${method} ${path}` });
   };
-  return state;
+  // Owner-user and probe rows: fake-monitor-rows.ts.
+  return withMonitorRows(state);
 }

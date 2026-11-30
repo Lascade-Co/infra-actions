@@ -21,8 +21,9 @@ describe("schemas", () => {
   it("droplet file keys match the TypeScript model", () => {
     const s = readSchema("droplet") as { properties: Record<string, unknown>; definitions: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(
-      ["allow", "description", "env", "frozen", "monitors", "name", "profile", "ssh", "swarm", "web"].sort(),
+      ["allow", "description", "env", "frozen", "health", "monitors", "name", "owners", "profile", "ssh", "swarm", "web"].sort(),
     );
+    expect(Object.keys(s.definitions.health!.properties!).sort()).toEqual(["http", "tcp"]);
     expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "origin"].sort());
     expect(Object.keys(s.definitions.allow!.properties!).sort()).toEqual(["droplet", "ip", "tunnel"]);
     expect(Object.keys(s.definitions.swarm!.properties!).sort()).toEqual(["cluster", "encrypted_overlay", "role"]);
@@ -35,6 +36,7 @@ describe("schemas", () => {
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
       ["account_id", "guards", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
     );
+    expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "probes", "project_id", "team_id", "url"]);
   });
 
   it("rejects unknown keys at every level", () => {

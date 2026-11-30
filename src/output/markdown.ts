@@ -16,7 +16,10 @@ import {
   groupBy,
   isFirewallReport,
   isFrozenReport,
+  isInvite,
+  isObserveHeld,
   isOtherReport,
+  ONEUPTIME_PEOPLE_CODES,
   PROVIDER_LABEL,
   PROVIDER_ORDER,
   reportTime,
@@ -101,17 +104,20 @@ const diagLine = (d: Diagnostic): string => {
 };
 
 /** One op as a list item; a long change goes in a collapsed block under it. */
-export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean } = {}): string {
+export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean; change?: string } = {}): string {
   const head = [
-    opts.action === false ? "" : `**${op.action}**`,
+    opts.action === false ? "" : op.heldAction ? `**would ${op.heldAction}**` : `**${op.action}**`,
     opts.provider ? PROVIDER_LABEL[op.provider] : "",
     op.kind,
     code(op.key),
   ]
     .filter(Boolean)
     .join(" ");
-  const change = changeText(op);
-  const line = `- ${head}: ${mdText(op.reason)}`;
+  const change = opts.change ?? changeText(op);
+  // A held op's reason starts "<why held>, would <action>: "; the head already says "would <action>".
+  const marker = op.heldAction && opts.action !== false ? `, would ${op.heldAction}: ` : "";
+  const reason = marker && op.reason.includes(marker) ? op.reason.slice(op.reason.indexOf(marker) + marker.length) : op.reason;
+  const line = `- ${head}: ${mdText(reason)}`;
   if (!change) return line;
   if (change.length <= INLINE_CHANGE_MAX) return `${line}<br>${code(change)}`;
   return [
@@ -181,8 +187,8 @@ export const WARNING_GROUPS: ReadonlyArray<{ title: string; codes: readonly stri
   },
 ];
 
-function warningsSections(doc: Doc, r: RunReport) {
-  const ds = allDiagnostics(r);
+function warningsSections(doc: Doc, r: RunReport, opts: { except?: ReadonlySet<string> } = {}) {
+  const ds = allDiagnostics(r).filter((d) => !opts.except?.has(d.code));
   const warnings = ds.filter((d) => d.level === "warning");
   const infos = ds.filter((d) => d.level === "info");
   const grouped = new Set(WARNING_GROUPS.flatMap((g) => g.codes));
@@ -308,6 +314,121 @@ function unmanagedSection(doc: Doc, r: RunReport, intro: string) {
   );
 }
 
+// ---------- OneUptime (F1) ----------
+
+/** The label of a run with oneuptime.mode observe; tests look for it. */
+export const OBSERVE_MODE_LABEL = "observe mode: nothing will be written";
+
+const emails = (ops: readonly PlanOp[]): string => ops.map((op) => code(op.key)).join(", ");
+
+const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/**
+ * A OneUptime create in one short line instead of the whole object (a first run creates a monitor
+ * per site name and a policy per owner set, and the full views would not fit in a comment).
+ * Updates keep the usual field-by-field change.
+ */
+function oneUptimeChange(op: PlanOp): string | undefined {
+  const created = op.action === "create" || op.heldAction === "create";
+  const a = op.after as Record<string, unknown> | null;
+  if (!created || !a || typeof a !== "object") return undefined;
+  const list = (xs: string[]) => (xs.length ? xs.join(", ") : "nobody yet");
+  if (op.kind === "monitor") {
+    const parts = [String(a["url"] ?? ""), `pages ${list(strs(a["onCall"]))}`];
+    if (Array.isArray(a["owners"])) parts.push(`owners ${list(strs(a["owners"]))}`);
+    if (Array.isArray(a["probes"])) parts.push(`probe ${list(strs(a["probes"]))}`);
+    return `→ ${parts.join("; ")}`;
+  }
+  if (op.kind === "on-call-policy" && Array.isArray(a["rules"])) {
+    const rules = (a["rules"] as Array<Record<string, unknown>>).map((r) => `${String(r["order"])}. ${String(r["name"])}: ${list(strs(r["users"]))}`);
+    return `→ ${rules.join("; ")}; next level or repeat after ${String((a["rules"] as Array<Record<string, unknown>>)[0]?.["escalateAfterInMinutes"] ?? "?")} min, ${String(a["repeatTimes"] ?? "?")} repeats`;
+  }
+  return undefined;
+}
+
+const ouItem = (op: PlanOp): string => {
+  const change = oneUptimeChange(op);
+  return opItem(op, change === undefined ? {} : { change });
+};
+
+/**
+ * The PR comment's OneUptime section: invites (sent by this check, not sent, would be sent),
+ * on-call policies, monitors grouped by droplet, and the people warnings and notes. All OneUptime
+ * ops appear here and nowhere else in the comment (except errors, which are never cut).
+ */
+function oneUptimeSection(doc: Doc, r: RunReport) {
+  const info = r.oneuptime;
+  const ops = allOps(r).filter((op) => op.provider === "oneuptime");
+  const people = allDiagnostics(r).filter((d) => ONEUPTIME_PEOPLE_CODES.has(d.code) && d.level !== "error");
+  if (!info && !ops.length && !people.length) return;
+  const observe = info?.mode === "observe";
+  doc.always("", `### OneUptime${observe ? ` (${OBSERVE_MODE_LABEL})` : ""}`);
+  if (observe) {
+    doc.always(
+      "",
+      `> **${OBSERVE_MODE_LABEL[0]!.toUpperCase()}${OBSERVE_MODE_LABEL.slice(1)}.** \`account.yaml\` has \`oneuptime.mode: observe\`: this check and the apply after the merge read OneUptime and show below what they would do, but write nothing there and invite nobody. Switch to \`mode: apply\` to let them.`,
+    );
+  }
+
+  // Invites.
+  const invites = ops.filter(isInvite);
+  const sent = info?.invites?.applied ?? [];
+  const notSent = [
+    ...(info?.invites?.failed ?? []).map((f) => `- ${code(f.op.key)}: **failed**: ${mdText(clip(f.error, MESSAGE_MAX))}`),
+    ...(info?.invites?.skipped ?? []).map((x) => `- ${code(x.op.key)}: ${mdText(x.reason)}`),
+  ];
+  const tried = new Set([...sent, ...(info?.invites?.failed ?? []).map((f) => f.op), ...(info?.invites?.skipped ?? []).map((x) => x.op)].map((op) => op.key));
+  const waiting = invites.filter((op) => !tried.has(op.key));
+  const pending = people.filter((d) => d.code === "oneuptime-invite-pending");
+  const inviteLines = [
+    ...(sent.length ? [`- **Invited by this check (${sent.length}):** ${emails(sent)}. The apply after the merge puts them on their on-call policies and monitors; they are paged once they accept.`] : []),
+    ...(waiting.length
+      ? [
+          observe
+            ? `- **Would be invited (${waiting.length}):** ${emails(waiting)}. Nobody is invited in observe mode.`
+            : `- **To invite (${waiting.length}):** ${emails(waiting)}. Only a passing check in \`mode: apply\` sends invites; the apply never does.`,
+        ]
+      : []),
+    ...(pending.length ? [`- **Invited, not accepted yet (${pending.length}):** their monitors run, but they aren't paged until they accept (see People below).`] : []),
+  ];
+  if (inviteLines.length || notSent.length) {
+    doc.always("", `#### Invites to the OneUptime project`, "", ...inviteLines);
+    doc.section(`\nNot sent (${notSent.length}):\n`, notSent);
+  }
+
+  // On-call policies and monitors (changes first, then report-only items).
+  const order = (a: PlanOp, b: PlanOp) => Number(a.action === "report" && !a.heldAction) - Number(b.action === "report" && !b.heldAction);
+  const policies = ops.filter((op) => op.kind === "on-call-policy").sort(order);
+  if (policies.length) doc.section(`\n#### On-call policies (${policies.length})\n`, policies.map(ouItem));
+  const monitors = ops.filter((op) => op.kind === "monitor");
+  if (monitors.length) {
+    doc.always("", `#### Monitors (${monitors.length})`);
+    for (const [droplet, group] of byDroplet(monitors)) {
+      const heading = droplet ? `##### ${code(droplet)} (${group.length})` : `##### Not tied to one droplet (${group.length})`;
+      doc.section(`\n${heading}\n`, [...group].sort(order).map(ouItem));
+    }
+  }
+  if (!ops.length && info) doc.always("", "No OneUptime changes: the invites, on-call policies and monitors already match the droplet files.");
+
+  // People warnings and notes.
+  const warnings = people.filter((d) => d.level === "warning");
+  const notes = people.filter((d) => d.level === "info");
+  doc.section(`\n#### People (${warnings.length})\n`, warnings.map(diagLine));
+  doc.section(`\n<details><summary>People notes (${notes.length})</summary>\n`, notes.map(diagLine), "\n</details>");
+}
+
+/** One line for the apply summary and the drift report: observe mode and invites left to send. */
+function oneUptimeNote(doc: Doc, r: RunReport) {
+  const ops = allOps(r);
+  const held = ops.filter(isObserveHeld).length;
+  const invites = ops.filter((op) => isInvite(op) && op.action === "create").length;
+  const lines = [
+    ...(r.oneuptime?.mode === "observe" ? [`- **OneUptime: ${OBSERVE_MODE_LABEL}.** ${held} planned change(s) are listed as report-only and were not written.`] : []),
+    ...(invites ? [`- **OneUptime invites:** ${invites} owner(s) still to invite. The next pull request check sends the invites; the apply never does.`] : []),
+  ];
+  if (lines.length) doc.always("", ...lines);
+}
+
 const commitNote = (r: RunReport): string => (r.infraCommit ? ` (infra commit ${code(r.infraCommit.slice(0, 12))})` : "");
 
 // ---------- check: the PR comment ----------
@@ -316,10 +437,12 @@ const commitNote = (r: RunReport): string => (r.infraCommit ? ` (infra commit ${
 export function renderPrComment(r: RunReport): string {
   const c = reportCounts(r);
   const ops = allOps(r);
-  const changes = ops.filter(isChange);
+  // Invites are the check's own business (sent above, never by the apply).
+  const changes = ops.filter((op) => isChange(op) && !isInvite(op));
   const unchanged = r.plans.reduce((n, p) => n + p.unchanged, 0);
   const passed = reportPassed(r);
   const doc = new Doc(PR_COMMENT_MAX);
+  const held = ops.filter(isObserveHeld).length;
 
   let verdict: string;
   if (!passed) {
@@ -331,6 +454,7 @@ export function renderPrComment(r: RunReport): string {
     verdict = "✅ **Checks passed.** Merging this changes nothing in the live accounts: they already match the droplet files.";
   }
   if (c.report) verdict += ` ${c.report} report-only item(s) are listed too; they are never applied.`;
+  if (held) verdict += ` OneUptime is in ${OBSERVE_MODE_LABEL}: ${held} of those are what it would do in \`mode: apply\`.`;
 
   doc.always(
     PR_COMMENT_MARKER,
@@ -340,17 +464,22 @@ export function renderPrComment(r: RunReport): string {
     "",
     `Planned against the live accounts when this check ran${commitNote(r)}. Merge one pull request at a time: after a merge, update the next one's base so its plan is made again.`,
     "",
-    ...countsTable(ops, unchanged),
+    ...countsTable(ops.filter((op) => !isInvite(op)), unchanged),
     "",
     `Droplet files: ${c.dropletFiles} · Errors: ${c.errors} · Warnings: ${c.warnings} · Droplets with no file: ${c.unmanaged}`,
   );
   errorsSection(doc, r);
-  warningsSections(doc, r);
-  opsByDroplet(doc, "Changes the apply will make", changes, { provider: true });
-  reportOnlySections(doc, ops);
+  warningsSections(doc, r, { except: ONEUPTIME_PEOPLE_CODES });
+  const notOneUptime = (op: PlanOp) => op.provider !== "oneuptime";
+  opsByDroplet(doc, "Changes the apply will make", changes.filter(notOneUptime), { provider: true });
+  reportOnlySections(doc, ops.filter(notOneUptime));
   unmanagedSection(doc, r, "Droplets in DigitalOcean that have no droplet file. The tool never touches them; add a file to manage one.");
-  // Last: it is by far the largest section, so when the comment hits its size limit only firewall
-  // detail is cut, never a change, a frozen or other report-only item, or a droplet with no file.
+  // OneUptime next (a first run plans a monitor per site name), then the firewall report: when the
+  // comment hits its size limit, firewall detail is cut first, then OneUptime detail, never another
+  // provider's change, a frozen or other report-only item, or a droplet with no file. Its counts
+  // (the table) and errors are above and never cut.
+  oneUptimeSection(doc, r);
+  // Last: it is by far the largest section.
   firewallSection(doc, ops);
   return doc.text();
 }
@@ -380,6 +509,7 @@ export function renderApplySummary(r: RunReport): string {
     `Applied ${applied.length} · failed ${failed.length} · skipped ${skipped.length} · report only ${c.report}${commitNote(r)}.`,
   );
   if (stop) doc.always("", `**${stop.partial ? "Stopped part-way" : "Nothing was applied"}:** ${mdText(stop.reason)}.`);
+  oneUptimeNote(doc, r);
 
   const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
   errorsSection(doc, r, failedItems);
@@ -401,7 +531,7 @@ export function renderApplySummary(r: RunReport): string {
 export function renderDriftReport(r: RunReport): string {
   const c = reportCounts(r);
   const ops = allOps(r);
-  const changes = ops.filter(isChange);
+  const changes = ops.filter((op) => isChange(op) && !isInvite(op));
   const creds = credentialChecks(r);
   const credProblems = creds.filter((x) => x.level === "error" || x.level === "warning");
   const doc = new Doc();
@@ -418,6 +548,7 @@ export function renderDriftReport(r: RunReport): string {
     "",
     `Hand-made changes: ${changes.length} · Droplets with no file: ${c.unmanaged} · Report-only differences: ${c.report} · Errors: ${c.errors} · Warnings: ${c.warnings}`,
   );
+  oneUptimeNote(doc, r);
 
   if (creds.length) {
     const icon = { error: "❌", warning: "⚠️", ok: "✅", unknown: "❔" } as const;

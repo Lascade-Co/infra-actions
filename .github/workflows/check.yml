@@ -2,7 +2,12 @@
 #
 # Started by infra's dispatch-check workflow (repository_dispatch infra-check, payload pr,
 # head_sha, base_sha) or by an admin by hand with the same inputs. Runs this repo's main only.
-# Never calls apply: the tool's check mode refuses every write before it is sent.
+# Never calls apply: the tool's check mode refuses every write before it is sent, with one exception
+# (decision 23): with account.yaml oneuptime.mode apply, a passing check invites missing monitor
+# owners to the OneUptime project, through a client that can only list team members and send that
+# one invite request (src/oneuptime/api-people.ts), behind an engine fetch guard (src/engine.ts).
+# The team, project, mode and email domain of those invites come from the base checkout (--base),
+# and OneUptime is contacted at all only when the base names the same OneUptime url and project.
 #
 # Decision 7: the log shows counts and pass/fail only. The report goes only to $RUNNER_TEMP
 # (outside the workspace) and to the private infra pull request; never to an artifact, a cache

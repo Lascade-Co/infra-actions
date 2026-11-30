@@ -3,10 +3,10 @@
 
 import { checkChange, checkConfig, checkDesired } from "./checks/index.js";
 import { createCloudflareProvider } from "./cloudflare/index.js";
-import type { Provider, RunContext } from "./core/plan.js";
+import type { ApplyResult, PlanOp, Provider, RunContext } from "./core/plan.js";
 import { createDropletsProvider, type DropletsProvider } from "./droplets/index.js";
 import { createFirewallProvider } from "./firewall/index.js";
-import { createOneUptimeProvider } from "./oneuptime/index.js";
+import { createOneUptimeProvider, sendInvites } from "./oneuptime/index.js";
 import { renderTelegram, sendTelegram } from "./output/index.js";
 import { createSshConfigProvider } from "./sshconfig/index.js";
 
@@ -26,11 +26,17 @@ export interface Modules {
   droplets: DropletsProvider;
   /**
    * Planned and applied in this order, after droplets:
-   * cloudflare (needs the droplets' IPs), firewall (report-only), oneuptime (sites exist), sshconfig (last).
+   * cloudflare (needs the droplets' IPs), firewall (report-only), oneuptime (sites exist; inside it
+   * policies before the monitors that page them), sshconfig (last).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
   notifier: Notifier;
+  /**
+   * check only, `oneuptime.mode: apply`: sends the plan's OneUptime invites (team-member create ops)
+   * through the invite-only client. The engine calls it only from a passing check.
+   */
+  invites?: (ctx: RunContext, ops: PlanOp[]) => Promise<ApplyResult>;
 }
 
 export function createModules(ctx: RunContext): Modules {
@@ -44,5 +50,6 @@ export function createModules(ctx: RunContext): Modules {
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },
+    invites: (c, ops) => sendInvites(c, ops),
   };
 }

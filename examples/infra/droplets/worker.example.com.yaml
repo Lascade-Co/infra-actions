@@ -1,7 +1,11 @@
-# A swarm manager with no site.
+# A swarm manager with no site: monitored only through health, on its private IP by the
+# OneUptime probe of its region (account.yaml oneuptime.probes).
 name: worker.example.com
 env: prod
 ssh: [admins]
+owners: [admins]
+health:
+  http: 8080/healthz
 swarm:
   cluster: jobs
   role: manager

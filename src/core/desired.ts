@@ -8,7 +8,7 @@
 import { DEFAULT_HEALTH_PATH, DEFAULT_HEALTH_PATH_DEPLOY, DEFAULT_WEB_ORIGIN, FIREWALL_TAGS, HEALTH_BYPASS_PATH } from "./constants.js";
 import type { Diagnostic } from "./diagnostics.js";
 import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntry } from "./model.js";
-import { flattenName } from "./naming.js";
+import { flattenName, peopleSetId } from "./naming.js";
 import type { ObservedDroplet } from "./observed.js";
 import { isPersonEntry, normPath, parseWhoList } from "./values.js";
 
@@ -49,11 +49,38 @@ export interface DesiredWeb {
   healthAcceptApp404: boolean;
 }
 
+/**
+ * A site monitor (decision 24 as amended): one Website monitor per name, checked at the health
+ * path. The droplet's own name is the origin ("<droplet>: origin down"); each extra hostname is a
+ * brand ("<droplet>: <brand> failed"). When the origin is down every name fails, so the origin's
+ * incident is the one to read first.
+ */
 export interface DesiredMonitor {
   type: "http";
   hostname: string;
   path: string;
   acceptApp404: boolean;
+  /** origin: the droplet's own name; brand: an extra hostname (web.hostnames). */
+  role: "origin" | "brand";
+  /** The incident title: "<droplet>: origin down" or "<droplet>: <brand> failed". */
+  title: string;
+}
+
+/**
+ * The monitor of a droplet without web, from its health: entry (decision 25): checked on its
+ * private IP by the OneUptime probe of its region.
+ */
+export interface DesiredHealthMonitor {
+  type: "http" | "tcp";
+  port: number;
+  /** http only. */
+  path?: string;
+  /** The droplet's region (observed, or its env's for status create); undefined when not known. */
+  region?: string;
+  /** account.yaml oneuptime.probes[region]; undefined: no probe there (src/checks reports it). */
+  probeId?: string;
+  /** undefined until the droplet exists and has a private IP. */
+  privateIpv4?: string;
 }
 
 export interface DesiredDroplet {
@@ -105,7 +132,17 @@ export interface DesiredDroplet {
   /** Service-token names in the ssh list (`token:<name>`), deduplicated, sorted: Service Auth on the ssh- app only. */
   sshTokens: string[];
   web?: DesiredWeb;
+  /** Site monitors (web only): the defaults, or the explicit monitors: list; [] for none. */
   monitors: DesiredMonitor[];
+  /** The health: monitor of a droplet without web. */
+  healthMonitor?: DesiredHealthMonitor;
+  /**
+   * The owner set (decisions 26, 27): the people owners: names, groups expanded, emails lowercased,
+   * deduplicated, sorted. [] without owners. An unknown group adds no one (src/checks reports it).
+   */
+  ownerEmails: string[];
+  /** The owner set's id (peopleSetId of ownerEmails, as SSH access sets); undefined when it is empty. */
+  ownerSetId?: string;
 }
 
 export interface DesiredState {
@@ -196,15 +233,62 @@ export function accessFor(web: DesiredWeb, path: string, onBase: boolean): Desir
   return rule;
 }
 
-/** Explicit monitors with defaults from web, or one per site hostname when the file sets none. */
+/**
+ * Site monitors: explicit monitors with defaults from web, or, when the file sets none, one per
+ * site hostname (its own name, then each web.hostnames entry) at the health path.
+ */
 export function desiredMonitors(spec: DropletFile, web: DesiredWeb | undefined): DesiredMonitor[] {
   const healthPath = web?.healthPath ?? DEFAULT_HEALTH_PATH;
   const accept = web?.healthAcceptApp404 ?? false;
+  const site = (hostname: string): Pick<DesiredMonitor, "role" | "title"> =>
+    hostname === spec.name ? { role: "origin", title: `${spec.name}: origin down` } : { role: "brand", title: `${spec.name}: ${hostname} failed` };
   if (spec.monitors) {
-    return spec.monitors.map((m) => ({ type: m.type, hostname: m.hostname, path: m.path ?? healthPath, acceptApp404: m.accept_app_404 ?? accept }));
+    return spec.monitors.map((m) => ({ type: m.type, hostname: m.hostname, path: m.path ?? healthPath, acceptApp404: m.accept_app_404 ?? accept, ...site(m.hostname) }));
   }
   if (!web) return [];
-  return web.hostnames.map((hostname) => ({ type: "http", hostname, path: healthPath, acceptApp404: accept }));
+  return web.hostnames.map((hostname) => ({ type: "http", hostname, path: healthPath, acceptApp404: accept, ...site(hostname) }));
+}
+
+/** The droplet gets at least one monitor: a site monitor, or a health: monitor (offline: from the file alone). */
+export const hasMonitor = (spec: DropletFile): boolean => !!spec.health || desiredMonitors(spec, desiredWeb(spec)).length > 0;
+
+/**
+ * Why a site monitor can't tell the app is down, or undefined when it can (decision 29; the
+ * Worker's healthWeak flag). Through Access, a path whose web.access rule needs a login answers
+ * 302 to the login whatever its origin does, and on an extra hostname of a site open to everyone at
+ * "/" a login path is the tunnel's 404. A rule open only to tokens or IP ranges refuses the monitor.
+ * "/healthcheck/": [everyone] counts only on the droplet's own name.
+ */
+export function monitorPathProblem(name: string, web: DesiredWeb, m: Pick<DesiredMonitor, "hostname" | "path">): string | undefined {
+  if (!web.hostnames.includes(m.hostname)) return undefined;
+  const rule = accessFor(web, m.path, m.hostname === name);
+  if (rule === "404") return `${m.path} needs a login on ${name}, so the tunnel answers 404 for it on ${m.hostname}: the monitor never sees the app`;
+  if (rule.everyone) return undefined;
+  if (rule.needsLogin) {
+    return `${m.path} on ${m.hostname} needs a login (web.access ${rule.path}): the monitor only sees the staff login (302), so it stays up while the app is down`;
+  }
+  return `${m.path} on ${m.hostname} is open only to service tokens or IP ranges (web.access ${rule.path}): the monitor is refused whatever the app does`;
+}
+
+/** The health: monitor, placed in the droplet's region (its probe and private IP when known). */
+export function desiredHealthMonitor(
+  spec: DropletFile,
+  account: AccountConfig,
+  region: string | undefined,
+  privateIpv4: string | undefined,
+): DesiredHealthMonitor | undefined {
+  const h = spec.health;
+  if (!h) return undefined;
+  const probes = account.oneuptime?.probes ?? {};
+  const probeId = region && Object.hasOwn(probes, region) ? probes[region] : undefined;
+  return {
+    type: h.type,
+    port: h.port,
+    ...(h.type === "http" ? { path: h.path } : {}),
+    ...(region ? { region } : {}),
+    ...(probeId ? { probeId } : {}),
+    ...(privateIpv4 ? { privateIpv4 } : {}),
+  };
 }
 
 export function buildDesired(config: InfraConfig, observed: readonly ObservedDroplet[]): DesiredState {
@@ -246,6 +330,8 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
     const web = desiredWeb(spec);
     const sshWho = parseWhoList(spec.ssh);
     const profile = status === "create" && spec.profile ? config.profiles[spec.profile] : undefined;
+    const ownerEmails = resolvePeople(account, parseWhoList(spec.owners ?? []));
+    const healthMonitor = desiredHealthMonitor(spec, account, region, obs?.privateIpv4);
     return {
       name: spec.name,
       source,
@@ -268,6 +354,9 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
       sshTokens: tokenNames(sshWho),
       ...(web ? { web } : {}),
       monitors: desiredMonitors(spec, web),
+      ...(healthMonitor ? { healthMonitor } : {}),
+      ownerEmails,
+      ...(ownerEmails.length ? { ownerSetId: peopleSetId(ownerEmails) } : {}),
     };
   });
 
