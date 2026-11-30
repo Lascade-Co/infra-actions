@@ -10,7 +10,7 @@ import { checkReport, op } from "./fixtures.js";
 const ou = (over: Partial<PlanOp> & Pick<PlanOp, "kind" | "key">): PlanOp => op({ provider: "oneuptime", module: "oneuptime", ...over });
 
 const CRITERIA = [
-  "infra-sync: online [All]: Is Online True; Response Status Code Greater Than Or Equal To 200; Response Status Code Less Than 400 -> status Operational",
+  "infra-sync: online [All]: Response Status Code Greater Than Or Equal To 200; Response Status Code Less Than 400 -> status Operational",
   'infra-sync: offline [Any]: Is Online False (All Values over 3 min); Response Status Code Greater Than Or Equal To 400 (All Values over 3 min); Response Status Code Less Than 200 (All Values over 3 min) -> status Offline -> incident "x" (Critical Incident, auto-resolve, on-call owners 0123456789ab)',
 ];
 

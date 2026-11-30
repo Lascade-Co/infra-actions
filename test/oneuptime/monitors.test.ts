@@ -254,7 +254,7 @@ describe("oneuptime plan: site monitors", () => {
       defaultStatus: "Operational",
       steps: 1,
       criteria: [
-        `${CRITERION.online} [All]: Is Online True; Response Status Code Greater Than Or Equal To 200; Response Status Code Less Than 400 -> status Operational`,
+        `${CRITERION.online} [All]: Response Status Code Greater Than Or Equal To 200; Response Status Code Less Than 400 -> status Operational`,
         `${CRITERION.offline} [Any]: Is Online False (All Values over 3 min); Response Status Code Greater Than Or Equal To 400 (All Values over 3 min); Response Status Code Less Than 200 (All Values over 3 min) -> status Offline -> incident "shop.example.com: origin down" (Critical Incident, auto-resolve, on-call owners ${set})`,
       ],
     });
@@ -302,7 +302,7 @@ describe("oneuptime plan: site monitors", () => {
     const tools = plan.ops.find((o) => o.key === "tools.example.net/api/health")!.after as { acceptApp404: boolean; criteria: string[] };
     expect(tools.acceptApp404).toBe(true);
     expect(tools.criteria[0]).toBe(
-      `${CRITERION.app404} [All]: Is Online True; Response Status Code Equal To 404; Response Body Not Contains error code: 1 -> status Operational`,
+      `${CRITERION.app404} [All]: Response Status Code Equal To 404; Response Body Not Contains error code: 1 -> status Operational`,
     );
     expect(tools.criteria[1]).toMatch(new RegExp(`^${CRITERION.online}`));
     expect(tools.criteria[2]).toMatch(new RegExp(`^${CRITERION.offline}`));
