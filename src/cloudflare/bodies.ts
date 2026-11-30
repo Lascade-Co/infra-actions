@@ -6,7 +6,6 @@
 // the site apps are built from web.access who-lists (webAccessAppBody); for the lists the Worker's
 // sites had ([staff], [everyone], IPs) the bodies are exactly the Worker's.
 
-import { createHash } from "node:crypto";
 import {
   DEFAULT_WEB_ORIGIN,
   DNS_COMMENT_MARKER,
@@ -27,6 +26,7 @@ import {
   WEB_EXCEPTION_APP_PREFIX,
 } from "../core/constants.js";
 import type { EnvName, Who } from "../core/model.js";
+import { peopleSetId } from "../core/naming.js";
 import { type IngressTarget, protectedPathRegex } from "./ingress.js";
 import type { AccessApp, AccessPolicy, AccessRule, DnsRecord, InfraTarget } from "./types.js";
 
@@ -199,8 +199,7 @@ export const sameTags = (a: Record<string, string> | undefined, b: Record<string
  * same people share one infrastructure app.
  */
 export function sshAccessSetId(emails: readonly string[], staffDomain?: string): string {
-  const norm = [...new Set([...emails.map((e) => e.trim().toLowerCase()), ...(staffDomain ? [`@${lc(staffDomain)}`] : [])])].sort();
-  return createHash("sha256").update(norm.join("\n")).digest("hex").slice(0, 12);
+  return peopleSetId([...emails, ...(staffDomain ? [`@${lc(staffDomain)}`] : [])]);
 }
 
 export const infraAppName = (setId: string) => INFRA_APP_PREFIX + setId;
