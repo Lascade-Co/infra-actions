@@ -5,7 +5,7 @@
 // (code + file + path + droplet), never throw for a rule violation.
 
 import { CI_TOKEN_PREFIX, HEALTH_BYPASS_PATH, RESERVED_GROUP_NAMES } from "../core/constants.js";
-import { desiredWeb, pathUnder, type DesiredDroplet, type DesiredState } from "../core/desired.js";
+import { desiredMonitors, desiredWeb, hasMonitor, monitorPathProblem, pathUnder, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import type { Diagnostic, Level } from "../core/diagnostics.js";
 import { ACCOUNT_FILE, DROPLETS_DIR } from "../core/loader.js";
 import type { DropletEntry, DropletFile, InfraConfig, WhoEntry } from "../core/model.js";
@@ -47,6 +47,11 @@ const listNames = (names: readonly string[]): string => names.join(", ");
  *  - web.access: an ssh: token named ci-* (CI deploys) with no /healthcheck/ in web.access
  *    (warning: CI's post-deploy check would get the login); a path open without a login under one
  *    that answers 404 on the extra hostnames (warning).
+ *  - owners: (decision 26): groups and emails only (staff, everyone, token: and ip: are errors),
+ *    checked like the other who-lists;
+ *  - monitors (decisions 26 and 29): a droplet with a monitor and no owners, and a site monitor whose
+ *    path needs a login (or is open only to tokens or IP ranges, or is the tunnel's 404): errors
+ *    when account.yaml has a oneuptime section, warnings until then.
  */
 export function checkConfig(config: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
@@ -179,8 +184,11 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
     });
   }
 
-  // ---------- who-lists (ssh:, web.access) ----------
+  // ---------- who-lists (ssh:, web.access, owners:) ----------
   out.push(...checkWho(config));
+
+  // ---------- monitors: owners and monitored paths ----------
+  out.push(...checkMonitoring(config));
 
   // ---------- swarm ----------
   for (const [cluster, members] of swarmClusters(config.droplets.map((e) => ({ entry: e, spec: e.file })))) {
@@ -244,8 +252,8 @@ function checkWho(config: InfraConfig): Diagnostic[] {
     });
   }
 
-  /** Checks one who-list; `where` is "ssh" or "web" (everyone and ip: are web only). */
-  const checkList = (e: DropletEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web") => {
+  /** Checks one who-list; `where` is "ssh" or "web" (everyone and ip: are web only) or "owners" (groups and emails only). */
+  const checkList = (e: DropletEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web" | "owners") => {
     const path = dottedPath(segs);
     if (!list.length) {
       out.push(
@@ -274,6 +282,16 @@ function checkWho(config: InfraConfig): Diagnostic[] {
         out.push(diag("error", "unknown-group", e, p, `group "${w.name}" is not in account.yaml groups (${groupHint})`));
       } else if (w.kind === "email" && domainOf(w.email) !== domain) {
         out.push(diag("error", "email-domain", e, p, outside(w.email)));
+      } else if (where === "owners" && !(w.kind === "group" || w.kind === "email")) {
+        out.push(
+          diag(
+            "error",
+            "owners-not-person",
+            e,
+            p,
+            `${list[i]} can't own a droplet: owners are the people paged when its monitors fail, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token: or ip:)`,
+          ),
+        );
       } else if (w.kind === "token" && !(w.name in tokens)) {
         out.push(diag("error", "unknown-service-token", e, p, `service token "${w.name}" is not in account.yaml cloudflare.service_tokens (${tokenHint})`));
       } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip")) {
@@ -290,13 +308,14 @@ function checkWho(config: InfraConfig): Diagnostic[] {
         );
       }
     });
-    if (parsed.some((w) => w?.kind === "everyone") && list.length > 1) {
+    if (where !== "owners" && parsed.some((w) => w?.kind === "everyone") && list.length > 1) {
       out.push(diag("error", "everyone-mixed", e, path, `everyone already lets anyone in without a login; list it alone (got [${list.join(", ")}])`));
     }
   };
 
   for (const e of config.droplets) {
     checkList(e, e.file.ssh ?? [], ["ssh"], "ssh");
+    if (e.file.owners) checkList(e, e.file.owners, ["owners"], "owners");
     const web = e.file.web;
     for (const r of web?.access ?? []) checkList(e, r.who, ["web", "access", r.path], "web");
 
@@ -340,6 +359,50 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   return out;
 }
 
+/**
+ * Decisions 26 and 29, gated on account.yaml's oneuptime section: errors once it is there (monitors
+ * are about to be made), warnings before, so a repo with no owners: yet keeps passing until the
+ * owners pull request has merged and the section is added.
+ */
+function checkMonitoring(config: InfraConfig): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const gated = config.account.oneuptime !== undefined;
+  const level: Level = gated ? "error" : "warning";
+  const until = gated ? "" : " (a warning until then: an error once account.yaml has a oneuptime section)";
+
+  for (const e of config.droplets) {
+    const spec = e.file;
+    if (hasMonitor(spec) && !spec.owners?.length) {
+      out.push(
+        diag(
+          level,
+          "owners-missing",
+          e,
+          "owners",
+          `${spec.name} gets a monitor but has no owners: list who is paged when it fails (owners: [<group or email>]), or set monitors: [] for none${until}`,
+        ),
+      );
+    }
+
+    const web = desiredWeb(spec);
+    if (!web) continue;
+    desiredMonitors(spec, web).forEach((m, i) => {
+      const problem = monitorPathProblem(spec.name, web, m);
+      if (!problem) return;
+      out.push(
+        diag(
+          level,
+          "monitor-health-weak",
+          e,
+          spec.monitors ? `monitors[${i}]` : "web.health_path",
+          `${problem}. Open a health path to everyone in web.access (e.g. "/healthz": [everyone]) and point web.health_path at it, or set monitors: [] until there is one${until}`,
+        ),
+      );
+    });
+  }
+  return out;
+}
+
 function swarmClusters<T extends { spec: DropletFile }>(items: readonly T[]): Map<string, T[]> {
   const m = new Map<string, T[]>();
   for (const it of items) {
@@ -360,7 +423,8 @@ const placed = (d: DesiredDroplet): boolean => d.status === "exists" || d.status
  *  - swarm members are in one region (error);
  *  - allow.droplet across regions: warning (the caller's PUBLIC IP will be allowed, no VPC peering);
  *  - a droplet with a profile that already exists: info (profile ignored: create-only);
- *  - a region with no tunnel: warning (no Cloudflare side).
+ *  - a region with no tunnel: warning (no Cloudflare side);
+ *  - health: in a region with no OneUptime probe (error; only with account.yaml's oneuptime section).
  * A swarm member's advertise address can't be seen through the API, so it isn't checked here.
  */
 export function checkDesired(desired: DesiredState): Diagnostic[] {
@@ -390,6 +454,22 @@ export function checkDesired(desired: DesiredState): Diagnostic[] {
           d,
           d.status === "create" ? "env" : undefined,
           `${d.name} is in region ${d.region}, which has no tunnel in account.yaml cloudflare.tunnels: it gets no Cloudflare side (no SSH route, site or tunnel routes)`,
+        ),
+      );
+    }
+
+    // ---------- health: needs its region's probe ----------
+    const probes = desired.account.oneuptime?.probes;
+    if (probes && d.healthMonitor && placed(d) && d.region && !d.healthMonitor.probeId) {
+      const have = Object.keys(probes).sort();
+      out.push(
+        diag(
+          "error",
+          "health-no-probe",
+          d,
+          "health",
+          `${d.name} is in region ${d.region}, and ${d.region} has no OneUptime probe in account.yaml oneuptime.probes (${have.length ? `probes: ${listNames(have)}` : "it lists none"}): ` +
+            "its health check can't reach the private IP. Install a probe in the region first (decision 28), or remove health",
         ),
       );
     }
