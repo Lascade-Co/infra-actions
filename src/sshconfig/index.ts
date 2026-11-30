@@ -1,8 +1,10 @@
 // B6: the ssh config, published to the ssh-config branch of the infra repo. See README.md here.
 //
-// The branch holds exactly two files: the generated config and a README with the install steps.
-// Every apply writes both in one commit (git data API: tree -> commit -> ref), on top of the
+// The branch holds exactly three files: the generated config, a README with the install steps, and
+// `lh`, a host-list script (src/sshconfig/lh.sh). Every apply writes all three in one commit (git data API: tree -> commit -> ref), on top of the
 // branch head read at apply time, or as an orphan commit when the branch doesn't exist yet.
+
+import { readFileSync } from "node:fs";
 
 import type { DesiredState } from "../core/desired.js";
 import { ApiClient, ApiError, readJson } from "../core/http.js";
@@ -23,6 +25,8 @@ export interface SshConfigObserved {
   sha?: string;
   /** Current README.md on the branch; undefined when it doesn't exist yet. */
   readme?: string;
+  /** Current lh script on the branch; undefined when it doesn't exist yet. */
+  lh?: string;
   /** From the github-authentication-token-expiration response header, ISO date. */
   tokenExpiresAt?: string;
 }
@@ -30,6 +34,10 @@ export interface SshConfigObserved {
 export const GITHUB_API = "https://api.github.com";
 /** The second file on the branch: how to install and update the config. */
 export const README_FILE = "README.md";
+/** The third file: the host-list script, committed executable. */
+export const LH_FILE = "lh";
+/** Its source, next to this module (the build copies lh.sh into dist/sshconfig). */
+const LH_SOURCE = readFileSync(new URL("./lh.sh", import.meta.url), "utf8");
 /** Branches the tool refuses to write the ssh config to, whatever account.yaml says. */
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 
@@ -120,6 +128,15 @@ const configOptions = (account: AccountConfig): SshConfigOptions => {
   };
 };
 
+/** Pure: the lh script for the branch, with the config file name filled in. */
+export function renderLhScript(account: AccountConfig): string {
+  const file = account.github.ssh_config_file;
+  if (!/^[A-Za-z0-9._-]+$/.test(file)) throw new Error("ssh_config_file must be a plain file name (letters, digits, . _ -)");
+  const line = /^config_name=.*$/m;
+  if (!line.test(LH_SOURCE)) throw new Error("lh.sh has no config_name= line");
+  return LH_SOURCE.replace(line, `config_name="${file}"`);
+}
+
 /** Pure: README.md for the branch, with the install and update steps. */
 export function renderBranchReadme(account: AccountConfig): string {
   const { infra_repo: repo, ssh_config_branch: branch } = account.github;
@@ -128,8 +145,8 @@ export function renderBranchReadme(account: AccountConfig): string {
   return [
     `# ${account.ssh_config.title}: ssh config`,
     "",
-    `This branch holds only the OpenSSH config for every managed droplet (\`${account.github.ssh_config_file}\`) and this README.`,
-    "infra-actions rewrites both on every merge into `main`, so don't edit or push to this branch.",
+    `This branch holds only the OpenSSH config for every managed droplet (\`${account.github.ssh_config_file}\`), \`${LH_FILE}\` (a script to find a host) and this README.`,
+    "infra-actions rewrites them on every merge into `main`, so don't edit or push to this branch.",
     "",
     "## Install (once)",
     "",
@@ -159,13 +176,36 @@ export function renderBranchReadme(account: AccountConfig): string {
     `git -C ${dir} pull`,
     "```",
     "",
+    `or \`${LH_FILE} -p\`.`,
+    "",
+    `## Find a host: \`${LH_FILE}\``,
+    "",
+    "Put it on your PATH once (any directory on your PATH works; on macOS `/bin` is read-only, so use `/usr/local/bin` or `~/bin`):",
+    "",
+    "```sh",
+    `ln -s ${dir}/${LH_FILE} /usr/local/bin/${LH_FILE}`,
+    "```",
+    "",
+    "| Command | What it does |",
+    "|---|---|",
+    `| \`${LH_FILE}\` | Interactive search. Type to filter, Up/Down to move, Enter copies the host to the clipboard (and prints it), Esc quits. Uses \`fzf\` when installed. |`,
+    `| \`${LH_FILE} <words>\` | Prints the hosts that contain all the words (case-insensitive). A single match is also copied. |`,
+    `| \`${LH_FILE} -p\` | Updates the config (\`git pull\`). |`,
+    "",
+    `Example: \`ssh "$(${LH_FILE})"\`.`,
+    "",
   ].join("\n");
 }
 
 /** Pure: the file and README text for the desired state. */
-export function renderFiles(desired: DesiredState): { content: string; readme: string; hosts: SshHost[] } {
+export function renderFiles(desired: DesiredState): { content: string; readme: string; lh: string; hosts: SshHost[] } {
   const hosts = sshHosts(desired);
-  return { content: renderSshConfig(hosts, configOptions(desired.account)), readme: renderBranchReadme(desired.account), hosts };
+  return {
+    content: renderSshConfig(hosts, configOptions(desired.account)),
+    readme: renderBranchReadme(desired.account),
+    lh: renderLhScript(desired.account),
+    hosts,
+  };
 }
 
 const githubHeaders = (token: string): Record<string, string> => ({
@@ -214,16 +254,18 @@ async function getFile(ctx: RunContext, token: string, path: string): Promise<{ 
   return { text: decodeContent(body), ...(typeof body.sha === "string" ? { sha: body.sha } : {}), ...withExpiry };
 }
 
-/** Read-only: GET the file and README on account.github.ssh_config_branch of account.github.infra_repo (INFRA_GH_TOKEN). */
+/** Read-only: GET the file, README and lh on account.github.ssh_config_branch of account.github.infra_repo (INFRA_GH_TOKEN). */
 export async function observeSshConfig(ctx: RunContext): Promise<SshConfigObserved> {
   const token = ctx.secrets.require("INFRA_GH_TOKEN");
   const file = await getFile(ctx, token, ctx.account.github.ssh_config_file);
   const readme = await getFile(ctx, token, README_FILE);
-  const expires = file.expires ?? readme.expires;
+  const lh = await getFile(ctx, token, LH_FILE);
+  const expires = file.expires ?? readme.expires ?? lh.expires;
   return {
     ...(file.text !== undefined ? { content: file.text } : {}),
     ...(file.sha ? { sha: file.sha } : {}),
     ...(readme.text !== undefined ? { readme: readme.text } : {}),
+    ...(lh.text !== undefined ? { lh: lh.text } : {}),
     ...(expires ? { tokenExpiresAt: expires } : {}),
   };
 }
@@ -245,13 +287,15 @@ export function parseHosts(text: string): Map<string, string> {
   return out;
 }
 
-/** Pure: at most one op, kind "ssh-config", create (no file yet) or update (content or README differs). */
+/** Pure: at most one op, kind "ssh-config", create (no file yet) or update (content, README or lh differs). */
 export function planSshConfig(desired: DesiredState, observed: SshConfigObserved): ModulePlan {
-  const { content, readme, hosts } = renderFiles(desired);
+  const { content, readme, lh, hosts } = renderFiles(desired);
   const base = { module: "sshconfig" as const, diagnostics: [] };
   const configSame = observed.content === content;
   const readmeSame = observed.readme === readme;
-  if (configSame && readmeSame) return { ...base, ops: [], unchanged: 1 };
+  const lhSame = observed.lh === lh;
+  if (configSame && readmeSame && lhSame) return { ...base, ops: [], unchanged: 1 };
+  const extras = [readmeSame ? "" : "the README", lhSame ? "" : `the ${LH_FILE} script`].filter(Boolean).join(" and ");
 
   const old = parseHosts(observed.content ?? "");
   const now = new Map(hosts.map((h) => [h.name, h.privateIp]));
@@ -262,7 +306,7 @@ export function planSshConfig(desired: DesiredState, observed: SshConfigObserved
   const create = observed.content === undefined;
   let reason: string;
   if (create) reason = `the ssh config branch has no config yet; publish it with ${hosts.length} host(s)`;
-  else if (configSame) reason = "the install README on the ssh config branch is out of date";
+  else if (configSame) reason = `${extras} on the ssh config branch ${readmeSame || lhSame ? "is" : "are"} out of date`;
   else {
     const parts = [
       added.length ? `${added.length} added` : "",
@@ -270,7 +314,7 @@ export function planSshConfig(desired: DesiredState, observed: SshConfigObserved
       changed.length ? `${changed.length} with a new private IP` : "",
     ].filter(Boolean);
     reason = `the ssh config is out of date (${parts.length ? parts.join(", ") : "header changed"})`;
-    if (!readmeSame) reason += "; the README is updated too";
+    if (extras) reason += `; ${extras} ${readmeSame || lhSame ? "is" : "are"} updated too`;
   }
 
   const op: PlanOp = {
@@ -283,7 +327,7 @@ export function planSshConfig(desired: DesiredState, observed: SshConfigObserved
     after: { hosts: hosts.length, added, removed, ...(changed.length ? { changed } : {}) },
     reason,
     // The text apply commits. ids are never shown to people (src/output doesn't render them).
-    ids: { content, readme },
+    ids: { content, readme, lh },
   };
   return { ...base, ops: [op], unchanged: 0 };
 }
@@ -299,7 +343,7 @@ interface GitTree {
   tree: Array<{ path: string; type: string }>;
 }
 
-/** Commits the file and README to the branch (creating the branch as an orphan if missing). Never touches other branches. */
+/** Commits the file, README and lh to the branch (creating the branch as an orphan if missing). Never touches other branches. */
 export async function applySshConfig(ctx: RunContext, ops: PlanOp[], _observed: SshConfigObserved): Promise<ApplyResult> {
   const result: ApplyResult = { module: "sshconfig", applied: [], failed: [], skipped: [] };
   const key = opKey(ctx.account);
@@ -319,9 +363,10 @@ export async function applySshConfig(ctx: RunContext, ops: PlanOp[], _observed: 
   const op = todo[0]!;
   const content = op.ids?.content;
   const readme = op.ids?.readme;
-  if (content === undefined || readme === undefined) throw new Error("sshconfig op has no rendered text");
+  const lh = op.ids?.lh;
+  if (content === undefined || readme === undefined || lh === undefined) throw new Error("sshconfig op has no rendered text");
   if (PROTECTED_BRANCHES.has(branch)) throw new Error(`refusing to write the ssh config to the ${branch} branch`);
-  if (file === README_FILE || file.includes("/")) throw new Error("ssh_config_file must be a plain file name other than README.md");
+  if (file === README_FILE || file === LH_FILE || file.includes("/")) throw new Error(`ssh_config_file must be a plain file name other than ${README_FILE} and ${LH_FILE}`);
 
   const gh = new ApiClient({
     baseUrl: GITHUB_API,
@@ -340,10 +385,10 @@ export async function applySshConfig(ctx: RunContext, ops: PlanOp[], _observed: 
       if (!(e instanceof ApiError && e.status === 404)) throw e;
     }
     if (head) {
-      // The branch must hold nothing but our two files; anything else means it's the wrong branch.
+      // The branch must hold nothing but our files; anything else means it's the wrong branch.
       const commit = await gh.get<GitCommit>(`/repos/${repo}/git/commits/${head}`);
       const tree = await gh.get<GitTree>(`/repos/${repo}/git/trees/${commit.tree.sha}`);
-      const foreign = tree.tree.filter((t) => t.path !== file && t.path !== README_FILE);
+      const foreign = tree.tree.filter((t) => t.path !== file && t.path !== README_FILE && t.path !== LH_FILE);
       if (foreign.length) throw new Error(`the ${branch} branch holds ${foreign.length} other file(s); refusing to overwrite it`);
     }
     const tree = await gh.request<{ sha: string }>("POST", `/repos/${repo}/git/trees`, {
@@ -351,6 +396,7 @@ export async function applySshConfig(ctx: RunContext, ops: PlanOp[], _observed: 
         tree: [
           { path: README_FILE, mode: "100644", type: "blob", content: readme },
           { path: file, mode: "100644", type: "blob", content },
+          { path: LH_FILE, mode: "100755", type: "blob", content: lh },
         ],
       },
     });
