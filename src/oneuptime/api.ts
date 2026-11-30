@@ -26,8 +26,9 @@
 //     edit of the monitor.
 //   - Website monitors probe with HEAD unless a criteria reads the response body, then GET
 //     (Probe/Utils/Monitors/Monitor.ts isHeadRequest); a HEAD that fails or answers outside
-//     2xx/3xx is retried as GET. A 4xx/5xx answer still counts as "online", with its status code
-//     and body.
+//     2xx/3xx is retried as GET. Seen live (2026-12-01): any answer outside 2xx (a 302, a 404) is
+//     recorded with isOnline: false, together with its status code and body, so "Is Online" means
+//     "answered 2xx", not "answered". Healthy criteria therefore judge the status code alone.
 //   - Port monitors (MonitorType "Port"): `monitorDestination` { _type: "IP", value } (or a
 //     Hostname), `monitorDestinationPort` { _type: "Port", value: <number> }; a TCP connect
 //     (Probe/Utils/Monitors/MonitorTypes/PortMonitor.ts). They record "Is Online" and the response
@@ -355,7 +356,7 @@ export function monitorData(want: MonitorWant, project: ProjectIds, ids: PartIds
         "app404",
         "All",
         [
-          filter("Is Online", "True"),
+          // No "Is Online": 11.6.2 records a 404 as not online.
           filter("Response Status Code", "Equal To", 404),
           // Matches nothing on an empty body, so the tunnel's empty 404 stays a failure.
           filter("Response Body", "Not Contains", CLOUDFLARE_ERROR_TEXT),
@@ -373,7 +374,8 @@ export function monitorData(want: MonitorWant, project: ProjectIds, ids: PartIds
       "online",
       "All",
       website
-        ? [filter("Is Online", "True"), filter("Response Status Code", "Greater Than Or Equal To", 200), filter("Response Status Code", "Less Than", 400)]
+        ? // No "Is Online": 11.6.2 records a 3xx as not online; any answer 200-399 is healthy.
+          [filter("Response Status Code", "Greater Than Or Equal To", 200), filter("Response Status Code", "Less Than", 400)]
         : [filter("Is Online", "True")],
       project.operationalStatusId,
     ),
