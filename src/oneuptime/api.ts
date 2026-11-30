@@ -120,7 +120,10 @@ export async function listAll(
   for (let skip = 0; skip < MAX_ROWS; skip += PAGE_SIZE) {
     const page = await client.request<ListPage>("POST", path, {
       query: { skip, limit: PAGE_SIZE },
-      body: { query, select, sort: { createdAt: "ASC" } },
+      // The sort field must also be selected: OneUptime 11.6.2 pages a list that selects a
+      // relation (e.g. team-member's user.email) through a DISTINCT sub-query, and Postgres then
+      // fails with "column distinctAlias.<Model>_createdAt does not exist" (HTTP 500).
+      body: { query, select: { ...select, createdAt: true }, sort: { createdAt: "ASC" } },
       read: true,
     });
     const rows = Array.isArray(page.data) ? page.data : [];
