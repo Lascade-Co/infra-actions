@@ -11,7 +11,7 @@
     "infra": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && cp src/sshconfig/lh.sh dist/sshconfig/lh.sh",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "infra": "npm run build --silent && node dist/cli.js"

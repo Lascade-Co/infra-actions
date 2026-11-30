@@ -14,6 +14,7 @@ import {
   renderBranchReadme,
   knownHostsPath,
   renderFiles,
+  renderLhScript,
   renderSshConfig,
   sshHosts,
   teamName,
@@ -191,6 +192,21 @@ describe("branch README and paths", () => {
     expect(content).toContain("  UserKnownHostsFile ~/.ssh/example_known_hosts\n");
     expect(readme).toContain("`~/.ssh/example_known_hosts`");
   });
+
+  it("publishes the lh script with the config file name filled in, and documents it", async () => {
+    const d = await desired();
+    const { lh, readme } = renderFiles(d);
+    expect(lh.startsWith("#!/usr/bin/env bash\n")).toBe(true);
+    expect(lh).toMatch(/^config_name="ssh_config"$/m);
+    expect(renderLhScript({ ...d.account, github: { ...d.account.github, ssh_config_file: "hosts.conf" } })).toMatch(/^config_name="hosts.conf"$/m);
+    expect(readme).toContain("ln -s ~/.ssh/example/lh /usr/local/bin/lh");
+    expect(readme).toContain("`lh -p`");
+  });
+
+  it("refuses a config file name the script can't quote", async () => {
+    const { account } = await desired();
+    expect(() => renderLhScript({ ...account, github: { ...account.github, ssh_config_file: 'a"b' } })).toThrow("plain file name");
+  });
 });
 
 describe("parseTokenExpiry", () => {
@@ -218,9 +234,10 @@ describe("observeSshConfig", () => {
           ? json(200, { content: b64("Host a.example.com\n"), encoding: "base64", sha: "abc123" }, { "github-authentication-token-expiration": "2026-12-01 10:00:00 UTC" })
           : undefined,
       (c) => (c.url === contents("README.md") ? json(200, { content: b64("# readme\n"), encoding: "base64", sha: "def" }) : undefined),
+      (c) => (c.url === contents("lh") ? json(200, { content: b64("#!/bin/sh\n"), encoding: "base64", sha: "ghi" }) : undefined),
     ]);
     const obs = await observeSshConfig(await ctxWith(fetch, { mode: "check", allowWrites: false }));
-    expect(obs).toEqual({ content: "Host a.example.com\n", sha: "abc123", readme: "# readme\n", tokenExpiresAt: "2026-12-01T10:00:00.000Z" });
+    expect(obs).toEqual({ content: "Host a.example.com\n", sha: "abc123", readme: "# readme\n", lh: "#!/bin/sh\n", tokenExpiresAt: "2026-12-01T10:00:00.000Z" });
     expect(calls.every((c) => c.method === "GET")).toBe(true);
     expect(calls[0]!.headers.Authorization).toBe(`Bearer ${TOKEN}`);
   });
@@ -276,10 +293,10 @@ describe("planSshConfig", () => {
     expect(op.ids?.content).toBe(renderFiles(d).content);
   });
 
-  it("is a no-op when the config and README are already there", async () => {
+  it("is a no-op when the config, README and lh are already there", async () => {
     const d = await desired();
-    const { content, readme } = renderFiles(d);
-    expect(planSshConfig(d, { content, readme, sha: "x" })).toEqual({ module: "sshconfig", ops: [], unchanged: 1, diagnostics: [] });
+    const { content, readme, lh } = renderFiles(d);
+    expect(planSshConfig(d, { content, readme, lh, sha: "x" })).toEqual({ module: "sshconfig", ops: [], unchanged: 1, diagnostics: [] });
   });
 
   it("updates with the names added, removed and moved", async () => {
@@ -289,7 +306,7 @@ describe("planSshConfig", () => {
     ]);
     const old = renderFiles(before);
     const old2 = old.content.replace("# Hosts: 2\n", "# Hosts: 3\n") + "Host gone.example.com\n  HostName 10.0.0.50\n  User ubuntu\n  HostKeyAlias gone.example.com\n";
-    const plan = planSshConfig(await desired(), { content: old2, readme: old.readme, sha: "x" });
+    const plan = planSshConfig(await desired(), { content: old2, readme: old.readme, lh: old.lh, sha: "x" });
     expect(plan.ops[0]).toMatchObject({
       action: "update",
       before: { hosts: 3 },
@@ -300,8 +317,23 @@ describe("planSshConfig", () => {
 
   it("updates when only the README is out of date", async () => {
     const d = await desired();
+    const { content, lh } = renderFiles(d);
+    const plan = planSshConfig(d, { content, lh, sha: "x" });
+    expect(plan.ops[0]).toMatchObject({ action: "update", reason: "the README on the ssh config branch is out of date" });
+  });
+
+  it("updates when the README and lh are missing (a branch from before lh)", async () => {
+    const d = await desired();
     const plan = planSshConfig(d, { content: renderFiles(d).content, sha: "x" });
-    expect(plan.ops[0]).toMatchObject({ action: "update", reason: "the install README on the ssh config branch is out of date" });
+    expect(plan.ops[0]).toMatchObject({ action: "update", reason: "the README and the lh script on the ssh config branch are out of date" });
+    expect(plan.ops[0]!.ids?.lh).toBe(renderFiles(d).lh);
+  });
+
+  it("names the lh script when the config changed too", async () => {
+    const d = await desired();
+    const { readme } = renderFiles(d);
+    const plan = planSshConfig(d, { content: "old", readme, sha: "x" });
+    expect(plan.ops[0]!.reason).toMatch(/; the lh script is updated too$/);
   });
 });
 
@@ -325,7 +357,7 @@ describe("applySshConfig", () => {
     return planSshConfig(await desired(), observed).ops;
   }
 
-  it("creates the branch as an orphan holding only the config and README", async () => {
+  it("creates the branch as an orphan holding only the config, README and an executable lh", async () => {
     const { fetch, calls } = fakeFetch([created]);
     const ops = await planned();
     const res = await applySshConfig(await ctxWith(fetch), ops, {});
@@ -339,14 +371,15 @@ describe("applySshConfig", () => {
     ]);
     const tree = writes[0]!.body as { tree: Array<{ path: string; content: string; mode: string }>; base_tree?: string };
     expect(tree.base_tree).toBeUndefined();
-    expect(tree.tree.map((t) => t.path)).toEqual(["README.md", "ssh_config"]);
+    expect(tree.tree.map((t) => [t.path, t.mode])).toEqual([["README.md", "100644"], ["ssh_config", "100644"], ["lh", "100755"]]);
     expect(tree.tree[1]!.content).toBe(ops[0]!.ids!.content);
+    expect(tree.tree[2]!.content).toBe(ops[0]!.ids!.lh);
     expect(writes[1]!.body).toMatchObject({ tree: "tree1", parents: [] });
     expect(writes[2]!.body).toEqual({ ref: "refs/heads/ssh-config", sha: "commit1" });
   });
 
   it("commits on top of the current head and moves the ref without force", async () => {
-    const { fetch, calls } = fakeFetch([existingBranch(["ssh_config", "README.md"]), created]);
+    const { fetch, calls } = fakeFetch([existingBranch(["ssh_config", "README.md", "lh"]), created]);
     const ops = await planned({ content: "old", sha: "x" });
     const res = await applySshConfig(await ctxWith(fetch), ops, { content: "old", sha: "x" });
     expect(res.failed).toEqual([]);
