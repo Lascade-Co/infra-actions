@@ -60,7 +60,7 @@ One provider (`createOneUptimeProvider` in `index.ts`) is the engine's `oneuptim
 **Criteria,** judged in order, where the first match decides; each has a non-empty description (11.6.2's dashboard refuses to save criteria without one):
 1. *(Website with `acceptApp404` only)* `infra-sync: app 404 counts as up`. All of: online, status 404, and the body does not contain `error code: 1`. That body filter matches nothing on an empty body, so the tunnel's empty 404 still fails.
 2. `infra-sync: online`. Website: online and status 200–399; Port: online. Sets the operational status.
-3. `infra-sync: offline`. Any of (Website): not online, status ≥ 400, status < 200; (Port): not online; **each judged over the last 3 minutes** (`evaluateOverTime`, `All Values`). Sets the offline status and opens an auto-resolving incident titled with the monitor's title, at the project's most severe incident severity, paging the droplet's owner-set policy (`CriteriaIncident.onCallPolicyIds`).
+3. `infra-sync: offline`. Any of (Website): not online, status ≥ 400, status < 200; (Port): not online; **each judged over the last 3 minutes** (`evaluateOverTime`, `All Values`). Sets the offline status and opens an auto-resolving incident titled with the monitor's title, at the project's most severe incident severity (brand monitors: its least severe, decision 34, so owners can make brand failures Telegram-only in their own notification rules), paging the droplet's owner-set policy (`CriteriaIncident.onCallPolicyIds`).
 
 Healthy comes first on purpose: a check that is healthy now always matches it and is never marked down, so recovery is immediate.
 

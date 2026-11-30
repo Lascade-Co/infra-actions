@@ -163,7 +163,10 @@ export async function observeMonitors(ctx: RunContext): Promise<OneUptimeObserve
 
 // ---------- plan ----------
 
-/** The statuses and severity every monitor's criteria use: operational, offline, most severe. */
+/**
+ * The statuses and severities the monitors' criteria use: operational, offline, the most severe
+ * severity (origin and health monitors) and the least severe (brand monitors, decision 34).
+ */
 export function projectIds(observed: OneUptimeObserved): { ids?: ProjectIds; missing: string[] } {
   const byPriority = (a: MonitorStatusRef, b: MonitorStatusRef) => a.priority - b.priority || a.id.localeCompare(b.id);
   const operational = observed.statuses.filter((s) => s.operational).sort(byPriority)[0];
@@ -175,7 +178,8 @@ export function projectIds(observed: OneUptimeObserved): { ids?: ProjectIds; mis
     ...(severity ? [] : ["an incident severity"]),
   ];
   if (!operational || !offline || !severity) return { missing };
-  return { ids: { operationalStatusId: operational.id, offlineStatusId: offline.id, incidentSeverityId: severity.id }, missing };
+  const least = [...observed.severities].sort((a, b) => b.order - a.order || a.id.localeCompare(b.id))[0]!;
+  return { ids: { operationalStatusId: operational.id, offlineStatusId: offline.id, incidentSeverityId: severity.id, minorSeverityId: least.id }, missing };
 }
 
 /** Stands in for the id of an owner set's policy that the policies step creates in this apply. */
@@ -199,7 +203,8 @@ function changes(before: MonitorView, after: MonitorView): { fields: string[]; p
 }
 
 function idsFor(project: ProjectIds, monitorId?: string, parts?: PartIds): Record<string, string> {
-  const ids: Record<string, string> = { ...project };
+  const { minorSeverityId: _minor, ...chosen } = project;
+  const ids: Record<string, string> = { ...chosen };
   if (monitorId) ids["monitorId"] = monitorId;
   if (parts?.step) ids["stepId"] = parts.step;
   if (parts?.incident) ids["incidentId"] = parts.incident;
@@ -219,6 +224,8 @@ interface Wanted {
   probeId?: string;
   /** The droplet is created in this apply: its private IP is not known yet. */
   pending: boolean;
+  /** A brand hostname: its incidents get the least severe severity (decision 34). */
+  minor?: boolean;
 }
 
 function siteWant(d: DesiredDroplet, m: DesiredMonitor): Wanted {
@@ -236,6 +243,7 @@ function siteWant(d: DesiredDroplet, m: DesiredMonitor): Wanted {
       incidentTitle: m.title,
       onCallPolicyIds: [],
     },
+    ...(m.role === "brand" ? { minor: true } : {}),
   };
 }
 
@@ -451,13 +459,16 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved,
       continue;
     }
     const want: MonitorWant = { ...w.want, onCallPolicyIds: policyFor(droplet) };
+    // Brand monitors open their incidents at the least severe severity (decision 34): owners'
+    // notification rules can then make them Telegram-only. The chosen id travels in the op's ids.
+    const ids: ProjectIds = w.minor ? { ...project.ids, incidentSeverityId: project.ids.minorSeverityId ?? project.ids.incidentSeverityId } : project.ids;
     const managed = { owners: !!refs, probes: w.probeId !== undefined };
     const extras: ViewExtras = {
       ...(managed.owners ? { ownerUserIds: ownerIds.get(droplet.name) ?? [] } : {}),
       ...(w.probeId ? { probes: [{ probeId: w.probeId, enabled: true }] } : {}),
     };
     // Ids of parts don't show in the view, so placeholders do here.
-    const after = monitorView(monitorData(want, project.ids, {}, () => "", true), names, extras);
+    const after = monitorView(monitorData(want, ids, {}, () => "", true), names, extras);
     const opIds = (base: Record<string, string>): Record<string, string> => ({
       ...base,
       ...(refs && droplet.ownerSetId ? { ownerSetId: droplet.ownerSetId } : {}),
@@ -474,7 +485,7 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved,
         after: viewJson(after),
         reason: `${droplet.source} declares a monitor for ${targetText(want.target)}${pagesNote(droplet)}`,
         droplet: droplet.name,
-        ids: opIds(idsFor(project.ids)),
+        ids: opIds(idsFor(ids)),
         ...(w.pending ? { pending: true } : {}),
       });
       continue;
@@ -498,7 +509,7 @@ export function planMonitors(desired: DesiredState, observed: OneUptimeObserved,
       after: viewJson(after),
       reason: `${diff.fields.join(", ")} differ${diff.fields.length === 1 ? "s" : ""} from ${droplet.source}${pagesNote(droplet)}`,
       droplet: droplet.name,
-      ids: { ...opIds(idsFor(project.ids, current.id, partIds(current.raw as Record<string, unknown>))), ...rowIds, changes: diff.parts.join(",") },
+      ids: { ...opIds(idsFor(ids, current.id, partIds(current.raw as Record<string, unknown>))), ...rowIds, changes: diff.parts.join(",") },
       ...(w.pending ? { pending: true } : {}),
     });
   }

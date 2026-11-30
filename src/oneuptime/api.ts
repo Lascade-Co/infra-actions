@@ -309,7 +309,10 @@ export interface MonitorWant {
 export interface ProjectIds {
   operationalStatusId: string;
   offlineStatusId: string;
+  /** The severity this monitor's incidents get (most severe; brand monitors: least severe). */
   incidentSeverityId: string;
+  /** The project's least severe severity (plan only; ops carry the chosen one above). */
+  minorSeverityId?: string;
 }
 
 /** Ids of an existing monitor's parts, carried into an update so OneUptime keeps its history. */
