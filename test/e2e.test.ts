@@ -288,7 +288,7 @@ describe("end to end: OneUptime (F1.3)", () => {
     const stdout: string[] = [];
     let code: number;
     try {
-      code = await main(["check", EXAMPLE_DIR, "--out", out], {
+      code = await main(["check", EXAMPLE_DIR, "--base", EXAMPLE_DIR, "--out", out], {
         stdout: (l) => stdout.push(l),
         stderr: () => {},
         env: ENV,

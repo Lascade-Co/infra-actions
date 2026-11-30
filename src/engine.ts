@@ -31,6 +31,7 @@ import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
 import { newReport, reportPassed, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
+import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
@@ -160,6 +161,23 @@ export function guardOneUptimeFetch(fetch: FetchFn, oneUptimeUrl: string | undef
     if (!ok) throw new OneUptimeWriteRefusedError(method, url.pathname);
     return fetch(input, init);
   };
+}
+
+/**
+ * Why the check may not invite with the pull request's account.yaml: no base checkout, or the pull
+ * request changes oneuptime mode, team_id, url, project_id or email_domain. undefined = same.
+ */
+export function inviteSettingsChange(base: AccountConfig | undefined, head: AccountConfig): string | undefined {
+  if (!base) return "no base checkout to compare with";
+  if (!base.oneuptime) return "the base has no oneuptime section";
+  const changed = [
+    base.oneuptime.mode !== head.oneuptime?.mode ? "oneuptime.mode" : "",
+    base.oneuptime.team_id !== head.oneuptime?.team_id ? "oneuptime.team_id" : "",
+    base.oneuptime.url !== head.oneuptime?.url ? "oneuptime.url" : "",
+    base.oneuptime.project_id !== head.oneuptime?.project_id ? "oneuptime.project_id" : "",
+    base.email_domain !== head.email_domain ? "email_domain" : "",
+  ].filter(Boolean);
+  return changed.length ? `${changed.join(", ")} changed` : undefined;
 }
 
 interface Planned {
@@ -361,23 +379,41 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   //     the invite-only client, before the merge makes their monitors live. Only in
   //     oneuptime.mode apply (in observe the invites are report ops), and only when the check
   //     otherwise passed: an invitation email can't be taken back.
+  //     Where and whom it invites is never up to the pull request: the mode, team, OneUptime
+  //     project and email domain come from the base checkout's account.yaml (--base), and the run
+  //     invites nobody when the pull request changes any of them (inviteSettingsChange). Owners
+  //     may come from the pull request's files, but only addresses in the base email_domain are
+  //     ever invited.
   if (mode === "check" && ouWritable && modules.invites) {
     const invites = report.plans
       .filter((p) => p.module === "oneuptime")
       .flatMap((p) => p.ops)
       .filter((op) => op.provider === "oneuptime" && op.kind === "team-member" && op.action === "create");
     if (invites.length) {
-      if (!reportPassed(report)) {
-        const reason = "the check has errors: nobody is invited until it passes";
-        report.oneuptime!.invites = { module: "oneuptime", applied: [], failed: [], skipped: invites.map((op) => ({ op, reason })) };
+      const skipAll = (reason: string, ops: PlanOp[] = invites) => {
+        report.oneuptime!.invites = { module: "oneuptime", applied: [], failed: [], skipped: ops.map((op) => ({ op, reason })) };
         stages.skip("invite oneuptime", reason);
+      };
+      const changed = inviteSettingsChange(base?.account, config.account);
+      if (!reportPassed(report)) {
+        skipAll("the check has errors: nobody is invited until it passes");
+      } else if (changed) {
+        const reason = `invites wait until this account.yaml change is merged (${changed})`;
+        report.diagnostics.push({ level: "warning", code: "oneuptime-invites-wait", file: "account.yaml", message: `${reason}: no OneUptime invite is sent by this check` });
+        skipAll(reason);
       } else {
+        // From here the settings are the base's (equal to the pull request's, checked above).
+        const b = base!.account;
+        const outside = invites.filter((op) => !inDomain(op.key, b.email_domain));
+        const inside = invites.filter((op) => inDomain(op.key, b.email_domain));
+        const baseCtx: RunContext = { ...ctx, account: { ...ctx.account, email_domain: b.email_domain, oneuptime: b.oneuptime! } };
         ouWindow = "invite";
-        const sent = await stages.run("invite oneuptime", () => modules.invites!(ctx, invites)).finally(() => {
+        const sent = await stages.run("invite oneuptime", () => modules.invites!(baseCtx, inside)).finally(() => {
           ouWindow = "read";
         });
         if (sent.ok) {
           report.oneuptime!.invites = sent.value;
+          sent.value.skipped.push(...outside.map((op) => ({ op, reason: "outside the base account.yaml email_domain: never invited" })));
           for (const f of sent.value.failed) {
             report.diagnostics.push({
               level: "error",

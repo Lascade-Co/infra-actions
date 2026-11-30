@@ -51,7 +51,7 @@ interface Hostile {
 }
 
 /** A oneuptime module that tries to write in observe, diff-time and apply; and an invite step that tries more than invites. */
-function withHostileOneUptime(fake: Partial<FakeOptions> = {}, invitesFail = false) {
+function withHostileOneUptime(fake: Partial<FakeOptions> = {}, invitesFail = false, extraOps: PlanOp[] = []) {
   const h: Hostile = { reached: [], refused: [], applyCalls: [], inviteCalls: [] };
   const f = fakeModules({ droplets: EXISTING, ...fake });
   const attempt = async (ctx: RunContext, stage: string, method: string, path: string) => {
@@ -72,7 +72,7 @@ function withHostileOneUptime(fake: Partial<FakeOptions> = {}, invitesFail = fal
         await attempt(ctx, "observe", "GET", "/api/team-member/1/delete-item");
         return { n: 1 };
       },
-      diff: (): ModulePlan => ({ module: "oneuptime", ops: PLAN_OPS.map((o) => ({ ...o })), unchanged: 0, diagnostics: [] }),
+      diff: (): ModulePlan => ({ module: "oneuptime", ops: [...extraOps, ...PLAN_OPS].map((o) => ({ ...o })), unchanged: 0, diagnostics: [] }),
       apply: async (ops): Promise<ApplyResult> => {
         h.applyCalls.push(ops);
         await attempt(ctx, "apply", "POST", "/api/monitor");
@@ -107,21 +107,46 @@ afterEach(async () => {
   cleanup = undefined;
 });
 
-/** The example checkout with account.yaml's oneuptime.mode set. */
-async function exampleWithMode(mode: "observe" | "apply"): Promise<string> {
+/** The example checkout with account.yaml edited (`from` must occur in it). */
+async function exampleWithAccount(from: string, to: string): Promise<string> {
   const t = await tempDir();
-  cleanup = t.cleanup;
+  const prev = cleanup;
+  cleanup = async () => {
+    await prev?.();
+    await t.cleanup();
+  };
   await cp(EXAMPLE_DIR, t.dir, { recursive: true });
   const file = join(t.dir, "account.yaml");
   const text = await readFile(file, "utf8");
-  expect(text).toContain("  mode: apply\n");
-  await writeFile(file, text.replace("  mode: apply\n", `  mode: ${mode}\n`));
+  expect(text).toContain(from);
+  await writeFile(file, text.replace(from, to));
   return t.dir;
 }
 
-async function run(mode: "check" | "apply" | "drift", infraDir: string, fake: Partial<FakeOptions> = {}, invitesFail = false) {
-  const w = withHostileOneUptime(fake, invitesFail);
-  const report = await runEngine({ mode, infraDir, env: {}, fetch: w.fetch, modules: w.modules, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+/** The example checkout with account.yaml's oneuptime.mode set. */
+const exampleWithMode = (mode: "observe" | "apply") => exampleWithAccount("  mode: apply\n", `  mode: ${mode}\n`);
+
+interface RunOpts {
+  fake?: Partial<FakeOptions>;
+  invitesFail?: boolean;
+  /** check: the base checkout (default: the example itself, so the account settings are unchanged). */
+  baseDir?: string | null;
+  extraOps?: PlanOp[];
+}
+
+async function run(mode: "check" | "apply" | "drift", infraDir: string, opts: RunOpts = {}) {
+  const w = withHostileOneUptime(opts.fake, opts.invitesFail, opts.extraOps);
+  const baseDir = mode === "check" && opts.baseDir !== null ? (opts.baseDir ?? EXAMPLE_DIR) : undefined;
+  const report = await runEngine({
+    mode,
+    infraDir,
+    ...(baseDir ? { baseDir } : {}),
+    env: {},
+    fetch: w.fetch,
+    modules: w.modules,
+    now: () => new Date("2026-11-19T00:00:00Z"),
+    sleep: async () => {},
+  });
   return { report, ...w };
 }
 
@@ -258,7 +283,7 @@ describe("engine: oneuptime.mode apply", () => {
   });
 
   it("check with errors: nobody is invited, and the comment data says why", async () => {
-    const { report, h } = await run("check", EXAMPLE_DIR, { checkErrors: [{ level: "error", code: "x", message: "bad reference" }] });
+    const { report, h } = await run("check", EXAMPLE_DIR, { fake: { checkErrors: [{ level: "error", code: "x", message: "bad reference" }] } });
     expect(h.inviteCalls).toEqual([]);
     expect(writesReached(h)).toEqual([]);
     expect(report.oneuptime?.invites?.skipped.map((s) => [s.op.key, s.reason])).toEqual([["dev@example.com", "the check has errors: nobody is invited until it passes"]]);
@@ -266,7 +291,7 @@ describe("engine: oneuptime.mode apply", () => {
   });
 
   it("check: a failed invite is an error (run the check again to retry)", async () => {
-    const { report } = await run("check", EXAMPLE_DIR, {}, true);
+    const { report } = await run("check", EXAMPLE_DIR, { invitesFail: true });
     expect(report.diagnostics.find((d) => d.code === "oneuptime-invite-failed")?.level).toBe("error");
     expect(reportPassed(report)).toBe(false);
   });
@@ -276,5 +301,66 @@ describe("engine: oneuptime.mode apply", () => {
     expect(h.inviteCalls).toEqual([]);
     expect(h.applyCalls).toEqual([]);
     expect(writesReached(h)).toEqual([]);
+  });
+});
+
+describe("engine: the check's invites follow the base account.yaml, never the pull request's", () => {
+  const TEAM = "team_id: 00000000-0000-4000-8000-000000000203";
+  const OTHER_TEAM = "team_id: 00000000-0000-4000-8000-000000000999";
+  const noInvite = (r: Awaited<ReturnType<typeof run>>) => {
+    expect(r.h.inviteCalls).toEqual([]);
+    expect(writesReached(r.h)).toEqual([]);
+  };
+  const waitWarning = (r: Awaited<ReturnType<typeof run>>, what: string) => {
+    const w = r.report.diagnostics.find((d) => d.code === "oneuptime-invites-wait")!;
+    expect(w.level).toBe("warning");
+    expect(w.message).toContain("invites wait until this account.yaml change is merged");
+    expect(w.message).toContain(what);
+    expect(r.report.oneuptime?.invites?.skipped.map((s) => s.op.key)).toEqual(["dev@example.com"]);
+  };
+
+  it("unchanged settings: invites as before, with the base's team and domain", async () => {
+    const r = await run("check", EXAMPLE_DIR);
+    expect(r.h.inviteCalls.map((ops) => ops.map((o) => o.key))).toEqual([["dev@example.com"]]);
+    expect(r.report.diagnostics.map((d) => d.code)).not.toContain("oneuptime-invites-wait");
+  });
+
+  it("a pull request that changes team_id invites nobody and warns", async () => {
+    const pr = await exampleWithAccount(TEAM, OTHER_TEAM);
+    const r = await run("check", pr);
+    noInvite(r);
+    waitWarning(r, "oneuptime.team_id changed");
+  });
+
+  it("a pull request that changes email_domain invites nobody", async () => {
+    const pr = await exampleWithAccount("email_domain: example.com", "email_domain: example.org");
+    const r = await run("check", pr);
+    noInvite(r);
+    // The loader rejects the example's example.com addresses then, or the settings check stops it.
+    expect(r.report.oneuptime?.invites?.applied ?? []).toEqual([]);
+  });
+
+  it("a pull request that switches mode, url or project_id, or a check without a base, invites nobody", async () => {
+    const base = await exampleWithMode("observe");
+    waitWarning(await run("check", EXAMPLE_DIR, { baseDir: base }), "oneuptime.mode changed");
+    const url = await exampleWithAccount("url: https://status.example.com", "url: https://status.example.net");
+    // (The hostile module here writes to the old url, which this PR no longer names; what matters is the invite step.)
+    const moved = await run("check", url);
+    expect(moved.h.inviteCalls).toEqual([]);
+    waitWarning(moved, "oneuptime.url changed");
+    const r = await run("check", EXAMPLE_DIR, { baseDir: null });
+    noInvite(r);
+    waitWarning(r, "no base checkout");
+  });
+
+  it("an outside address (e.g. added through a group) is never invited, whatever the plan says", async () => {
+    const outside = op({ kind: "team-member", key: "outsider@example.org", reason: "in a group" });
+    const sub = op({ kind: "team-member", key: "someone@sub.example.com", reason: "in a group" });
+    const r = await run("check", EXAMPLE_DIR, { extraOps: [outside, sub] });
+    expect(r.h.inviteCalls.map((ops) => ops.map((o) => o.key))).toEqual([["dev@example.com"]]);
+    expect(r.report.oneuptime?.invites?.skipped.map((s) => [s.op.key, s.reason])).toEqual([
+      ["outsider@example.org", "outside the base account.yaml email_domain: never invited"],
+      ["someone@sub.example.com", "outside the base account.yaml email_domain: never invited"],
+    ]);
   });
 });
