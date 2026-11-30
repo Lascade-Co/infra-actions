@@ -10,7 +10,8 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - YAML (one document per file, no duplicate keys);
 - the JSON Schema;
 - name = file name;
-- ports, CIDRs, `who` syntax (allow.tunnel) and who-list entries (`ssh`, `web.access`);
+- ports, CIDRs, `who` syntax (allow.tunnel) and who-list entries (`ssh`, `web.access`, `owners`);
+- `health:`: exactly one of `http: <port><path>` or `tcp: <port>`, a port of 1-65535, and never together with `web:` (`health-with-web`: a site is monitored on its hostnames);
 - `web.access` paths: `"/"` is required (`web-access-root`); no two spellings of one path once lowercased and stripped of a trailing slash, as Access compares them (`web-access-duplicate`); no `*`, `%` or `//` (`web-access-path`: a wildcard changes what an Access path covers, and Access doesn't decode `%`);
 - reserved `ssh-`/`vpc-` prefixes;
 - monitor hostnames, a profile's `user_data` file, and account-internal references (a tunnel for every env region);
@@ -31,6 +32,10 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **Tunnel UDP.** `allow.tunnel` with `/udp` is only valid with `who: [staff]`. The message gives the reason: service tokens are TCP only, and UDP goes through the client's private-network route.
 - **Swarm.** At least one `role: manager` per cluster. All members agree on `encrypted_overlay`.
 - **Who-lists** (`ssh`, decision 18, and `web.access`, decision 19). Each group must be a key of `account.yaml` `groups`. Each email, in a list or in a group, must be in `account.yaml` `email_domain`: the part after `@` must equal it exactly (case-insensitive), so a subdomain or a look-alike suffix fails. Group emails are reported at their place in `account.yaml` (`groups.<name>[i]`). `everyone` stands alone in a list. `everyone` and `ip:` are web only: an error in `ssh`. No group is named `staff` or `everyone`. An empty list or group is rejected again here, for configs built in code.
+- **Owners** (decision 26). `owners:` is checked like the other who-lists (unknown group, email outside `email_domain`), and takes groups and emails only: `staff`, `everyone`, `token:` and `ip:` are errors (`owners-not-person`). These are errors whether or not `account.yaml` has a `oneuptime` section.
+- **Monitors, gated on the `oneuptime` section.** Two rules are **errors when `account.yaml` has a `oneuptime` section and warnings until then**, so a repo from before owners (no `owners:` anywhere, no section) keeps passing until the owners pull request has merged and the section is added:
+  - `owners-missing`: a droplet that gets a monitor (a site without `monitors: []`, or `health:`) has no `owners:`.
+  - `monitor-health-weak` (decision 29): a site monitor can't tell the app is down. Its path needs a login (Cloudflare answers the login's 302, so the monitor stays up with the droplet off), or is open only to tokens or IP ranges (refused), or is a login path on an extra hostname of a site open to everyone (the tunnel's 404). `"/healthcheck/": [everyone]` counts on the droplet's own name only. The rule is `monitorPathProblem` in `src/core/desired.ts` (the Worker's `healthWeak`); the fix is an open health path (`"/healthz": [everyone]` and `health_path: /healthz`), or `monitors: []` until there is one. It is reported at `monitors[i]` for an explicit list, else at `web.health_path`.
 - **CI and `/healthcheck/`.** A droplet with `web:` whose `ssh` has a `token:ci-*` entry and whose `web.access` has no `/healthcheck/` gets a warning: CI's post-deploy check would get the login.
 - **404 on extra hostnames.** On a site whose `"/"` is `[everyone]` and that has extra hostnames, a path open without a login under a path that needs one gets a warning: the tunnel's 404 rule covers it too there.
 
@@ -40,6 +45,7 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **`allow.droplet` across regions** gets a warning saying the caller's PUBLIC IP will be allowed (there is no VPC peering), and which IP that is.
 - **A file with a `profile` for a droplet that already exists** gets an info diagnostic: the profile is ignored, because droplets are create-only.
 - **A droplet in a region with no tunnel** gets a warning: it has no Cloudflare side.
+- **`health:` in a region with no OneUptime probe** (`account.yaml` `oneuptime.probes`) is an error (`health-no-probe`, decision 28), checked only when the `oneuptime` section exists. A droplet's region is known only once it is observed (or, for one to be created, from its env).
 
 **`checkChange(base, head, desired?)`** runs only with `check --base <dir>`, the PR's base checkout. The engine calls it after the droplets are observed and passes the head's desired state (its `unmanaged` list holds every droplet that has no file in the head):
 
@@ -62,8 +68,12 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `unknown-droplet` | error | `allow.droplet[i].from` |
 | `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]` |
 | `udp-needs-staff` | error | `allow.tunnel[i].port` |
-| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]` |
-| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, or `groups.<name>[i]` in `account.yaml` |
+| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]` |
+| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, or `groups.<name>[i]` in `account.yaml` |
+| `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`) |
+| `owners-missing` | error with the `oneuptime` section, else warning | `owners` |
+| `monitor-health-weak` | error with the `oneuptime` section, else warning | `monitors[i]` or `web.health_path` |
+| `health-no-probe` | error (only with the `oneuptime` section) | `health` |
 | `ssh-missing` | error | `ssh` (empty list; the schema catches it first in a file) |
 | `who-list-empty` | error | `web.access["<path>"]` (the schema catches it first in a file) |
 | `everyone-mixed` | error | the list |

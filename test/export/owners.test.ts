@@ -42,7 +42,7 @@ swarm:
   role: manager
 `,
     // Staff site, health path behind the login: monitors: [] (no owners).
-    [D("meta.example.com")]: `${HEADER}name: meta.example.com
+    [D("admin-ui.example.com")]: `${HEADER}name: admin-ui.example.com
 env: internal
 ssh: [admins]
 web:
@@ -52,7 +52,7 @@ web:
     /api/health:
       - ip:192.0.2.7/32`,
     // Staff site with an open /healthcheck/: its own name is fine.
-    [D("pilot.example.com")]: `${HEADER}name: pilot.example.com
+    [D("beta.example.com")]: `${HEADER}name: beta.example.com
 ssh:
 - admins
 web:
@@ -95,10 +95,10 @@ describe("addOwners", () => {
   it("adds owners: [admins] to every droplet that gets a monitor, and monitors: [] to sites whose health path needs a login", async () => {
     const files = await before();
     const { files: out, notes } = addOwners(files);
-    expect(Object.keys(out).sort()).toEqual([D("meta.example.com"), D("pilot.example.com"), D("shop.example.com"), D("tools.example.net"), D("worker.example.com")]);
-    expect(notes.owners).toEqual(["pilot.example.com", "shop.example.com", "tools.example.net", "worker.example.com"]);
-    expect(notes.monitorsOff.map((m) => m.name)).toEqual(["meta.example.com"]);
-    expect(notes.monitorsOff[0]!.reasons[0]).toMatch(/^\/ on meta\.example\.com needs a login/);
+    expect(Object.keys(out).sort()).toEqual([D("admin-ui.example.com"), D("beta.example.com"), D("shop.example.com"), D("tools.example.net"), D("worker.example.com")].sort());
+    expect(notes.owners).toEqual(["beta.example.com", "shop.example.com", "tools.example.net", "worker.example.com"]);
+    expect(notes.monitorsOff.map((m) => m.name)).toEqual(["admin-ui.example.com"]);
+    expect(notes.monitorsOff[0]!.reasons[0]).toMatch(/^\/ on admin-ui\.example\.com needs a login/);
     expect(notes.alreadyOwned).toEqual(["owned.example.com"]);
     expect(notes.left.map((n) => n.name)).toEqual(["reports.example.com", "tools.example.net"]);
     expect(notes.left[0]!.reason).toContain("monitors: lists");
@@ -111,10 +111,10 @@ describe("addOwners", () => {
     expect(out[D("shop.example.com")]).toBe(
       files[D("shop.example.com")]!.replace("  - token:ci-prod   # CI deploys\n", "  - token:ci-prod   # CI deploys\nowners:\n  - admins\n"),
     );
-    expect(out[D("pilot.example.com")]).toBe(files[D("pilot.example.com")]!.replace("- admins\n", "- admins\nowners:\n- admins\n"));
+    expect(out[D("beta.example.com")]).toBe(files[D("beta.example.com")]!.replace("- admins\n", "- admins\nowners:\n- admins\n"));
     expect(out[D("tools.example.net")]).toBe(files[D("tools.example.net")]!.replace("ssh: [admins]\n", "ssh: [admins]\nowners: [admins]\n"));
     // No trailing newline: one is added before the new line.
-    expect(out[D("meta.example.com")]).toBe(`${files[D("meta.example.com")]}\nmonitors: []\n`);
+    expect(out[D("admin-ui.example.com")]).toBe(`${files[D("admin-ui.example.com")]}\nmonitors: []\n`);
     for (const [k, v] of Object.entries(out)) expect(strip(v), k).toBe(files[k]!.endsWith("\n") ? files[k] : `${files[k]}\n`);
     // The data is the original plus the one key.
     expect(parse(out[D("shop.example.com")]!)).toEqual({ ...parse(files[D("shop.example.com")]!), owners: ["admins"] });
@@ -174,7 +174,7 @@ describe("infra owners (CLI)", () => {
     expect(lines).toEqual(["infra owners: owners added 4 | monitors: [] added 1 | already owned 1 | left for a person 2"]);
     expect(await readFile(join(t.dir, D("worker.example.com")), "utf8")).toContain("owners: [admins]\nhealth:");
     const notes = await readFile(join(t.dir, "notes.md"), "utf8");
-    expect(notes).toContain("meta.example.com");
+    expect(notes).toContain("admin-ui.example.com");
     expect(notes).toContain("reports.example.com");
   });
 

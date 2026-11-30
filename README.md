@@ -44,7 +44,9 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
 | `apply <dir> [--base <dir>]` | the checkout and every API | the live accounts | the apply summary (`--out`) and Telegram |
 | `drift <dir>` | the checkout and every API | nothing | the drift report (`--out`) and Telegram |
 | `export <out-dir> ...` | the Worker's settings, DigitalOcean (and Cloudflare zones) | `account.yaml` and `droplets/` in `<out-dir>` | the notes (`--out`) |
+| `owners <dir> [--group <name>]` | the checkout only | droplet files in `<dir>` (one-off, F1.2e) | the notes (`--out`) |
 
+- **`owners`** (one-off, for the owners pull request before `account.yaml` gets its `oneuptime` section): adds `owners: [admins]` to every droplet file that gets a monitor, and `monitors: []` to every site whose monitors all need a login (the check's rule, decision 29). It inserts lines only, so comments and formatting stay; a site the check would still reject is listed in the notes for a person. See [`src/export/owners.ts`](src/export/owners.ts).
 - **`validate`:** load and schema only. Makes no API calls and needs no secrets. With `--notify apply` or `--notify drift` (the workflows' secret-free first pass), a checkout that doesn't load also gets the load-failure alert on Telegram, as that run would send it; that needs `TELEGRAM_BOT_TOKEN` only.
 - **`check`:** read-only. Runs the checks, observes every API and plans. Its `--out` file is the PR comment, "What happens when this is merged": counts per provider, errors, warnings (awaiting cutover, held droplets and routes the tool doesn't build each have their own heading), the changes grouped by droplet, then the report-only items (the firewall report collapsed per droplet, frozen droplets). `--base` is a checkout of the PR's base: with it, the check also compares the two (a removed droplet file whose droplet still exists is an error, decision 15).
 - **`apply`:** all-or-nothing (decision 16).
@@ -111,11 +113,11 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 
 | Module | What it manages | Notes |
 |---|---|---|
-| `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries), UDP routes, swarm rules, removed files | pure; errors block check and apply |
+| `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries), owners, monitored paths, UDP routes, swarm rules, removed files | pure; errors block check and apply |
 | `droplets` (B4) | creates droplets from profiles, with the env's old firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` routes, one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
 | `firewall` (B3) | what `allow:` and `swarm:` imply for the DigitalOcean firewalls | report-only until migration Phase 5 |
-| `oneuptime` (B5) | one HTTP monitor per site hostname (or per `monitors:` entry) | down only after 3 failing minutes; owned monitors are never deleted, only reported |
+| `oneuptime` (B5) | one HTTP monitor per site hostname (or per `monitors:` entry); owners, on-call policies and `health:` monitors come in F1.2 | down only after 3 failing minutes; owned monitors are never deleted, only reported |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
 | `output` (B7) | the log line, PR comment, apply summary, drift report and Telegram | |
 
@@ -136,6 +138,7 @@ profile: ubuntu-6               # only for droplets the tool creates; adopted dr
 env: prod                       # prod | staging | internal: the region (and firewall tag) of a droplet the tool creates
 frozen: false                   # true: plans show its changes, apply skips them (except SSH access, below)
 ssh: [admins, someone@example.com, token:ci-prod]  # required who-list: who may SSH in, always as ubuntu
+owners: [shop-team]             # who is paged when a monitor fails: groups and emails only; required with a monitor
 
 web:                            # the site, through the tunnel (replaces web-staff/web-public + web-config.json)
   origin: http://{ip}:80        # default https://{ip}:443 (certificate not checked)
@@ -149,9 +152,11 @@ web:                            # the site, through the tunnel (replaces web-sta
   health_path: /healthcheck/    # default /healthcheck/ when web.access opens it to everyone, else /
   health_accept_app_404: false
 
-monitors:                       # leave out: one HTTP monitor per site hostname; [] for none
+monitors:                       # leave out: one monitor for the droplet's own name and one per extra hostname; [] for none
   - hostname: shop.example.com
     path: /healthcheck/
+# health:                       # droplets without web only: checked on the private IP by the region's probe
+#   http: 8080/healthz          # or tcp: 5432
 
 allow:                          # who may reach this droplet (firewall: report-only until Phase 5)
   droplet:                      # other managed droplets
@@ -172,7 +177,7 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name` and `ssh` are required. A minimal adopted droplet is `name: build.example.com` and `ssh: [admins]`. `env` matters only for a droplet the tool creates (its region, and the old firewall tag `production` / `staging` / `internal` it is created with). The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are.
+Only `name` and `ssh` are required. A minimal adopted droplet is `name: build.example.com` and `ssh: [admins]`. `env` matters only for a droplet the tool creates (its region, and the old firewall tag `production` / `staging` / `internal` it is created with). The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that gets a monitor (a site without `monitors: []`, or `health:`) also needs `owners:`, and a monitored path must be open without a login (e.g. `"/healthz": [everyone]` plus `health_path: /healthz`). Both are errors once `account.yaml` has a `oneuptime` section, warnings until then.
 
 ### Who-lists
 

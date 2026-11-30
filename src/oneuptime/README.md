@@ -1,6 +1,16 @@
 # oneuptime (B5): uptime monitors in OneUptime
 
-OneUptime handles ongoing health (decision 3). The tool creates each site's monitors in OneUptime from the droplet files, and OneUptime alerts the existing Telegram chat. Kuma is not used, because it has no supported API for creating monitors.
+OneUptime handles ongoing health (decision 3). The tool creates each site's monitors in OneUptime from the droplet files. Kuma is not used, because it has no supported API for creating monitors.
+
+**F1 (in progress).** Monitors move to a dedicated project, each droplet's `owners:` are paged through an on-call policy per owner set, and droplets without a site can declare `health:` (decisions 22–32). F1.1 added the inputs; F1.2 rewrites this module to use them. Until then the module below still plans one monitor per site hostname, paging no policy.
+
+## Inputs from the files (F1.1)
+
+- **`account.yaml` `oneuptime`:** `url`, `project_id`, `mode` (`observe`: read and show the plan, write nothing, invite no one; `apply`: write), `team_id` (the hand-made team new owners are invited to) and `probes` (region slug → probe id). `on_call_policy_ids` is gone. The section's presence also makes two checks errors (owners, monitored paths; see `src/checks/README.md`). `mode` is read by the engine wiring in F1.3; nothing reads it yet.
+- **`DesiredDroplet` (`src/core/desired.ts`):**
+  - `monitors`: the site monitors, one per name (decision 24 as amended): the droplet's own name (`role: "origin"`, title `<droplet>: origin down`) and each extra hostname (`role: "brand"`, title `<droplet>: <brand> failed`), at the health path; an explicit `monitors:` list replaces them, `[]` means none.
+  - `healthMonitor`: from `health:` (droplets without `web:` only): `http` port and path, or `tcp` port, with the droplet's `region`, its region's `probeId` and its `privateIpv4` when known.
+  - `ownerEmails`: `owners:` expanded (groups to their members, lowercase, deduplicated, sorted); `ownerSetId`: its id, hashed as SSH access sets are (`peopleSetId` in `src/core/naming.ts`), undefined without owners.
 
 ## What it must do
 
@@ -11,9 +21,9 @@ OneUptime handles ongoing health (decision 3). The tool creates each site's moni
 - **`planMonitors(desired, observed)`** (pure):
   - **One HTTP monitor per entry in `DesiredDroplet.monitors`.** Defaults are already applied: with no `monitors:` key, every site hostname gets one at `web.healthPath`. Its key is `"<hostname><path>"`.
   - **What it checks:** the URL is `https://<hostname><path>`. It is healthy on 2xx/3xx. With `acceptApp404: true`, an app 404 with a non-empty body is healthy too, but the tunnel's empty 404 still fails (see the Worker's `src/health.ts` `classifyResponse`).
-  - **Alerts:** through `account.oneuptime.on_call_policy_ids`.
+  - **Alerts:** none yet; F1.2 pages the owner set's on-call policy.
   - **Ops:** create, or update when an owned monitor differs. An owned monitor that no file wants any more becomes a `report` op, deleted by hand (build plan: create and update only).
-  - **Paths behind a login:** the monitor's path is judged by its `web.access` rule (`accessFor`: the most specific path, segment by segment). A rule that needs a login answers 302, a token or IP rule refuses the monitor, and on an extra hostname of a site open to everyone at `"/"` a login path is the tunnel's 404: each gets a warning diagnostic, as the Worker's `healthWeak` flag does. `"/healthcheck/": [everyone]` counts only on the droplet's own name.
+  - **Paths behind a login:** checked offline by `src/checks` (`monitor-health-weak`, decision 29), no longer here.
 - **`applyMonitors(ctx, ops)`:** create and update through the API, never delete.
 
 ## Inputs and outputs
@@ -39,7 +49,6 @@ From the infra-sync Worker, take the probe rules and target list from `src/healt
 | List monitors (read) | `POST /api/monitor/get-list?skip=N&limit=100` with body `{ query: {}, select: {...}, sort: { createdAt: "ASC" } }` |
 | Monitor statuses (read) | `POST /api/monitor-status/get-list` (the same paging) |
 | Incident severities (read) | `POST /api/incident-severity/get-list` |
-| On-call policies (read, only when `on_call_policy_ids` is set; a refusal becomes a warning) | `POST /api/on-call-duty-policy/get-list` |
 | Create | `POST /api/monitor` with body `{ data }` |
 | Update | `PUT /api/monitor/<id>` with body `{ data }`, never with `monitorType` (OneUptime can't change it) |
 
@@ -49,7 +58,7 @@ From the infra-sync Worker, take the probe rules and target list from `src/healt
 - **Criteria,** judged in order, where the first match decides:
   1. *(only with `acceptApp404`)* `infra-sync: app 404 counts as up`. All of: online, status 404, and the body does not contain `error code: 1`. That body filter matches nothing on an empty body, so the tunnel's empty 404 still fails.
   2. `infra-sync: online`. All of: online, status 200–399. It sets the operational status.
-  3. `infra-sync: offline`. Any of: not online, status ≥ 400, status < 200, **each judged over the last 3 minutes** (`evaluateOverTime`, `All Values`, 3 minutes). It sets the project's offline status and opens an auto-resolving incident at the most severe incident severity, paging `on_call_policy_ids`.
+  3. `infra-sync: offline`. Any of: not online, status ≥ 400, status < 200, **each judged over the last 3 minutes** (`evaluateOverTime`, `All Values`, 3 minutes). It sets the project's offline status and opens an auto-resolving incident at the most severe incident severity (paging no policy until F1.2).
 
   The healthy criteria come first on purpose. A windowed filter is judged from the stored samples only, and the source doesn't make clear whether the current check is already stored when the criteria run. With healthy first, a check that is healthy now always matches it and is never marked down, either way.
 - **Paging noise (owner, 2026-11-19).** A site is marked offline, and paged, only after **3 failing minutes in a row**, as the Worker's `FAILS_TO_ALERT`. OneUptime's per-step `retryCount` only retries inside one check, so the 3 minutes come from "evaluate over time" on each offline filter: `All Values` fires only when every check of the window matched and the checks cover the whole window, so a new monitor or one bad minute never pages. Recovery (`online`, `app 404`) is judged on the latest check and comes first, so it is immediate. In the minutes before the window fills, no criteria matches and the monitor takes the default (operational) status.
@@ -76,7 +85,5 @@ From the infra-sync Worker, take the probe rules and target list from `src/healt
 - Apply stops at the first failure and skips the ops after it.
 
 **Diagnostics.**
-- warning `monitor-health-weak`: a staff site's path isn't bypassed, or a public site's path is under a protected path (the Worker's `healthWeak`).
-- error `duplicate-monitor`, `oneuptime-project` and `oneuptime-on-call-policy` (an id that isn't in the project).
-- warning `oneuptime-on-call-policy` when the policies couldn't be read.
+- error `duplicate-monitor` and `oneuptime-project`.
 - info `oneuptime-not-configured`.
