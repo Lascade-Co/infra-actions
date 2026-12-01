@@ -538,6 +538,22 @@ export function checkDesired(desired: DesiredState): Diagnostic[] {
 // checkChange: head vs base (check --base)
 // ---------------------------------------------------------------------------------------------
 
+/** Every droplet name and site hostname of a checkout, lowercased. */
+function claimedHostnames(config: InfraConfig): Set<string> {
+  const out = new Set<string>();
+  for (const d of config.droplets) {
+    out.add(d.file.name.toLowerCase());
+    for (const h of d.file.web?.hostnames ?? []) out.add(h.toLowerCase());
+  }
+  return out;
+}
+
+/** The hostnames the head claims (droplet names and web.hostnames) that the base did not, lowercased. */
+export function introducedHostnames(base: InfraConfig, head: InfraConfig): Set<string> {
+  const before = claimedHostnames(base);
+  return new Set([...claimedHostnames(head)].filter((h) => !before.has(h)));
+}
+
 /**
  * Checks that compare the PR's head with its base (the current main), when the CLI gets --base.
  * `desired` is the head's desired state (it holds the observed droplets); undefined when the
