@@ -131,6 +131,26 @@ describe("EditDoc", () => {
     });
   });
 
+  describe("a spliced line never changes a value", () => {
+    const TEXT = (item: string) => `name: a.example.com\nssh:\n  - ${item}\ndescription: x\n`;
+
+    it("comment spacing that is content inside a block scalar", () => {
+      const doc = EditDoc.parse(TEXT("foo   # c"), "droplet");
+      doc.remove(["ssh"]);
+      doc.set(["description"], "- foo # c\n");
+      expect(parse(doc.toString())).toEqual(doc.get([]));
+      expect(doc.get(["description"])).toBe("- foo # c\n");
+    });
+
+    it("trailing spaces that are content inside a block scalar", () => {
+      const doc = EditDoc.parse(TEXT("foo   "), "droplet");
+      doc.remove(["ssh"]);
+      doc.set(["description"], "- foo\n");
+      expect(parse(doc.toString())).toEqual(doc.get([]));
+      expect(doc.get(["description"])).toBe("- foo\n");
+    });
+  });
+
   it("CRLF files keep CRLF and their comment alignment", () => {
     const crlf = SHOP.replace(/\n/g, "\r\n");
     expect(EditDoc.parse(crlf, "droplet").toString()).toBe(crlf);

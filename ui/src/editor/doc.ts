@@ -116,7 +116,8 @@ export class EditDoc {
     // A file that doesn't parse can't be rendered; it is shown as it was.
     if (this.doc.errors.length > 0) return this.text ?? "";
     const out = this.doc.toString(PRINT);
-    if (!this.base) return out.split("\n").join(this.eol);
+    const plain = out.split("\n").join(this.eol);
+    if (!this.base) return plain;
     const { original, printed } = this.base;
     const lines: string[] = [];
     let i = 0;
@@ -127,7 +128,11 @@ export class EditDoc {
         i += part.value.length;
       }
     }
-    return lines.join(this.eol);
+    // An original line can pair with a same-looking line of another node, where its spacing is
+    // content (a block scalar). The splice is used only if it reads back as the document's values.
+    const spliced = parseDocument(lines.join("\n"));
+    const same = spliced.errors.length === 0 && JSON.stringify(spliced.toJS()) === JSON.stringify(this.doc.toJS());
+    return same ? lines.join(this.eol) : plain;
   }
 
   // The collection at `path`, created (or replacing a scalar such as an empty `allow:`) as needed.
