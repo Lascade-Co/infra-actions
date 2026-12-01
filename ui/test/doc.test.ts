@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "fs";
 import { join, relative, sep } from "path";
 import { fileURLToPath } from "url";
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import { EditDoc } from "../src/editor/doc";
 
 const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
@@ -88,5 +89,60 @@ describe("EditDoc", () => {
     const acct = EditDoc.fresh("account", "ignored");
     acct.addKey([], "email_domain", "example.com");
     expect(acct.toString()).toBe("email_domain: example.com\n");
+  });
+
+  describe("files in another indentation style fall back to the printer", () => {
+    it("unindented block list: an appended item stays in the list", () => {
+      const doc = EditDoc.parse("name: a.example.com\nssh:\n- admins\n- ops\n", "droplet");
+      doc.set(["ssh"], ["admins", "ops", "new"]);
+      expect(parse(doc.toString())).toEqual({ name: "a.example.com", ssh: ["admins", "ops", "new"] });
+    });
+
+    const FOUR = "name: a.example.com\nweb:\n    access:\n        /: [staff]\n    origin: http://{ip}:80\n";
+
+    it("4-space indent: a new access path stays under web.access", () => {
+      const doc = EditDoc.parse(FOUR, "droplet");
+      doc.addKey(["web", "access"], "/x", ["staff"]);
+      expect(parse(doc.toString())).toEqual({
+        name: "a.example.com",
+        web: { access: { "/": ["staff"], "/x": ["staff"] }, origin: "http://{ip}:80" },
+      });
+    });
+
+    it("4-space indent: a new web key gives valid YAML", () => {
+      const doc = EditDoc.parse(FOUR, "droplet");
+      doc.addKey(["web"], "hostnames", ["b.example.com"]);
+      expect(parse(doc.toString())).toEqual({
+        name: "a.example.com",
+        web: { origin: "http://{ip}:80", hostnames: ["b.example.com"], access: { "/": ["staff"] } },
+      });
+    });
+
+    it("block scalar with 4-space content keeps its value", () => {
+      const doc = EditDoc.parse("name: a.example.com\ndescription: |\n    one\n    two\n", "droplet");
+      doc.set(["description"], "zero\none\ntwo\n");
+      expect(parse(doc.toString())).toEqual({ name: "a.example.com", description: "zero\none\ntwo\n" });
+    });
+
+    it("block scalar whose lines start with # keeps its value", () => {
+      const doc = EditDoc.parse("name: a.example.com\ndescription: |\n    # heading\n", "droplet");
+      doc.set(["description"], "# heading\nmore\n");
+      expect(parse(doc.toString())).toEqual({ name: "a.example.com", description: "# heading\nmore\n" });
+    });
+  });
+
+  it("CRLF files keep CRLF and their comment alignment", () => {
+    const crlf = SHOP.replace(/\n/g, "\r\n");
+    expect(EditDoc.parse(crlf, "droplet").toString()).toBe(crlf);
+    const doc = EditDoc.parse(crlf, "droplet");
+    doc.set(["description"], "X");
+    expect(doc.toString()).toBe(SHOP.replace(/^description: .*$/m, "description: X").replace(/\n/g, "\r\n"));
+  });
+
+  it("an unparseable file reports errors and prints back unchanged", () => {
+    const doc = EditDoc.parse("name: [unclosed\n", "droplet");
+    expect(doc.errors.length).toBeGreaterThan(0);
+    expect(doc.toString()).toBe("name: [unclosed\n");
+    expect(EditDoc.parse(SHOP).errors).toEqual([]);
   });
 });

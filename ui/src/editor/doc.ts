@@ -33,21 +33,37 @@ function inferKind(text: string, keys: string[]): SchemaKind | undefined {
   return fits.length === 1 ? fits[0] : undefined;
 }
 
+// Lines that differ only in the spaces before an inline comment (after other text), or in trailing
+// spaces, are the same line. Indentation is meaning in YAML, so it must match exactly, comment-only
+// lines included (inside a block scalar a "#" line is content).
+const sameLine = (a: string, b: string) => {
+  const norm = (l: string) => l.replace(/(\S)[ \t]+#/g, "$1 #").trimEnd();
+  return norm(a) === norm(b);
+};
+
+/**
+ * A YAML file being edited. If the text doesn't parse (`errors` is not empty), edits are not
+ * applied to the output: toString() returns the text as it was, so callers should block editing.
+ */
 export class EditDoc {
   // The text as parsed and the stringifier's rendering of it, line for line. toString() keeps the
   // original line wherever the rendering didn't change (the stringifier drops comment alignment).
+  // Only kept when the file is in the printer's own style (2-space indent, same line breaks);
+  // otherwise toString() is the printer's output.
   private readonly base?: { original: string[]; printed: string[] };
+  private readonly eol: string;
 
   private constructor(
     private readonly doc: Document,
     private readonly kind: SchemaKind | undefined,
     private readonly text?: string,
   ) {
+    // Line endings: the file's own (CRLF if its first line break is), "\n" inside.
+    this.eol = text?.match(/\r?\n/)?.[0] ?? "\n";
     if (text === undefined || doc.errors.length > 0) return;
-    const original = text.split("\n");
+    const original = text.replace(/\r\n/g, "\n").split("\n");
     const printed = doc.toString(PRINT).split("\n");
-    const bare = (l: string) => l.replace(/\s+/g, "");
-    if (original.length === printed.length && original.every((l, i) => bare(l) === bare(printed[i]!))) {
+    if (original.length === printed.length && original.every((l, i) => sameLine(l, printed[i]!))) {
       this.base = { original, printed };
     }
   }
@@ -57,6 +73,11 @@ export class EditDoc {
     const doc = parseDocument(text);
     const keys = isMap(doc.contents) ? doc.contents.items.map(keyOf) : [];
     return new EditDoc(doc, kind ?? inferKind(text, keys), text);
+  }
+
+  /** Parse errors; when there are any, edits don't reach toString(). */
+  get errors(): string[] {
+    return this.doc.errors.map((e) => e.message);
   }
 
   /** A new file: droplets start with the yaml-language-server schema line; account has no name. */
@@ -95,7 +116,7 @@ export class EditDoc {
     // A file that doesn't parse can't be rendered; it is shown as it was.
     if (this.doc.errors.length > 0) return this.text ?? "";
     const out = this.doc.toString(PRINT);
-    if (!this.base) return out;
+    if (!this.base) return out.split("\n").join(this.eol);
     const { original, printed } = this.base;
     const lines: string[] = [];
     let i = 0;
@@ -106,7 +127,7 @@ export class EditDoc {
         i += part.value.length;
       }
     }
-    return lines.join("\n");
+    return lines.join(this.eol);
   }
 
   // The collection at `path`, created (or replacing a scalar such as an empty `allow:`) as needed.
