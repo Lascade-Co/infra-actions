@@ -85,7 +85,7 @@ export function Retire({ name, path, files, repo, onBack }: RetireProps) {
         {blocked ? (
           <>
             <p class="out-note">
-              Without this file the files don't load, so the checks that find what still refers to it can't run. Fix these first:
+              The files don't load, so the checks that find what still refers to it can't run. Fix these first:
             </p>
             <FileProblems list={removed.blocking} />
           </>
