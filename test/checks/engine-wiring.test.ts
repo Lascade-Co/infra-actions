@@ -1,11 +1,13 @@
 // The engine runs checkChange after observing the droplets, so a removed file can be checked
 // against DigitalOcean (decision 15), and still runs it (failing safe) when that read fails.
 
-import { cp, rm } from "node:fs/promises";
+import { cp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { checkChange } from "../../src/checks/index.js";
-import { reportPassed } from "../../src/core/report.js";
+import type { Diagnostic } from "../../src/core/diagnostics.js";
+import type { Provider } from "../../src/core/plan.js";
+import { planOf, reportPassed } from "../../src/core/report.js";
 import { runEngine } from "../../src/engine.js";
 import { fakeModules, type FakeOptions } from "../fakes.js";
 import { EXAMPLE_DIR, observedDroplet, tempDir } from "../helpers.js";
@@ -74,5 +76,72 @@ describe("engine wiring of checkChange", () => {
   it("still runs, failing safe, when the droplets can't be read", async () => {
     const report = await runWithRemovedTools({ failObserve: { droplets: new Error("read failed") } });
     expect(report.diagnostics.map((d) => d.code)).toContain("removed-droplet-unverified");
+  });
+});
+
+describe("engine wiring of hostname-taken", () => {
+  async function runIntroducing(opts: { base: boolean; mode?: "check" | "apply" }) {
+    const t = await tempDir();
+    cleanup = t.cleanup;
+    const head = join(t.dir, "infra");
+    await cp(EXAMPLE_DIR, head, { recursive: true });
+    await writeFile(join(head, "droplets", "new.example.com.yaml"), "name: new.example.com\nenv: internal\nssh: [admins]\nowners: [admins]\n");
+    const f = fakeModules({ droplets: [...EXISTING, observedDroplet("new.example.com", { id: 5 })] });
+    const seen: Array<ReadonlySet<string> | undefined> = [];
+    const report = await runEngine({
+      mode: opts.mode ?? "check",
+      infraDir: head,
+      ...(opts.base ? { baseDir: EXAMPLE_DIR } : {}),
+      env: {},
+      fetch: async () => {
+        throw new Error("no network in tests");
+      },
+      modules: (ctx) => {
+        const m = f.modules(ctx);
+        const stub: Provider<unknown> = {
+          module: "cloudflare",
+          observe: async () => ({}),
+          diff: (desired) => {
+            seen.push(desired.introducedHostnames);
+            const diagnostics: Diagnostic[] = desired.introducedHostnames?.has("new.example.com")
+              ? [{ level: "error", code: "hostname-taken", message: "new.example.com is already in use", file: "droplets/new.example.com.yaml", path: "name", droplet: "new.example.com" }]
+              : [];
+            return { module: "cloudflare", ops: [], unchanged: 0, diagnostics };
+          },
+          apply: async (ops) => {
+            f.calls.push(`apply cloudflare ${ops.length}`);
+            return { module: "cloudflare", applied: [], failed: [], skipped: [] };
+          },
+        };
+        return { ...m, providers: [stub, ...m.providers.filter((p) => p.module !== "cloudflare")] };
+      },
+      now: () => new Date("2026-11-19T00:00:00Z"),
+      sleep: async () => {},
+    });
+    return Object.assign(report, { calls: f.calls, seen });
+  }
+
+  it("passes the introduced hostnames to every provider", async () => {
+    const report = await runIntroducing({ base: true });
+    expect(report.seen).toEqual([new Set(["new.example.com"])]);
+  });
+
+  it("fails check on a hostname-taken error", async () => {
+    const report = await runIntroducing({ base: true });
+    expect(planOf(report, "cloudflare")?.diagnostics.map((d) => d.code)).toEqual(["hostname-taken"]);
+    expect(reportPassed(report)).toBe(false);
+  });
+
+  it("stops apply --base: nothing is written", async () => {
+    const report = await runIntroducing({ base: true, mode: "apply" });
+    expect(report.calls.filter((c) => c.startsWith("apply"))).toEqual([]);
+    expect(report.applied).toEqual([]);
+  });
+
+  it("introduces nothing without a base", async () => {
+    const report = await runIntroducing({ base: false });
+    expect(report.seen).toEqual([undefined]);
+    expect(planOf(report, "cloudflare")?.diagnostics).toEqual([]);
+    expect(reportPassed(report)).toBe(true);
   });
 });
