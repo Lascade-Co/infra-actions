@@ -308,6 +308,8 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
 
   It holds no secrets.
 
+Every schema key carries a `description`, and each multi-value enum an `x-enum-descriptions` map with per-value help; the staff UI shows both.
+
 See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
 ## Workflows
