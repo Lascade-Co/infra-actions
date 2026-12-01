@@ -345,6 +345,34 @@ describe("SSH access (decision 18)", () => {
     expect(ds[0]!.message).toBe("someone@example.net is not an @example.com address: only example.com addresses (account.yaml email_domain) may be listed");
   });
 
+  describe("external_people (outside addresses, web.access only)", () => {
+    const groups = "  admins: [admin@example.com]\n  shop-team: [dev@example.com]\n";
+    const site = (who: string, ssh = "[admins]") =>
+      `name: app.example.com\nssh: ${ssh}\nweb:\n  origin: http://{ip}:80\n  access:\n    /:\n      - everyone\n    /admin: ${who}\n`;
+    const acct = async (external: string) => `${await withGroups(groups)}external_people: ${external}\n`;
+
+    it("allows a listed outside address in web.access", async () => {
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct("[seo@example.org]"), "droplets/app.example.com.yaml": site("[staff, seo@example.org]") }));
+      expect(ds).toEqual([]);
+    });
+
+    it("rejects an outside address in web.access that isn't listed, and says where to list it", async () => {
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct("[seo@example.org]"), "droplets/app.example.com.yaml": site("[staff, other@example.org]") }));
+      expect(pick(ds)).toEqual([{ level: "error", code: "email-domain", file: f("app.example.com"), path: "web.access[\"/admin\"][1]", droplet: "app.example.com" }]);
+      expect(ds[0]!.message).toContain("must also be in account.yaml external_people");
+    });
+
+    it("never allows a listed outside address in ssh", async () => {
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct("[seo@example.org]"), "droplets/app.example.com.yaml": site("[staff]", "[admins, seo@example.org]") }));
+      expect(pick(ds)).toEqual([{ level: "error", code: "email-domain", file: f("app.example.com"), path: "ssh[1]", droplet: "app.example.com" }]);
+    });
+
+    it("rejects an address of email_domain in external_people", async () => {
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct("[dev@example.com]") }));
+      expect(ds.map(({ code, file, path }) => ({ code, file, path }))).toEqual([{ code: "external-in-domain", file: ACCOUNT, path: "external_people[0]" }]);
+    });
+  });
+
   it("rejects an email outside email_domain in a group, at its place in account.yaml", async () => {
     const ds = checkConfig(await config({ [ACCOUNT]: await withGroups("  admins: [admin@example.com]\n  shop-team: [dev@example.com, contractor@example.org]\n") }));
     expect(ds.map(({ level, code, file, path }) => ({ level, code, file, path }))).toEqual([

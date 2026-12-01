@@ -232,6 +232,12 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   const knownTokens = Object.keys(tokens).sort();
   const tokenHint = knownTokens.length ? `known: ${listNames(knownTokens)}` : "account.yaml lists none";
   const outside = (email: string) => `${email} is not an @${domain} address: only ${domain} addresses (account.yaml email_domain) may be listed`;
+  const external = new Set(account.external_people);
+  account.external_people.forEach((x, i) => {
+    if (domainOf(x) === domain) {
+      out.push({ level: "error", code: "external-in-domain", file: ACCOUNT_FILE, path: `external_people[${i}]`, message: `${x} is an @${domain} address: external_people is only for addresses outside email_domain` });
+    }
+  });
 
   for (const name of known) {
     const emails = groups[name]!;
@@ -280,8 +286,18 @@ function checkWho(config: InfraConfig): Diagnostic[] {
       const p = dottedPath([...segs, i]);
       if (w.kind === "group" && !Object.hasOwn(groups, w.name)) {
         out.push(diag("error", "unknown-group", e, p, `group "${w.name}" is not in account.yaml groups (${groupHint})`));
-      } else if (w.kind === "email" && domainOf(w.email) !== domain) {
-        out.push(diag("error", "email-domain", e, p, outside(w.email)));
+      } else if (w.kind === "email" && domainOf(w.email) !== domain && !(where === "web" && external.has(w.email.toLowerCase()))) {
+        out.push(
+          diag(
+            "error",
+            "email-domain",
+            e,
+            p,
+            where === "web"
+              ? `${outside(w.email)}; an outside address in web.access must also be in account.yaml external_people`
+              : outside(w.email),
+          ),
+        );
       } else if (where === "owners" && !(w.kind === "group" || w.kind === "email")) {
         out.push(
           diag(

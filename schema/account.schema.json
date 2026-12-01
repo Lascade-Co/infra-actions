@@ -242,6 +242,14 @@
           "$ref": "#/definitions/email"
         }
       }
+    },
+    "external_people": {
+      "description": "Addresses outside email_domain that may be named in web.access (never in ssh: or owners:), each listed here on purpose so adding an outside person is a reviewed change to this file. They sign in to Cloudflare Access with the emailed one-time PIN.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/definitions/email"
+      }
     }
   },
   "definitions": {
