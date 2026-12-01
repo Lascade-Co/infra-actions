@@ -113,9 +113,45 @@ describe("buildMap", () => {
   });
 });
 
+describe("ranges", () => {
+  const withAllow = (allow: string, origin?: string) => {
+    let text = base[SHOP]!.replace(/^allow:[\s\S]*$/m, allow);
+    if (origin) text = text.replace(/^ {2}origin:.*$/m, `  origin: ${origin}`);
+    return buildMap(load({ [SHOP]: text }), null);
+  };
+  const rows = (m: ReturnType<typeof buildMap>) => new Map(inboundByPort(m, "shop.example.com"));
+
+  it("ip range over 22 and the origin port shows in those rows and keeps its own", () => {
+    const r = rows(withAllow("allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [20-90/tcp]\n"));
+    for (const p of ["22/tcp", "80/tcp", "20-90/tcp"]) expect(r.get(p)!.some((c) => c.kind === "ip")).toBe(true);
+    const v = portVerdict(r.get("22/tcp")!);
+    expect(v.keep).toBe(true);
+    expect(v.text).toContain("plus 1 declared caller");
+  });
+
+  it("droplet range is listed under covered ports of the same protocol only", () => {
+    const r = rows(withAllow("allow:\n  droplet:\n    - from: worker.example.com\n      ports: [70-90/udp]\n"));
+    expect(r.get("80/tcp")!.some((c) => c.kind === "droplet")).toBe(false);
+    expect(r.get("70-90/udp")!.some((c) => c.kind === "droplet")).toBe(true);
+  });
+
+  it("non-default https origin port", () => {
+    const r = rows(withAllow("allow: {}\n", "https://{ip}:8443"));
+    expect(r.get("8443/tcp")!.some((c) => c.kind === "site")).toBe(true);
+    expect(r.has("443/tcp")).toBe(false);
+  });
+});
+
 describe("portVerdict", () => {
   it("verdict keeps system ports", () => {
     expect(portVerdict([{ kind: "site", name: "Cloudflare tunnel → site" }]).keep).toBe(true);
+  });
+  it("keeps for ssh, swarm and mixed system plus declared", () => {
+    expect(portVerdict([{ kind: "ssh", name: "Cloudflare SSH" }]).keep).toBe(true);
+    expect(portVerdict([{ kind: "swarm", name: "swarm jobs peers" }]).keep).toBe(true);
+    const v = portVerdict([{ kind: "site", name: "s" }, { kind: "ip", name: "203.0.113.1/32" }]);
+    expect(v.keep).toBe(true);
+    expect(v.text).toContain("plus 1 declared caller");
   });
   it("verdict lists declared callers", () => {
     const v = portVerdict([

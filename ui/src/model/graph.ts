@@ -2,7 +2,7 @@
 // to which callers. Everything here is from the files (plus the snapshot's droplet list), not live
 // traffic. Ported from the approved map prototype.
 
-import type { AccountConfig, DropletFile, InfraConfig } from "../../../src/core/model.js";
+import type { AccountConfig, DropletFile, InfraConfig, PortSpec } from "../../../src/core/model.js";
 import { desiredMonitors, desiredWeb } from "../../../src/core/desired.js";
 import { formatPort, formatWho } from "../../../src/core/values.js";
 import type { Snapshot, SnapshotDroplet } from "../../../src/snapshot/index.js";
@@ -91,6 +91,8 @@ function originPort(file: DropletFile): string {
   return `${m ? m[1] : origin.startsWith("https") ? "443" : "80"}/tcp`;
 }
 
+const hasFile = (m: MapModel, name: string): boolean => m.nodes.some((n) => n.name === name && n.file);
+
 const portOrder = (p: string): number => parseInt(p, 10) + (p.endsWith("/udp") ? 0.5 : 0);
 
 /** Open ports of a droplet and who is declared to use each, sorted by port number, udp after tcp. */
@@ -103,9 +105,17 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     l.push(c);
     P.set(p, l);
   };
-  for (const e of m.edges) if (e.to === name) for (const p of e.ports) add(p, { kind: "droplet", name: e.from, note: e.note, known: e.known });
-  for (const a of file.allow.ip) for (const p of a.ports) add(formatPort(p), { kind: "ip", name: a.from, note: a.note });
-  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route, note: a.who.map(formatWho).join(", ") });
+  // A declared range keeps its own row and is also listed under every single-port row it covers.
+  const ranges: Array<{ from: number; to: number; protocol: string; caller: Caller }> = [];
+  const addSpec = (p: PortSpec, c: Caller): void => {
+    add(formatPort(p), c);
+    if (p.from !== p.to) ranges.push({ from: p.from, to: p.to, protocol: p.protocol, caller: c });
+  };
+  for (const a of file.allow.droplet) {
+    for (const p of a.ports) addSpec(p, { kind: "droplet", name: a.from, note: a.note, known: hasFile(m, a.from) });
+  }
+  for (const a of file.allow.ip) for (const p of a.ports) addSpec(p, { kind: "ip", name: a.from, note: a.note });
+  for (const a of file.allow.tunnel) addSpec(a.port, { kind: "tunnel", name: a.route, note: a.who.map(formatWho).join(", ") });
   const web = desiredWeb(file);
   if (web) {
     add(originPort(file), {
@@ -119,6 +129,12 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     const peers = (m.clusters.get(file.swarm.cluster) ?? []).filter((n) => n !== name);
     if (file.swarm.role === "manager") add("2377/tcp", { kind: "swarm", name: `swarm ${file.swarm.cluster} members`, peers });
     for (const p of ["7946/tcp", "7946/udp", "4789/udp"]) add(p, { kind: "swarm", name: `swarm ${file.swarm.cluster} peers`, peers });
+  }
+  for (const [key, list] of P) {
+    const single = key.match(/^(\d+)\/(tcp|udp)$/);
+    if (!single) continue;
+    const port = Number(single[1]);
+    for (const r of ranges) if (r.protocol === single[2] && r.from <= port && port <= r.to && !list.includes(r.caller)) list.push(r.caller);
   }
   return [...P.entries()].sort((a, b) => portOrder(a[0]) - portOrder(b[0]));
 }
