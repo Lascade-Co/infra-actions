@@ -122,6 +122,7 @@ describe("ui-deploy-hook.sh", () => {
       if (/^\s*(echo|printf)\b/.test(line)) expect(line).not.toContain("UI_DEPLOY_HOOK");
     }
     expect(text).toContain("--max-time");
-    expect(text).toMatch(/could not be requested\.\n\s*exit 0|could not be requested\."[^\n]*\n(.*\n)*?.*exit 0/);
+    expect(text).toContain('"$UI_DEPLOY_HOOK" 2>/dev/null');
+    expect(text).toMatch(/could not be requested\."\n\s*fi\nexit 0/);
   });
 });
