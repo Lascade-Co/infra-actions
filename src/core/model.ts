@@ -73,6 +73,8 @@ export interface AccountConfig {
     ssh_config_branch: string;
     /** File name of the ssh config on that branch. */
     ssh_config_file: string;
+    /** Branch that holds only snapshot.json, the DigitalOcean droplets written by apply and drift for the Infra UI (default "snapshot"). */
+    snapshot_branch: string;
   };
   telegram?: {
     chat_id: string;

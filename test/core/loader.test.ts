@@ -55,12 +55,37 @@ describe("loader: the example checkout", () => {
     expect(w2.allow.droplet).toEqual([]);
   });
 
+  it("github.snapshot_branch defaults to snapshot", async () => {
+    const files = await exampleFiles();
+    const acc = files["account.yaml"]!.replace(/  snapshot_branch.*\n/, "");
+    expect(acc).not.toContain("snapshot_branch");
+    const c = loadInfraFiles({ ...files, "account.yaml": acc }).config!;
+    expect(c.account.github.snapshot_branch).toBe("snapshot");
+  });
+
+  it("github.snapshot_branch is read when set", async () => {
+    const files = await exampleFiles();
+    const acc = files["account.yaml"]!.replace(/  snapshot_branch:.*\n/, "  snapshot_branch: ui-snapshot\n");
+    const c = loadInfraFiles({ ...files, "account.yaml": acc }).config!;
+    expect(c.account.github.snapshot_branch).toBe("ui-snapshot");
+  });
+
+  it("github.snapshot_branch may not be main, master or the ssh config branch", async () => {
+    const files = await exampleFiles();
+    for (const value of ["main", "master", "ssh-config"]) {
+      const acc = files["account.yaml"]!.replace(/  snapshot_branch:.*\n/, `  snapshot_branch: ${value}\n`);
+      const res = loadInfraFiles({ ...files, "account.yaml": acc });
+      expect(res.config, value).toBeUndefined();
+      expect(only(res.diagnostics), value).toMatchObject({ code: "snapshot-branch", file: "account.yaml", path: "github.snapshot_branch" });
+    }
+  });
+
   it("applies account defaults", async () => {
     const files = await exampleFiles();
-    const acc = files["account.yaml"]!.replace(/  guards:\n.*\n.*\n/, "").replace(/  ssh_config_branch.*\n  ssh_config_file.*\n/, "").replace("  user: ubuntu\n", "");
+    const acc = files["account.yaml"]!.replace(/  guards:\n.*\n.*\n/, "").replace(/  ssh_config_branch.*\n  ssh_config_file.*\n  snapshot_branch.*\n/, "").replace("  user: ubuntu\n", "");
     const c = loadInfraFiles({ ...files, "account.yaml": acc }).config!;
     expect(c.account.cloudflare.guards).toEqual({ max_deletes: 20, max_delete_fraction: 0.3 });
-    expect(c.account.github).toEqual({ infra_repo: "example-org/infra", ssh_config_branch: "ssh-config", ssh_config_file: "ssh_config" });
+    expect(c.account.github).toEqual({ infra_repo: "example-org/infra", ssh_config_branch: "ssh-config", ssh_config_file: "ssh_config", snapshot_branch: "snapshot" });
     expect(c.account.ssh_config.user).toBe("ubuntu");
   });
 });

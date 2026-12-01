@@ -287,7 +287,7 @@ type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "
   external_people?: string[];
   oneuptime?: Omit<NonNullable<AccountConfig["oneuptime"]>, "probes"> & { probes?: Record<string, string> };
   cloudflare: Omit<AccountConfig["cloudflare"], "guards"> & { guards?: Partial<AccountConfig["cloudflare"]["guards"]> };
-  github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string };
+  github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string; snapshot_branch?: string };
   ssh_config: { title: string; user?: string };
 };
 
@@ -301,6 +301,11 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
   }
   const ids = Object.values(cf.service_tokens);
   if (new Set(ids).size !== ids.length) ctx.err(["cloudflare", "service_tokens"], "two names point at the same service token id", "invalid");
+  const ssh_config_branch = raw.github.ssh_config_branch ?? "ssh-config";
+  const snapshot_branch = raw.github.snapshot_branch ?? "snapshot";
+  if (snapshot_branch === "main" || snapshot_branch === "master" || snapshot_branch === ssh_config_branch) {
+    ctx.err(["github", "snapshot_branch"], `snapshot_branch "${snapshot_branch}" must not be main, master or the ssh config branch`, "snapshot-branch");
+  }
   const { oneuptime, ...rest } = raw;
   return {
     ...rest,
@@ -312,8 +317,9 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
     },
     github: {
       infra_repo: raw.github.infra_repo,
-      ssh_config_branch: raw.github.ssh_config_branch ?? "ssh-config",
+      ssh_config_branch,
       ssh_config_file: raw.github.ssh_config_file ?? "ssh_config",
+      snapshot_branch,
     },
     ssh_config: { title: raw.ssh_config.title, user: raw.ssh_config.user ?? "ubuntu" },
     email_domain: raw.email_domain.toLowerCase(),
