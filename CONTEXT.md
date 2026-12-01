@@ -32,7 +32,7 @@ _Avoid_: unused, orphan, dead droplet
 ## Relationships
 
 - A **Droplet file** holds several **Who-lists**
-- A **Droplet file** with a **Taken hostname** fails the PR check
+- A PR that introduces a **Taken hostname** fails the PR check; one already on `main` is only a warning
 - **Nothing reaches it** is computed from all **Droplet files** together, never stored in one
 
 ## Example dialogue

@@ -136,10 +136,15 @@ PR, ahead of the UI.
 
 - A **taken hostname** is a droplet's name, or a name in its `web.hostnames`, that is:
   1. covered by a Cloudflare Access app or tunnel ingress rule the tool didn't create; or
-  2. held by a DNS record the tool didn't create, **unless** that record points at the droplet's own
-     public IP (an existing site waiting for cutover). A new droplet (one with a `profile`, or not found in
+  2. held by a DNS record the tool didn't create, **unless** that record points at the droplet itself
+     (an A record to its own public IP, or a CNAME to one of its own hostnames: an existing site
+     waiting for cutover, in the record shapes `src/cloudflare/plan.ts` already treats as cutover). A new droplet (one with a `profile`, or not found in
      DigitalOcean) has no IP yet, so any such record counts.
-- A taken hostname is an **error**: the check fails and apply refuses. Today these cases are the
+- **Scope (decided)**: a taken hostname is an **error** only when the PR **introduces** that name: a new
+  droplet file, or a name added to `web.hostnames`. `checkChange` already has the base and the head.
+  Names already on `main` keep today's warning-and-skip, so a hand-made change in the Cloudflare
+  dashboard can't block every later apply.
+- An introduced taken hostname is an **error**: the check fails and apply refuses. Today these cases are the
   `cloudflare-conflict` warning (foreign app or route) and the `cloudflare-awaiting-cutover` warning
   (foreign DNS). Only the "points at its own IP" DNS case stays an `awaiting-cutover` warning.
 - The latest plan on `infra` (PR #4) has none of these warnings, so nothing on `main` starts failing.
