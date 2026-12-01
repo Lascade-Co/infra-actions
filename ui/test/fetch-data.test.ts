@@ -2,9 +2,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { gzipSync } from "zlib";
 import { create } from "tar";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { buildData } from "../scripts/fetch-data.ts";
+import { buildData, run, summaryLine } from "../scripts/fetch-data.ts";
 
 const examples = join(dirname(fileURLToPath(import.meta.url)), "../../examples/infra");
 const token = "tok-123";
@@ -13,6 +14,29 @@ const snapshot = { version: 1, generated_at: "2026-01-01T00:00:00Z", droplets: [
 
 let tmp: string;
 let tarball: Buffer;
+
+// A hand-made gzipped ustar archive, so a test can use any entry name.
+function rawTar(entries: [string, string][]): Buffer {
+  const blocks: Buffer[] = [];
+  for (const [name, text] of entries) {
+    const body = Buffer.from(text);
+    const h = Buffer.alloc(512);
+    h.write(name, 0, "utf8");
+    h.write("0000644\0", 100);
+    h.write("0000000\0", 108);
+    h.write("0000000\0", 116);
+    h.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
+    h.write("00000000000\0", 136);
+    h.write("        ", 148);
+    h.write("0", 156);
+    h.write("ustar\0" + "00", 257);
+    const sum = h.reduce((a, b) => a + b, 0);
+    h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+    blocks.push(h, body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(blocks));
+}
 
 beforeAll(async () => {
   tmp = mkdtempSync(join(tmpdir(), "fetch-data-test-"));
@@ -29,21 +53,32 @@ beforeAll(async () => {
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
-function fakeFetch(snapshotStatus = 200) {
+interface Opts {
+  snapshotStatus?: number;
+  snapshotText?: string;
+  tarball?: Buffer;
+  tarballStatus?: number;
+}
+
+function fakeFetch(o: Opts = {}) {
   const calls: { url: string; auth: string | null }[] = [];
   const fn = (async (url: string, init?: RequestInit) => {
     calls.push({ url, auth: new Headers(init?.headers).get("Authorization") });
-    if (url.endsWith("/tarball/main")) return new Response(new Uint8Array(tarball));
+    if (url.endsWith("/tarball/main")) {
+      return o.tarballStatus ? new Response("x", { status: o.tarballStatus }) : new Response(new Uint8Array(o.tarball ?? tarball));
+    }
     if (url.endsWith("/commits/main")) return Response.json({ sha: "abc123", commit: { committer: { date: "2026-02-03T04:05:06Z" } } });
     if (url.includes("/contents/snapshot.json")) {
-      return snapshotStatus === 200
-        ? Response.json({ content: Buffer.from(JSON.stringify(snapshot)).toString("base64") })
-        : new Response("nope", { status: snapshotStatus });
+      if (o.snapshotStatus && o.snapshotStatus !== 200) return new Response("x", { status: o.snapshotStatus });
+      const text = o.snapshotText ?? JSON.stringify(snapshot);
+      return Response.json({ content: Buffer.from(text).toString("base64") });
     }
     return new Response("?", { status: 500 });
   }) as unknown as typeof fetch;
   return { fn, calls };
 }
+
+const withAccount = (yaml: string) => rawTar([["org-infra-abc123/account.yaml", yaml], ["org-infra-abc123/droplets/a.example.com.yaml", "x: 1\n"]]);
 
 describe("buildData", () => {
   it("uses examples off main", async () => {
@@ -52,6 +87,7 @@ describe("buildData", () => {
     expect(d.source).toBe("examples");
     expect(d.commit).toBeNull();
     expect(Object.keys(d.files)).toContain("account.yaml");
+    expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
   });
 
@@ -59,6 +95,15 @@ describe("buildData", () => {
     const f = vi.fn();
     const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
+    expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("uses examples without INFRA_REPO", async () => {
+    const f = vi.fn();
+    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token }, f as unknown as typeof fetch, examples);
+    expect(d.source).toBe("examples");
+    expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
   });
 
@@ -71,19 +116,82 @@ describe("buildData", () => {
     expect(d.snapshot?.droplets).toHaveLength(1);
     expect(calls).toHaveLength(3);
     for (const c of calls) expect(c.auth).toBe(`Bearer ${token}`);
+    expect(calls[2]!.url).toContain("ref=snapshot");
   });
 
-  it("missing snapshot is null", async () => {
-    const d = await buildData(env, fakeFetch(404).fn, examples);
+  it("reads the snapshot from account.yaml's snapshot_branch", async () => {
+    const { fn, calls } = fakeFetch({ tarball: withAccount("github:\n  infra_repo: org/infra\n  snapshot_branch: foo\n") });
+    await buildData(env, fn, examples);
+    expect(calls[2]!.url).toContain("ref=foo");
+    expect(calls[2]!.url).not.toContain("ref=snapshot");
+  });
+
+  it("missing snapshot (404) is null", async () => {
+    const d = await buildData(env, fakeFetch({ snapshotStatus: 404 }).fn, examples);
     expect(d.source).toBe("infra");
     expect(d.snapshot).toBeNull();
   });
 
-  it("logs counts only", async () => {
-    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
-    await buildData(env, fakeFetch().fn, examples);
-    const lines = spy.mock.calls.map((c) => c.join(" "));
-    spy.mockRestore();
-    for (const l of lines) expect(l).not.toContain("example.com");
+  it.each([["not json"], [JSON.stringify({ version: 2, droplets: [] })], [JSON.stringify({ version: 1 })]])(
+    "an invalid snapshot (%s) is null",
+    async (text) => {
+      const d = await buildData(env, fakeFetch({ snapshotText: text }).fn, examples);
+      expect(d.snapshot).toBeNull();
+    },
+  );
+
+  it.each([401, 403, 500])("a %i on the snapshot fails the build", async (status) => {
+    await expect(buildData(env, fakeFetch({ snapshotStatus: status }).fn, examples)).rejects.toThrow(
+      `fetching the snapshot failed (HTTP ${status})`,
+    );
+  });
+
+  it("ignores tar entries with .. or absolute paths", async () => {
+    const t = rawTar([
+      ["org-infra-abc123/account.yaml", "a: 1\n"],
+      ["org-infra-abc123/droplets/../droplets/evil.example.com.yaml", "x\n"],
+      ["/droplets/abs.example.com.yaml", "x\n"],
+      ["../droplets/up.example.com.yaml", "x\n"],
+    ]);
+    const d = await buildData(env, fakeFetch({ tarball: t }).fn, examples);
+    expect(Object.keys(d.files)).toEqual(["account.yaml"]);
+  });
+});
+
+describe("run (what the build prints)", () => {
+  let out: string;
+  beforeAll(() => {
+    out = join(tmp, "out/data.json");
+  });
+
+  it("prints counts only", async () => {
+    const logs: string[] = [];
+    const code = await run(env, fakeFetch().fn, examples, out, (l) => logs.push(l), (l) => logs.push(l));
+    expect(code).toBe(0);
+    expect(logs).toEqual(["data: infra, 3 files, 1 droplets, snapshot 1"]);
+    expect(JSON.parse(readFileSync(out, "utf8")).source).toBe("infra");
+  });
+
+  it("summaryLine names no file or droplet", () => {
+    const line = summaryLine({ source: "infra", files: { "droplets/a.example.com.yaml": "x" }, commit: null, snapshot: null });
+    expect(line).toBe("data: infra, 1 files, 1 droplets, snapshot none");
+  });
+
+  it("prints a step-named error without repo, path or names", async () => {
+    const logs: string[] = [];
+    const code = await run(env, fakeFetch({ tarballStatus: 404 }).fn, examples, out, (l) => logs.push(l), (l) => logs.push(l));
+    expect(code).toBe(1);
+    expect(logs).toEqual(["data: fetching the infra tarball failed (HTTP 404)"]);
+    for (const l of logs) for (const bad of ["org/infra", "example.com", token, "droplets/"]) expect(l).not.toContain(bad);
+  });
+
+  it("does not echo an unexpected error's message", async () => {
+    const logs: string[] = [];
+    const boom = (async () => {
+      throw new Error("https://api.github.com/repos/org/infra/tarball/main refused");
+    }) as unknown as typeof fetch;
+    const code = await run(env, boom, examples, out, (l) => logs.push(l), (l) => logs.push(l));
+    expect(code).toBe(1);
+    expect(logs).toEqual(["data: fetching the infra tarball failed (network error)"]);
   });
 });

@@ -12,6 +12,7 @@ import type { Snapshot } from "../../src/snapshot/index.ts";
 import type { UiData } from "../src/data.ts";
 
 const API = "https://api.github.com/repos";
+const JSON_ACCEPT = "application/vnd.github+json";
 const KEEP = /^(account\.yaml|droplets\/.+|profiles\/.+)$/;
 
 async function readExamples(dir: string): Promise<Record<string, string>> {
@@ -40,8 +41,11 @@ async function readTarball(body: Uint8Array): Promise<Record<string, string>> {
     const parser = new Parser({
       onReadEntry: (entry) => {
         // Drop the top folder GitHub wraps the repo in.
-        const path = entry.path.split("/").slice(1).join("/");
-        if (entry.type !== "File" || !KEEP.test(path)) {
+        const parts = entry.path.split("/");
+        const path = parts.slice(1).join("/");
+        // Refuse absolute and parent-relative paths before looking at the name.
+        const unsafe = parts[0] === "" || parts.includes("..");
+        if (unsafe || entry.type !== "File" || !KEEP.test(path)) {
           entry.resume();
           return;
         }
@@ -69,20 +73,25 @@ export async function buildData(
   if (env.CF_PAGES_BRANCH !== "main" || !token || !repo) {
     return { source: "examples", files: await readExamples(examplesDir), commit: null, snapshot: null };
   }
-  const get = async (step: string, url: string, accept: string, optional = false): Promise<Response | undefined> => {
-    const res = await fetchFn(url, {
-      headers: { Authorization: `Bearer ${token}`, Accept: accept, "X-GitHub-Api-Version": "2022-11-28" },
-    });
+  // Only a 404 may be tolerated (notFoundOk); any other failure fails the build, naming the step only.
+  const get = async (step: string, url: string, notFoundOk = false): Promise<Response | undefined> => {
+    let res: Response;
+    try {
+      res = await fetchFn(url, {
+        headers: { Authorization: `Bearer ${token}`, Accept: JSON_ACCEPT, "X-GitHub-Api-Version": "2022-11-28" },
+      });
+    } catch {
+      throw new Error(`${step} failed (network error)`);
+    }
     if (res.ok) return res;
-    if (optional) return undefined;
+    if (notFoundOk && res.status === 404) return undefined;
     throw new Error(`${step} failed (HTTP ${res.status})`);
   };
-  const json = "application/vnd.github+json";
 
-  const tarball = await get("fetching the infra tarball", `${API}/${repo}/tarball/main`, "application/vnd.github+json");
+  const tarball = await get("fetching the infra tarball", `${API}/${repo}/tarball/main`);
   const files = await readTarball(new Uint8Array(await tarball!.arrayBuffer()));
 
-  const commitRes = await get("fetching the head commit", `${API}/${repo}/commits/main`, json);
+  const commitRes = await get("fetching the head commit", `${API}/${repo}/commits/main`);
   const c = (await commitRes!.json()) as { sha: string; commit: { committer: { date: string } } };
   const commit = { sha: c.sha, date: c.commit.committer.date };
 
@@ -97,7 +106,6 @@ export async function buildData(
   const snapRes = await get(
     "fetching the snapshot",
     `${API}/${repo}/contents/snapshot.json?ref=${encodeURIComponent(branch)}`,
-    json,
     true,
   );
   if (snapRes) {
@@ -107,22 +115,44 @@ export async function buildData(
   return { source: "infra", files, commit, snapshot };
 }
 
-async function main(): Promise<void> {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const data = await buildData(process.env, fetch, join(here, "../../examples/infra"));
-  const out = join(here, "../src/generated/data.json");
-  await mkdir(dirname(out), { recursive: true });
-  await writeFile(out, JSON.stringify(data));
+/** The one line the build prints: counts only, never a name. */
+export function summaryLine(data: UiData): string {
   const names = Object.keys(data.files);
   const droplets = names.filter((n) => n.startsWith("droplets/")).length;
-  console.log(
-    `data: ${data.source}, ${names.length} files, ${droplets} droplets, snapshot ${data.snapshot ? data.snapshot.droplets.length : "none"}`,
-  );
+  return `data: ${data.source}, ${names.length} files, ${droplets} droplets, snapshot ${data.snapshot ? data.snapshot.droplets.length : "none"}`;
+}
+
+/** Builds, writes outFile and prints the summary (or the step-named error). Returns the exit code. */
+export async function run(
+  env: Record<string, string | undefined>,
+  fetchFn: typeof fetch,
+  examplesDir: string,
+  outFile: string,
+  log: (line: string) => void,
+  logError: (line: string) => void,
+): Promise<number> {
+  try {
+    const data = await buildData(env, fetchFn, examplesDir);
+    await mkdir(dirname(outFile), { recursive: true });
+    await writeFile(outFile, JSON.stringify(data));
+    log(summaryLine(data));
+    return 0;
+  } catch (e) {
+    // Only our own step-named errors are printed; anything else could carry a path or URL.
+    logError(`data: ${e instanceof Error && /^fetching .* failed \(/.test(e.message) ? e.message : "failed"}`);
+    return 1;
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main().catch((e: unknown) => {
-    console.error(`data: ${e instanceof Error ? e.message : "failed"}`);
-    process.exit(1);
-  });
+  const here = dirname(fileURLToPath(import.meta.url));
+  const code = await run(
+    process.env,
+    fetch,
+    join(here, "../../examples/infra"),
+    join(here, "../src/generated/data.json"),
+    console.log,
+    console.error,
+  );
+  process.exit(code);
 }
