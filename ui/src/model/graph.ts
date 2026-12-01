@@ -2,12 +2,12 @@
 // to which callers. Everything here is from the files (plus the snapshot's droplet list), not live
 // traffic. Ported from the approved map prototype.
 
-import type { AccountConfig, DropletFile, InfraConfig, PortSpec } from "../../../src/core/model.js";
+import type { AccountConfig, DropletFile, InfraConfig } from "../../../src/core/model.js";
 import { desiredMonitors, desiredWeb } from "../../../src/core/desired.js";
 import { formatPort, formatWho } from "../../../src/core/values.js";
 import type { Snapshot, SnapshotDroplet } from "../../../src/snapshot/index.js";
 
-export type CallerKind = "droplet" | "ip" | "tunnel" | "site" | "ssh" | "swarm";
+export type CallerKind = "droplet" | "ip" | "tunnel" | "site" | "ssh" | "swarm" | "health";
 export interface Caller {
   kind: CallerKind;
   name: string;
@@ -93,6 +93,13 @@ function originPort(file: DropletFile): string {
 
 const hasFile = (m: MapModel, name: string): boolean => m.nodes.some((n) => n.name === name && n.file);
 
+/** "8000-8010/tcp" or "22/tcp" (as formatPort writes them) -> the range and protocol. */
+function portRange(key: string): { from: number; to: number; protocol: string } {
+  const [ports = "", protocol = ""] = key.split("/");
+  const [from = NaN, to = from] = ports.split("-").map(Number);
+  return { from, to, protocol };
+}
+
 const portOrder = (p: string): number => parseInt(p, 10) + (p.endsWith("/udp") ? 0.5 : 0);
 
 /** Open ports of a droplet and who is declared to use each, sorted by port number, udp after tcp. */
@@ -105,17 +112,11 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     l.push(c);
     P.set(p, l);
   };
-  // A declared range keeps its own row and is also listed under every single-port row it covers.
-  const ranges: Array<{ from: number; to: number; protocol: string; caller: Caller }> = [];
-  const addSpec = (p: PortSpec, c: Caller): void => {
-    add(formatPort(p), c);
-    if (p.from !== p.to) ranges.push({ from: p.from, to: p.to, protocol: p.protocol, caller: c });
-  };
   for (const a of file.allow.droplet) {
-    for (const p of a.ports) addSpec(p, { kind: "droplet", name: a.from, note: a.note, known: hasFile(m, a.from) });
+    for (const p of a.ports) add(formatPort(p), { kind: "droplet", name: a.from, note: a.note, known: hasFile(m, a.from) });
   }
-  for (const a of file.allow.ip) for (const p of a.ports) addSpec(p, { kind: "ip", name: a.from, note: a.note });
-  for (const a of file.allow.tunnel) addSpec(a.port, { kind: "tunnel", name: a.route, note: a.who.map(formatWho).join(", ") });
+  for (const a of file.allow.ip) for (const p of a.ports) add(formatPort(p), { kind: "ip", name: a.from, note: a.note });
+  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route, note: a.who.map(formatWho).join(", ") });
   const web = desiredWeb(file);
   if (web) {
     add(originPort(file), {
@@ -125,16 +126,23 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     });
   }
   add("22/tcp", { kind: "ssh", name: "Cloudflare SSH", note: file.ssh.join(", ") });
+  // health: is checked by the region's OneUptime probe on the private IP, over tcp either way.
+  if (file.health) add(`${file.health.port}/tcp`, { kind: "health", name: "OneUptime health probe", note: `${file.health.type} ${file.health.raw}` });
   if (file.swarm) {
     const peers = (m.clusters.get(file.swarm.cluster) ?? []).filter((n) => n !== name);
     if (file.swarm.role === "manager") add("2377/tcp", { kind: "swarm", name: `swarm ${file.swarm.cluster} members`, peers });
     for (const p of ["7946/tcp", "7946/udp", "4789/udp"]) add(p, { kind: "swarm", name: `swarm ${file.swarm.cluster} peers`, peers });
   }
-  for (const [key, list] of P) {
-    const single = key.match(/^(\d+)\/(tcp|udp)$/);
-    if (!single) continue;
-    const port = Number(single[1]);
-    for (const r of ranges) if (r.protocol === single[2] && r.from <= port && port <= r.to && !list.includes(r.caller)) list.push(r.caller);
+  // A row (one port or a range) also lists the callers of every other row it overlaps on the same
+  // protocol: a range under each port it covers, and each port and overlapping range under a range.
+  // Only each row's own callers are passed on, so a range never inherits a port it doesn't contain.
+  const rows = [...P].map(([key, own]) => ({ key, own: [...own], ...portRange(key) }));
+  for (const r of rows) {
+    const list = P.get(r.key)!;
+    for (const o of rows) {
+      if (o === r || o.protocol !== r.protocol || o.to < r.from || r.to < o.from) continue;
+      for (const c of o.own) if (!list.includes(c)) list.push(c);
+    }
   }
   return [...P.entries()].sort((a, b) => portOrder(a[0]) - portOrder(b[0]));
 }
@@ -145,17 +153,17 @@ export function outbound(m: MapModel, name: string): Edge[] {
 }
 
 /**
- * Nothing the files declare reaches this droplet but SSH: no site, no swarm, no allow entry, and no
- * other droplet it calls. From the files, not live traffic. A droplet with no file has nothing declared
+ * Nothing the files declare reaches this droplet but SSH: no site, no health probe, no swarm, no allow
+ * entry, and no other droplet it calls. From the files, not live traffic. A droplet with no file has nothing declared
  * either way, so it is never reported.
  */
 export function nothingReachesIt(m: MapModel, name: string): boolean {
   const f = fileOf(m, name);
   if (!f) return false;
-  return !f.web && !f.swarm && !f.allow.droplet.length && !f.allow.ip.length && !f.allow.tunnel.length && outbound(m, name).length === 0;
+  return !f.web && !f.health && !f.swarm && !f.allow.droplet.length && !f.allow.ip.length && !f.allow.tunnel.length && outbound(m, name).length === 0;
 }
 
-const SYSTEM: readonly CallerKind[] = ["site", "ssh", "swarm"];
+const SYSTEM: readonly CallerKind[] = ["site", "ssh", "swarm", "health"];
 
 /** What to do about one port, from its callers. */
 export function portVerdict(callers: Caller[]): { keep: boolean; text: string } {

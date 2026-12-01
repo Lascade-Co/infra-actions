@@ -172,7 +172,7 @@ describe("lit", () => {
     expect([...lit(m, "shop.example.com", "80/tcp").nodes]).toEqual(["shop.example.com"]);
   });
 
-  it("a range caller is lit on every port it covers", () => {
+  it("a range caller is lit on every port it covers, and a range lights the ports inside it", () => {
     const DB = "droplets/db.example.com.yaml";
     const db = base[DB]!.replace("ports: [5432/tcp]\n    - from: worker", "ports: [5432/tcp, 9000/tcp]\n    - from: worker");
     expect(db).toContain("9000/tcp]");
@@ -181,7 +181,8 @@ describe("lit", () => {
     const l = lit(m2, "db.example.com", "9000/tcp");
     expect([...l.nodes].sort()).toEqual(["db.example.com", "shop.example.com", "worker.example.com"]);
     expect(l.edges.map((e) => e.from).sort()).toEqual(["shop.example.com", "worker.example.com"]);
-    expect([...lit(m2, "db.example.com", "9000-9001/tcp").nodes].sort()).toEqual(["db.example.com", "worker.example.com"]);
+    // The range row lists the single port inside it too: closing the range would cut shop's 9000.
+    expect([...lit(m2, "db.example.com", "9000-9001/tcp").nodes].sort()).toEqual(["db.example.com", "shop.example.com", "worker.example.com"]);
   });
 
   it("no port lights callers, callees and swarm peers", () => {

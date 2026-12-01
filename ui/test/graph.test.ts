@@ -135,6 +135,42 @@ describe("ranges", () => {
     expect(r.get("70-90/udp")!.some((c) => c.kind === "droplet")).toBe(true);
   });
 
+  it("a range row keeps open when it covers ssh and the site port", () => {
+    const r = rows(withAllow("allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [20-90/tcp]\n"));
+    const range = r.get("20-90/tcp")!;
+    expect(range.some((c) => c.kind === "ssh")).toBe(true);
+    expect(range.some((c) => c.kind === "site")).toBe(true);
+    expect(portVerdict(range).keep).toBe(true);
+  });
+
+  it("overlapping ranges merge their callers, and only what each range contains", () => {
+    const r = rows(
+      withAllow(
+        "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [20-30/tcp]\n  droplet:\n    - from: worker.example.com\n      ports: [25-40/tcp]\n",
+      ),
+    );
+    const a = r.get("20-30/tcp")!;
+    const b = r.get("25-40/tcp")!;
+    expect(a.some((c) => c.kind === "droplet" && c.name === "worker.example.com")).toBe(true);
+    expect(b.some((c) => c.kind === "ip" && c.name === "203.0.113.0/24")).toBe(true);
+    expect(a.some((c) => c.kind === "ssh")).toBe(true);
+    expect(b.some((c) => c.kind === "ssh")).toBe(false);
+    // the site's port 80 is in neither range
+    for (const l of [a, b]) expect(l.some((c) => c.kind === "site")).toBe(false);
+    // each caller once
+    expect(a.filter((c) => c.kind === "ip").length).toBe(1);
+  });
+
+  it("a range row covering swarm ports keeps open", () => {
+    const m = buildMap(
+      load({ "droplets/worker-2.example.com.yaml": base["droplets/worker-2.example.com.yaml"]!.replace("allow:\n", "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [7000-8000/udp]\n") }),
+      null,
+    );
+    const r = new Map(inboundByPort(m, "worker-2.example.com"));
+    expect(r.get("7000-8000/udp")!.some((c) => c.kind === "swarm")).toBe(true);
+    expect(portVerdict(r.get("7000-8000/udp")!).keep).toBe(true);
+  });
+
   it("non-default https origin port", () => {
     const r = rows(withAllow("allow: {}\n", "https://{ip}:8443"));
     expect(r.get("8443/tcp")!.some((c) => c.kind === "site")).toBe(true);
@@ -142,9 +178,37 @@ describe("ranges", () => {
   });
 });
 
+describe("health", () => {
+  const WORKER = "droplets/worker.example.com.yaml";
+  it("an http health probe is a system caller of its port", () => {
+    const m = buildMap(load(), null);
+    const r = new Map(inboundByPort(m, "worker.example.com"));
+    const callers = r.get("8080/tcp")!;
+    expect(callers.some((c) => c.kind === "health")).toBe(true);
+    expect(portVerdict(callers).keep).toBe(true);
+  });
+
+  it("a tcp health probe is a system caller of its port, and ranges over it keep open", () => {
+    const text =
+      base[WORKER]!.replace(/^health:\n {2}http: .*$/m, "health:\n  tcp: 6379") + "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [6000-7000/tcp]\n";
+    const r = new Map(inboundByPort(buildMap(load({ [WORKER]: text }), null), "worker.example.com"));
+    expect(r.get("6379/tcp")!.some((c) => c.kind === "health")).toBe(true);
+    expect(r.has("8080/tcp")).toBe(false);
+    expect(portVerdict(r.get("6000-7000/tcp")!).keep).toBe(true);
+  });
+
+  it("a droplet with only ssh and health is reached", () => {
+    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nssh: [admins]\nowners: [admins]\nhealth:\n  tcp: 9000\n" });
+    expect(nothingReachesIt(buildMap(c, null), "lonely.example.com")).toBe(false);
+  });
+});
+
 describe("portVerdict", () => {
   it("verdict keeps system ports", () => {
     expect(portVerdict([{ kind: "site", name: "Cloudflare tunnel → site" }]).keep).toBe(true);
+  });
+  it("keeps for a health probe", () => {
+    expect(portVerdict([{ kind: "health", name: "OneUptime health probe" }]).keep).toBe(true);
   });
   it("keeps for ssh, swarm and mixed system plus declared", () => {
     expect(portVerdict([{ kind: "ssh", name: "Cloudflare SSH" }]).keep).toBe(true);

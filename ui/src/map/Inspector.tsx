@@ -148,7 +148,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
   );
 }
 
-const KIND: Record<Caller["kind"], string> = { droplet: "DO", ip: "IP", tunnel: "TN", site: "WEB", ssh: "SSH", swarm: "SW" };
+const KIND: Record<Caller["kind"], string> = { droplet: "DO", ip: "IP", tunnel: "TN", site: "WEB", ssh: "SSH", swarm: "SW", health: "MON" };
 
 function Who({ list, account }: { list: string[]; account: AccountConfig }) {
   return (
@@ -310,7 +310,7 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
     <>
       {nothingReachesIt(m, node.name) && (
         <div class="callout">
-          <b>Nothing reaches it.</b> No site, not in a swarm, no inbound rule and no other droplet calls it. Only SSH reaches it. {NOTE}
+          <b>Nothing reaches it.</b> No site, no health probe, not in a swarm, no inbound rule and no other droplet calls it. Only SSH reaches it. {NOTE}
         </div>
       )}
       <div class="sec">
