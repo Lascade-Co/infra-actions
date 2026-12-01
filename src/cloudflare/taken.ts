@@ -1,6 +1,7 @@
 // Taken hostnames: a droplet name or web.hostnames entry that something the tool didn't create
-// already holds in Cloudflare. The planner lists them for every droplet with a file (Plan.taken);
-// planCloudflare makes the ones the PR introduces a `hostname-taken` error. Pure: no API call.
+// already holds in Cloudflare. The planner lists them for every droplet with a site and every droplet
+// it is about to create (Plan.taken); planCloudflare makes the ones the PR introduces a
+// `hostname-taken` error. Pure: no API call.
 
 import {
   appDomains,
@@ -86,8 +87,10 @@ export function takenReasons(
 
 /**
  * One entry per droplet name and web.hostnames entry with at least one reason, for every droplet
- * with a file (with a site or not). ssh-/vpc- names are the tool's own and are left out. A droplet
- * the tool is about to create has no "itself" yet: every record not the tool's counts.
+ * with a file that has a site or that the tool is about to create. An existing droplet without a
+ * site is skipped: the tool writes nothing at its name, so adopting it must not fail. ssh-/vpc-
+ * names are the tool's own and are left out. A droplet the tool is about to create has no "itself"
+ * yet: every record not the tool's counts.
  */
 export function takenHostnames(
   drops: readonly Drop[],
@@ -97,7 +100,7 @@ export function takenHostnames(
 ): TakenHostname[] {
   const out: TakenHostname[] = [];
   for (const d of drops) {
-    if (!d.dd) continue;
+    if (!d.dd || (!d.dd.web && !d.pending)) continue;
     const names = [...new Set([d.name, ...(d.dd.web?.extraHostnames ?? [])].map(lc))].filter((h) => !isReservedName(h));
     const self: DropletSelf = d.pending ? { publicIps: [], ownHostnames: [] } : { publicIps: d.publicIps, ownHostnames: names };
     for (const h of names) {

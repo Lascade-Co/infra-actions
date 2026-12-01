@@ -303,8 +303,8 @@ export interface Plan {
   dependents: Dependent[];
   readErrors: boolean;
   /**
-   * Droplet names and web.hostnames entries (every droplet with a file) that something the tool
-   * didn't create holds; planCloudflare makes the ones the PR introduces an error.
+   * Droplet names and web.hostnames entries (droplets with a site, and droplets about to be created)
+   * that something the tool didn't create holds; planCloudflare makes the ones the PR introduces an error.
    */
   taken: TakenHostname[];
   /** Droplet name a site hostname belongs to (from the droplet files), or the hostname itself. */
@@ -785,7 +785,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     { diag, conflict, skipped, warn, readError },
   );
 
-  // Taken names, for every droplet with a file: "foreign" ingress is what the sites' conflicts use;
+  // Taken names, for droplets with a site and droplets about to be created: "foreign" ingress is what the sites' conflicts use;
   // a foreign app is any app the tool didn't create (so its own healthcheck app on <name>/healthcheck
   // never takes <name>).
   const taken = takenHostnames(drops, (h) => (web.recsByName.get(h) ?? []).map((x) => x.record), foreignAppsByHost(snap.apps, isToolApp), web.foreignIngress);

@@ -1,6 +1,7 @@
 // Taken hostnames: a droplet name or web.hostnames entry the PR introduces that something the tool
 // didn't create already holds in Cloudflare (an Access app, a tunnel ingress rule, a DNS record) is a
-// `hostname-taken` error. Names the PR doesn't introduce keep today's warnings. Everything here is fake.
+// `hostname-taken` error. Names the PR doesn't introduce keep today's warnings. The name of an existing
+// droplet without a site isn't checked: the tool writes nothing there. Everything here is fake.
 
 import { describe, expect, it } from "vitest";
 import type { ModulePlan } from "../../src/core/plan.js";
@@ -40,7 +41,11 @@ describe("hostname-taken", () => {
         message: expect.stringContaining(`CNAME ${NEW} -> pages.example.net`),
       },
     ]);
-    expect(taken(p)[0]!.message).toMatch(new RegExp(`^${NEW} is already used in Cloudflare by something the tool didn't create \\(.*\\)\\. Pick another name, or remove or rename that object first\\.$`));
+    expect(taken(p)[0]!.message).toMatch(
+      new RegExp(`^${NEW} is already used in Cloudflare by something the tool didn't create \\(.*\\)\\. Pick another name, or remove or rename that object first\\. If this pull request didn't add the name, update its branch from main\\.$`),
+    );
+    // The warning still shows beside the error.
+    expect(codes(p, "cloudflare-awaiting-cutover")).toEqual([expect.stringMatching(new RegExp(`^${NEW}: awaiting cutover`))]);
   });
 
   it("errors when a new web.hostnames entry is covered by an Access app the tool didn't create", async () => {
@@ -49,6 +54,8 @@ describe("hostname-taken", () => {
     const p = await plan(f, [BRAND]);
     expect(taken(p)).toEqual([expect.objectContaining({ level: "error", path: "web.hostnames[0]", droplet: SHOP, file: `droplets/${SHOP}.yaml` })]);
     expect(taken(p)[0]!.message).toContain(`"Infra UI"`);
+    // The warning still shows beside the error.
+    expect(codes(p, "cloudflare-conflict")).toEqual([expect.stringContaining(`site ${BRAND}: Access app "Infra UI" already covers ${BRAND}`)]);
   });
 
   it("errors when a foreign tunnel ingress rule serves the name", async () => {
@@ -111,12 +118,12 @@ describe("hostname-taken", () => {
     expect(taken(await plan(f, [NEW]))).toEqual([]);
   });
 
-  it("checks the name of a droplet without web", async () => {
+  it("checks the name of a new droplet without web", async () => {
     const f = exampleFixture();
-    f.droplets.push(droplet(11, "db.example.com", "nyc1", "10.0.0.21", ["env-prod"]));
+    f.toCreate["db.example.com"] = { env: "prod" };
     f.apps.push({ id: "legacy-db", name: "Legacy DB", type: "self_hosted", domain: "db.example.com/admin" });
     f.dns[Z_COM]!.push(rec("txt", "db.example.com", "TXT", "v=spf1 -all"));
-    f.dns[Z_COM]!.push(rec("own", "db.example.com", "A", "203.0.113.11")); // its own public IP: not a reason
+    f.dns[Z_COM]!.push(rec("a", "db.example.com", "A", "203.0.113.11"));
     f.tunnels[T_NYC1]!.config!.ingress!.unshift({ hostname: "db.example.com", service: "http://10.0.0.99:80" });
     const p = await plan(f, ["db.example.com"]);
     expect(taken(p)).toEqual([expect.objectContaining({ level: "error", path: "name", droplet: "db.example.com", file: "droplets/db.example.com.yaml" })]);
@@ -124,7 +131,17 @@ describe("hostname-taken", () => {
     expect(m).toContain(`"Legacy DB"`);
     expect(m).toContain(`tunnel ${T_NYC1}`);
     expect(m).toContain("TXT db.example.com -> v=spf1 -all");
-    expect(m).not.toContain("203.0.113.11");
+    expect(m).toContain("A db.example.com -> 203.0.113.11");
+  });
+
+  it("doesn't check the name of an existing droplet without web: adopting it writes nothing there", async () => {
+    const f = exampleFixture();
+    f.droplets.push(droplet(11, "db.example.com", "nyc1", "10.0.0.21", ["env-prod"]));
+    f.apps.push({ id: "legacy-db", name: "Legacy DB", type: "self_hosted", domain: "db.example.com/admin" });
+    f.dns[Z_COM]!.push(rec("txt", "db.example.com", "TXT", "v=spf1 -all"));
+    f.dns[Z_COM]!.push(rec("other", "db.example.com", "A", "203.0.113.99")); // not its own public IP
+    f.tunnels[T_NYC1]!.config!.ingress!.unshift({ hostname: "db.example.com", service: "http://10.0.0.99:80" });
+    expect(taken(await plan(f, ["db.example.com"]))).toEqual([]);
   });
 
   it("never counts the tool's own objects (site apps, healthcheck app, marked CNAME, route)", async () => {

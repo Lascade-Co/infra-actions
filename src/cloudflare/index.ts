@@ -137,7 +137,7 @@ function hostnameTaken(desired: DesiredState, taken: readonly TakenHostname[]): 
       file: dd.source,
       path: t.hostname === dd.name.toLowerCase() || i < 0 ? "name" : `web.hostnames[${i}]`,
       droplet: dd.name,
-      message: `${t.hostname} is already used in Cloudflare by something the tool didn't create (${t.reasons.join("; ")}). Pick another name, or remove or rename that object first.`,
+      message: `${t.hostname} is already used in Cloudflare by something the tool didn't create (${t.reasons.join("; ")}). Pick another name, or remove or rename that object first. If this pull request didn't add the name, update its branch from main.`,
     });
   }
   return out;
