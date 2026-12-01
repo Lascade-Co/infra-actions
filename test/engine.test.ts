@@ -19,7 +19,7 @@ const noFetch: EngineOptions["fetch"] = async () => {
   throw new Error("tests make no network calls");
 };
 
-async function run(mode: EngineOptions["mode"], fake: Partial<FakeOptions> = {}, env: Record<string, string> = {}) {
+async function run(mode: EngineOptions["mode"], fake: Partial<FakeOptions> = {}, env: Record<string, string> = {}, extra: Partial<EngineOptions> = {}) {
   const f = fakeModules({ droplets: EXISTING, ...fake });
   const report = await runEngine({
     mode,
@@ -29,6 +29,7 @@ async function run(mode: EngineOptions["mode"], fake: Partial<FakeOptions> = {},
     modules: f.modules,
     now: () => new Date("2026-11-19T00:00:00Z"),
     sleep: async () => {},
+    ...extra,
   });
   return { report, ...f };
 }
@@ -38,7 +39,7 @@ describe("engine: check", () => {
     const { report, calls, contexts } = await run("check");
     expect(contexts[0]!.allowWrites).toBe(false);
     expect(calls).toEqual(["checks", "observe droplets", "plan droplets", "observe cloudflare", "plan cloudflare"]);
-    expect(report.stages.every((s) => s.status === "ok")).toBe(true);
+    expect(report.stages.filter((s) => s.stage !== "write snapshot").every((s) => s.status === "ok")).toBe(true);
     expect(report.dropletFiles).toBe(6);
     expect(report.unmanaged).toEqual([{ id: 5, name: "build-box", region: "nyc1" }]);
     expect(report.credentials).toEqual([{ name: "INFRA_GH_TOKEN", expiresAt: "2027-01-01" }]);
@@ -108,6 +109,7 @@ describe("engine: apply", () => {
       "apply cloudflare 5",
       "apply firewall 0",
       "apply sshconfig 0",
+      "write snapshot",
     ]);
     const cf = report.applied.find((a) => a.module === "cloudflare")!;
     expect(cf.applied.every((o) => !o.pending)).toBe(true);
@@ -264,6 +266,71 @@ describe("engine: apply", () => {
     const { telegram, report } = await run("check", {}, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
     expect(telegram).toEqual([]);
     expect(report.stages.some((s) => s.stage === "notify telegram")).toBe(false);
+  });
+});
+
+describe("engine: droplet snapshot", () => {
+  const snapshotStage = (r: { stages: { stage: string }[] }) => r.stages.filter((s) => s.stage === "write snapshot");
+
+  it("drift writes the snapshot with every observed droplet and the managed flag", async () => {
+    const { report, calls, snapshots } = await run("drift", {}, {}, { infraCommit: "abc1234" });
+    expect(calls.filter((c) => c === "write snapshot")).toHaveLength(1);
+    const s = snapshots[0]!;
+    expect(s.droplets.map((d) => d.id).sort()).toEqual([1, 2, 3, 4, 5]);
+    expect(s.droplets.find((d) => d.name === "build-box")!.managed).toBe(false);
+    expect(s.droplets.filter((d) => d.managed)).toHaveLength(4);
+    expect(s.infra_commit).toBe("abc1234");
+    expect(s.taken_at).toBe("2026-11-19T00:00:00.000Z");
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "ok" }]);
+  });
+
+  it("check never writes the snapshot", async () => {
+    const { report, calls } = await run("check");
+    expect(calls).not.toContain("write snapshot");
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "check runs never write the snapshot" }]);
+  });
+
+  it("apply writes the snapshot after a passing apply, using the re-observed droplets", async () => {
+    const { report, calls, snapshots } = await run("apply");
+    expect(reportPassed(report)).toBe(true);
+    expect(calls.filter((c) => c === "write snapshot")).toHaveLength(1);
+    expect(calls.at(-1)).toBe("write snapshot");
+    const names = snapshots[0]!.droplets.map((d) => d.name);
+    expect(names).toHaveLength(7);
+    expect(names).toEqual(expect.arrayContaining(["staging-shop.example.com", "worker-2.example.com"]));
+    expect(snapshots[0]!.droplets.find((d) => d.name === "worker-2.example.com")!.managed).toBe(true);
+  });
+
+  it("apply with errors writes no snapshot", async () => {
+    const { report, calls } = await run("apply", { checkErrors: [{ level: "error", code: "x", message: "bad reference" }] });
+    expect(calls).not.toContain("write snapshot");
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "the apply did not pass: snapshot not written" }]);
+  });
+
+  it("a failed snapshot write is a warning and the run still passes", async () => {
+    const token = "x-infra-gh-token-value";
+    const failSnapshot = new Error(`HTTP 404 (${token}); the snapshot branch may not exist: create the snapshot branch once`);
+    const { report, calls } = await run("apply", { failSnapshot }, { INFRA_GH_TOKEN: token });
+    expect(calls).toContain("write snapshot");
+    const warning = report.diagnostics.find((d) => d.code === "snapshot-not-written")!;
+    expect(warning.level).toBe("warning");
+    expect(warning.message).toMatch(/^the droplet snapshot was not written: .*create the snapshot branch once/);
+    expect(JSON.stringify(report)).not.toContain(token);
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: expect.stringContaining("HTTP 404") }]);
+    expect(reportPassed(report)).toBe(true);
+  });
+
+  it("no observed droplets: no snapshot call, so an empty answer never blanks the snapshot", async () => {
+    const { report, calls } = await run("drift", { droplets: [] });
+    expect(calls).toContain("observe droplets");
+    expect(calls).not.toContain("write snapshot");
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "no droplets were observed: snapshot not written" }]);
+  });
+
+  it("observe droplets failed: no snapshot call", async () => {
+    const { report, calls } = await run("drift", { failObserve: { droplets: new Error("timeout") } });
+    expect(calls).not.toContain("write snapshot");
+    expect(snapshotStage(report)).toEqual([]);
   });
 });
 

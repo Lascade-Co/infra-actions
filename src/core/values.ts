@@ -110,3 +110,19 @@ export function parseWhoList(list: readonly string[]): WhoEntry[] {
   }
   return out;
 }
+
+/**
+ * Why `branch` may not hold the droplet snapshot, or undefined when it may. Refused: an empty
+ * name, a name starting with refs/ or heads/ (any case: GitHub would resolve it to another
+ * branch), and main, master or the ssh config branch in any case. The loader and
+ * SnapshotOnlyClient both use it.
+ */
+export function snapshotBranchProblem(branch: string, sshConfigBranch: string): string | undefined {
+  const b = branch.toLowerCase();
+  if (!b) return "the snapshot branch is empty";
+  if (b.startsWith("refs/") || b.startsWith("heads/")) return `the snapshot branch "${branch}" must be a plain branch name, not a ref (refs/... or heads/...)`;
+  if (b === "main" || b === "master" || b === sshConfigBranch.toLowerCase()) {
+    return `the snapshot branch "${branch}" must not be main, master or the ssh config branch (in any case)`;
+  }
+  return undefined;
+}

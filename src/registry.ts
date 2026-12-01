@@ -8,6 +8,8 @@ import { createDropletsProvider, type DropletsProvider } from "./droplets/index.
 import { createFirewallProvider } from "./firewall/index.js";
 import { createOneUptimeProvider, sendInvites } from "./oneuptime/index.js";
 import { renderTelegram, sendTelegram } from "./output/index.js";
+import type { Snapshot } from "./snapshot/index.js";
+import { writeSnapshot, type SnapshotWriteResult } from "./snapshot/write.js";
 import { createSshConfigProvider } from "./sshconfig/index.js";
 
 export interface Checks {
@@ -37,6 +39,11 @@ export interface Modules {
    * through the invite-only client. The engine calls it only from a passing check.
    */
   invites?: (ctx: RunContext, ops: PlanOp[]) => Promise<ApplyResult>;
+  /**
+   * apply (when it passed) and drift: commits snapshot.json to the snapshot branch when the
+   * droplets changed. Throws on failure; the engine turns that into a warning.
+   */
+  snapshot?: (ctx: RunContext, snapshot: Snapshot) => Promise<SnapshotWriteResult>;
 }
 
 export function createModules(ctx: RunContext): Modules {
@@ -51,5 +58,6 @@ export function createModules(ctx: RunContext): Modules {
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },
     invites: (c, ops) => sendInvites(c, ops),
+    snapshot: (c, s) => writeSnapshot(c, s),
   };
 }
