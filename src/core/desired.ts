@@ -153,6 +153,11 @@ export interface DesiredState {
   /** Droplets that exist but have no file: reported, never touched. */
   unmanaged: ObservedDroplet[];
   diagnostics: Diagnostic[];
+  /**
+   * The hostnames the PR introduces (droplet names and web.hostnames in the head, not in the base),
+   * lowercased. Absent when there is no base checkout to compare with.
+   */
+  introducedHostnames?: ReadonlySet<string>;
 }
 
 /** The tags a droplet the tool creates gets: the old firewall tag of its env (decision 20). */

@@ -22,6 +22,7 @@
 // Each stage is recorded in the report (ok / failed / not-implemented / skipped). Error text
 // is redacted of secret values and only ever reaches the detail file.
 
+import { introducedHostnames } from "./checks/index.js";
 import { buildDesired, type DesiredState } from "./core/desired.js";
 import { hasErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
@@ -326,6 +327,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const obs = await stages.run("observe droplets", () => modules.droplets.observeDroplets());
     if (!obs.ok) return undefined;
     const desired = buildDesired(config, obs.value.droplets);
+    if (base) desired.introducedHostnames = introducedHostnames(base, config);
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
     const droplets: Planned = { provider: modules.droplets, observed: obs.value };
     const dp = await stages.run("plan droplets", () => modules.droplets.diff(desired, obs.value));
