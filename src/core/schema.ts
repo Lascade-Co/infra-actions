@@ -22,6 +22,8 @@ function getValidators(): Record<SchemaKind, ValidateFunction> {
   const ajv = new Ajv({ allErrors: true, verbose: true, strict: true, strictTypes: false, strictRequired: false, useDefaults: false });
   // Annotation: a human message for a schema whose own errors would be unhelpful (oneOf, if/then, not).
   ajv.addKeyword({ keyword: "x-error", schemaType: "string" });
+  // Annotation: what each value of a multi-value enum means (shown as help by the staff UI).
+  ajv.addKeyword({ keyword: "x-enum-descriptions", schemaType: "object" });
   validators = {
     droplet: ajv.compile(readSchema("droplet")),
     profile: ajv.compile(readSchema("profile")),
