@@ -83,7 +83,11 @@ describe("layoutZones", () => {
     // A profile needs env, so this member has neither.
     const worker2 = base["droplets/worker-2.example.com.yaml"]!.replace(/^env: prod\n/m, "").replace(/^profile: .*\n/m, "");
     expect(worker2).not.toContain("env:");
-    const c = load({ "droplets/worker-2.example.com.yaml": worker2, ...Object.fromEntries([DROPLET("lone.example.com")]) });
+    // Another worker with a different env sorts before the manager by name: the manager's env still wins.
+    const c = load({
+      "droplets/worker-2.example.com.yaml": worker2,
+      ...Object.fromEntries([DROPLET("lone.example.com"), DROPLET("a-worker.example.com", "env: staging\nswarm:\n  cluster: jobs\n")]),
+    });
     const m = buildMap(c, null);
     const l = layoutZones(m, c.account, false);
     expect(l.zones.map((z) => [z.key, z.kind])).toEqual([
@@ -95,10 +99,11 @@ describe("layoutZones", () => {
     expect(l.zones[1]!.subtitle).toContain("internal");
     expect(zoneOf(l, "worker-2.example.com").key).toBe(zoneOf(l, "worker.example.com").key);
     expect(zoneOf(l, "worker.example.com").key).toBe("nyc1");
+    expect(zoneOf(l, "a-worker.example.com").key).toBe("blr1");
     expect(zoneOf(l, "tools.example.net").key).toBe("blr1");
     expect(zoneOf(l, "lone.example.com").key).toBe("noenv");
-    // The swarm is drawn as one cluster box holding both members.
-    expect(l.clusters.map((b) => b.cluster)).toEqual(["jobs"]);
+    // The swarm is drawn as one cluster box per zone its members are in.
+    expect(l.clusters.map((b) => b.cluster)).toEqual(["jobs", "jobs"]);
   });
 
   it("every node gets a position", () => {

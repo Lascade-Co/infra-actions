@@ -2,7 +2,6 @@
 // Behaviour follows the approved prototype (Zones layout). Positions come from layout.ts and the
 // pan/zoom maths from viewport.ts; the view transform is written straight to the DOM, not rendered.
 
-import type { RefObject } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { desiredWeb } from "../../../src/core/desired.js";
 import { loadInfraFiles } from "../../../src/core/loader.js";
@@ -11,6 +10,7 @@ import { data } from "../data";
 import { buildMap, nothingReachesIt, type MapModel, type MapNode } from "../model/graph";
 import { Inspector } from "./Inspector";
 import { card, edgePath, extraX, layoutZones, lit, NODE_H } from "./layout";
+import { Search } from "./Search";
 import { between, boundsOf, fitView, transform, zoomAt, type Area, type Bounds, type View } from "./viewport";
 
 export interface MapViewProps {
@@ -53,6 +53,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt }: MapViewProps & { confi
   const searchRef = useRef<HTMLInputElement>(null);
   const view = useRef<View>({ x: 0, y: 0, k: 1 });
   const anim = useRef(0);
+  const pendingFrame = useRef(0);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<Gesture | null>(null);
 
@@ -134,7 +135,10 @@ function MapScreen({ config, m, focus, onEdit, onAdopt }: MapViewProps & { confi
     setNothingMode(false);
     setPanel("open");
     // After the panel has rendered, so the framing leaves room for it.
-    if (zoom) requestAnimationFrame(() => api.current.frame(name));
+    if (zoom) {
+      cancelAnimationFrame(pendingFrame.current);
+      pendingFrame.current = requestAnimationFrame(() => api.current.frame(name));
+    }
   };
 
   // Listeners registered once call through this, so they always see the current render.
@@ -189,6 +193,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt }: MapViewProps & { confi
     window.addEventListener("resize", onResize);
     return () => {
       cancelAnimationFrame(first);
+      cancelAnimationFrame(pendingFrame.current);
       cancelAnimationFrame(refit);
       cancelAnimationFrame(anim.current);
       clearTimeout(timer);
@@ -474,87 +479,5 @@ function Card({ n, c, p, cls }: { n: MapNode; c: ReturnType<typeof card>; p?: { 
       {c.envNotSet && <circle class="envq" cx={p.w - 7} cy="7" r="2.6" />}
       <title>{n.name}</title>
     </g>
-  );
-}
-
-function Search({ nodes, inputRef, onPick }: { nodes: MapNode[]; inputRef: RefObject<HTMLInputElement | null>; onPick(name: string): void }) {
-  const [q, setQ] = useState("");
-  const [hi, setHi] = useState(0);
-  const [open, setOpen] = useState(false);
-  const s = q.trim().toLowerCase();
-  const hits = useMemo(() => {
-    if (!s) return [];
-    const match = (n: MapNode): boolean =>
-      n.name.includes(s) || (n.file?.description ?? "").toLowerCase().includes(s) || (n.file?.web?.hostnames ?? []).some((h) => h.includes(s));
-    const rank = (n: MapNode): number => (n.name.startsWith(s) ? 0 : 1);
-    return nodes
-      .filter(match)
-      .sort((a, b) => rank(a) - rank(b) || a.name.length - b.name.length)
-      .slice(0, 12);
-  }, [s, nodes]);
-  const reset = (): void => {
-    setQ("");
-    setOpen(false);
-    inputRef.current?.blur();
-  };
-  const pick = (i: number): void => {
-    const n = hits[i];
-    if (!n) return;
-    reset();
-    onPick(n.name);
-  };
-  const note = (n: MapNode): string => (n.file ? `${n.file.env ?? "no env"}${n.file.swarm ? " · swarm" : ""}` : "no file");
-  return (
-    <div class="search">
-      <svg viewBox="0 0 16 16" stroke-width="1.8" aria-hidden="true">
-        <circle cx="7" cy="7" r="5" />
-        <path d="M11 11l3.5 3.5" />
-      </svg>
-      <input
-        ref={inputRef}
-        type="search"
-        placeholder="Search droplets  ( / )"
-        autocomplete="off"
-        spellcheck={false}
-        aria-label="Search droplets"
-        value={q}
-        onInput={(ev) => {
-          setQ(ev.currentTarget.value);
-          setHi(0);
-          setOpen(true);
-        }}
-        onFocus={() => setOpen(true)}
-        onBlur={() => setTimeout(() => setOpen(false), 120)}
-        onKeyDown={(ev) => {
-          if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-            ev.preventDefault();
-            if (hits.length) setHi((hi + (ev.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length);
-          } else if (ev.key === "Enter") pick(hi);
-          else if (ev.key === "Escape") reset();
-        }}
-      />
-      {open && s && (
-        <div class="results" role="listbox">
-          {hits.length ? (
-            hits.map((n, i) => (
-              <button
-                key={n.name}
-                role="option"
-                aria-selected={i === hi}
-                onPointerDown={(ev) => {
-                  ev.preventDefault();
-                  pick(i);
-                }}
-              >
-                {n.name}
-                <span>{note(n)}</span>
-              </button>
-            ))
-          ) : (
-            <div class="none">No droplet matches.</div>
-          )}
-        </div>
-      )}
-    </div>
   );
 }
