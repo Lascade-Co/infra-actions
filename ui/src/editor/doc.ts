@@ -1,0 +1,181 @@
+// The editor's document: a `yaml` Document edited node by node, so comments, key order and
+// untouched formatting survive. New keys go in at the schema's property order.
+import { diffArrays } from "diff";
+import { Document, isMap, isNode, isScalar, isSeq, Pair, parseDocument, YAMLMap, YAMLSeq, type Node } from "yaml";
+import type { SchemaKind } from "../../../src/core/schema.js";
+import { propertyOrder, type Path } from "./schemaWalk";
+
+// lineWidth 0: never fold long strings. No padding inside [ ]: the infra files write [a, b].
+const PRINT = { lineWidth: 0, flowCollectionPadding: false } as const;
+
+// README: "Editors that support yaml-language-server can use it with:"
+const DROPLET_SCHEMA_LINE =
+  "# yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/droplet.schema.json";
+
+const KINDS: SchemaKind[] = ["droplet", "profile", "account"];
+
+type Collection = YAMLMap | YAMLSeq;
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) && !isNode(v);
+
+const keyOf = (pair: Pair): string => String(isScalar(pair.key) ? pair.key.value : pair.key);
+
+// The kind a document's top-level keys fit, when the caller didn't say: the schema line names it,
+// else the only schema whose properties hold every key. Ambiguous (a name-only file): unknown.
+function inferKind(text: string, keys: string[]): SchemaKind | undefined {
+  const named = KINDS.find((k) => text.includes(`/schema/${k}.schema.json`));
+  if (named) return named;
+  const fits = KINDS.filter((k) => {
+    const order = propertyOrder(k, []);
+    return keys.every((key) => order.includes(key));
+  });
+  return fits.length === 1 ? fits[0] : undefined;
+}
+
+export class EditDoc {
+  // The text as parsed and the stringifier's rendering of it, line for line. toString() keeps the
+  // original line wherever the rendering didn't change (the stringifier drops comment alignment).
+  private readonly base?: { original: string[]; printed: string[] };
+
+  private constructor(
+    private readonly doc: Document,
+    private readonly kind: SchemaKind | undefined,
+    private readonly text?: string,
+  ) {
+    if (text === undefined || doc.errors.length > 0) return;
+    const original = text.split("\n");
+    const printed = doc.toString(PRINT).split("\n");
+    const bare = (l: string) => l.replace(/\s+/g, "");
+    if (original.length === printed.length && original.every((l, i) => bare(l) === bare(printed[i]!))) {
+      this.base = { original, printed };
+    }
+  }
+
+  /** `kind` gives new keys their schema order; without it, it is inferred from the file. */
+  static parse(text: string, kind?: SchemaKind): EditDoc {
+    const doc = parseDocument(text);
+    const keys = isMap(doc.contents) ? doc.contents.items.map(keyOf) : [];
+    return new EditDoc(doc, kind ?? inferKind(text, keys), text);
+  }
+
+  /** A new file: droplets start with the yaml-language-server schema line; account has no name. */
+  static fresh(kind: SchemaKind, name: string): EditDoc {
+    const doc = new Document(kind === "account" ? {} : { name });
+    if (kind === "droplet") (doc.contents as YAMLMap).commentBefore = DROPLET_SCHEMA_LINE.slice(1);
+    return new EditDoc(doc, kind);
+  }
+
+  get(path: Path): unknown {
+    const v = this.doc.getIn(path);
+    return isNode(v) ? v.toJSON() : v;
+  }
+
+  /** Sets the value at `path`, creating missing parents (new keys in schema order). */
+  set(path: Path, value: unknown): void {
+    if (path.length === 0) {
+      if (!this.update(this.doc.contents, [], value)) this.doc.contents = this.doc.createNode(value);
+      return;
+    }
+    const key = path[path.length - 1]!;
+    const parentPath = path.slice(0, -1);
+    this.put(this.ensure(parentPath, typeof key === "number" ? "seq" : "map"), parentPath, key, value);
+  }
+
+  /** Adds `key` to the map at `path` (created if missing), at its schema position among the siblings. */
+  addKey(path: Path, key: string, value: unknown): void {
+    this.put(this.ensure(path, "map"), path, key, value);
+  }
+
+  remove(path: Path): void {
+    if (path.length > 0 && this.doc.hasIn(path)) this.doc.deleteIn(path);
+  }
+
+  toString(): string {
+    // A file that doesn't parse can't be rendered; it is shown as it was.
+    if (this.doc.errors.length > 0) return this.text ?? "";
+    const out = this.doc.toString(PRINT);
+    if (!this.base) return out;
+    const { original, printed } = this.base;
+    const lines: string[] = [];
+    let i = 0;
+    for (const part of diffArrays(printed, out.split("\n"))) {
+      if (part.added) lines.push(...part.value);
+      else {
+        if (!part.removed) lines.push(...original.slice(i, i + part.value.length));
+        i += part.value.length;
+      }
+    }
+    return lines.join("\n");
+  }
+
+  // The collection at `path`, created (or replacing a scalar such as an empty `allow:`) as needed.
+  private ensure(path: Path, want: "map" | "seq"): Collection {
+    const wanted = (n: unknown, w: "map" | "seq"): n is Collection => (w === "map" ? isMap(n) : isSeq(n));
+    const fresh = (w: "map" | "seq"): Collection => (w === "map" ? new YAMLMap(this.doc.schema) : new YAMLSeq(this.doc.schema));
+    const rootWant = path.length === 0 ? want : typeof path[0] === "number" ? "seq" : "map";
+    if (!wanted(this.doc.contents, rootWant)) this.doc.contents = fresh(rootWant);
+    let node = this.doc.contents as Collection;
+    for (let i = 0; i < path.length; i++) {
+      const next = path[i + 1];
+      const w = i + 1 < path.length ? (typeof next === "number" ? "seq" : "map") : want;
+      let child: unknown = node.get(path[i], true);
+      if (!wanted(child, w)) {
+        child = fresh(w);
+        this.place(node, path.slice(0, i), path[i]!, child as Collection);
+      }
+      node = child as Collection;
+    }
+    return node;
+  }
+
+  // Writes `value` under `key` of `parent`, reusing the existing node where the shape allows.
+  private put(parent: Collection, parentPath: Path, key: string | number, value: unknown): void {
+    const existing = parent.get(key, true);
+    if (this.update(existing, [...parentPath, key], value)) return;
+    this.place(parent, parentPath, key, this.doc.createNode(value));
+  }
+
+  // Updates `node` in place to hold `value`, keeping its style and comments. False if the shapes differ.
+  private update(node: unknown, path: Path, value: unknown): boolean {
+    if (isScalar(node) && !isNode(value) && (value === null || typeof value !== "object")) {
+      node.value = value;
+      return true;
+    }
+    if (isSeq(node) && Array.isArray(value)) {
+      node.items.splice(value.length);
+      value.forEach((v, i) => this.put(node, path, i, v));
+      return true;
+    }
+    if (isMap(node) && isPlainObject(value)) {
+      node.items = node.items.filter((p) => keyOf(p) in value);
+      for (const [k, v] of Object.entries(value)) this.put(node, path, k, v);
+      return true;
+    }
+    return false;
+  }
+
+  private place(parent: Collection, parentPath: Path, key: string | number, node: Node): void {
+    if (isSeq(parent)) {
+      const i = Number(key);
+      if (i < parent.items.length) parent.items[i] = node;
+      else parent.items.push(node);
+      return;
+    }
+    const k = String(key);
+    const at = parent.items.findIndex((p) => keyOf(p) === k);
+    if (at >= 0) {
+      parent.items[at]!.value = node;
+      return;
+    }
+    const pair = new Pair(this.doc.createNode(k), node);
+    const order = this.kind ? propertyOrder(this.kind, parentPath) : [];
+    const rank = order.indexOf(k);
+    let pos = parent.items.length;
+    if (rank >= 0) {
+      const after = parent.items.findIndex((p) => order.indexOf(keyOf(p)) > rank);
+      if (after >= 0) pos = after;
+    }
+    parent.items.splice(pos, 0, pair);
+  }
+}
