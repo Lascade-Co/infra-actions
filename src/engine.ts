@@ -522,14 +522,18 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
 
   // 4c. The droplet snapshot for the Infra UI: every observed droplet, written to the snapshot
   //     branch when the droplets changed. check never writes it; apply only when the run passed;
-  //     drift whenever the droplets were observed. A failure is a warning and never fails the
-  //     run (the stage is skipped, not failed).
+  //     drift whenever the droplets were observed. No observed droplets (a failed observe, or an
+  //     empty list) means no write. A failure is a warning and never fails the run (the stage is
+  //     skipped, not failed).
   if (modules.snapshot) {
     const stage = "write snapshot";
     if (mode === "check") {
       stages.skip(stage, "check runs never write the snapshot");
     } else if (mode === "apply" && !reportPassed(report)) {
       stages.skip(stage, "the apply did not pass: snapshot not written");
+    } else if (lastObserved?.length === 0) {
+      // An empty answer from DigitalOcean must never blank the snapshot.
+      stages.skip(stage, "no droplets were observed: snapshot not written");
     } else if (lastObserved) {
       const fileNames = new Set(config.droplets.map((d) => d.file.name));
       const snapshot = buildSnapshot(lastObserved, fileNames, { takenAt: now().toISOString(), ...(opts.infraCommit ? { infraCommit: opts.infraCommit } : {}) });

@@ -320,6 +320,13 @@ describe("engine: droplet snapshot", () => {
     expect(reportPassed(report)).toBe(true);
   });
 
+  it("no observed droplets: no snapshot call, so an empty answer never blanks the snapshot", async () => {
+    const { report, calls } = await run("drift", { droplets: [] });
+    expect(calls).toContain("observe droplets");
+    expect(calls).not.toContain("write snapshot");
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "no droplets were observed: snapshot not written" }]);
+  });
+
   it("observe droplets failed: no snapshot call", async () => {
     const { report, calls } = await run("drift", { failObserve: { droplets: new Error("timeout") } });
     expect(calls).not.toContain("write snapshot");
