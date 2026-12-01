@@ -134,8 +134,16 @@ describe("engine wiring of hostname-taken", () => {
 
   it("stops apply --base: nothing is written", async () => {
     const report = await runIntroducing({ base: true, mode: "apply" });
+    expect(planOf(report, "cloudflare")?.diagnostics.map((d) => d.code)).toEqual(["hostname-taken"]);
+    expect(report.stages.find((s) => s.stage === "apply")).toMatchObject({ status: "skipped" });
     expect(report.calls.filter((c) => c.startsWith("apply"))).toEqual([]);
     expect(report.applied).toEqual([]);
+  });
+
+  it("control: the same apply without a base reaches the apply stage", async () => {
+    const report = await runIntroducing({ base: false, mode: "apply" });
+    expect(report.stages.find((s) => s.stage === "apply")).not.toMatchObject({ status: "skipped" });
+    expect(report.calls.filter((c) => c.startsWith("apply")).length).toBeGreaterThan(0);
   });
 
   it("introduces nothing without a base", async () => {
