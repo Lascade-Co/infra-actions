@@ -335,3 +335,10 @@ a.go, a.go:visited { text-decoration: none; }
 .retire section { display: grid; gap: 8px; }
 .retire h3 { margin: 0; font: 600 11px var(--f-ui); letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
 .retire .callout { margin: 0; }
+
+/* phones: fields at 16px (iOS Safari zooms in on focus below that), and every ⓘ and × at least
+   24px to tap. Last in the file, with the same specificity as the rules it overrides. */
+@media (max-width: 720px) {
+  input, select, textarea, .f-in, .f-in.mono, .search input { font-size: 16px; }
+  .f-i, .f-x, .f-chip button, .panel .close { min-width: 24px; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
+}

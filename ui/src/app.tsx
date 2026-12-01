@@ -5,6 +5,7 @@ import { data } from "./data";
 import { EditorPage } from "./editor/EditorPage";
 import { FileList } from "./editor/FileList";
 import { MapView } from "./map/MapView";
+import { utc } from "./names";
 import { parseRoute, toHash, type Route } from "./route";
 
 const NAV: Array<{ label: string; route: Route; active(r: Route): boolean }> = [
@@ -72,7 +73,7 @@ export function App() {
           ) : null}
           {data.commit ? (
             <span class="top-commit" title={`The infra files on main at ${data.commit.sha}`}>
-              main <span class="mono">{data.commit.sha.slice(0, 7)}</span>, {data.commit.date}
+              main <span class="mono">{data.commit.sha.slice(0, 7)}</span>, <time dateTime={data.commit.date}>{utc(data.commit.date)}</time>
             </span>
           ) : null}
         </div>

@@ -5,6 +5,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { InfraConfig } from "../../../src/core/model.js";
 import type { EditCheck } from "../model/validate";
+import { utc } from "../names";
 import { browserStorage, clearDraft, draftAction, saveDraft, type Draft } from "./drafts";
 import type { Hint } from "./hints";
 import { editFileUrl, historyUrl, newFileUrl } from "./links";
@@ -152,7 +153,7 @@ export function Output({ path, text, original, check, config, hints, commit, hol
 
       {!isNew && commit && repo ? (
         <p class="out-note">
-          Built from main at <span class="mono">{commit.sha.slice(0, 7)}</span>, {commit.date}.{" "}
+          Built from main at <span class="mono">{commit.sha.slice(0, 7)}</span>, <time dateTime={commit.date}>{utc(commit.date)}</time>.{" "}
           <a href={historyUrl(repo, path)} target="_blank" rel="noopener noreferrer">History of this file</a>. If it changed since, reload this page first.
         </p>
       ) : null}
@@ -191,7 +192,7 @@ export function DraftNotice({ path, found, current, onApply, onResolved }: Draft
   };
   return (
     <div class="callout out-draft" role="region" aria-label="Saved draft">
-      <b>{stale ? "Draft from an older version" : "Unsent draft"}</b> saved {draft.savedAt}.{" "}
+      <b>{stale ? "Draft from an older version" : "Unsent draft"}</b> saved <time dateTime={draft.savedAt}>{utc(draft.savedAt)}</time>.{" "}
       {stale ? "The file has changed since, so it is not applied for you." : "It is not applied until you say so."}
       <div class="out-actions">
         <button type="button" class="out-btn" onClick={discard}>Discard</button>

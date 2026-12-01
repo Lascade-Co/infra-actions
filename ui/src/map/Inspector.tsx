@@ -6,7 +6,7 @@ import type { AccountConfig, DropletFile } from "../../../src/core/model.js";
 import { desiredWeb } from "../../../src/core/desired.js";
 import type { UiData } from "../data";
 import { alerts, inboundByPort, nothingReachesIt, outbound, portVerdict, type Caller, type MapModel, type MapNode } from "../model/graph";
-import { shortName } from "../names";
+import { shortName, utc } from "../names";
 
 export interface InspectorProps {
   m: MapModel;
@@ -38,11 +38,6 @@ export function Inspector(p: InspectorProps) {
   );
 }
 
-/** "2026-11-30T08:05:00Z" -> "2026-11-30 08:05 UTC"; the raw text if it isn't a date. */
-function utc(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
-}
 
 const NOTE = "From the files, not live traffic.";
 
@@ -72,7 +67,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
         <p class="desc">
           {data.commit ? (
             <>
-              Built from the files on <span class="mono">main</span> at <span class="mono">{data.commit.sha.slice(0, 7)}</span>, {utc(data.commit.date)}.
+              Built from the files on <span class="mono">main</span> at <span class="mono">{data.commit.sha.slice(0, 7)}</span>, <time dateTime={data.commit.date}>{utc(data.commit.date)}</time>.
             </>
           ) : (
             <>Built from the example files.</>
