@@ -8,6 +8,7 @@ import { CfClient } from "./client.js";
 import { toOps } from "./ops.js";
 import { PHASE } from "./ops.js";
 import { adaptDroplets, buildPlan, cfgFrom, snapshotFrom } from "./plan.js";
+import type { TakenHostname } from "./taken.js";
 import { planWaf } from "./waf.js";
 import type { CloudflareObserved } from "./types.js";
 
@@ -113,7 +114,33 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     ...(d.droplet && sourceOf.has(d.droplet) ? { file: sourceOf.get(d.droplet)! } : {}),
   }));
   diagnostics.push(...waf.diagnostics);
+  diagnostics.push(...hostnameTaken(desired, plan.taken));
   return { module: "cloudflare", ops, unchanged, diagnostics };
+}
+
+/**
+ * A name the PR introduces (desired.introducedHostnames) that something the tool didn't create holds:
+ * an error on the droplet file's name or web.hostnames entry. Without a base nothing is introduced.
+ */
+function hostnameTaken(desired: DesiredState, taken: readonly TakenHostname[]): Diagnostic[] {
+  const introduced = desired.introducedHostnames;
+  if (!introduced?.size) return [];
+  const byName = new Map(desired.droplets.map((d) => [d.name, d]));
+  const out: Diagnostic[] = [];
+  for (const t of taken) {
+    const dd = byName.get(t.droplet);
+    if (!dd || !introduced.has(t.hostname)) continue;
+    const i = (dd.web?.extraHostnames ?? []).findIndex((h) => h.toLowerCase() === t.hostname);
+    out.push({
+      level: "error",
+      code: "hostname-taken",
+      file: dd.source,
+      path: t.hostname === dd.name.toLowerCase() || i < 0 ? "name" : `web.hostnames[${i}]`,
+      droplet: dd.name,
+      message: `${t.hostname} is already used in Cloudflare by something the tool didn't create (${t.reasons.join("; ")}). Pick another name, or remove or rename that object first. If this pull request didn't add the name, update its branch from main.`,
+    });
+  }
+  return out;
 }
 
 /** Performs the ops in the Worker's fail-closed order (create: target -> app -> ingress -> DNS; delete: DNS -> ingress -> app -> target), then the WAF rules. */

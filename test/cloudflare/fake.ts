@@ -427,9 +427,11 @@ export interface RunResult {
  * changes. Unlike the engine, it applies even when the plan has errors, so the module's own fail-
  * closed behaviour can be tested (the engine's gate is tested in test/engine.test.ts).
  */
-export async function run(f: FakeCloudflare, opts: { account?: AccountConfig; apply?: boolean } = {}): Promise<RunResult> {
+export async function run(f: FakeCloudflare, opts: { account?: AccountConfig; apply?: boolean; introduced?: string[] } = {}): Promise<RunResult> {
   const account = opts.account ?? testAccount();
   const desired = desiredFor(f, account);
+  // What the engine sets from --base: the hostnames the PR introduces (lowercase).
+  if (opts.introduced) desired.introducedHostnames = new Set(opts.introduced.map((h) => h.toLowerCase()));
   const ctx = testContext(f, account);
   const observed = await observeCloudflare(ctx);
   const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
@@ -447,8 +449,8 @@ export async function run(f: FakeCloudflare, opts: { account?: AccountConfig; ap
 }
 
 /** Plan only (no writes), e.g. to check a second run is a no-op. */
-export async function planOnly(f: FakeCloudflare, account: AccountConfig = testAccount()): Promise<ModulePlan> {
-  return (await run(f, { account, apply: false })).plan;
+export async function planOnly(f: FakeCloudflare, account: AccountConfig = testAccount(), opts: { introduced?: string[] } = {}): Promise<ModulePlan> {
+  return (await run(f, { account, apply: false, ...opts })).plan;
 }
 
 export const changes = (p: ModulePlan) => p.ops.filter(isChange);

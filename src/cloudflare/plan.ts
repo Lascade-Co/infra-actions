@@ -73,6 +73,7 @@ import {
 } from "./bodies.js";
 import { findDependents, type SiteHosts } from "./dependents.js";
 import { type IngressTarget, isOwnedRule, NOT_FOUND_SERVICE, ownedHostnamesIn } from "./ingress.js";
+import { foreignAppsByHost, isToolApp, type TakenHostname, takenHostnames } from "./taken.js";
 import type { AccessApp, CloudflareObserved, Dependent, DnsRecord, InfraTarget, ReadError, TunnelConfiguration, Zone } from "./types.js";
 
 // ---------- inputs ----------
@@ -301,6 +302,11 @@ export interface Plan {
   diagnostics: Diag[];
   dependents: Dependent[];
   readErrors: boolean;
+  /**
+   * Droplet names and web.hostnames entries (droplets with a site, and droplets about to be created)
+   * that something the tool didn't create holds; planCloudflare makes the ones the PR introduces an error.
+   */
+  taken: TakenHostname[];
   /** Droplet name a site hostname belongs to (from the droplet files), or the hostname itself. */
   ownerOf: (h: string) => string;
 }
@@ -498,11 +504,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
       ownedAppByHost.set(h, [...(ownedAppByHost.get(h) ?? []), a]);
     }
   }
-  const foreignAppHosts = new Map<string, string>();
-  for (const a of snap.apps) {
-    if (isOwnedApp(a) || isOwnedInfraApp(a)) continue;
-    for (const h of appDomains(a)) foreignAppHosts.set(h, a.name ?? a.id);
-  }
+  const foreignAppHosts = foreignAppsByHost(snap.apps, (a) => isOwnedApp(a) || isOwnedInfraApp(a));
 
   const ownedTargets = snap.targets.filter(isOwnedTarget);
   const foreignTargets = snap.targets.filter((t) => !isOwnedTarget(t));
@@ -783,6 +785,11 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     { diag, conflict, skipped, warn, readError },
   );
 
+  // Taken names, for droplets with a site and droplets about to be created: "foreign" ingress is what the sites' conflicts use;
+  // a foreign app is any app the tool didn't create (so its own healthcheck app on <name>/healthcheck
+  // never takes <name>).
+  const taken = takenHostnames(drops, (h) => (web.recsByName.get(h) ?? []).map((x) => x.record), foreignAppsByHost(snap.apps, isToolApp), web.foreignIngress);
+
   // 5. Stale objects (owned, and no longer wanted)
   const wantedHost = new Map(hosts.filter((x) => !x.hostnameBlocked).map((x) => [x.sshHostname, x]));
   const keepHost = (h: string) => wantedHost.has(h) || heldHostnames.has(h) || hosts.some((x) => x.sshHostname === h);
@@ -941,6 +948,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     ...(deletionBlockReason ? { deletionBlockReason } : {}),
     dependents: web.dependents,
     readErrors: !!(tunnelErrors.size || dnsErrors.size || vpcErrors.size || web.dnsErrorZones.size),
+    taken,
     deleteCount,
     ownedCount,
     infraApps: infra.apps,
@@ -1060,6 +1068,10 @@ interface WebResult {
   dnsErrorZones: Set<string>;
   dependents: Dependent[];
   ownerOf: (h: string) => string;
+  /** Every record of every zone read, by name (lowercase). */
+  recsByName: Map<string, Array<{ zoneId: string; record: DnsRecord }>>;
+  /** Hostname -> tunnel id of an ingress rule the tool does not own (what the sites' conflicts use). */
+  foreignIngress: Map<string, string>;
 }
 
 interface Sink {
@@ -1537,6 +1549,8 @@ export function planWeb(
     dnsErrorZones,
     dependents: scan.dependents,
     ownerOf,
+    recsByName,
+    foreignIngress,
   };
 }
 

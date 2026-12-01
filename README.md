@@ -180,6 +180,8 @@ swarm:                          # Docker Swarm membership; the tool derives the 
 
 Only `name` and `ssh` are required. A minimal adopted droplet is `name: build.example.com` and `ssh: [admins]`. `env` matters only for a droplet the tool creates (its region, and the old firewall tag `production` / `staging` / `internal` it is created with). The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that gets a monitor (a site without `monitors: []`, or `health:`) also needs `owners:`, and a monitored path must be open without a login (e.g. `"/healthz": [everyone]` plus `health_path: /healthz`). Both are errors once `account.yaml` has a `oneuptime` section, warnings until then.
 
+A new droplet name or site hostname must not already be in use in Cloudflare by something the tool didn't create: an Access app, a tunnel route, or a DNS record other than one pointing at the droplet itself (an A/AAAA record to its public IP, or a CNAME to its own name or site hostnames). Otherwise the check fails with `hostname-taken`, but only for names the pull request introduces. A droplet about to be created has no IP yet, so any such record counts, with or without a site. The name of an existing droplet without a site isn't checked at all: the tool writes nothing there, so adopting it never fails. Wildcard records never count. Names already on `main` only warn, so a change made in the dashboard can't block applies. The block lasts only for the push that introduces the name: a later push no longer counts it as new, so the name then gets today's warning and is skipped. The check also can't fire without a base: an apply with no `before`, a base that doesn't load, or an apply run superseded by a newer push (that run applies nothing, and the newer push's base already has the name). In those cases nothing is blocked.
+
 ### Who-lists
 
 `ssh:` and each `web.access` path take the same kind of list:
@@ -307,6 +309,8 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
 
   It holds no secrets.
 
+Every schema key carries a `description`, and each multi-value enum an `x-enum-descriptions` map with per-value help; the staff UI shows both.
+
 See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
 ## Workflows
@@ -431,6 +435,7 @@ A plan is a list of ops:
 - **OneUptime credentials go only to a trusted url.** A check talks to OneUptime only when the base checkout names the same `oneuptime.url` and `project_id` as the pull request; otherwise it makes no OneUptime request (warning `oneuptime-not-checked`), so the pull request that adds the section shows no live OneUptime plan. The engine's fetch also refuses any request carrying a OneUptime credential to another origin. Every other API host is fixed in code.
 - **OneUptime writes are gated by the engine.** The run's fetch refuses every OneUptime write except inside the `apply oneuptime` stage of an apply in `oneuptime.mode: apply`, or the check's invite step (then only `POST /api/team-member`). In `mode: observe` every OneUptime change is shown as report-only and the module's apply is never called.
 - **Apply is all-or-nothing.** `apply` writes nothing if any check fails, any read fails or any plan has an error, and the first module that fails stops the run.
+- **Taken names fail the check.** A droplet name or site hostname a pull request introduces, and that an Access app, tunnel route or DNS record the tool didn't create already holds, is the error `hostname-taken`. It blocks only the push that introduces the name, and only when that run has a base to compare with; without one (no `before`, a base that doesn't load, an apply superseded by a newer push) nothing is blocked. Names already on `main` only warn, and the name of an existing droplet without a site isn't checked.
 - **Create-only droplets.** The tool creates droplets but never resizes, rebuilds or deletes one.
 - **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`); everything else is left alone. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
 - **Firewalls are report-only.** `firewall` ops are always `report` until migration Phase 5, and `applyFirewall` refuses anything else.
