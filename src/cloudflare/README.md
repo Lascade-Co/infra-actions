@@ -19,7 +19,7 @@ Port the infra-sync Worker's reconcile logic to this tool. The input changes fro
     - Droplets with `status: "missing" | "conflict"`, or with a `namingError`, are held: never deleted, never managed (like the Worker's `heldNames`).
   - **Diagnostics:** the Worker's `skipped`/`conflicts`/`warnings`/`errors` become diagnostics. Mind the severity: **any error-level diagnostic blocks the whole apply**, so map them like this:
     - Worker `errors` (a read failed, a dependent that will break) → `error`;
-    - `conflicts` (a name held by a record or app the tool doesn't own) and `skipped` (a region with no tunnel, no private IP yet) → `warning`. The Worker managed everything else and held these back, and the tool does the same;
+    - `conflicts` (a name held by a record or app the tool doesn't own) and `skipped` (a region with no tunnel, no private IP yet) → `warning`. The Worker managed everything else and held these back, and the tool does the same. The exception: a conflict or awaiting-cutover on a name the PR introduces (a droplet name or `web.hostnames` entry absent from the base) becomes the error `hostname-taken`;
     - Worker `warnings` → `warning`.
   - **Zones:** names are matched against `account.cloudflare.zones`, but the Worker matched against every zone in the account. Longest-suffix matching means an extra or missing zone changes labels. Emit an `error` when the observed account zones and `account.cloudflare.zones` differ.
   - **Guard rail:** if deletes exceed `account.cloudflare.guards` or a read failed, turn the deletes into `report` ops with the reason.
