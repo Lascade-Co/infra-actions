@@ -1,0 +1,46 @@
+# infra-actions
+
+The tool that keeps Lascade's droplets, their Cloudflare side, monitors and ssh config in step with the
+files in the private `infra` repo, plus the staff-only Infra UI that edits those files and maps them.
+
+## Language
+
+### Files
+
+**Droplet file**:
+`droplets/<name>.yaml` in `infra`: the source of truth for one droplet.
+_Avoid_: droplet config, droplet yaml
+
+**Who-list**:
+A list of who may do something (`ssh`, `web.access` values, `owners`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`.
+_Avoid_: ACL, allow list
+
+**Owners**:
+The people alerted when a droplet's monitors fail: groups and emails from a droplet file's `owners`.
+_Avoid_: notified, on-call, contacts
+
+**Taken hostname**:
+A droplet's name or site hostname that a Cloudflare Access app, tunnel route or DNS record the tool didn't create already holds. The exception is a DNS record pointing at that droplet's own IP.
+_Avoid_: conflict, clash, occupied domain
+
+### Infra UI
+
+**Nothing reaches it**:
+A droplet with no site, no swarm, no inbound `allow` rule, and no other droplet listing it as a caller, judged from the files only.
+_Avoid_: unused, orphan, dead droplet
+
+## Relationships
+
+- A **Droplet file** holds several **Who-lists**
+- A **Droplet file** with a **Taken hostname** fails the PR check
+- **Nothing reaches it** is computed from all **Droplet files** together, never stored in one
+
+## Example dialogue
+
+> **Dev:** "The map says **nothing reaches** our VPN droplet. Can we delete it?"
+> **Domain expert:** "No. It means no file declares traffic to it. VPN clients connect from anywhere, so add an `allow.ip` rule for them; we'll need that rule once the firewalls are enforced anyway."
+
+## Flagged ambiguities
+
+- "who is notified for health" means the droplet's **Owners**: there is no separate notify list.
+- "unused" was used for droplets the files show no traffic to. Resolved: say **Nothing reaches it**, since live traffic is never checked.

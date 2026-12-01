@@ -31,7 +31,7 @@ A clickable prototype of the map, with real data, was reviewed and the Zones lay
   - Region zones come from `env`, swarm clusters are drawn as groups, and droplets as cards. Edges are `allow.droplet` rules, with port labels.
   - Search zooms to a droplet. Selecting one shows the inspector: inbound by port, outbound, site, SSH, health and alerts.
   - Tapping a port isolates its callers and gives a keep-open / can-close verdict.
-  - A "possibly unused" filter.
+  - A "Nothing reaches it" filter.
   - An "Edit in form" button opens that droplet in the editor.
 - **Freshness**: the page shows the files on `main` as of the last apply run, whether that apply
   succeeded or not. It is rebuilt automatically, and it shows which commit it was built from.
@@ -43,9 +43,11 @@ A clickable prototype of the map, with real data, was reviewed and the Zones lay
 - Several files in one change. **One file per PR.** When an edit implies a change in another file (a new
   group, or an `allow.droplet` entry that belongs on the callee), the editor says so and links to
   that file's editor; it doesn't batch them.
-- Live traffic or live account state. Both the map and the editor show only what the files declare.
+- Live traffic. Live account state comes only from the **droplet snapshot** (below), never from API calls
+  at build or view time. The editor runs file checks only.
 - The graph (force) layout. It was prototyped and dropped in favour of Zones.
-- Deleting or resizing droplets. The tool never does that, so the UI doesn't either.
+- Deleting or resizing droplets themselves. The tool never does that, so the UI doesn't either. Removing a
+  droplet's *file* (retiring) is in scope; see **Retire** below.
 
 ## Anti-goals (would make it a failure even if it works)
 
@@ -115,10 +117,68 @@ The form engine was a separate choice:
   fail the apply.
 - **Previews** (builder's call): preview deployments build with `examples/infra` data, never the
   real-data token. Only the production branch build gets the token.
+- **Hostname**: the UI hostname (`infra.<main zone>`, chosen; the real name stays out of this public repo and lives only in the Pages and Access settings), a Pages custom domain.
+  - Nothing in the tool reserves it. `ui/README.md` and the README's droplet-file section note that
+    no droplet file may use it. The **taken hostname** check below enforces that automatically.
+- **Drift refresh**: `drift.yml` (daily) calls the same deploy hook, as a safety net when no apply
+  ran.
 - **Access**:
-  - The custom hostname gets a Cloudflare Access app with the **staff** policy.
+  - The custom hostname gets a Cloudflare Access app with the **staff** policy, created by hand and
+    documented in `ui/README.md`. The tool manages only droplet apps and never touches apps it didn't
+    create.
   - The project's `*.pages.dev` hostnames (production and previews) are also covered by Access, or disabled.
   - Must be verified by opening each URL from a browser with no Access session before the data goes live.
+
+### Tool change: taken hostname check (decided during grilling)
+
+A separate change to the tool's PR check (and therefore apply), not to the UI. It ships in its own
+PR, ahead of the UI.
+
+- A **taken hostname** is a droplet's name, or a name in its `web.hostnames`, that is:
+  1. covered by a Cloudflare Access app or tunnel ingress rule the tool didn't create; or
+  2. held by a DNS record the tool didn't create, **unless** that record points at the droplet's own
+     public IP (an existing site waiting for cutover). A new droplet (one with a `profile`, or not found in
+     DigitalOcean) has no IP yet, so any such record counts.
+- A taken hostname is an **error**: the check fails and apply refuses. Today these cases are the
+  `cloudflare-conflict` warning (foreign app or route) and the `cloudflare-awaiting-cutover` warning
+  (foreign DNS). Only the "points at its own IP" DNS case stays an `awaiting-cutover` warning.
+- The latest plan on `infra` (PR #4) has none of these warnings, so nothing on `main` starts failing.
+- Example: a droplet file named after the UI hostname (for example `infra.example.com`) fails, because the Infra UI's Access app and Pages
+  CNAME hold that name.
+- The `ssh-`/`vpc-` hostname conflicts in `src/cloudflare/plan.ts` stay as they are. This rule is
+  about names people choose.
+- Tests use fake names only, in the existing `test/cloudflare` style.
+
+### Tool change: droplet snapshot (decided during grilling)
+
+The map must show the whole current setup, including droplets with no file (35 on the latest plan).
+
+- **Writer**: the tool writes `snapshot.json` to a dedicated branch of `infra` (name in `account.yaml`
+  `github.snapshot_branch`, optional, default `snapshot`). It uses `INFRA_GH_TOKEN` and the same
+  contents-API pattern as `src/sshconfig`. It commits only when the content changed.
+  - A push to that branch fires no `infra` workflow: `dispatch-check` and `dispatch-apply` trigger only on
+    PRs and on `main`.
+- **Content**: every droplet in the DigitalOcean account:
+  - name, real region, private and public IPv4, size, tags;
+  - `managed` (has a file) or not;
+  - the time and `infra` commit it was taken at.
+
+  No secrets. Logs print counts only.
+- **Reader**: the Pages build fetches the snapshot branch with the same read-only token as `main`. If
+  it's missing (first deploy), the map falls back to files only and says so.
+- **Map use**:
+  - a **No file** zone for unmanaged droplets, each with **Adopt**: a new droplet file pre-filled with
+    `name`, without `profile`;
+  - droplets without `env` are placed in their real region, still marked "env not set";
+  - public IPs appear in the inspector;
+  - the overview shows the snapshot's age.
+- **Who writes it, and when** (decided): `apply` (after a successful apply, then the deploy hook) and
+  `drift` (daily, then the deploy hook). `check` never writes it.
+  - This is a **second narrow exception** to the safety rule "`check` and `drift` can't write". Drift
+    gets a client that permits exactly the contents-API read and write of `snapshot.json` on the
+    snapshot branch, and refuses everything else before it is sent, like `InviteOnlyClient`.
+  - The README's Safety rules section documents the exception, and a test proves that drift's client
+    refuses any other write.
 
 ### Shared code with the tool
 
@@ -190,6 +250,13 @@ The form engine was a separate choice:
   - Wrap every read and write in try/catch.
 - **`name` is read-only on existing files** (builder's call). A rename is a delete plus a new file
   and is out of scope.
+- **Retire** (decided during grilling): an action on an existing droplet file.
+  - It shows the README's two steps. An admin must delete the droplet in DigitalOcean first: the
+    check fails while the droplet still exists.
+  - It lists the other droplet files that still name it in `allow.droplet` (they fail `unknown-droplet`),
+    each linking to its editor, to be merged first, one PR each.
+  - Last, it gives GitHub's delete link, `https://github.com/<infra repo>/delete/main/droplets/<name>.yaml`.
+  - It also notes that monitors are listed for manual removal after the merge (README).
 - **Calls from other droplets** (builder's call): a droplet's form shows a read-only "Called by" list
   from the `allow.droplet` rules in its own file. Adding "this droplet calls X" links to X's editor,
   since the rule belongs in the callee's file.
@@ -198,8 +265,12 @@ The form engine was a separate choice:
 
 The behaviour follows the approved prototype:
 
-- **Zones**: one per region from `account.yaml` `digitalocean.regions`, with an extra "env not set" zone.
-  A swarm member without `env` is placed in its manager's zone and marked "env not set".
+- **Zones**: one per **real region** in the snapshot. `account.yaml` has tunnels in more regions than
+  `digitalocean.regions` maps envs to. Each zone's subtitle names the envs that map to it.
+  - Droplets go by their real region. `env` is shown on the card, with "env not set" marked.
+  - A **No file** zone holds unmanaged droplets.
+  - With no snapshot, fall back to region-from-`env` (a swarm member without `env` goes to its
+    manager's zone) plus an "env not set" zone, as in the prototype.
 - **Cards**: show the short name (the `email_domain` / main zone suffix stripped; never hard-coded), a
   site marker (public / staff-only / none), an outside-IP count, and an "env not set" dot.
 - **Edges**: `allow.droplet` rules, drawn from caller to callee with port labels shown on focus. A
@@ -216,9 +287,13 @@ The behaviour follows the approved prototype:
   - a port used by the site, SSH or swarm reads "keep open";
   - otherwise it lists the declared callers to remove first;
   - always with "check live traffic before closing".
-- **Possibly unused**: no `web`, no `swarm`, no inbound `allow` of any kind, and no other droplet
-  lists it as a caller. Labelled as "from the files, not live traffic".
-- **Overview** (nothing selected): counts, the possibly-unused list, droplets that are monitored but have no
+- **Nothing reaches it** (decided; earlier called "possibly unused"): no `web`, no `swarm`, no inbound
+  `allow` of any kind, and no other droplet lists it as a caller. It's computed only, with no
+  "in use" marker field. A droplet that is really in use should declare its traffic (for example
+  `allow.ip` `0.0.0.0/0` on `51820/udp` for a VPN). That rule will be needed anyway once firewall rules
+  are enforced, so the list doubles as a to-do list for that day. Outbound-only hosts stay listed.
+  Labelled "from the files, not live traffic".
+- **Overview** (nothing selected): counts, the "Nothing reaches it" list, droplets that are monitored but have no
   owners, droplets without `env`, and the data's commit and date.
 - **Interaction**:
   - pan by dragging, zoom with the wheel or a pinch, drag cards to move them (not saved);
