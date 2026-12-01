@@ -16,10 +16,11 @@ let tmp: string;
 let tarball: Buffer;
 
 // A hand-made gzipped ustar archive, so a test can use any entry name.
-function rawTar(entries: [string, string][]): Buffer {
+// type "0" is a file, "2" a symlink (to `text`) and "1" a hard link (to `text`).
+function rawTar(entries: Array<[name: string, text: string, type?: "0" | "1" | "2"]>): Buffer {
   const blocks: Buffer[] = [];
-  for (const [name, text] of entries) {
-    const body = Buffer.from(text);
+  for (const [name, text, type = "0"] of entries) {
+    const body = Buffer.from(type === "0" ? text : "");
     const h = Buffer.alloc(512);
     h.write(name, 0, "utf8");
     h.write("0000644\0", 100);
@@ -28,7 +29,8 @@ function rawTar(entries: [string, string][]): Buffer {
     h.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
     h.write("00000000000\0", 136);
     h.write("        ", 148);
-    h.write("0", 156);
+    h.write(type, 156);
+    if (type !== "0") h.write(text, 157, "utf8");
     h.write("ustar\0" + "00", 257);
     const sum = h.reduce((a, b) => a + b, 0);
     h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
@@ -64,7 +66,7 @@ function fakeFetch(o: Opts = {}) {
   const calls: { url: string; auth: string | null }[] = [];
   const fn = (async (url: string, init?: RequestInit) => {
     calls.push({ url, auth: new Headers(init?.headers).get("Authorization") });
-    if (url.endsWith("/tarball/main")) {
+    if (url.endsWith("/tarball/abc123")) {
       return o.tarballStatus ? new Response("x", { status: o.tarballStatus }) : new Response(new Uint8Array(o.tarball ?? tarball));
     }
     if (url.endsWith("/commits/main")) return Response.json({ sha: "abc123", commit: { committer: { date: "2026-02-03T04:05:06Z" } } });
@@ -117,6 +119,43 @@ describe("buildData", () => {
     expect(calls).toHaveLength(3);
     for (const c of calls) expect(c.auth).toBe(`Bearer ${token}`);
     expect(calls[2]!.url).toContain("ref=snapshot");
+  });
+
+  it("fetches the head commit first, then the tarball of that commit", async () => {
+    const { fn, calls } = fakeFetch();
+    await buildData(env, fn, examples);
+    expect(calls[0]!.url).toBe("https://api.github.com/repos/org/infra/commits/main");
+    expect(calls[1]!.url).toBe("https://api.github.com/repos/org/infra/tarball/abc123");
+  });
+
+  it("a link among the kept files fails the build, naming the step and the count only", async () => {
+    const t = rawTar([
+      ["org-infra-abc123/account.yaml", "a: 1\n"],
+      ["org-infra-abc123/droplets/evil.example.com.yaml", "/etc/passwd", "2"],
+      ["org-infra-abc123/profiles/p.yaml", "org-infra-abc123/account.yaml", "1"],
+    ]);
+    await expect(buildData(env, fakeFetch({ tarball: t }).fn, examples)).rejects.toThrow("reading the infra tarball failed (2 links)");
+  });
+
+  it("a kept file over 256 KiB fails the build", async () => {
+    const t = rawTar([
+      ["org-infra-abc123/account.yaml", "a: 1\n"],
+      ["org-infra-abc123/droplets/big.example.com.yaml", "x".repeat(256 * 1024 + 1)],
+      ["org-infra-abc123/droplets/ok.example.com.yaml", "x".repeat(256 * 1024)],
+    ]);
+    await expect(buildData(env, fakeFetch({ tarball: t }).fn, examples)).rejects.toThrow(
+      "reading the infra tarball failed (1 file over 262144 bytes)",
+    );
+  });
+
+  it("links and large files outside the kept paths are ignored", async () => {
+    const t = rawTar([
+      ["org-infra-abc123/account.yaml", "a: 1\n"],
+      ["org-infra-abc123/README.md", "x".repeat(300 * 1024)],
+      ["org-infra-abc123/docs/link", "/etc/passwd", "2"],
+    ]);
+    const d = await buildData(env, fakeFetch({ tarball: t }).fn, examples);
+    expect(Object.keys(d.files)).toEqual(["account.yaml"]);
   });
 
   it("reads the snapshot from account.yaml's snapshot_branch", async () => {
@@ -188,10 +227,19 @@ describe("run (what the build prints)", () => {
   it("does not echo an unexpected error's message", async () => {
     const logs: string[] = [];
     const boom = (async () => {
-      throw new Error("https://api.github.com/repos/org/infra/tarball/main refused");
+      throw new Error("https://api.github.com/repos/org/infra/commits/main refused");
     }) as unknown as typeof fetch;
     const code = await run(env, boom, examples, out, (l) => logs.push(l), (l) => logs.push(l));
     expect(code).toBe(1);
-    expect(logs).toEqual(["data: fetching the infra tarball failed (network error)"]);
+    expect(logs).toEqual(["data: fetching the head commit failed (network error)"]);
+  });
+
+  it("prints the tarball-reading error with counts only", async () => {
+    const logs: string[] = [];
+    const t = rawTar([["org-infra-abc123/droplets/evil.example.com.yaml", "/etc/passwd", "2"]]);
+    const code = await run(env, fakeFetch({ tarball: t }).fn, examples, out, (l) => logs.push(l), (l) => logs.push(l));
+    expect(code).toBe(1);
+    expect(logs).toEqual(["data: reading the infra tarball failed (1 link)"]);
+    for (const l of logs) for (const bad of ["org/infra", "example.com", "droplets/", "/etc"]) expect(l).not.toContain(bad);
   });
 });

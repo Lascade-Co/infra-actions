@@ -24,7 +24,7 @@ Adding a dependency to `ui/` needs `npm install --before=2026-11-17`: npm 10.9.3
 - `INFRA_DATA_TOKEN` is set
 - `INFRA_REPO` is set (`owner/infra`)
 
-Otherwise it reads `examples/infra` and the page shows the "examples" badge. With real data it fetches the `infra` tarball at `main`, the head commit (sha and date), and `snapshot.json` from the branch named by `github.snapshot_branch` in `account.yaml` (default `snapshot`), through the GitHub contents API. Only a 404 on the snapshot is tolerated (the map then falls back to the files). Any other failure fails the build with a message naming the step. The build logs counts only.
+Otherwise it reads `examples/infra` and the page shows the "examples" badge. With real data it fetches the head commit of `main` (sha and date), then the `infra` tarball at that commit, so the files and the commit always match, and `snapshot.json` from the branch named by `github.snapshot_branch` in `account.yaml` (default `snapshot`), through the GitHub contents API. Only a 404 on the snapshot is tolerated (the map then falls back to the files). As in the tool's loader, a link or a file over 256 KiB in `account.yaml`, `droplets/` or `profiles/` fails the build. Any other failure fails the build too, with a message naming the step. The build logs counts only.
 
 ## The Pages project (owner's setup)
 
@@ -36,7 +36,7 @@ Cloudflare Pages, Git integration on `infra-actions`:
 | Root directory | `ui` |
 | Build command | `npm ci --prefix .. && npm ci && npm run build` |
 | Build output directory | `dist` |
-| Build watch paths | `ui/**`, `src/**`, `schema/**` |
+| Build watch paths | `ui/**`, `src/**`, `schema/**`, `examples/**`, `package.json`, `package-lock.json` |
 | `NODE_VERSION` | `22` |
 
 The build command installs the root dependencies first because `ui/` resolves `ajv` and `yaml` from the repo-root `node_modules`.

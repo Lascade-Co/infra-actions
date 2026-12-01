@@ -14,6 +14,8 @@ import type { UiData } from "../src/data.ts";
 const API = "https://api.github.com/repos";
 const JSON_ACCEPT = "application/vnd.github+json";
 const KEEP = /^(account\.yaml|droplets\/.+|profiles\/.+)$/;
+// As the tool's loader (src/core/loader.ts readInfraDir): no links, no file over 256 KiB.
+const MAX_FILE_BYTES = 256 * 1024;
 
 async function readExamples(dir: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
@@ -35,8 +37,11 @@ async function readExamples(dir: string): Promise<Record<string, string>> {
   return files;
 }
 
-async function readTarball(body: Uint8Array): Promise<Record<string, string>> {
+/** The kept files; links and oversized files among them are skipped and counted, never read. */
+async function readTarball(body: Uint8Array): Promise<{ files: Record<string, string>; links: number; oversized: number }> {
   const files: Record<string, string> = {};
+  let links = 0;
+  let oversized = 0;
   await new Promise<void>((resolve, reject) => {
     const parser = new Parser({
       onReadEntry: (entry) => {
@@ -45,7 +50,17 @@ async function readTarball(body: Uint8Array): Promise<Record<string, string>> {
         const path = parts.slice(1).join("/");
         // Refuse absolute and parent-relative paths before looking at the name.
         const unsafe = parts[0] === "" || parts.includes("..");
-        if (unsafe || entry.type !== "File" || !KEEP.test(path)) {
+        if (unsafe || entry.type === "Directory" || !KEEP.test(path)) {
+          entry.resume();
+          return;
+        }
+        if (entry.type !== "File") {
+          links++;
+          entry.resume();
+          return;
+        }
+        if ((entry.size ?? 0) > MAX_FILE_BYTES) {
+          oversized++;
           entry.resume();
           return;
         }
@@ -60,7 +75,7 @@ async function readTarball(body: Uint8Array): Promise<Record<string, string>> {
     parser.on("end", () => resolve());
     parser.end(Buffer.from(body));
   });
-  return files;
+  return { files, links, oversized };
 }
 
 export async function buildData(
@@ -88,12 +103,17 @@ export async function buildData(
     throw new Error(`${step} failed (HTTP ${res.status})`);
   };
 
-  const tarball = await get("fetching the infra tarball", `${API}/${repo}/tarball/main`);
-  const files = await readTarball(new Uint8Array(await tarball!.arrayBuffer()));
-
+  // The head commit first, then the tarball of that very commit: the files and the commit always match.
   const commitRes = await get("fetching the head commit", `${API}/${repo}/commits/main`);
   const c = (await commitRes!.json()) as { sha: string; commit: { committer: { date: string } } };
   const commit = { sha: c.sha, date: c.commit.committer.date };
+
+  const tarball = await get("fetching the infra tarball", `${API}/${repo}/tarball/${encodeURIComponent(commit.sha)}`);
+  const { files, links, oversized } = await readTarball(new Uint8Array(await tarball!.arrayBuffer()));
+  if (links || oversized) {
+    const why = [links ? `${links} link${links > 1 ? "s" : ""}` : "", oversized ? `${oversized} file${oversized > 1 ? "s" : ""} over ${MAX_FILE_BYTES} bytes` : ""];
+    throw new Error(`reading the infra tarball failed (${why.filter(Boolean).join(", ")})`);
+  }
 
   let branch = "snapshot";
   try {
@@ -139,7 +159,7 @@ export async function run(
     return 0;
   } catch (e) {
     // Only our own step-named errors are printed; anything else could carry a path or URL.
-    logError(`data: ${e instanceof Error && /^fetching .* failed \(/.test(e.message) ? e.message : "failed"}`);
+    logError(`data: ${e instanceof Error && /^(fetching|reading) the [a-z ]+ failed \(/.test(e.message) ? e.message : "failed"}`);
     return 1;
   }
 }
