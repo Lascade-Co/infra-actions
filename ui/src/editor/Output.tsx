@@ -8,6 +8,7 @@ import type { EditCheck } from "../model/validate";
 import { browserStorage, clearDraft, loadDraft, saveDraft, type Draft } from "./drafts";
 import type { Hint } from "./hints";
 import { editFileUrl, historyUrl, newFileUrl } from "./links";
+import { FileProblems } from "./Retire";
 
 export interface OutputProps {
   path: string;
@@ -34,6 +35,7 @@ function DiffView({ parts, label }: { parts: Change[]; label: string }) {
 }
 
 export const PASS_COPY = "File checks pass. The PR plan adds live checks.";
+export const WAITING_COPY = "File checks couldn't run: these files don't load.";
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
@@ -43,6 +45,8 @@ export function Output({ path, text, original, check, config, hints, commit }: O
   const errors = check.forFile.filter((d) => d.level === "error").length + check.elsewhere.length;
   const warnings = check.forFile.filter((d) => d.level === "warning").length;
   const counts = `${plural(errors, "error")}, ${plural(warnings, "warning")}`;
+  // Other files' load errors (main's own included) stop every check; this file's are in its counts.
+  const blockers = check.blocking.filter((d) => d.file !== path);
 
   const [copied, setCopied] = useState<"done" | "manual" | null>(null);
   const yamlRef = useRef<HTMLPreElement>(null);
@@ -95,10 +99,27 @@ export function Output({ path, text, original, check, config, hints, commit }: O
 
   return (
     <div class="out">
-      <div class={`out-status ${errors > 0 ? "bad" : "ok"}`} role="status">
-        {errors > 0 ? <b>Fix {plural(errors, "error")} before opening a PR.</b> : <b>{PASS_COPY}</b>}
-        <span class="out-counts"> {counts}</span>
+      <div class={`out-status ${check.status === "file-checks-pass" ? "ok" : "bad"}`} role="status">
+        {check.status === "errors" ? (
+          <>
+            <b>Fix {plural(errors, "error")} before opening a PR.</b>
+            <span class="out-counts"> {counts}</span>
+          </>
+        ) : check.status === "checks-waiting" ? (
+          <b>{WAITING_COPY}</b>
+        ) : (
+          <>
+            <b>{PASS_COPY}</b>
+            <span class="out-counts"> {counts}</span>
+          </>
+        )}
       </div>
+      {blockers.length > 0 ? (
+        <>
+          {check.status === "checks-waiting" ? null : <p class="out-note">{WAITING_COPY}</p>}
+          <FileProblems list={blockers} />
+        </>
+      ) : null}
       {check.hints.map((h) => <p key={h} class="out-note">{h}</p>)}
       {hints.map((h) => (
         <p key={h.text} class="out-note">

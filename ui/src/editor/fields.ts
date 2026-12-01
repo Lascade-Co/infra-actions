@@ -1,7 +1,7 @@
 // Pure helpers for the form: which row shows a diagnostic, which who-list rules apply where,
 // port text, the starting value of a field the person adds, and whether the file loads.
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
-import { ACCOUNT_FILE, loadInfraFiles, type InfraFiles } from "../../../src/core/loader.js";
+import { ACCOUNT_FILE } from "../../../src/core/loader.js";
 import { dottedPath, type SchemaKind } from "../../../src/core/schema.js";
 import { normPath } from "../../../src/core/values.js";
 import droplet from "../../../schema/droplet.schema.json";
@@ -63,18 +63,6 @@ const isWebAccess = (path: Path) => path.length === 2 && path[0] === "web" && pa
 /** The file a form edits: droplets/<name>.yaml, profiles/<name>.yaml or account.yaml. */
 export const fileOf = (kind: SchemaKind, name: string): string =>
   kind === "account" ? ACCOUNT_FILE : `${kind === "droplet" ? "droplets" : "profiles"}/${name}.yaml`;
-
-/**
- * Whether `text` at `path` has load errors among `files`. While it does, the tool's other checks
- * don't run (the CLI behaves the same), so the form says they wait.
- */
-export function hasLoadErrors(files: InfraFiles, path: string, text: string): boolean {
-  try {
-    return loadInfraFiles({ ...files, [path]: text }).diagnostics.some((d) => d.level === "error" && d.file === path);
-  } catch {
-    return false;
-  }
-}
 
 /**
  * The value a newly added field starts with: the schema default, else an empty value of the right

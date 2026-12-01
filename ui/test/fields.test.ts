@@ -5,7 +5,8 @@ import { fileURLToPath } from "url";
 import type { Diagnostic } from "../../src/core/diagnostics.js";
 import type { InfraFiles } from "../../src/core/loader.js";
 import { EditDoc } from "../src/editor/doc";
-import { accessPathProblem, diagnosticsAt, fileOf, hasLoadErrors, joinPort, seed, splitPort, whoContext } from "../src/editor/fields";
+import { checkEdit } from "../src/model/validate";
+import { accessPathProblem, diagnosticsAt, fileOf, joinPort, seed, splitPort, whoContext } from "../src/editor/fields";
 
 const d = (path?: string): Diagnostic => ({ level: "error", code: "x", message: path ?? "(none)", ...(path !== undefined ? { path } : {}) });
 const at = (ds: Diagnostic[], ...args: Parameters<typeof diagnosticsAt> extends [unknown, ...infer R] ? R : never) =>
@@ -89,10 +90,11 @@ describe("a new access path", () => {
     const path = fileOf("droplet", "shop.example.com");
     expect(path).toBe("droplets/shop.example.com.yaml");
     const doc = EditDoc.parse(files[path]!, "droplet");
-    expect(hasLoadErrors(files, path, doc.toString())).toBe(false);
+    const blocked = () => checkEdit(files, path, doc.toString()).blocking.length > 0;
+    expect(blocked()).toBe(false);
     doc.addKey(["web", "access"], "/x", seed("droplet", ["web", "access", "/x"]));
-    expect(hasLoadErrors(files, path, doc.toString())).toBe(false);
+    expect(blocked()).toBe(false);
     doc.set(["web", "access", "/x"], []);
-    expect(hasLoadErrors(files, path, doc.toString())).toBe(true);
+    expect(blocked()).toBe(true);
   });
 });

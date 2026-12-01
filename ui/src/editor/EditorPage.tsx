@@ -135,7 +135,8 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
   const hints = useMemo(() => (config ? dropSelfLinks(crossFileHints(config, path, doc), here) : []), [config, path, doc, text, here]);
 
   const errors = check.forFile.filter((d) => d.level === "error").length + check.elsewhere.length;
-  const waiting = doc.errors.length === 0 && check.load.some((d) => d.level === "error" && d.file === path);
+  const waiting =
+    doc.errors.length > 0 || check.blocking.length === 0 ? null : check.blocking.some((d) => d.file === path) ? "this-file" : "other-files";
   const repo = config?.account.github.infra_repo;
 
   const applyDraft = (t: string) => {

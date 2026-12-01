@@ -14,7 +14,16 @@ export interface EditCheck {
   forFile: Diagnostic[];
   /** Errors in other files that the baseline does not have. */
   elsewhere: Diagnostic[];
-  status: "errors" | "file-checks-pass";
+  /**
+   * The load errors that stopped checkConfig from running (any file's, the baseline's included);
+   * [] when the checks ran.
+   */
+  blocking: Diagnostic[];
+  /**
+   * "checks-waiting": nothing in this file or elsewhere is new, but the files don't load, so the
+   * checks didn't run and can't be said to pass.
+   */
+  status: "errors" | "checks-waiting" | "file-checks-pass";
   hints: string[];
 }
 
@@ -28,10 +37,14 @@ export function checkEdit(files: InfraFiles, path: string, text: string | null, 
 
   let load: Diagnostic[];
   let checks: Diagnostic[] = [];
+  let ran = false;
   try {
     const loaded = loadInfraFiles(edited);
     load = loaded.diagnostics;
-    if (loaded.config) checks = checkConfig(loaded.config);
+    if (loaded.config) {
+      checks = checkConfig(loaded.config);
+      ran = true;
+    }
   } catch (e) {
     load = [{ level: "error", code: "load-failed", message: e instanceof Error ? e.message : String(e), file: path }];
   }
@@ -45,6 +58,8 @@ export function checkEdit(files: InfraFiles, path: string, text: string | null, 
   const isNewDroplet = text !== null && /^droplets\/[^/]+\.yaml$/.test(path) && !(path in files);
   if (isNewDroplet && !/^profile\s*:/m.test(text)) hints.push(NO_PROFILE_HINT);
 
-  const status = forFile.some((d) => d.level === "error") || elsewhere.length > 0 ? "errors" : "file-checks-pass";
-  return { load, checks, forFile, elsewhere, status, hints };
+  const blocking = ran ? [] : load.filter((d) => d.level === "error");
+  const status =
+    forFile.some((d) => d.level === "error") || elsewhere.length > 0 ? "errors" : ran ? "file-checks-pass" : "checks-waiting";
+  return { load, checks, forFile, elsewhere, blocking, status, hints };
 }

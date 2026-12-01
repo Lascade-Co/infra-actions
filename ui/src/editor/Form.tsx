@@ -24,10 +24,10 @@ export interface FormProps {
   onChange(): void;
   readOnlyName: boolean;
   /**
-   * The file has load errors, so the tool's other checks don't run yet (as in the CLI). The caller
-   * passes it from the checkEdit it already ran, so a keystroke loads the checkout once.
+   * The tool's checks didn't run because files don't load (as in the CLI): this file, or only other
+   * files. The caller passes it from the checkEdit it already ran, so a keystroke loads the checkout once.
    */
-  waiting: boolean;
+  waiting: "this-file" | "other-files" | null;
 }
 
 // The checkout as built, for suggestions (groups, tokens, droplets, profiles, clusters). Loaded once.
@@ -86,7 +86,11 @@ export function Form({ kind, doc, diagnostics, onChange, readOnlyName, waiting }
         {/* What no row shows: no path, or under a key that isn't present. */}
         <Diagnostics list={diagnosticsAt(diagnostics, [], top)} />
         <Fields path={[]} value={isObject(root) ? root : {}} />
-        {waiting && <p class="f-note f-waiting">Other checks run once this file loads.</p>}
+        {waiting === "this-file" ? (
+          <p class="f-note f-waiting">Other checks run once this file loads.</p>
+        ) : waiting === "other-files" ? (
+          <p class="f-note f-waiting">File checks couldn't run: other files don't load. Output lists them.</p>
+        ) : null}
         {kind === "droplet" && <CalledBy value={isObject(root) ? root : {}} />}
       </div>
     </FormContext.Provider>

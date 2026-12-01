@@ -57,8 +57,8 @@ export function Retire({ name, path, files, repo, onBack }: RetireProps) {
     const baseline = checkEdit(files, path, files[path] ?? null);
     return checkEdit(files, path, null, baseline);
   }, [files, path]);
-  // While the files don't load, the checks that find references don't run: the list is incomplete.
-  const incomplete = removed.load.some((d) => d.level === "error");
+  // While the files don't load, the checks that find references don't run: what blocks them is listed instead.
+  const blocked = removed.blocking.length > 0;
 
   return (
     <div class="retire">
@@ -82,16 +82,21 @@ export function Retire({ name, path, files, repo, onBack }: RetireProps) {
 
       <section>
         <h3>Change these files first</h3>
-        {incomplete ? (
-          <p class="out-note">
-            Without this file the others don't load, so the checks that find what still refers to it can't run. Fix these first:
-          </p>
+        {blocked ? (
+          <>
+            <p class="out-note">
+              Without this file the files don't load, so the checks that find what still refers to it can't run. Fix these first:
+            </p>
+            <FileProblems list={removed.blocking} />
+          </>
         ) : removed.elsewhere.length > 0 ? (
-          <p class="out-note">Without this file, these files fail the check. Change each one in its own PR and merge it before removing this file.</p>
+          <>
+            <p class="out-note">Without this file, these files fail the check. Change each one in its own PR and merge it before removing this file.</p>
+            <FileProblems list={removed.elsewhere} />
+          </>
         ) : (
           <p class="out-note">No other file refers to it.</p>
         )}
-        {removed.elsewhere.length > 0 ? <FileProblems list={removed.elsewhere} /> : null}
       </section>
 
       <section>
