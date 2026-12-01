@@ -59,7 +59,7 @@ function helpTexts(node: unknown, out: string[] = []): string[] {
 }
 
 describe("schema help", () => {
-  it.each(["profile"] as const)("every %s property has help", (kind) => {
+  it.each(["droplet", "profile"] as const)("every %s property has help", (kind) => {
     expect(missingHelp(readSchema(kind))).toEqual([]);
   });
 

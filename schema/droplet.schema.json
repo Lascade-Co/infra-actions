@@ -28,7 +28,12 @@
         "prod",
         "staging",
         "internal"
-      ]
+      ],
+      "x-enum-descriptions": {
+        "prod": "Production. A droplet the tool creates goes to account.yaml digitalocean.regions.prod.",
+        "staging": "Staging, in digitalocean.regions.staging.",
+        "internal": "Internal tools for staff, in digitalocean.regions.internal."
+      }
     },
     "frozen": {
       "description": "Plans show this droplet's changes, but apply skips them, with one exception: its SSH access (its ssh list) is applied, as the ssh-access tag on its existing Cloudflare target and the people on its existing ssh- app. For droplets that need an owner's go-ahead.",
@@ -221,6 +226,7 @@
       ],
       "properties": {
         "type": {
+          "description": "Monitor kind. Only http exists: an HTTPS request to hostname + path.",
           "enum": [
             "http"
           ],
@@ -265,12 +271,15 @@
             ],
             "properties": {
               "from": {
+                "description": "The calling droplet: the name of another droplet file.",
                 "$ref": "#/definitions/domain"
               },
               "ports": {
+                "description": "Ports on this droplet the caller may reach, each with its protocol, e.g. 5432/tcp.",
                 "$ref": "#/definitions/ports"
               },
               "note": {
+                "description": "Why this access exists (shown in the plan).",
                 "$ref": "#/definitions/note"
               }
             }
@@ -289,12 +298,15 @@
             ],
             "properties": {
               "route": {
+                "description": "The public hostname outside callers use; the tool routes it through the tunnel to this droplet's port.",
                 "$ref": "#/definitions/domain"
               },
               "port": {
+                "description": "The port on this droplet the route reaches, with its protocol, e.g. 8443/tcp.",
                 "$ref": "#/definitions/port"
               },
               "who": {
+                "description": "Who may use the route: staff (a staff login) and/or service-token:<name> (a key of account.yaml cloudflare.service_tokens).",
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": true,
@@ -304,6 +316,7 @@
                 }
               },
               "note": {
+                "description": "Why this access exists (shown in the plan).",
                 "$ref": "#/definitions/note"
               }
             }
@@ -321,12 +334,15 @@
             ],
             "properties": {
               "from": {
+                "description": "A fixed outside address or CIDR, e.g. 203.0.113.7 or 203.0.113.0/24. A bare address means /32 (IPv4) or /128 (IPv6).",
                 "$ref": "#/definitions/cidr"
               },
               "ports": {
+                "description": "Ports on this droplet that address may reach, each with its protocol.",
                 "$ref": "#/definitions/ports"
               },
               "note": {
+                "description": "Why this access exists (shown in the plan).",
                 "$ref": "#/definitions/note"
               }
             }
@@ -343,14 +359,20 @@
       ],
       "properties": {
         "cluster": {
+          "description": "Cluster name, shared by every member: lowercase letters, digits and dashes.",
           "$ref": "#/definitions/slug"
         },
         "role": {
+          "description": "This member's Docker Swarm role. Every cluster needs at least one manager.",
           "enum": [
             "manager",
             "worker"
           ],
-          "default": "worker"
+          "default": "worker",
+          "x-enum-descriptions": {
+            "manager": "Runs the swarm control plane; members reach it on 2377/tcp.",
+            "worker": "Runs tasks only (the default)."
+          }
         },
         "encrypted_overlay": {
           "description": "The overlay network is encrypted (ESP, IP protocol 50). Every member of the cluster must say the same.",
