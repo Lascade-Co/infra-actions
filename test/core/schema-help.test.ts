@@ -9,6 +9,7 @@ import { readSchema, validate, type SchemaKind } from "../../src/core/schema.js"
 type Json = Record<string, unknown>;
 
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
+const hasText = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
 
 /** JSON-pointer-style paths of properties that lack help. */
 export function missingHelp(schema: object): string[] {
@@ -20,16 +21,17 @@ export function missingHelp(schema: object): string[] {
     const keys = Object.keys(prop);
     if (keys.length !== 1 || typeof prop.$ref !== "string") return false;
     const target = definitions[prop.$ref.replace("#/definitions/", "")];
-    return isObj(target) && target.type === "object";
+    return isObj(target) && target.type === "object" && hasText(target.description);
   };
 
   const checkProperty = (prop: unknown, path: string): void => {
     if (!isObj(prop)) return;
-    if (typeof prop.description !== "string" && !isObjectRef(prop)) missing.push(path);
+    if (!hasText(prop.description) && !isObjectRef(prop)) missing.push(path);
     if (Array.isArray(prop.enum) && prop.enum.length > 1) {
       const expected = prop.enum.map(String).sort();
       const given = isObj(prop["x-enum-descriptions"]) ? Object.keys(prop["x-enum-descriptions"]).sort() : undefined;
-      if (!given || JSON.stringify(given) !== JSON.stringify(expected)) missing.push(`${path} (enum)`);
+      const texts = isObj(prop["x-enum-descriptions"]) ? Object.values(prop["x-enum-descriptions"]) : [];
+      if (!given || JSON.stringify(given) !== JSON.stringify(expected) || !texts.every(hasText)) missing.push(`${path} (enum)`);
     }
     walk(prop, path);
   };
@@ -63,6 +65,19 @@ function helpTexts(node: unknown, out: string[] = []): string[] {
 describe("schema help", () => {
   it.each(["droplet", "profile", "account"] as const)("every %s property has help", (kind) => {
     expect(missingHelp(readSchema(kind))).toEqual([]);
+  });
+
+  it("missingHelp catches empty text, empty enum text and a bare ref to an undescribed object", () => {
+    const schema = {
+      definitions: { bare: { type: "object" }, ok: { type: "object", description: "d" } },
+      properties: {
+        blank: { description: "  ", type: "string" },
+        ref: { $ref: "#/definitions/bare" },
+        fine: { $ref: "#/definitions/ok" },
+        mode: { description: "m", enum: ["a", "b"], "x-enum-descriptions": { a: "A", b: "" } },
+      },
+    };
+    expect(missingHelp(schema)).toEqual(["#/properties/blank", "#/properties/ref", "#/properties/mode (enum)"]);
   });
 
   it("help text names no real domains", () => {

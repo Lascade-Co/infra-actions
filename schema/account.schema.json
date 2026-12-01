@@ -83,7 +83,7 @@
               "default": 20
             },
             "max_delete_fraction": {
-              "description": "Largest share (0 to 1) of the tool's Cloudflare objects one run may delete when the deletions span several droplets and number more than 6. Default 0.3.",
+              "description": "Largest share (0 to 1) of the tool's Cloudflare objects or OneUptime monitors one run may delete once it deletes more than 6 (for Cloudflare, only when the deletions span several droplets). Default 0.3.",
               "type": "number",
               "minimum": 0,
               "maximum": 1,
@@ -139,7 +139,7 @@
       ],
       "properties": {
         "url": {
-          "description": "OneUptime base URL: https://, host and optional port, no path, e.g. https://status.example.com.",
+          "description": "OneUptime base URL: https:// then a lowercase host with an optional :port, no path or trailing slash, e.g. https://status.example.com.",
           "type": "string",
           "pattern": "^https://[a-z0-9.-]+(:[0-9]{1,5})?$"
         },
@@ -231,7 +231,7 @@
           "maxLength": 100
         },
         "user": {
-          "description": "Login user for every Host: a Linux user name (lowercase letters, digits, _ and -). Default ubuntu.",
+          "description": "Login user for every Host: a Linux user name starting with a lowercase letter or _, then lowercase letters, digits, _ and -. Default ubuntu.",
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_-]*$",
           "default": "ubuntu"
