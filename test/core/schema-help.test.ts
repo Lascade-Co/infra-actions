@@ -1,6 +1,8 @@
 // Every property in the three schemas carries its own help text (the staff UI shows it as-is),
 // and every multi-value enum explains each value (x-enum-descriptions).
 
+import { readFileSync } from "node:fs";
+import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { readSchema, validate, type SchemaKind } from "../../src/core/schema.js";
 
@@ -59,7 +61,7 @@ function helpTexts(node: unknown, out: string[] = []): string[] {
 }
 
 describe("schema help", () => {
-  it.each(["droplet", "profile"] as const)("every %s property has help", (kind) => {
+  it.each(["droplet", "profile", "account"] as const)("every %s property has help", (kind) => {
     expect(missingHelp(readSchema(kind))).toEqual([]);
   });
 
@@ -82,5 +84,13 @@ describe("schema help", () => {
 
   it("ajv accepts x-enum-descriptions and ignores it for validation", () => {
     expect(validate("droplet", { name: "a.example.com", ssh: ["staff"], swarm: { cluster: "c", role: "manager" } })).toEqual([]);
+  });
+
+  it("a bad account_id error says the expected format", () => {
+    const validAccountFixture = parse(readFileSync(new URL("../../examples/infra/account.yaml", import.meta.url), "utf8")) as { cloudflare: Json };
+    const issues = validate("account", { ...validAccountFixture, cloudflare: { ...validAccountFixture.cloudflare, account_id: "nope" } });
+    const msg = issues.find((i) => i.path === "cloudflare.account_id")?.message;
+    expect(msg).toContain("Cloudflare account id");
+    expect(msg).toContain("32 lowercase hex");
   });
 });

@@ -14,6 +14,7 @@
   ],
   "properties": {
     "cloudflare": {
+      "description": "The Cloudflare account: zones, tunnels, the staff policy, service tokens and delete guard rails.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -26,6 +27,7 @@
       ],
       "properties": {
         "account_id": {
+          "description": "Cloudflare account id: 32 lowercase hex characters (dashboard → account home → Account ID).",
           "type": "string",
           "pattern": "^[0-9a-f]{32}$"
         },
@@ -75,11 +77,13 @@
           "additionalProperties": false,
           "properties": {
             "max_deletes": {
+              "description": "Most Cloudflare objects or OneUptime monitors one run may delete; more refuses all deletions that run. Default 20.",
               "type": "integer",
               "minimum": 0,
               "default": 20
             },
             "max_delete_fraction": {
+              "description": "Largest share (0 to 1) of the tool's Cloudflare objects one run may delete when the deletions span several droplets and number more than 6. Default 0.3.",
               "type": "number",
               "minimum": 0,
               "maximum": 1,
@@ -90,6 +94,7 @@
       }
     },
     "digitalocean": {
+      "description": "The DigitalOcean account: which region each environment's new droplets go to.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -107,12 +112,15 @@
           ],
           "properties": {
             "prod": {
+              "description": "Region slug for new prod droplets, e.g. nyc1.",
               "$ref": "#/definitions/region"
             },
             "staging": {
+              "description": "Region slug for new staging droplets, e.g. nyc1.",
               "$ref": "#/definitions/region"
             },
             "internal": {
+              "description": "Region slug for new internal droplets, e.g. nyc1.",
               "$ref": "#/definitions/region"
             }
           }
@@ -131,10 +139,12 @@
       ],
       "properties": {
         "url": {
+          "description": "OneUptime base URL: https://, host and optional port, no path, e.g. https://status.example.com.",
           "type": "string",
           "pattern": "^https://[a-z0-9.-]+(:[0-9]{1,5})?$"
         },
         "project_id": {
+          "description": "The OneUptime project the monitors live in (a lowercase UUID).",
           "$ref": "#/definitions/uuid"
         },
         "mode": {
@@ -142,7 +152,11 @@
           "enum": [
             "observe",
             "apply"
-          ]
+          ],
+          "x-enum-descriptions": {
+            "observe": "Read OneUptime and show the plan; write nothing, invite no one.",
+            "apply": "The apply writes monitors; a passing check invites missing owners."
+          }
         },
         "team_id": {
           "description": "The hand-made team new owners are invited to (Viewers: Viewer + Incident Member).",
@@ -161,6 +175,7 @@
       }
     },
     "github": {
+      "description": "Where the tool publishes the ssh config: the infra repo and its branch.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -168,15 +183,18 @@
       ],
       "properties": {
         "infra_repo": {
+          "description": "The infra data repo as owner/name, e.g. example-org/infra.",
           "type": "string",
           "pattern": "^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$"
         },
         "ssh_config_branch": {
+          "description": "Branch of infra_repo the apply writes the ssh config to: letters, digits, . _ / -. Default ssh-config.",
           "type": "string",
           "pattern": "^[A-Za-z0-9._/-]+$",
           "default": "ssh-config"
         },
         "ssh_config_file": {
+          "description": "File name of the ssh config on that branch: letters, digits, . _ -. Default ssh_config.",
           "type": "string",
           "pattern": "^[A-Za-z0-9._-]+$",
           "default": "ssh_config"
@@ -184,6 +202,7 @@
       }
     },
     "telegram": {
+      "description": "Where apply and drift summaries are sent.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -191,12 +210,14 @@
       ],
       "properties": {
         "chat_id": {
+          "description": "Telegram chat id: digits, negative for groups and channels, e.g. -1000000000000. Quote it in YAML.",
           "type": "string",
           "pattern": "^-?[0-9]+$"
         }
       }
     },
     "ssh_config": {
+      "description": "How the generated ssh config looks.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -204,11 +225,13 @@
       ],
       "properties": {
         "title": {
+          "description": "First line of the ssh config's header comment.",
           "type": "string",
           "minLength": 1,
           "maxLength": 100
         },
         "user": {
+          "description": "Login user for every Host: a Linux user name (lowercase letters, digits, _ and -). Default ubuntu.",
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_-]*$",
           "default": "ubuntu"
