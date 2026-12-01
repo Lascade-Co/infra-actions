@@ -20,3 +20,5 @@ This repo is public and its CI output is sealed. Rules, enforced by `.github/wor
 - Jobs with a `permissions:` block need `contents: read`.
 - Full rules: https://github.com/Lascade-Co/actions/blob/main/docs/sealed-output.md
 - Open runs at https://ci.lascade.com/?repo=infra-actions
+
+`ui/` follows the same no-real-data rule: no real hostnames, IPs, account ids or droplet names in its code, tests, fixtures or docs.
