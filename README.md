@@ -42,7 +42,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
 | `validate <dir>` | the checkout only | nothing | the log line; with `--out`, the detail |
 | `check <dir> [--base <dir>]` | the checkout and every API | nothing | the PR comment (`--out`) |
 | `apply <dir> [--base <dir>]` | the checkout and every API | the live accounts | the apply summary (`--out`) and Telegram |
-| `drift <dir>` | the checkout and every API | nothing | the drift report (`--out`) and Telegram |
+| `drift <dir>` | the checkout and every API | `snapshot.json` on the snapshot branch | the drift report (`--out`) and Telegram |
 | `export <out-dir> ...` | the Worker's settings, DigitalOcean (and Cloudflare zones) | `account.yaml` and `droplets/` in `<out-dir>` | the notes (`--out`) |
 | `owners <dir> [--group <name>]` | the checkout only | droplet files in `<dir>` (one-off, F1.2e) | the notes (`--out`) |
 
@@ -57,7 +57,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
   5. Sends the Telegram summary, also when apply was blocked or stopped.
 
   `--base` is the commit `main` was at before the push, so the decision-15 check also stops the apply. It catches a removed file only on the merge that removes it.
-- **`drift`:** read-only, daily. Reports droplets with no file, hand-made changes (the plan's ops) and the GitHub token's expiry, and sends the summary to Telegram.
+- **`drift`:** read-only, daily, apart from the droplet snapshot. Reports droplets with no file, hand-made changes (the plan's ops) and the GitHub token's expiry, sends the summary to Telegram, and writes the droplet snapshot (see "Safety rules").
 - **`export`** (phase D, read-only): writes the infra-sync Worker's live state as `account.yaml` plus one droplet file per droplet the Worker manages (its own rule: a lowercase name under an account zone, in a region with a tunnel). Droplets with no tags at all are left out unless `--include-untagged`. See [`src/export/run.ts`](src/export/run.ts) for the inputs:
 
   ```sh
@@ -90,7 +90,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a new droplet is created with its env's firewall tag), firewalls (read) |
-| `INFRA_GH_TOKEN` | sshconfig, drift | the ssh-config branch of the `infra` repo; its expiry is in the drift report |
+| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
@@ -119,6 +119,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `firewall` (B3) | what `allow:` and `swarm:` imply for the DigitalOcean firewalls | report-only until migration Phase 5 |
 | `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one on-call policy per owner set (owners, then `admins` after 15 minutes), owners invited to the project from the check | `oneuptime.mode: observe` plans and writes nothing; down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
+| `snapshot` | `snapshot.json`: every DigitalOcean droplet (name, region, IPs, size, tags, whether it has a file) on the `snapshot` branch, for the Infra UI | written by `apply` (after a passing run) and `drift`; commits only when the droplets changed; see [`src/snapshot/README.md`](src/snapshot/README.md) |
 | `output` (B7) | the log line, PR comment, apply summary, drift report and Telegram | |
 
 Each module's own `README.md` describes what it does, its API calls and its diagnostics.
@@ -291,7 +292,7 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
   - the delete guard rails;
   - the region per env;
   - the OneUptime project;
-  - the `infra` repo and its ssh-config branch;
+  - the `infra` repo, its ssh-config branch and `github.snapshot_branch` (optional, default `snapshot`; may not be `main`, `master` or the ssh-config branch);
   - the Telegram chat;
   - the ssh config title;
   - `email_domain`, the only email domain allowed in who-lists (e.g. `example.com`);
@@ -314,8 +315,18 @@ See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 |---|---|---|
 | `test.yml` | push, pull request | `npm ci`, typecheck, tests. No secrets. |
 | `check.yml` | `repository_dispatch` `infra-check` (`pr`, `head_sha`, `base_sha`) from infra's `dispatch-check`, or by hand | fetches the PR head (`refs/pull/<pr>/head`, must equal `head_sha`) and the base, runs `check --base`, posts or updates the one plan comment (`<!-- infra-actions:plan -->`) on the infra PR, and sets the commit status `infra-actions/check` |
-| `apply.yml` | `repository_dispatch` `infra-apply` (`sha`, `before`) from infra's `dispatch-apply`, or by hand | first (after the seal step) fails unless the repository variable `INFRA_APPLY_ENABLED` is `true` (see "Switch-over"); the commit must be the **head** of infra's `main` (checked before the fetch and again right before the apply, so a stale or out-of-order dispatch applies nothing); `validate --notify apply` with only the Telegram token and chat, then `apply --base <before>`. One concurrency group `infra-apply`, never cancelled. Telegram summary from the tool. |
-| `drift.yml` | daily 03:30 UTC, or by hand | ends early with a success while infra's `main` has no `account.yaml` (the message is in the sealed log at https://ci.lascade.com/?repo=infra-actions); otherwise `validate --notify drift` with only the Telegram token and chat, then `drift` on infra's `main`. Telegram summary from the tool. |
+| `apply.yml` | `repository_dispatch` `infra-apply` (`sha`, `before`) from infra's `dispatch-apply`, or by hand | first (after the seal step) fails unless the repository variable `INFRA_APPLY_ENABLED` is `true` (see "Switch-over"); the commit must be the **head** of infra's `main` (checked before the fetch and again right before the apply, so a stale or out-of-order dispatch applies nothing); `validate --notify apply` with only the Telegram token and chat, then `apply --base <before>`. One concurrency group `infra-apply`, never cancelled. Telegram summary from the tool. Then "Refresh the Infra UI" (below). |
+| `drift.yml` | daily 03:30 UTC, or by hand | ends early with a success while infra's `main` has no `account.yaml` (the message is in the sealed log at https://ci.lascade.com/?repo=infra-actions); otherwise `validate --notify drift` with only the Telegram token and chat, then `drift` on infra's `main`. Telegram summary from the tool. Then "Refresh the Infra UI" (below). |
+
+**Refresh the Infra UI.** After the apply or drift step, a step runs `.github/scripts/ui-deploy-hook.sh` with the optional repository secret `UI_DEPLOY_HOOK`, the Cloudflare Pages deploy hook URL of the Infra UI's production branch, so the UI rebuilds with the fresh snapshot. With no secret it does nothing. It never fails the job and never prints the URL. In `apply.yml` it runs whenever the infra commit was fetched, even if the apply did not pass; in `drift.yml`, whenever the head check said ready.
+
+**One-time setup of the snapshot branch** (admins, once, from a clone of `infra`; the contents API can't create a branch). Until it exists the write warns `snapshot-not-written`:
+
+```sh
+git push origin "$(git commit-tree "$(git hash-object -t tree /dev/null)" -m 'Droplet snapshot branch')":refs/heads/snapshot
+```
+
+Use the `github.snapshot_branch` name if you changed it. A push to that branch starts no `infra` workflow, because `dispatch-check` and `dispatch-apply` only run on PRs and `main`.
 
 ### Switch-over (phase E)
 
@@ -378,6 +389,7 @@ src/firewall/        B3  DigitalOcean firewall plan (report-only)
 src/droplets/        B4  droplet creation (create-only, with the env's firewall tag)
 src/oneuptime/       B5  OneUptime monitors, on-call policies, members and invites (F1)
 src/sshconfig/       B6  ssh config on the ssh-config branch
+src/snapshot/        droplet snapshot (snapshot.json) on the snapshot branch
 src/output/          B7  PR comment, log line, Telegram, drift report, load-failure alert
 src/export/          phase D export of the Worker's live state
 examples/infra/      a fake infra checkout
@@ -414,7 +426,8 @@ A plan is a list of ops:
 
 ## Safety rules
 
-- **`check` and `drift` can't write,** with one narrow exception. Their API clients refuse every write before it is sent (`ApiClient` with `allowWrites: false`); the only non-GET requests they allow are OneUptime's list endpoints, which are POST reads marked `read: true`. The exception (decision 23): a passing check in `oneuptime.mode: apply` invites missing owners through `InviteOnlyClient`, which permits only listing team members and `POST /team-member` to the configured team for an `email_domain` address. The mode, team, OneUptime project and `email_domain` it uses come from the base checkout (`--base`); a pull request that changes any of them invites nobody until it is merged.
+- **`check` and `drift` can't write,** with two narrow exceptions (the second, the droplet snapshot, is below). Their API clients refuse every write before it is sent (`ApiClient` with `allowWrites: false`); the only non-GET requests they allow are OneUptime's list endpoints, which are POST reads marked `read: true`. The first exception (decision 23): a passing check in `oneuptime.mode: apply` invites missing owners through `InviteOnlyClient`, which permits only listing team members and `POST /team-member` to the configured team for an `email_domain` address. The mode, team, OneUptime project and `email_domain` it uses come from the base checkout (`--base`); a pull request that changes any of them invites nobody until it is merged.
+- **The second exception: the droplet snapshot.** `apply` and `drift` write the droplet snapshot (`snapshot.json`, every DigitalOcean droplet's name, region, IPs, size, tags and whether it has a file) to `account.yaml` `github.snapshot_branch` through `SnapshotOnlyClient`, which permits only the contents-API GET and PUT of that one file on that one branch and refuses everything else before it is sent. It commits only when the droplets changed. `check` never writes it. A failed write is a warning (`snapshot-not-written`) and never fails the run. `apply` writes it only after a passing run; an empty droplet list is never written.
 - **OneUptime credentials go only to a trusted url.** A check talks to OneUptime only when the base checkout names the same `oneuptime.url` and `project_id` as the pull request; otherwise it makes no OneUptime request (warning `oneuptime-not-checked`), so the pull request that adds the section shows no live OneUptime plan. The engine's fetch also refuses any request carrying a OneUptime credential to another origin. Every other API host is fixed in code.
 - **OneUptime writes are gated by the engine.** The run's fetch refuses every OneUptime write except inside the `apply oneuptime` stage of an apply in `oneuptime.mode: apply`, or the check's invite step (then only `POST /api/team-member`). In `mode: observe` every OneUptime change is shown as report-only and the module's apply is never called.
 - **Apply is all-or-nothing.** `apply` writes nothing if any check fails, any read fails or any plan has an error, and the first module that fails stops the run.
