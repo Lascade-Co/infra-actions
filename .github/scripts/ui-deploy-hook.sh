@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Asks Cloudflare Pages to rebuild the Infra UI, so it picks up the fresh snapshot.
+#
+#   ui-deploy-hook.sh
+#
+# Needs UI_DEPLOY_HOOK (the Pages deploy hook URL, a secret). Never fails: an unset hook is a
+# no-op, and a failed request is a warning. The URL is never printed, and tracing stays off:
+# curl -fsS prints only an error code and message, and -o /dev/null drops the response body.
+set -uo pipefail
+
+if [ -z "${UI_DEPLOY_HOOK:-}" ]; then
+  echo "::notice::No UI deploy hook set: the Infra UI is not rebuilt."
+  exit 0
+fi
+
+if curl -fsS -X POST --max-time 20 -o /dev/null "$UI_DEPLOY_HOOK"; then
+  echo "Infra UI rebuild requested."
+else
+  echo "::warning::The Infra UI rebuild could not be requested."
+fi
+exit 0

@@ -90,6 +90,13 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: node dist/cli.js drift "$RUNNER_TEMP/infra-head" --commit "$SHA" --out "$RUNNER_TEMP/infra-report.md"
 
+      - name: Refresh the Infra UI
+        if: always() && steps.head.outputs.ready == 'true'
+        continue-on-error: true
+        env:
+          UI_DEPLOY_HOOK: ${{ secrets.UI_DEPLOY_HOOK }}
+        run: .github/scripts/ui-deploy-hook.sh
+
       - name: Remove the checkout and the reports
         if: always()
         run: rm -rf "$RUNNER_TEMP/infra-head" "$RUNNER_TEMP/infra-report.md" "$RUNNER_TEMP/infra-validate.md"

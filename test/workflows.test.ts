@@ -7,12 +7,14 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
 interface Step {
+  id?: string;
   name?: string;
   uses?: string;
   if?: string;
   run?: string;
   env?: Record<string, string>;
   with?: Record<string, string>;
+  "continue-on-error"?: boolean;
 }
 
 async function steps(file: string): Promise<Step[]> {
@@ -57,6 +59,19 @@ describe("apply.yml", () => {
     expect(v.run).toContain("--notify apply");
     expect(v.env?.TELEGRAM_CHAT_ID).toBe("${{ secrets.TELEGRAM_CHAT_ID }}");
   });
+
+  it("requests the Infra UI rebuild after Apply whatever the outcome, once the commit was fetched", async () => {
+    const all = await steps("apply.yml");
+    const names = all.map((s) => s.name);
+    const step = all[names.indexOf("Apply") + 1]!;
+    expect(step.name).toBe("Refresh the Infra UI");
+    expect(step.if).toBe("always() && steps.fetch.outcome == 'success'");
+    expect(all.find((s) => s.name === "Fetch the commit")!.id).toBe("fetch");
+    expect(secretsOf(step)).toEqual(["${{ secrets.UI_DEPLOY_HOOK }}"]);
+    expect(Object.keys(step.env ?? {})).toEqual(["UI_DEPLOY_HOOK"]);
+    expect(step["continue-on-error"]).toBe(true);
+    expect(step.run).toBe(".github/scripts/ui-deploy-hook.sh");
+  });
 });
 
 describe("drift.yml", () => {
@@ -72,6 +87,18 @@ describe("drift.yml", () => {
     expect(v.run).toContain("--notify drift");
     expect(v.env?.TELEGRAM_CHAT_ID).toBe("${{ secrets.TELEGRAM_CHAT_ID }}");
   });
+
+  it("requests the Infra UI rebuild after Drift", async () => {
+    const all = await steps("drift.yml");
+    const names = all.map((s) => s.name);
+    const step = all[names.indexOf("Drift") + 1]!;
+    expect(step.name).toBe("Refresh the Infra UI");
+    expect(step.if).toBe("always() && steps.head.outputs.ready == 'true'");
+    expect(secretsOf(step)).toEqual(["${{ secrets.UI_DEPLOY_HOOK }}"]);
+    expect(Object.keys(step.env ?? {})).toEqual(["UI_DEPLOY_HOOK"]);
+    expect(step["continue-on-error"]).toBe(true);
+    expect(step.run).toBe(".github/scripts/ui-deploy-hook.sh");
+  });
 });
 
 describe("check.yml", () => {
@@ -83,5 +110,18 @@ describe("check.yml", () => {
     const path = fileURLToPath(new URL("../.github/workflows/check.yml", import.meta.url));
     const text = await readFile(path, "utf8");
     expect(text).toContain("invites missing monitor");
+    expect(text).not.toContain("UI_DEPLOY_HOOK");
+  });
+});
+
+describe("ui-deploy-hook.sh", () => {
+  it("never prints the hook URL", async () => {
+    const text = await readFile(fileURLToPath(new URL("../.github/scripts/ui-deploy-hook.sh", import.meta.url)), "utf8");
+    expect(text).not.toMatch(/set\s+-\w*x/);
+    for (const line of text.split("\n")) {
+      if (/^\s*(echo|printf)\b/.test(line)) expect(line).not.toContain("UI_DEPLOY_HOOK");
+    }
+    expect(text).toContain("--max-time");
+    expect(text).toMatch(/could not be requested\.\n\s*exit 0|could not be requested\."[^\n]*\n(.*\n)*?.*exit 0/);
   });
 });
