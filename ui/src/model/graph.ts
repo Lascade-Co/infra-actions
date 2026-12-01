@@ -1,0 +1,165 @@
+// What the droplet files declare, as a graph: who calls whom, and which ports each droplet has open
+// to which callers. Everything here is from the files (plus the snapshot's droplet list), not live
+// traffic. Ported from the approved map prototype.
+
+import type { AccountConfig, DropletFile, InfraConfig } from "../../../src/core/model.js";
+import { desiredMonitors, desiredWeb } from "../../../src/core/desired.js";
+import { formatPort, formatWho } from "../../../src/core/values.js";
+import type { Snapshot, SnapshotDroplet } from "../../../src/snapshot/index.js";
+
+export type CallerKind = "droplet" | "ip" | "tunnel" | "site" | "ssh" | "swarm";
+export interface Caller {
+  kind: CallerKind;
+  name: string;
+  note?: string;
+  known?: boolean;
+  peers?: string[];
+}
+export interface Edge {
+  from: string;
+  to: string;
+  ports: string[];
+  note?: string;
+  known: boolean;
+}
+export interface MapNode {
+  name: string;
+  file?: DropletFile;
+  snap?: SnapshotDroplet;
+  region: string | null;
+  managed: boolean;
+}
+export interface MapModel {
+  nodes: MapNode[];
+  edges: Edge[];
+  /** Swarm cluster -> member names, managers first, then by name. */
+  clusters: Map<string, string[]>;
+}
+
+export function buildMap(config: InfraConfig, snapshot: Snapshot | null): MapModel {
+  const files = new Map(config.droplets.map((e) => [e.file.name, e.file]));
+  const edges: Edge[] = [];
+  for (const { file } of config.droplets) {
+    for (const a of file.allow.droplet) {
+      edges.push({ from: a.from, to: file.name, ports: a.ports.map(formatPort), note: a.note, known: files.has(a.from) });
+    }
+  }
+
+  const clusters = new Map<string, string[]>();
+  for (const { file } of config.droplets) {
+    if (!file.swarm) continue;
+    const m = clusters.get(file.swarm.cluster) ?? [];
+    m.push(file.name);
+    clusters.set(file.swarm.cluster, m);
+  }
+  const isManager = (n: string): number => (files.get(n)!.swarm!.role === "manager" ? 0 : 1);
+  for (const m of clusters.values()) m.sort((a, b) => isManager(a) - isManager(b) || (a < b ? -1 : a > b ? 1 : 0));
+
+  const snaps = new Map<string, SnapshotDroplet>();
+  for (const s of snapshot?.droplets ?? []) if (!snaps.has(s.name)) snaps.set(s.name, s);
+
+  const regionOf = (file: DropletFile, snap?: SnapshotDroplet): string | null => {
+    if (snap) return snap.region;
+    const regions = config.account.digitalocean.regions;
+    if (file.env) return regions[file.env];
+    // No env: a swarm member with one places the whole cluster, as the prototype did.
+    if (file.swarm) {
+      for (const n of clusters.get(file.swarm.cluster) ?? []) {
+        const env = files.get(n)?.env;
+        if (env) return regions[env];
+      }
+    }
+    return null;
+  };
+
+  const nodes: MapNode[] = [];
+  for (const { file } of config.droplets) {
+    const snap = snaps.get(file.name);
+    nodes.push({ name: file.name, file, snap, region: regionOf(file, snap), managed: true });
+  }
+  for (const [name, snap] of snaps) if (!files.has(name)) nodes.push({ name, snap, region: snap.region, managed: false });
+  nodes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { nodes, edges, clusters };
+}
+
+const fileOf = (m: MapModel, name: string): DropletFile | undefined => m.nodes.find((n) => n.name === name)?.file;
+
+/** The port the site's origin listens on: from web.origin, default https://{ip}:443. */
+function originPort(file: DropletFile): string {
+  const origin = desiredWeb(file)!.origin;
+  const m = origin.match(/:(\d+)(?:\/|$)/);
+  return `${m ? m[1] : origin.startsWith("https") ? "443" : "80"}/tcp`;
+}
+
+const portOrder = (p: string): number => parseInt(p, 10) + (p.endsWith("/udp") ? 0.5 : 0);
+
+/** Open ports of a droplet and who is declared to use each, sorted by port number, udp after tcp. */
+export function inboundByPort(m: MapModel, name: string): Array<[port: string, callers: Caller[]]> {
+  const file = fileOf(m, name);
+  if (!file) return [];
+  const P = new Map<string, Caller[]>();
+  const add = (p: string, c: Caller): void => {
+    const l = P.get(p) ?? [];
+    l.push(c);
+    P.set(p, l);
+  };
+  for (const e of m.edges) if (e.to === name) for (const p of e.ports) add(p, { kind: "droplet", name: e.from, note: e.note, known: e.known });
+  for (const a of file.allow.ip) for (const p of a.ports) add(formatPort(p), { kind: "ip", name: a.from, note: a.note });
+  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route, note: a.who.map(formatWho).join(", ") });
+  const web = desiredWeb(file);
+  if (web) {
+    add(originPort(file), {
+      kind: "site",
+      name: "Cloudflare tunnel → site",
+      note: file.web!.access.map((r) => `${r.path} ${r.who.join(", ")}`).join(" · "),
+    });
+  }
+  add("22/tcp", { kind: "ssh", name: "Cloudflare SSH", note: file.ssh.join(", ") });
+  if (file.swarm) {
+    const peers = (m.clusters.get(file.swarm.cluster) ?? []).filter((n) => n !== name);
+    if (file.swarm.role === "manager") add("2377/tcp", { kind: "swarm", name: `swarm ${file.swarm.cluster} members`, peers });
+    for (const p of ["7946/tcp", "7946/udp", "4789/udp"]) add(p, { kind: "swarm", name: `swarm ${file.swarm.cluster} peers`, peers });
+  }
+  return [...P.entries()].sort((a, b) => portOrder(a[0]) - portOrder(b[0]));
+}
+
+/** Droplet-to-droplet rules where this droplet is the caller. */
+export function outbound(m: MapModel, name: string): Edge[] {
+  return m.edges.filter((e) => e.from === name);
+}
+
+/**
+ * Nothing the files declare reaches this droplet but SSH: no site, no swarm, no allow entry, and no
+ * other droplet it calls. From the files, not live traffic. A droplet with no file has nothing declared
+ * either way, so it is never reported.
+ */
+export function nothingReachesIt(m: MapModel, name: string): boolean {
+  const f = fileOf(m, name);
+  if (!f) return false;
+  return !f.web && !f.swarm && !f.allow.droplet.length && !f.allow.ip.length && !f.allow.tunnel.length && outbound(m, name).length === 0;
+}
+
+const SYSTEM: readonly CallerKind[] = ["site", "ssh", "swarm"];
+
+/** What to do about one port, from its callers. */
+export function portVerdict(callers: Caller[]): { keep: boolean; text: string } {
+  const sys = callers.filter((c) => SYSTEM.includes(c.kind));
+  const ext = callers.filter((c) => !SYSTEM.includes(c.kind));
+  if (sys.length) {
+    const extra = ext.length ? `, plus ${ext.length} declared caller${ext.length > 1 ? "s" : ""}` : "";
+    return { keep: true, text: `Keep this port open. ${sys.map((s) => s.name).join(" and ")} use it${extra}.` };
+  }
+  const n = ext.length;
+  return {
+    keep: false,
+    text: `${n} declared caller${n === 1 ? "" : "s"} on this port. Remove ${n === 1 ? "that entry" : "those entries"} from the allow: list first; then nothing in the files needs the port. Check live traffic before closing it.`,
+  };
+}
+
+/** Monitored paths (or the health: entry) and who is alerted; owners expanded through groups, null when not set. */
+export function alerts(file: DropletFile, account: AccountConfig): { checks: string[]; owners: string[] | null } {
+  const checks = desiredMonitors(file, desiredWeb(file)).map((mon) => `${mon.hostname}${mon.path}`);
+  if (file.health) checks.push(file.health.raw);
+  const owners = file.owners ? [...new Set(file.owners.flatMap((w) => account.groups[w] ?? [w]))] : null;
+  return { checks, owners };
+}
