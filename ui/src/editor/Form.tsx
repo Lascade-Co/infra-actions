@@ -1,7 +1,7 @@
 // The schema-driven form for one infra file. It edits the EditDoc node by node (comments and key
 // order survive) and calls onChange after every edit; the caller re-runs the checks and passes the
 // file's diagnostics back in. Present keys render in document order, then + Add field.
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
 import { loadInfraFiles } from "../../../src/core/loader.js";
 import type { InfraConfig } from "../../../src/core/model.js";
@@ -13,7 +13,7 @@ import { EnumSelect } from "./controls/EnumSelect";
 import { PortInput, PortList } from "./controls/PortInput";
 import { Chips, WhoChips } from "./controls/WhoChips";
 import type { EditDoc } from "./doc";
-import { diagnosticsAt, fileOf, hasLoadErrors, seed, whoContext } from "./fields";
+import { diagnosticsAt, seed, whoContext } from "./fields";
 import { Diagnostics, FormContext, Raw, Row, useForm, type FormCtx } from "./Row";
 import { fieldAt, optionalKeys, type FieldSchema, type Path } from "./schemaWalk";
 
@@ -23,11 +23,16 @@ export interface FormProps {
   diagnostics: Diagnostic[];
   onChange(): void;
   readOnlyName: boolean;
+  /**
+   * The file has load errors, so the tool's other checks don't run yet (as in the CLI). The caller
+   * passes it from the checkEdit it already ran, so a keystroke loads the checkout once.
+   */
+  waiting: boolean;
 }
 
 // The checkout as built, for suggestions (groups, tokens, droplets, profiles, clusters). Loaded once.
 let built: { config: InfraConfig | undefined } | undefined;
-function builtConfig(): InfraConfig | undefined {
+export function builtConfig(): InfraConfig | undefined {
   if (!built) {
     try {
       built = { config: loadInfraFiles(data.files).config };
@@ -40,15 +45,12 @@ function builtConfig(): InfraConfig | undefined {
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-export function Form({ kind, doc, diagnostics, onChange, readOnlyName }: FormProps) {
+export function Form({ kind, doc, diagnostics, onChange, readOnlyName, waiting }: FormProps) {
   // The doc is edited in place; this re-renders the form after each edit.
   const [, setTick] = useState(0);
   const errors = doc.errors;
   const root = doc.get([]);
   const self = isObject(root) && typeof root.name === "string" ? root.name : "";
-  const text = doc.toString();
-  // While this file has load errors the tool's other checks don't run (as in the CLI); say so.
-  const waiting = useMemo(() => errors.length === 0 && hasLoadErrors(data.files, fileOf(kind, self), text), [kind, self, text, errors.length]);
   if (errors.length > 0) {
     return (
       <div class="form">

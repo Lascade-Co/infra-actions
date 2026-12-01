@@ -19,6 +19,8 @@ export interface MapViewProps {
   onEdit(name: string): void;
   /** A droplet with no file: start a new file for it. */
   onAdopt(name: string): void;
+  /** The selection changed (null: cleared), so the page can keep #map/{droplet} in step. */
+  onSelect?(name: string | null): void;
 }
 
 type Loaded = { config: InfraConfig; m: MapModel } | { config?: undefined; errors: number };
@@ -44,7 +46,7 @@ type Gesture =
   | { type: "node"; name: string; sx: number; sy: number; moved: boolean }
   | { type: "pan"; sx: number; sy: number; vx: number; vy: number; moved: boolean };
 
-function MapScreen({ config, m, focus, onEdit, onAdopt }: MapViewProps & { config: InfraConfig; m: MapModel }) {
+function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps & { config: InfraConfig; m: MapModel }) {
   const account = config.account;
   const stageRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
@@ -128,12 +130,14 @@ function MapScreen({ config, m, focus, onEdit, onAdopt }: MapViewProps & { confi
     setSel(null);
     setPort(null);
     setNothingMode(false);
+    if (sel) onSelect?.(null);
   };
   const select = (name: string, zoom = true): void => {
     setSel(name);
     setPort(null);
     setNothingMode(false);
     setPanel("open");
+    onSelect?.(name);
     // After the panel has rendered, so the framing leaves room for it.
     if (zoom) {
       cancelAnimationFrame(pendingFrame.current);
@@ -210,7 +214,11 @@ function MapScreen({ config, m, focus, onEdit, onAdopt }: MapViewProps & { confi
       mounted.current = true;
       return;
     }
-    if (focus && m.nodes.some((n) => n.name === focus)) api.current.select(focus);
+    // A focus that is already the selection came from onSelect: no re-zoom. No focus (#map): none.
+    const a = api.current;
+    if (!focus) {
+      if (a.sel) a.clear();
+    } else if (focus !== a.sel && m.nodes.some((n) => n.name === focus)) a.select(focus);
   }, [focus, m]);
 
   const onPointerDown = (ev: PointerEvent): void => {
