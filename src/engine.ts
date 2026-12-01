@@ -535,9 +535,9 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       // An empty answer from DigitalOcean must never blank the snapshot.
       stages.skip(stage, "no droplets were observed: snapshot not written");
     } else if (lastObserved) {
-      const fileNames = new Set(config.droplets.map((d) => d.file.name));
-      const snapshot = buildSnapshot(lastObserved, fileNames, { takenAt: now().toISOString(), ...(opts.infraCommit ? { infraCommit: opts.infraCommit } : {}) });
       try {
+        const fileNames = new Set(config.droplets.map((d) => d.file.name));
+        const snapshot = buildSnapshot(lastObserved, fileNames, { takenAt: now().toISOString(), ...(opts.infraCommit ? { infraCommit: opts.infraCommit } : {}) });
         await modules.snapshot(ctx, snapshot);
         report.stages.push({ stage, status: "ok" });
       } catch (e) {

@@ -66,9 +66,12 @@ describe("snapshot", () => {
     expect(parseSnapshot(text)).toEqual(s);
   });
 
-  it("parseSnapshot rejects non-JSON and other versions", () => {
+  it("parseSnapshot rejects non-JSON, other versions and a missing or non-array droplets", () => {
     expect(parseSnapshot("not json")).toBeUndefined();
     expect(parseSnapshot('{"version":2,"droplets":[]}')).toBeUndefined();
+    expect(parseSnapshot('{"version":1}')).toBeUndefined();
+    expect(parseSnapshot('{"version":1,"droplets":{}}')).toBeUndefined();
+    expect(parseSnapshot('{"version":1,"droplets":null}')).toBeUndefined();
   });
 
   it("sameDroplets ignores taken_at and infra_commit", () => {

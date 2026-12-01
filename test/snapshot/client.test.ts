@@ -8,6 +8,7 @@ import { exampleFiles } from "../helpers.js";
 
 const REPO = "example-org/infra";
 const BRANCH = "snapshot";
+const SSH_BRANCH = "ssh-config";
 const FILE = `/repos/${REPO}/contents/snapshot.json`;
 const CONTENT = Buffer.from("{}\n", "utf8").toString("base64");
 
@@ -24,7 +25,7 @@ function client() {
   const s = spy();
   // The inner client is read-only: the snapshot client must be what permits the PUT.
   const inner = new ApiClient({ baseUrl: "https://api.github.com", headers: {}, fetch: s.fetch, allowWrites: false, name: "github" });
-  return { c: new SnapshotOnlyClient(inner, { repo: REPO, branch: BRANCH }), calls: s.calls };
+  return { c: new SnapshotOnlyClient(inner, { repo: REPO, branch: BRANCH, sshConfigBranch: SSH_BRANCH }), calls: s.calls };
 }
 
 type Req = { method: string; path: string; opts: { query?: Query; body?: unknown; read?: boolean } };
@@ -67,10 +68,35 @@ describe("SnapshotOnlyClient", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("refuses main and master as the branch", () => {
+  const refusedBranches: Array<[string, string]> = [
+    ["main", "ssh-config"],
+    ["master", "ssh-config"],
+    ["refs/heads/main", "ssh-config"],
+    ["heads/main", "ssh-config"],
+    ["Main", "ssh-config"],
+    ["MASTER", "ssh-config"],
+    ["ssh-config", "ssh-config"],
+    ["refs/heads/ssh-config", "ssh-config"],
+    ["SSH-CONFIG", "ssh-config"],
+    ["team-ssh", "Team-SSH"],
+    ["refs/heads/snapshot", "ssh-config"],
+    ["Heads/snapshot", "ssh-config"],
+    ["", "ssh-config"],
+  ];
+
+  it.each(refusedBranches)("refuses %j as the branch (ssh config branch %j)", (branch, sshConfigBranch) => {
     const inner = new ApiClient({ baseUrl: "https://api.github.com", headers: {}, fetch: spy().fetch, allowWrites: false, name: "github" });
-    expect(() => new SnapshotOnlyClient(inner, { repo: REPO, branch: "main" })).toThrow(/main/);
-    expect(() => new SnapshotOnlyClient(inner, { repo: REPO, branch: "master" })).toThrow(/master/);
+    expect(() => new SnapshotOnlyClient(inner, { repo: REPO, branch, sshConfigBranch })).toThrow(/snapshot branch/);
+  });
+
+  it("snapshotClient passes the ssh config branch through: SSH-CONFIG is refused", async () => {
+    const config = loadInfraFiles(await exampleFiles()).config!;
+    const ctx = {
+      account: { ...config.account, github: { ...config.account.github, snapshot_branch: "SSH-CONFIG" } },
+      secrets: new Secrets({ INFRA_GH_TOKEN: "gh-secret-value-0003" }),
+      fetch: spy().fetch,
+    } as unknown as RunContext;
+    expect(() => snapshotClient(ctx)).toThrow(/snapshot branch/);
   });
 
   it("writes even when the run is read-only", async () => {

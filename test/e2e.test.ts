@@ -265,13 +265,17 @@ describe("end to end: the example checkout against fakes of every API", () => {
     const w = await world();
     expect(reportPassed(await run(w, "apply"))).toBe(true);
     expect(w.gh.snapshotPuts()).toBe(1);
+    const before = w.writes();
     w.doApi.droplets.push(doDroplet(15, "build-box"));
     await run(w, "drift");
     expect(w.gh.snapshotPuts()).toBe(2);
+    // The one write drift made anywhere is the snapshot PUT.
+    expect(w.writes()).toEqual({ ...before, github: before.github + 1 });
     const built = JSON.parse(w.gh.snapshot()!).droplets.find((d: { name: string }) => d.name === "build-box");
     expect(built.managed).toBe(false);
     await run(w, "drift");
     expect(w.gh.snapshotPuts()).toBe(2);
+    expect(w.writes()).toEqual({ ...before, github: before.github + 1 });
   });
 
   it("check writes no snapshot", async () => {

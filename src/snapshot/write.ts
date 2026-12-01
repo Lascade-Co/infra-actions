@@ -9,6 +9,7 @@
 
 import { ApiClient, ApiError, type Query } from "../core/http.js";
 import type { RunContext } from "../core/plan.js";
+import { snapshotBranchProblem } from "../core/values.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
 import { parseSnapshot, renderSnapshot, sameDroplets, SNAPSHOT_FILE, type Snapshot } from "./index.js";
 
@@ -19,8 +20,6 @@ export class SnapshotNotAllowedError extends Error {
   }
 }
 
-/** Branches the snapshot is never written to, whatever account.yaml says. */
-const PROTECTED_BRANCHES = new Set(["main", "master"]);
 /** Same as the account schema's infra_repo pattern: owner/name, no path tricks. */
 const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -35,18 +34,20 @@ const filePath = (repo: string): string => `/repos/${repo}/contents/${encodePath
  *   GET <file> with the query exactly { ref: <branch> };
  *   PUT <file> with no query and a body of { message, content (base64), branch: <branch>, sha? }.
  * <file> is /repos/<repo>/contents/snapshot.json. Every other method, path, query or body is
- * refused before any request is made.
+ * refused before any request is made. The constructor refuses a branch that is main, master or
+ * the ssh config branch (any case), or that starts with refs/ or heads/.
  */
 export class SnapshotOnlyClient extends ApiClient {
   private readonly path: string;
 
   constructor(
     inner: ApiClient,
-    private readonly allowed: { repo: string; branch: string },
+    private readonly allowed: { repo: string; branch: string; sshConfigBranch: string },
   ) {
     super({ ...inner.opts, allowWrites: true, name: `${inner.opts.name} (snapshot only)` });
-    if (PROTECTED_BRANCHES.has(allowed.branch)) throw new Error(`refusing to write the snapshot to the ${allowed.branch} branch`);
-    if (!allowed.branch) throw new Error("the snapshot branch is empty");
+    // The loader checks the same names; this holds whatever account.yaml says.
+    const problem = snapshotBranchProblem(allowed.branch, allowed.sshConfigBranch);
+    if (problem) throw new Error(`refusing to write the snapshot: ${problem}`);
     if (!REPO_RE.test(allowed.repo)) throw new Error("the snapshot repo must be owner/name");
     this.path = filePath(allowed.repo);
   }
@@ -84,7 +85,7 @@ export class SnapshotOnlyClient extends ApiClient {
 
 /** The snapshot client for this run's infra repo (INFRA_GH_TOKEN; writes regardless of ctx.allowWrites). */
 export function snapshotClient(ctx: RunContext): SnapshotOnlyClient {
-  const { infra_repo: repo, snapshot_branch: branch } = ctx.account.github;
+  const { infra_repo: repo, snapshot_branch: branch, ssh_config_branch: sshConfigBranch } = ctx.account.github;
   const inner = new ApiClient({
     baseUrl: GITHUB_API,
     headers: githubHeaders(ctx.secrets.require("INFRA_GH_TOKEN")),
@@ -92,7 +93,7 @@ export function snapshotClient(ctx: RunContext): SnapshotOnlyClient {
     allowWrites: false,
     name: "github",
   });
-  return new SnapshotOnlyClient(inner, { repo, branch });
+  return new SnapshotOnlyClient(inner, { repo, branch, sshConfigBranch });
 }
 
 export interface SnapshotWriteResult {
@@ -134,8 +135,7 @@ export async function writeSnapshot(ctx: RunContext, snapshot: Snapshot): Promis
     if (current) {
       const text = decodeFile(current);
       const old = text === undefined ? undefined : parseSnapshot(text);
-      // parseSnapshot checks only the version; the file is untrusted, so check droplets too.
-      if (old && Array.isArray(old.droplets) && sameDroplets(old, snapshot)) return { written: false, reason: "unchanged" };
+      if (old && sameDroplets(old, snapshot)) return { written: false, reason: "unchanged" };
     }
     const noFile = snapshot.droplets.filter((d) => !d.managed).length;
     const body = {

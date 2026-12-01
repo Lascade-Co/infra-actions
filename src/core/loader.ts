@@ -39,7 +39,7 @@ import type {
 } from "./model.js";
 import { ENV_NAMES } from "./model.js";
 import { dottedPath, validate, type SchemaKind } from "./schema.js";
-import { normPath, parseCidr, parsePort, parseWho, parseWhoEntry, ValueError } from "./values.js";
+import { normPath, parseCidr, parsePort, parseWho, parseWhoEntry, snapshotBranchProblem, ValueError } from "./values.js";
 
 export interface LoadResult {
   /** Present only when there are no error diagnostics. */
@@ -303,9 +303,8 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
   if (new Set(ids).size !== ids.length) ctx.err(["cloudflare", "service_tokens"], "two names point at the same service token id", "invalid");
   const ssh_config_branch = raw.github.ssh_config_branch ?? "ssh-config";
   const snapshot_branch = raw.github.snapshot_branch ?? "snapshot";
-  if (snapshot_branch === "main" || snapshot_branch === "master" || snapshot_branch === ssh_config_branch) {
-    ctx.err(["github", "snapshot_branch"], `snapshot_branch "${snapshot_branch}" must not be main, master or the ssh config branch`, "snapshot-branch");
-  }
+  const snapshotProblem = snapshotBranchProblem(snapshot_branch, ssh_config_branch);
+  if (snapshotProblem) ctx.err(["github", "snapshot_branch"], snapshotProblem, "snapshot-branch");
   const { oneuptime, ...rest } = raw;
   return {
     ...rest,

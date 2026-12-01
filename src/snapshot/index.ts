@@ -55,7 +55,7 @@ export function renderSnapshot(s: Snapshot): string {
   return JSON.stringify(s, null, 2) + "\n";
 }
 
-/** undefined when the text isn't JSON or isn't version 1. */
+/** undefined when the text isn't JSON, isn't version 1 or has no droplets array (droplets themselves aren't checked). */
 export function parseSnapshot(text: string): Snapshot | undefined {
   let value: unknown;
   try {
@@ -63,9 +63,9 @@ export function parseSnapshot(text: string): Snapshot | undefined {
   } catch {
     return undefined;
   }
-  if (typeof value !== "object" || value === null || (value as { version?: unknown }).version !== SNAPSHOT_VERSION) {
-    return undefined;
-  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const v = value as { version?: unknown; droplets?: unknown };
+  if (v.version !== SNAPSHOT_VERSION || !Array.isArray(v.droplets)) return undefined;
   return value as Snapshot;
 }
 

@@ -70,14 +70,23 @@ describe("loader: the example checkout", () => {
     expect(c.account.github.snapshot_branch).toBe("ui-snapshot");
   });
 
-  it("github.snapshot_branch may not be main, master or the ssh config branch", async () => {
+  it("github.snapshot_branch may not be main, master or the ssh config branch, in any case or as a ref", async () => {
     const files = await exampleFiles();
-    for (const value of ["main", "master", "ssh-config"]) {
+    const values = ["main", "master", "ssh-config", "refs/heads/main", "heads/main", "Main", "MASTER", "refs/heads/ssh-config", "SSH-CONFIG", "refs/heads/snapshot", "Heads/snapshot", "REFS/x"];
+    for (const value of values) {
       const acc = files["account.yaml"]!.replace(/  snapshot_branch:.*\n/, `  snapshot_branch: ${value}\n`);
       const res = loadInfraFiles({ ...files, "account.yaml": acc });
       expect(res.config, value).toBeUndefined();
       expect(only(res.diagnostics), value).toMatchObject({ code: "snapshot-branch", file: "account.yaml", path: "github.snapshot_branch" });
     }
+  });
+
+  it("github.snapshot_branch is compared with a custom ssh_config_branch without case", async () => {
+    const files = await exampleFiles();
+    const acc = files["account.yaml"]!.replace(/  ssh_config_branch:.*\n/, "  ssh_config_branch: Team-SSH\n").replace(/  snapshot_branch:.*\n/, "  snapshot_branch: team-ssh\n");
+    const res = loadInfraFiles({ ...files, "account.yaml": acc });
+    expect(res.config).toBeUndefined();
+    expect(only(res.diagnostics)).toMatchObject({ code: "snapshot-branch", path: "github.snapshot_branch" });
   });
 
   it("applies account defaults", async () => {
