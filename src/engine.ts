@@ -8,6 +8,9 @@
 //        re-observe them and re-plan the rest (new droplets now have IPs), stopping if that plan
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped.
+//   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
+//        last observed droplets: drift whenever the droplets were observed, apply only when the
+//        run passed, check never. A failed write is a warning; it never fails the run.
 //   apply and drift: always end with the Telegram summary (also when apply was blocked).
 //   check with account.oneuptime.mode apply: after the plan, send the planned OneUptime invites
 //        through the invite-only client (decision 23), only when the check otherwise passed.
@@ -20,7 +23,8 @@
 // guardOneUptimeFetch.
 //
 // Each stage is recorded in the report (ok / failed / not-implemented / skipped). Error text
-// is redacted of secret values and only ever reaches the detail file.
+// is redacted of secret values and only ever reaches the detail file, except a failed snapshot
+// write's, which is also the message of its snapshot-not-written warning.
 
 import { buildDesired, type DesiredState } from "./core/desired.js";
 import { hasErrors, NotImplementedError } from "./core/diagnostics.js";
@@ -33,6 +37,7 @@ import { newReport, reportPassed, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
+import { buildSnapshot } from "./snapshot/index.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
 export interface EngineOptions {
@@ -322,9 +327,12 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   }
 
   // 3. Observe the droplets and build the desired state.
+  /** The droplets of the last successful "observe droplets" (the re-observed ones after a re-plan). */
+  let lastObserved: ObservedDroplet[] | undefined;
   const plans = async (): Promise<{ desired: DesiredState; droplets: Planned; others: Planned[] } | undefined> => {
     const obs = await stages.run("observe droplets", () => modules.droplets.observeDroplets());
     if (!obs.ok) return undefined;
+    lastObserved = obs.value.droplets;
     const desired = buildDesired(config, obs.value.droplets);
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
     const droplets: Planned = { provider: modules.droplets, observed: obs.value };
@@ -508,6 +516,30 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
             });
           }
         }
+      }
+    }
+  }
+
+  // 4c. The droplet snapshot for the Infra UI: every observed droplet, written to the snapshot
+  //     branch when the droplets changed. check never writes it; apply only when the run passed;
+  //     drift whenever the droplets were observed. A failure is a warning and never fails the
+  //     run (the stage is skipped, not failed).
+  if (modules.snapshot) {
+    const stage = "write snapshot";
+    if (mode === "check") {
+      stages.skip(stage, "check runs never write the snapshot");
+    } else if (mode === "apply" && !reportPassed(report)) {
+      stages.skip(stage, "the apply did not pass: snapshot not written");
+    } else if (lastObserved) {
+      const fileNames = new Set(config.droplets.map((d) => d.file.name));
+      const snapshot = buildSnapshot(lastObserved, fileNames, { takenAt: now().toISOString(), ...(opts.infraCommit ? { infraCommit: opts.infraCommit } : {}) });
+      try {
+        await modules.snapshot(ctx, snapshot);
+        report.stages.push({ stage, status: "ok" });
+      } catch (e) {
+        const error = secrets.redact(errText(e));
+        report.diagnostics.push({ level: "warning", code: "snapshot-not-written", message: `the droplet snapshot was not written: ${error}` });
+        stages.skip(stage, error);
       }
     }
   }

@@ -160,14 +160,17 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
     expect(w.ou.monitors.monitors.length).toBeGreaterThan(0);
     expect(w.gh.file("ssh_config")).toContain("Host worker-2.example.com");
-    const firstWrites = w.writes();
+    // The fake has no snapshot branch yet, so each apply's snapshot PUT fails (a warning):
+    // leave those out of the github count.
+    const writesButSnapshot = () => ({ ...w.writes(), github: w.gh.writes.filter((x) => !x.endsWith("/contents/snapshot.json")).length });
+    const firstWrites = writesButSnapshot();
     expect(Object.values(firstWrites).every((n) => n > 0)).toBe(true);
 
     const second = await run(w, "apply");
     expect(reportPassed(second)).toBe(true);
     expect(second.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
     // Stronger than trusting the plan: no API saw a write.
-    expect(w.writes()).toEqual(firstWrites);
+    expect(writesButSnapshot()).toEqual(firstWrites);
     // What is left is report-only: the frozen droplet, the firewall plan and routes not built.
     const reports = second.plans.flatMap((p) => p.ops).filter((o) => o.action === "report");
     expect(reports.length).toBeGreaterThan(0);
