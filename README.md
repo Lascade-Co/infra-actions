@@ -41,7 +41,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
 |---|---|---|---|
 | `validate <dir>` | the checkout only | nothing | the log line; with `--out`, the detail |
 | `check <dir> [--base <dir>]` | the checkout and every API | nothing | the PR comment (`--out`) |
-| `apply <dir> [--base <dir>]` | the checkout and every API | the live accounts | the apply summary (`--out`) and Telegram |
+| `apply <dir> [--base <dir>]` | the checkout and every API | the live accounts, and `snapshot.json` on the snapshot branch (after a passing run) | the apply summary (`--out`) and Telegram |
 | `drift <dir>` | the checkout and every API | `snapshot.json` on the snapshot branch | the drift report (`--out`) and Telegram |
 | `export <out-dir> ...` | the Worker's settings, DigitalOcean (and Cloudflare zones) | `account.yaml` and `droplets/` in `<out-dir>` | the notes (`--out`) |
 | `owners <dir> [--group <name>]` | the checkout only | droplet files in `<dir>` (one-off, F1.2e) | the notes (`--out`) |
@@ -292,7 +292,7 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
   - the delete guard rails;
   - the region per env;
   - the OneUptime project;
-  - the `infra` repo, its ssh-config branch and `github.snapshot_branch` (optional, default `snapshot`; may not be `main`, `master` or the ssh-config branch);
+  - the `infra` repo, its ssh-config branch and `github.snapshot_branch` (optional, default `snapshot`; may not be `main`, `master` or the ssh-config branch in any case, nor start with `refs/` or `heads/`);
   - the Telegram chat;
   - the ssh config title;
   - `email_domain`, the only email domain allowed in who-lists (e.g. `example.com`);
