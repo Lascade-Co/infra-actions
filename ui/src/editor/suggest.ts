@@ -1,0 +1,45 @@
+// Suggestions for the who-list chips and the droplet picker. Entries a context forbids (everyone in
+// ssh, token: in owners) are left out; the checks still catch them if typed.
+import type { AccountConfig, InfraConfig } from "../../../src/core/model.js";
+
+export type WhoContext = "ssh" | "owners" | "web" | "tunnel";
+
+export interface Suggestion {
+  value: string;
+  label: string;
+  detail?: string;
+}
+
+const people = (n: number) => `${n} ${n === 1 ? "person" : "people"}`;
+
+/** Suggestions for a who-list in `context`, filtered by `typed` (case-insensitive substring). */
+export function suggestWho(context: WhoContext, account: AccountConfig, typed: string): Suggestion[] {
+  const tokens = Object.keys(account.cloudflare.service_tokens ?? {});
+  const groups = Object.entries(account.groups ?? {});
+  const emails = [...new Set(groups.flatMap(([, members]) => members))].sort();
+  const out: Suggestion[] = [];
+  const add = (value: string, detail?: string) => out.push(detail ? { value, label: value, detail } : { value, label: value });
+
+  if (context === "tunnel") {
+    // allow.tunnel[].who has its own form: staff or service-token:<name>.
+    add("staff", "a staff login");
+    for (const t of tokens) add(`service-token:${t}`, "service token");
+  } else {
+    if (context !== "owners") add("staff", "anyone with a staff login");
+    if (context === "web") add("everyone", "no login");
+    for (const [name, members] of groups) add(name, people(members.length));
+    if (context !== "owners") for (const t of tokens) add(`token:${t}`, "service token");
+    if (context === "web") add("ip:", "an address or CIDR");
+    for (const e of emails) add(e);
+    if (context === "web") for (const e of account.external_people ?? []) if (!emails.includes(e)) add(e, "outside address");
+  }
+
+  const q = typed.trim().toLowerCase();
+  return q ? out.filter((s) => s.value.toLowerCase().includes(q)) : out;
+}
+
+/** Droplet file names for allow.droplet[].from, without `exclude` (the droplet being edited). */
+export function suggestDroplets(config: InfraConfig, typed: string, exclude: string): string[] {
+  const q = typed.trim().toLowerCase();
+  return config.droplets.map((d) => d.file.name).filter((n) => n !== exclude && n.toLowerCase().includes(q));
+}

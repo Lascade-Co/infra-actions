@@ -309,6 +309,8 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
 
   It holds no secrets.
 
+No droplet file may use the UI hostname (`infra.<main zone>`). The Infra UI's Access app and CNAME already hold it, and the PR check's hostname-taken rule rejects a droplet file that names it.
+
 Every schema key carries a `description`, and each multi-value enum an `x-enum-descriptions` map with per-value help; the staff UI shows both.
 
 See [`examples/infra/`](examples/infra/) for a complete fake checkout.
@@ -357,6 +359,10 @@ Rules kept by all of them (decision 7):
 - Secrets are passed only to the steps that need them.
 - Reports go to `$RUNNER_TEMP` and are deleted at the end. They are never uploaded as artifacts, cached or written to the job summary.
 - `infra` is fetched with a quiet `git fetch` (`.github/scripts/fetch-infra.sh`), not `actions/checkout`, whose log would show infra commit subjects.
+
+## Infra UI
+
+[`ui/`](ui/) is a staff web page on Cloudflare Pages, behind Access. It reads the `infra` files and the droplet snapshot at build time and runs the tool's loader and checks in the browser. It shows the map, droplets, profiles and account, and sends changes as GitHub links, one file per pull request. It makes no third-party requests. `apply.yml` and `drift.yml` rebuild it through the `UI_DEPLOY_HOOK` secret. Setup, the Access apps and the go-live gate are in [`ui/README.md`](ui/README.md).
 
 ## Run it locally
 

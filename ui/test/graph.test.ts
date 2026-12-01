@@ -1,0 +1,246 @@
+import { readdirSync, readFileSync } from "fs";
+import { join, relative, sep } from "path";
+import { fileURLToPath } from "url";
+import { describe, expect, it } from "vitest";
+import { loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
+import type { InfraConfig } from "../../src/core/model.js";
+import type { Snapshot } from "../../src/snapshot/index.js";
+import { alerts, buildMap, inboundByPort, nothingReachesIt, outbound, portVerdict } from "../src/model/graph";
+
+const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
+const base: InfraFiles = {};
+for (const e of readdirSync(EXAMPLES, { recursive: true, withFileTypes: true })) {
+  if (e.isFile()) base[relative(EXAMPLES, join(e.parentPath, e.name)).split(sep).join("/")] = readFileSync(join(e.parentPath, e.name), "utf8");
+}
+function load(extra: Record<string, string | null> = {}): InfraConfig {
+  const files = { ...base };
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === null) delete files[k];
+    else files[k] = v;
+  }
+  const r = loadInfraFiles(files);
+  if (!r.config) throw new Error(JSON.stringify(r.diagnostics));
+  return r.config;
+}
+const ports = (c: InfraConfig, name: string) => inboundByPort(buildMap(c, null), name);
+const SHOP = "droplets/shop.example.com.yaml";
+
+describe("buildMap", () => {
+  it("site port follows origin", () => {
+    // examples' shop origin is http://{ip}:80
+    const p = ports(load(), "shop.example.com");
+    expect(p.find(([port]) => port === "80/tcp")![1].some((c) => c.kind === "site")).toBe(true);
+    expect(p.some(([port]) => port === "443/tcp")).toBe(false);
+  });
+
+  it("site port defaults to 443 without an origin", () => {
+    const text = base[SHOP]!.replace(/^ {2}origin:.*\n/m, "");
+    const p = ports(load({ [SHOP]: text }), "shop.example.com");
+    expect(p.find(([port]) => port === "443/tcp")![1].some((c) => c.kind === "site")).toBe(true);
+  });
+
+  it("ssh always on 22", () => {
+    const m = buildMap(load(), null);
+    for (const n of m.nodes) expect(inboundByPort(m, n.name).find(([p]) => p === "22/tcp")![1].some((c) => c.kind === "ssh")).toBe(true);
+  });
+
+  it("swarm ports by role", () => {
+    const m = buildMap(load(), null);
+    expect(m.clusters.get("jobs")).toEqual(["worker.example.com", "worker-2.example.com"]);
+    const mgr = inboundByPort(m, "worker.example.com").map(([p]) => p);
+    const wrk = inboundByPort(m, "worker-2.example.com").map(([p]) => p);
+    expect(mgr).toContain("2377/tcp");
+    expect(wrk).not.toContain("2377/tcp");
+    for (const p of ["7946/tcp", "7946/udp", "4789/udp"]) expect([mgr, wrk].every((l) => l.includes(p))).toBe(true);
+    const peers = inboundByPort(m, "worker.example.com").find(([p]) => p === "2377/tcp")![1][0]!.peers;
+    expect(peers).toEqual(["worker-2.example.com"]);
+  });
+
+  it("ports sort numerically, udp after tcp", () => {
+    const order = ports(load(), "worker-2.example.com").map(([p]) => p);
+    expect(order.indexOf("7946/tcp")).toBeLessThan(order.indexOf("7946/udp"));
+    expect(order.indexOf("22/tcp")).toBeLessThan(order.indexOf("4789/udp"));
+    expect(order.indexOf("4789/udp")).toBeLessThan(order.indexOf("7946/tcp"));
+  });
+
+  it("nothing reaches a droplet with only ssh", () => {
+    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nssh: [admins]\n" });
+    expect(nothingReachesIt(buildMap(c, null), "lonely.example.com")).toBe(true);
+  });
+
+  it("outbound caller is reached", () => {
+    const m = buildMap(load(), null);
+    expect(nothingReachesIt(m, "shop.example.com")).toBe(false);
+    expect(nothingReachesIt(m, "worker.example.com")).toBe(false);
+    expect(outbound(m, "worker.example.com").map((e) => e.to)).toContain("shop.example.com");
+    // a droplet that only calls another is not "nothing reaches it" either
+    const c = load({
+      "droplets/caller.example.com.yaml": "name: caller.example.com\nssh: [admins]\n",
+      [SHOP]: base[SHOP]!.replace("from: worker.example.com", "from: caller.example.com"),
+    });
+    expect(nothingReachesIt(buildMap(c, null), "caller.example.com")).toBe(false);
+  });
+
+  it("unknown caller is listed not drawn", () => {
+    const c = load({ [SHOP]: base[SHOP]!.replace("from: worker.example.com", "from: ghost.example.com") });
+    const m = buildMap(c, null);
+    const callers = inboundByPort(m, "shop.example.com").find(([p]) => p === "8080/tcp")![1];
+    expect(callers[0]).toMatchObject({ kind: "droplet", name: "ghost.example.com", known: false });
+    expect(m.edges.find((e) => e.from === "ghost.example.com")!.known).toBe(false);
+    expect(m.nodes.some((n) => n.name === "ghost.example.com")).toBe(false);
+  });
+
+  it("snapshot adds unmanaged droplets", () => {
+    const snapshot: Snapshot = {
+      version: 1,
+      taken_at: "2026-01-01T00:00:00Z",
+      infra_commit: null,
+      droplets: [
+        { id: 1, name: "stray.example.com", region: "sfo3", private_ipv4: "10.0.0.9", public_ipv4: null, size: null, tags: [], managed: false },
+        { id: 2, name: "shop.example.com", region: "nyc1", private_ipv4: null, public_ipv4: null, size: null, tags: [], managed: true },
+      ],
+    };
+    const m = buildMap(load(), snapshot);
+    expect(m.nodes.find((n) => n.name === "stray.example.com")).toMatchObject({ managed: false, region: "sfo3" });
+    expect(m.nodes.find((n) => n.name === "shop.example.com")!.snap!.id).toBe(2);
+    expect(nothingReachesIt(m, "stray.example.com")).toBe(false);
+  });
+
+  it("region comes from env, or from a swarm member with an env", () => {
+    const c = load({ "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nssh: [admins]\nswarm:\n  cluster: jobs\n  role: worker\n" });
+    const m = buildMap(c, null);
+    expect(m.nodes.find((n) => n.name === "worker-2.example.com")!.region).toBe(c.account.digitalocean.regions.prod);
+  });
+});
+
+describe("ranges", () => {
+  const withAllow = (allow: string, origin?: string) => {
+    let text = base[SHOP]!.replace(/^allow:[\s\S]*$/m, allow);
+    if (origin) text = text.replace(/^ {2}origin:.*$/m, `  origin: ${origin}`);
+    return buildMap(load({ [SHOP]: text }), null);
+  };
+  const rows = (m: ReturnType<typeof buildMap>) => new Map(inboundByPort(m, "shop.example.com"));
+
+  it("ip range over 22 and the origin port shows in those rows and keeps its own", () => {
+    const r = rows(withAllow("allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [20-90/tcp]\n"));
+    for (const p of ["22/tcp", "80/tcp", "20-90/tcp"]) expect(r.get(p)!.some((c) => c.kind === "ip")).toBe(true);
+    const v = portVerdict(r.get("22/tcp")!);
+    expect(v.keep).toBe(true);
+    expect(v.text).toContain("plus 1 declared caller");
+  });
+
+  it("droplet range is listed under covered ports of the same protocol only", () => {
+    const r = rows(withAllow("allow:\n  droplet:\n    - from: worker.example.com\n      ports: [70-90/udp]\n"));
+    expect(r.get("80/tcp")!.some((c) => c.kind === "droplet")).toBe(false);
+    expect(r.get("70-90/udp")!.some((c) => c.kind === "droplet")).toBe(true);
+  });
+
+  it("a range row keeps open when it covers ssh and the site port", () => {
+    const r = rows(withAllow("allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [20-90/tcp]\n"));
+    const range = r.get("20-90/tcp")!;
+    expect(range.some((c) => c.kind === "ssh")).toBe(true);
+    expect(range.some((c) => c.kind === "site")).toBe(true);
+    expect(portVerdict(range).keep).toBe(true);
+  });
+
+  it("overlapping ranges merge their callers, and only what each range contains", () => {
+    const r = rows(
+      withAllow(
+        "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [20-30/tcp]\n  droplet:\n    - from: worker.example.com\n      ports: [25-40/tcp]\n",
+      ),
+    );
+    const a = r.get("20-30/tcp")!;
+    const b = r.get("25-40/tcp")!;
+    expect(a.some((c) => c.kind === "droplet" && c.name === "worker.example.com")).toBe(true);
+    expect(b.some((c) => c.kind === "ip" && c.name === "203.0.113.0/24")).toBe(true);
+    expect(a.some((c) => c.kind === "ssh")).toBe(true);
+    expect(b.some((c) => c.kind === "ssh")).toBe(false);
+    // the site's port 80 is in neither range
+    for (const l of [a, b]) expect(l.some((c) => c.kind === "site")).toBe(false);
+    // each caller once
+    expect(a.filter((c) => c.kind === "ip").length).toBe(1);
+  });
+
+  it("a range row covering swarm ports keeps open", () => {
+    const m = buildMap(
+      load({ "droplets/worker-2.example.com.yaml": base["droplets/worker-2.example.com.yaml"]!.replace("allow:\n", "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [7000-8000/udp]\n") }),
+      null,
+    );
+    const r = new Map(inboundByPort(m, "worker-2.example.com"));
+    expect(r.get("7000-8000/udp")!.some((c) => c.kind === "swarm")).toBe(true);
+    expect(portVerdict(r.get("7000-8000/udp")!).keep).toBe(true);
+  });
+
+  it("non-default https origin port", () => {
+    const r = rows(withAllow("allow: {}\n", "https://{ip}:8443"));
+    expect(r.get("8443/tcp")!.some((c) => c.kind === "site")).toBe(true);
+    expect(r.has("443/tcp")).toBe(false);
+  });
+});
+
+describe("health", () => {
+  const WORKER = "droplets/worker.example.com.yaml";
+  it("an http health probe is a system caller of its port", () => {
+    const m = buildMap(load(), null);
+    const r = new Map(inboundByPort(m, "worker.example.com"));
+    const callers = r.get("8080/tcp")!;
+    expect(callers.some((c) => c.kind === "health")).toBe(true);
+    expect(portVerdict(callers).keep).toBe(true);
+  });
+
+  it("a tcp health probe is a system caller of its port, and ranges over it keep open", () => {
+    const text =
+      base[WORKER]!.replace(/^health:\n {2}http: .*$/m, "health:\n  tcp: 6379") + "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [6000-7000/tcp]\n";
+    const r = new Map(inboundByPort(buildMap(load({ [WORKER]: text }), null), "worker.example.com"));
+    expect(r.get("6379/tcp")!.some((c) => c.kind === "health")).toBe(true);
+    expect(r.has("8080/tcp")).toBe(false);
+    expect(portVerdict(r.get("6000-7000/tcp")!).keep).toBe(true);
+  });
+
+  it("a droplet with only ssh and health is reached", () => {
+    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nssh: [admins]\nowners: [admins]\nhealth:\n  tcp: 9000\n" });
+    expect(nothingReachesIt(buildMap(c, null), "lonely.example.com")).toBe(false);
+  });
+});
+
+describe("portVerdict", () => {
+  it("verdict keeps system ports", () => {
+    expect(portVerdict([{ kind: "site", name: "Cloudflare tunnel → site" }]).keep).toBe(true);
+  });
+  it("keeps for a health probe", () => {
+    expect(portVerdict([{ kind: "health", name: "OneUptime health probe" }]).keep).toBe(true);
+  });
+  it("keeps for ssh, swarm and mixed system plus declared", () => {
+    expect(portVerdict([{ kind: "ssh", name: "Cloudflare SSH" }]).keep).toBe(true);
+    expect(portVerdict([{ kind: "swarm", name: "swarm jobs peers" }]).keep).toBe(true);
+    const v = portVerdict([{ kind: "site", name: "s" }, { kind: "ip", name: "203.0.113.1/32" }]);
+    expect(v.keep).toBe(true);
+    expect(v.text).toContain("plus 1 declared caller");
+  });
+  it("verdict lists declared callers", () => {
+    const v = portVerdict([
+      { kind: "droplet", name: "a.example.com" },
+      { kind: "droplet", name: "b.example.com" },
+    ]);
+    expect(v.keep).toBe(false);
+    expect(v.text).toContain("allow:");
+    expect(v.text).toContain("Check live traffic");
+    expect(v.text).toContain("2 declared callers");
+  });
+});
+
+describe("alerts", () => {
+  it("owners expand groups", () => {
+    const c = load();
+    const f = c.droplets.find((d) => d.file.name === "shop.example.com")!.file;
+    const a = alerts(f, c.account);
+    expect(a.owners).toEqual(c.account.groups["shop-team"]);
+    expect(a.checks).toEqual(["shop.example.com/healthcheck/", "shop.example.net/healthcheck/"]);
+  });
+  it("no owners is null; health droplet lists its entry", () => {
+    const c = load();
+    const w = c.droplets.find((d) => d.file.name === "worker.example.com")!.file;
+    expect(alerts(w, c.account).checks).toEqual(["8080/healthz"]);
+    expect(alerts({ ...w, owners: undefined }, c.account).owners).toBeNull();
+  });
+});
