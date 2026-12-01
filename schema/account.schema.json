@@ -198,6 +198,12 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9._-]+$",
           "default": "ssh_config"
+        },
+        "snapshot_branch": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._/-]+$",
+          "default": "snapshot",
+          "description": "Branch of the infra repo that holds only snapshot.json (every DigitalOcean droplet), written by apply and drift for the Infra UI."
         }
       }
     },

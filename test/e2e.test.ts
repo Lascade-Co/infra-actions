@@ -27,8 +27,13 @@ const ENV = { CF_API_TOKEN: CF_TOKEN, DO_TOKEN: "do-test-token-value", INFRA_GH_
 const json = (status: number, body?: unknown) =>
   new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-/** A stateful GitHub: one branch, git trees/commits/refs and the contents API, as sshconfig uses them. */
-function fakeGitHub(repo: string, branch: string) {
+/**
+ * A stateful GitHub: the ssh_config branch (git trees/commits/refs and the contents API, as
+ * sshconfig uses them) and the snapshot branch (contents GET and PUT of one file). With no
+ * snapshotBranch there is no such branch, so a snapshot PUT is a 404.
+ */
+function fakeGitHub(repo: string, branch: string, snapshotBranch?: string) {
+  let snap: { text: string; sha: string } | undefined;
   let ref: string | undefined;
   const trees = new Map<string, Record<string, string>>();
   const commits = new Map<string, { tree: string }>();
@@ -44,6 +49,17 @@ function fakeGitHub(repo: string, branch: string) {
     const base = `/repos/${repo}`;
     if (method !== "GET") writes.push(`${method} ${p}`);
     let m: RegExpExecArray | null;
+    if (p === `${base}/contents/snapshot.json`) {
+      if (method === "GET") {
+        if (!snapshotBranch || url.searchParams.get("ref") !== snapshotBranch || !snap) return json(404, { message: "Not Found" });
+        return json(200, { content: Buffer.from(snap.text).toString("base64"), encoding: "base64", sha: snap.sha });
+      }
+      if (method === "PUT") {
+        if (!snapshotBranch || body.branch !== snapshotBranch) return json(404, { message: "Branch not found" });
+        snap = { text: Buffer.from(body.content, "base64").toString("utf8"), sha: sha() };
+        return json(200, { content: { sha: snap.sha } });
+      }
+    }
     if (method === "GET" && (m = new RegExp(`^${base}/contents/(.+)$`).exec(p))) {
       const files = ref && url.searchParams.get("ref") === branch ? trees.get(commits.get(ref)!.tree)! : undefined;
       const text = files?.[m[1]!];
@@ -70,14 +86,15 @@ function fakeGitHub(repo: string, branch: string) {
     }
     return json(404, { message: `fake has no route ${method} ${p}` });
   };
-  return { fetch, writes, file: (name: string) => (ref ? trees.get(commits.get(ref)!.tree)![name] : undefined) };
+  const snapshotPuts = () => writes.filter((x) => /^PUT .*\/contents\/snapshot\.json$/.test(x)).length;
+  return { fetch, writes, snapshotPuts, snapshot: () => snap?.text, file: (name: string) => (ref ? trees.get(commits.get(ref)!.tree)![name] : undefined) };
 }
 
 /** Everyone the example's monitors need in the OneUptime project: owners and admins. */
 const NEEDED = ["admin@example.com", "dev@example.com", "ops@example.com", "tools-owner@example.com"];
 
 /** members: who is already in the OneUptime project (accepted). Default: everyone needed. */
-async function world(opts: { members?: readonly string[] } = {}) {
+async function world(opts: { members?: readonly string[]; snapshotBranch?: string | undefined } = {}) {
   const config = loadInfraFiles(await exampleFiles()).config!;
   const account = config.account;
   const cf = new FakeCloudflare();
@@ -95,7 +112,11 @@ async function world(opts: { members?: readonly string[] } = {}) {
   });
   const ou = fakeOneUptimeAll();
   for (const email of opts.members ?? NEEDED) ou.people.addMember(email);
-  const gh = fakeGitHub(account.github.infra_repo, account.github.ssh_config_branch);
+  const gh = fakeGitHub(
+    account.github.infra_repo,
+    account.github.ssh_config_branch,
+    "snapshotBranch" in opts ? opts.snapshotBranch : account.github.snapshot_branch,
+  );
   const other: string[] = [];
   const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
     const url = new URL(input);
@@ -160,6 +181,10 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
     expect(w.ou.monitors.monitors.length).toBeGreaterThan(0);
     expect(w.gh.file("ssh_config")).toContain("Host worker-2.example.com");
+    const snap = JSON.parse(w.gh.snapshot()!);
+    expect(snap.droplets).toHaveLength(6);
+    expect(snap.droplets.every((d: { managed: boolean }) => d.managed)).toBe(true);
+    expect(w.gh.snapshotPuts()).toBe(1);
     const firstWrites = w.writes();
     expect(Object.values(firstWrites).every((n) => n > 0)).toBe(true);
 
@@ -168,6 +193,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(second.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
     // Stronger than trusting the plan: no API saw a write.
     expect(w.writes()).toEqual(firstWrites);
+    expect(w.gh.snapshotPuts()).toBe(1);
     // What is left is report-only: the frozen droplet, the firewall plan and routes not built.
     const reports = second.plans.flatMap((p) => p.ops).filter((o) => o.action === "report");
     expect(reports.length).toBeGreaterThan(0);
@@ -205,6 +231,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(md).toContain('- **create** Cloudflare waf-rule `example.com`: block percent-encoded');
     expect(md).toContain('`→ {"hosts":["shop.example.com"]}`');
     expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
+    expect(w.gh.snapshotPuts()).toBe(0);
   });
 
   it("a WAF read the token may not make: the check fails but still writes its comment, and apply writes nothing", async () => {
@@ -231,6 +258,39 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(reportPassed(report)).toBe(false);
     expect(report.applied).toEqual([]);
     expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
+    expect(w.gh.snapshotPuts()).toBe(0);
+  });
+
+  it("drift writes the snapshot only when a hand-made droplet appeared", async () => {
+    const w = await world();
+    expect(reportPassed(await run(w, "apply"))).toBe(true);
+    expect(w.gh.snapshotPuts()).toBe(1);
+    const before = w.writes();
+    w.doApi.droplets.push(doDroplet(15, "build-box"));
+    await run(w, "drift");
+    expect(w.gh.snapshotPuts()).toBe(2);
+    // The one write drift made anywhere is the snapshot PUT.
+    expect(w.writes()).toEqual({ ...before, github: before.github + 1 });
+    const built = JSON.parse(w.gh.snapshot()!).droplets.find((d: { name: string }) => d.name === "build-box");
+    expect(built.managed).toBe(false);
+    await run(w, "drift");
+    expect(w.gh.snapshotPuts()).toBe(2);
+    expect(w.writes()).toEqual({ ...before, github: before.github + 1 });
+  });
+
+  it("check writes no snapshot", async () => {
+    const w = await world();
+    await run(w, "check");
+    expect(w.gh.snapshotPuts()).toBe(0);
+    expect(w.gh.snapshot()).toBeUndefined();
+  });
+
+  it("no snapshot branch: apply passes with a snapshot-not-written warning", async () => {
+    const w = await world({ snapshotBranch: undefined });
+    const report = await run(w, "apply");
+    expect(reportPassed(report)).toBe(true);
+    expect(report.diagnostics.map((d) => d.code)).toContain("snapshot-not-written");
+    expect(w.gh.snapshot()).toBeUndefined();
   });
 });
 

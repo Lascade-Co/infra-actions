@@ -104,6 +104,7 @@ jobs:
         run: .github/scripts/infra-main-head.sh "$SHA"
 
       - name: Fetch the commit
+        id: fetch
         env:
           INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
           SHA: ${{ steps.in.outputs.sha }}
@@ -158,6 +159,13 @@ jobs:
           if [ "$HAS_BASE" = true ]; then base=(--base "$RUNNER_TEMP/infra-base"); fi
           node dist/cli.js apply "$RUNNER_TEMP/infra-head" "${base[@]}" \
             --commit "$SHA" --out "$RUNNER_TEMP/infra-report.md"
+
+      - name: Refresh the Infra UI
+        if: always() && steps.fetch.outcome == 'success'
+        continue-on-error: true
+        env:
+          UI_DEPLOY_HOOK: ${{ secrets.UI_DEPLOY_HOOK }}
+        run: .github/scripts/ui-deploy-hook.sh
 
       - name: Remove the checkouts and the reports
         if: always()

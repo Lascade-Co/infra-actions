@@ -208,14 +208,14 @@ export function renderFiles(desired: DesiredState): { content: string; readme: s
   };
 }
 
-const githubHeaders = (token: string): Record<string, string> => ({
+export const githubHeaders = (token: string): Record<string, string> => ({
   Authorization: `Bearer ${token}`,
   Accept: "application/vnd.github+json",
   "X-GitHub-Api-Version": "2022-11-28",
   "User-Agent": "infra-actions",
 });
 
-const encodePath = (p: string): string => p.split("/").map(encodeURIComponent).join("/");
+export const encodePath = (p: string): string => p.split("/").map(encodeURIComponent).join("/");
 
 export const opKey = (account: AccountConfig): string =>
   `${account.github.infra_repo}@${account.github.ssh_config_branch}:${account.github.ssh_config_file}`;

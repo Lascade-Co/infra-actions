@@ -8,6 +8,7 @@ import type { ApplyResult, ModuleName, ModulePlan, PlanOp, Provider, RunContext 
 import type { DropletsProvider } from "../src/droplets/index.js";
 import { applyFirewall } from "../src/firewall/index.js";
 import type { Modules } from "../src/registry.js";
+import type { Snapshot } from "../src/snapshot/index.js";
 import { observedDroplet } from "./helpers.js";
 
 export interface FakeOptions {
@@ -23,12 +24,16 @@ export interface FakeOptions {
   desiredDiagnostics?: (call: number) => Diagnostic[];
   /** Extra diagnostics in the cloudflare plan. */
   cloudflareDiagnostics?: Diagnostic[];
+  /** The snapshot write throws this error. */
+  failSnapshot?: Error;
 }
 
 export interface FakeRun {
   calls: string[];
   contexts: RunContext[];
   telegram: string[][];
+  /** Every snapshot the engine asked to write. */
+  snapshots: Snapshot[];
   modules: (ctx: RunContext) => Modules;
 }
 
@@ -38,6 +43,7 @@ export function fakeModules(opts: FakeOptions): FakeRun {
   const calls: string[] = [];
   const contexts: RunContext[] = [];
   const telegram: string[][] = [];
+  const snapshots: Snapshot[] = [];
   let live = [...opts.droplets];
   let nextId = 500;
 
@@ -172,7 +178,13 @@ export function fakeModules(opts: FakeOptions): FakeRun {
           telegram.push(messages);
         },
       },
+      snapshot: async (_ctx, snapshot) => {
+        calls.push("write snapshot");
+        snapshots.push(snapshot);
+        if (opts.failSnapshot) throw opts.failSnapshot;
+        return { written: true, reason: "updated" };
+      },
     };
   };
-  return { calls, contexts, telegram, modules };
+  return { calls, contexts, telegram, snapshots, modules };
 }

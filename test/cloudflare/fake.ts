@@ -44,7 +44,7 @@ export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): Ac
       ...over,
     },
     digitalocean: { regions: { prod: "nyc1", staging: "blr1", internal: "blr1" } },
-    github: { infra_repo: "example-org/infra", ssh_config_branch: "ssh-config", ssh_config_file: "ssh_config" },
+    github: { infra_repo: "example-org/infra", ssh_config_branch: "ssh-config", ssh_config_file: "ssh_config", snapshot_branch: "snapshot" },
     ssh_config: { title: "Example Co droplets", user: "ubuntu" },
     email_domain: "example.com",
     groups: { admins: [...ADMINS] },

@@ -39,7 +39,7 @@ import type {
 } from "./model.js";
 import { ENV_NAMES } from "./model.js";
 import { dottedPath, validate, type SchemaKind } from "./schema.js";
-import { normPath, parseCidr, parsePort, parseWho, parseWhoEntry, ValueError } from "./values.js";
+import { normPath, parseCidr, parsePort, parseWho, parseWhoEntry, snapshotBranchProblem, ValueError } from "./values.js";
 
 export interface LoadResult {
   /** Present only when there are no error diagnostics. */
@@ -287,7 +287,7 @@ type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "
   external_people?: string[];
   oneuptime?: Omit<NonNullable<AccountConfig["oneuptime"]>, "probes"> & { probes?: Record<string, string> };
   cloudflare: Omit<AccountConfig["cloudflare"], "guards"> & { guards?: Partial<AccountConfig["cloudflare"]["guards"]> };
-  github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string };
+  github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string; snapshot_branch?: string };
   ssh_config: { title: string; user?: string };
 };
 
@@ -301,6 +301,10 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
   }
   const ids = Object.values(cf.service_tokens);
   if (new Set(ids).size !== ids.length) ctx.err(["cloudflare", "service_tokens"], "two names point at the same service token id", "invalid");
+  const ssh_config_branch = raw.github.ssh_config_branch ?? "ssh-config";
+  const snapshot_branch = raw.github.snapshot_branch ?? "snapshot";
+  const snapshotProblem = snapshotBranchProblem(snapshot_branch, ssh_config_branch);
+  if (snapshotProblem) ctx.err(["github", "snapshot_branch"], snapshotProblem, "snapshot-branch");
   const { oneuptime, ...rest } = raw;
   return {
     ...rest,
@@ -312,8 +316,9 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
     },
     github: {
       infra_repo: raw.github.infra_repo,
-      ssh_config_branch: raw.github.ssh_config_branch ?? "ssh-config",
+      ssh_config_branch,
       ssh_config_file: raw.github.ssh_config_file ?? "ssh_config",
+      snapshot_branch,
     },
     ssh_config: { title: raw.ssh_config.title, user: raw.ssh_config.user ?? "ubuntu" },
     email_domain: raw.email_domain.toLowerCase(),

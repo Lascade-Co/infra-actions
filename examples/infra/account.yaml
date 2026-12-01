@@ -41,6 +41,7 @@ github:
   infra_repo: example-org/infra
   ssh_config_branch: ssh-config
   ssh_config_file: ssh_config
+  snapshot_branch: snapshot
 
 telegram:
   chat_id: "-1000000000000"

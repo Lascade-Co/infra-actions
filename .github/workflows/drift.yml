@@ -1,5 +1,7 @@
-# Daily drift report, read-only: droplets with no file, hand-made changes, the GitHub token's
-# expiry. The tool sends the summary to Telegram; the log shows counts and pass/fail only.
+# Daily drift report: droplets with no file, hand-made changes, the GitHub token's expiry.
+# Read-only except for the droplet snapshot (snapshot.json on the snapshot branch, written when
+# the droplets changed) and the Infra UI rebuild hook. The tool sends the summary to Telegram;
+# the log shows counts and pass/fail only.
 # Until infra's main has an account.yaml (it arrives at the switch-over, phase E) the run ends
 # early with a success (the message is in the sealed log at
 # https://ci.lascade.com/?repo=infra-actions).
@@ -89,6 +91,13 @@ jobs:
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: node dist/cli.js drift "$RUNNER_TEMP/infra-head" --commit "$SHA" --out "$RUNNER_TEMP/infra-report.md"
+
+      - name: Refresh the Infra UI
+        if: always() && steps.head.outputs.ready == 'true'
+        continue-on-error: true
+        env:
+          UI_DEPLOY_HOOK: ${{ secrets.UI_DEPLOY_HOOK }}
+        run: .github/scripts/ui-deploy-hook.sh
 
       - name: Remove the checkout and the reports
         if: always()
