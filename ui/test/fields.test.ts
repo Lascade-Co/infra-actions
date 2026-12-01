@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { readdirSync, readFileSync } from "fs";
+import { join, relative, sep } from "path";
+import { fileURLToPath } from "url";
 import type { Diagnostic } from "../../src/core/diagnostics.js";
-import { accessPathProblem, diagnosticsAt, joinPort, seed, splitPort, whoContext } from "../src/editor/fields";
+import type { InfraFiles } from "../../src/core/loader.js";
+import { EditDoc } from "../src/editor/doc";
+import { accessPathProblem, diagnosticsAt, fileOf, hasLoadErrors, joinPort, seed, splitPort, whoContext } from "../src/editor/fields";
 
 const d = (path?: string): Diagnostic => ({ level: "error", code: "x", message: path ?? "(none)", ...(path !== undefined ? { path } : {}) });
 const at = (ds: Diagnostic[], ...args: Parameters<typeof diagnosticsAt> extends [unknown, ...infer R] ? R : never) =>
@@ -50,7 +55,7 @@ describe("whoContext", () => {
 
 describe("seed", () => {
   it("starts added fields empty, with required children", () => {
-    expect(seed("droplet", ["web"])).toEqual({ access: { "/": [] } });
+    expect(seed("droplet", ["web"])).toEqual({ access: { "/": ["staff"] } });
     expect(seed("droplet", ["ssh"])).toEqual([]);
     expect(seed("droplet", ["env"])).toBe("");
     expect(seed("droplet", ["frozen"])).toBe(false);
@@ -67,5 +72,27 @@ describe("accessPathProblem", () => {
     expect(accessPathProblem("/", ["/admin"])).toBe("/ is always listed");
     expect(accessPathProblem("admin", [])).toMatch(/isn't a path/);
     expect(accessPathProblem("/a?b", [])).toMatch(/isn't a path/);
+  });
+});
+
+describe("a new access path", () => {
+  it("starts as [staff]", () => {
+    expect(seed("droplet", ["web", "access", "/x"])).toEqual(["staff"]);
+  });
+
+  it("keeps the file loadable, so the other checks still run", () => {
+    const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
+    const files: InfraFiles = {};
+    for (const e of readdirSync(EXAMPLES, { recursive: true, withFileTypes: true })) {
+      if (e.isFile()) files[relative(EXAMPLES, join(e.parentPath, e.name)).split(sep).join("/")] = readFileSync(join(e.parentPath, e.name), "utf8");
+    }
+    const path = fileOf("droplet", "shop.example.com");
+    expect(path).toBe("droplets/shop.example.com.yaml");
+    const doc = EditDoc.parse(files[path]!, "droplet");
+    expect(hasLoadErrors(files, path, doc.toString())).toBe(false);
+    doc.addKey(["web", "access"], "/x", seed("droplet", ["web", "access", "/x"]));
+    expect(hasLoadErrors(files, path, doc.toString())).toBe(false);
+    doc.set(["web", "access", "/x"], []);
+    expect(hasLoadErrors(files, path, doc.toString())).toBe(true);
   });
 });

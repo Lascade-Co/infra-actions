@@ -1,7 +1,7 @@
 // The schema-driven form for one infra file. It edits the EditDoc node by node (comments and key
 // order survive) and calls onChange after every edit; the caller re-runs the checks and passes the
 // file's diagnostics back in. Present keys render in document order, then + Add field.
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
 import { loadInfraFiles } from "../../../src/core/loader.js";
 import type { InfraConfig } from "../../../src/core/model.js";
@@ -13,7 +13,7 @@ import { EnumSelect } from "./controls/EnumSelect";
 import { PortInput, PortList } from "./controls/PortInput";
 import { Chips, WhoChips } from "./controls/WhoChips";
 import type { EditDoc } from "./doc";
-import { diagnosticsAt, seed, whoContext } from "./fields";
+import { diagnosticsAt, fileOf, hasLoadErrors, seed, whoContext } from "./fields";
 import { Diagnostics, FormContext, Raw, Row, useForm, type FormCtx } from "./Row";
 import { fieldAt, optionalKeys, type FieldSchema, type Path } from "./schemaWalk";
 
@@ -44,6 +44,11 @@ export function Form({ kind, doc, diagnostics, onChange, readOnlyName }: FormPro
   // The doc is edited in place; this re-renders the form after each edit.
   const [, setTick] = useState(0);
   const errors = doc.errors;
+  const root = doc.get([]);
+  const self = isObject(root) && typeof root.name === "string" ? root.name : "";
+  const text = doc.toString();
+  // While this file has load errors the tool's other checks don't run (as in the CLI); say so.
+  const waiting = useMemo(() => errors.length === 0 && hasLoadErrors(data.files, fileOf(kind, self), text), [kind, self, text, errors.length]);
   if (errors.length > 0) {
     return (
       <div class="form">
@@ -60,14 +65,13 @@ export function Form({ kind, doc, diagnostics, onChange, readOnlyName }: FormPro
       </div>
     );
   }
-  const root = doc.get([]);
   const ctx: FormCtx = {
     kind,
     doc,
     diagnostics,
     readOnlyName,
     config: builtConfig(),
-    self: isObject(root) && typeof root.name === "string" ? root.name : "",
+    self,
     change() {
       setTick((t) => t + 1);
       onChange();
@@ -80,6 +84,7 @@ export function Form({ kind, doc, diagnostics, onChange, readOnlyName }: FormPro
         {/* What no row shows: no path, or under a key that isn't present. */}
         <Diagnostics list={diagnosticsAt(diagnostics, [], top)} />
         <Fields path={[]} value={isObject(root) ? root : {}} />
+        {waiting && <p class="f-note f-waiting">Other checks run once this file loads.</p>}
         {kind === "droplet" && <CalledBy value={isObject(root) ? root : {}} />}
       </div>
     </FormContext.Provider>

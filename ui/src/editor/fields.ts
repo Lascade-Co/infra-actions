@@ -1,6 +1,7 @@
 // Pure helpers for the form: which row shows a diagnostic, which who-list rules apply where,
-// port text, and the starting value of a field the person adds.
+// port text, the starting value of a field the person adds, and whether the file loads.
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
+import { ACCOUNT_FILE, loadInfraFiles, type InfraFiles } from "../../../src/core/loader.js";
 import { dottedPath, type SchemaKind } from "../../../src/core/schema.js";
 import { normPath } from "../../../src/core/values.js";
 import droplet from "../../../schema/droplet.schema.json";
@@ -59,6 +60,22 @@ export function accessPathProblem(path: string, existing: readonly string[]): st
 
 const isWebAccess = (path: Path) => path.length === 2 && path[0] === "web" && path[1] === "access";
 
+/** The file a form edits: droplets/<name>.yaml, profiles/<name>.yaml or account.yaml. */
+export const fileOf = (kind: SchemaKind, name: string): string =>
+  kind === "account" ? ACCOUNT_FILE : `${kind === "droplet" ? "droplets" : "profiles"}/${name}.yaml`;
+
+/**
+ * Whether `text` at `path` has load errors among `files`. While it does, the tool's other checks
+ * don't run (the CLI behaves the same), so the form says they wait.
+ */
+export function hasLoadErrors(files: InfraFiles, path: string, text: string): boolean {
+  try {
+    return loadInfraFiles({ ...files, [path]: text }).diagnostics.some((d) => d.level === "error" && d.file === path);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The value a newly added field starts with: the schema default, else an empty value of the right
  * shape (objects get their required keys). Nothing meaningful is picked for the person: the
@@ -68,11 +85,13 @@ export function seed(kind: SchemaKind, path: Path): unknown {
   const f = fieldAt(kind, path);
   if (!f) return "";
   const s = f.schema;
+  // A new web.access path starts behind the staff login (the safest who), so the file still loads.
+  if (path.length === 3 && isWebAccess(path.slice(0, 2))) return ["staff"];
   if ("default" in s) return s.default;
   if (s.type === "integer" || s.type === "number") return null;
   if (f.kind === "boolean") return false;
   if (s.type === "array" || f.kind === "array") return [];
-  if (f.kind === "map") return isWebAccess(path) ? { "/": [] } : {};
+  if (f.kind === "map") return isWebAccess(path) ? { "/": seed(kind, [...path, "/"]) } : {};
   if (f.kind === "object") {
     const out: Record<string, unknown> = {};
     for (const k of propertyOrder(kind, path)) if (fieldAt(kind, [...path, k])?.required) out[k] = seed(kind, [...path, k]);
