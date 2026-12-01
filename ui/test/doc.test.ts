@@ -77,6 +77,93 @@ describe("EditDoc", () => {
     expect(doc.get(["ssh"])).toEqual(["admins", "token:ci-prod"]);
   });
 
+  describe("lists keep each item's comments", () => {
+    const LIST = [
+      "name: a.example.com",
+      "ssh:",
+      "  # first",
+      "  - admins     # ta",
+      "  # second",
+      "  - shop-team  # tb",
+      "  # third",
+      "  - ops        # tc",
+      "",
+    ].join("\n");
+    const roundTrips = (doc: EditDoc) => expect(parse(doc.toString())).toEqual(doc.get([]));
+
+    it("removing the first item takes its comments with it", () => {
+      const doc = EditDoc.parse(LIST, "droplet");
+      doc.set(["ssh"], ["shop-team", "ops"]);
+      const out = doc.toString();
+      expect(out).toBe(["name: a.example.com", "ssh:", "  # second", "  - shop-team  # tb", "  # third", "  - ops        # tc", ""].join("\n"));
+      roundTrips(doc);
+    });
+
+    it("remove() of the first item takes its comments with it", () => {
+      const doc = EditDoc.parse(LIST, "droplet");
+      doc.remove(["ssh", 0]);
+      expect(doc.toString()).toBe(["name: a.example.com", "ssh:", "  # second", "  - shop-team  # tb", "  # third", "  - ops        # tc", ""].join("\n"));
+      roundTrips(doc);
+    });
+
+    it("removing a middle item keeps the others' comments", () => {
+      const doc = EditDoc.parse(LIST, "droplet");
+      doc.set(["ssh"], ["admins", "ops"]);
+      expect(doc.toString()).toBe(["name: a.example.com", "ssh:", "  # first", "  - admins     # ta", "  # third", "  - ops        # tc", ""].join("\n"));
+      roundTrips(doc);
+    });
+
+    it("appending keeps every comment", () => {
+      const doc = EditDoc.parse(LIST, "droplet");
+      doc.set(["ssh"], ["admins", "shop-team", "ops", "token:ci"]);
+      const out = doc.toString();
+      expect(out.startsWith(LIST.trimEnd())).toBe(true);
+      expect(out.trimEnd().split("\n").pop()).toBe("  - token:ci");
+      roundTrips(doc);
+    });
+
+    it("inserting at the front keeps the old first item's comment on it", () => {
+      const doc = EditDoc.parse(LIST, "droplet");
+      doc.set(["ssh"], ["token:ci", "admins", "shop-team", "ops"]);
+      const lines = doc.toString().split("\n");
+      expect(lines.indexOf("  # first")).toBe(lines.findIndex((l) => l.startsWith("  - admins")) - 1);
+      expect(lines.indexOf("  - token:ci")).toBeLessThan(lines.indexOf("  # first"));
+      roundTrips(doc);
+    });
+
+    it("changing one item's value keeps its comments", () => {
+      const doc = EditDoc.parse(LIST, "droplet");
+      doc.set(["ssh"], ["admins", "devs", "ops"]);
+      const out = doc.toString();
+      expect(out).toContain("  # second\n  - devs");
+      expect(out).toContain("# tb");
+      roundTrips(doc);
+    });
+
+    it("removing the first of a list of maps keeps the second's comment", () => {
+      const text = [
+        "name: a.example.com",
+        "ssh: [admins]",
+        "allow:",
+        "  droplet:",
+        "    # one",
+        "    - from: b.example.com",
+        "      ports: [1/tcp]",
+        "    # two",
+        "    - from: c.example.com",
+        "      ports: [2/tcp]   # two's port",
+        "",
+      ].join("\n");
+      const doc = EditDoc.parse(text, "droplet");
+      const list = doc.get(["allow", "droplet"]) as unknown[];
+      doc.set(["allow", "droplet"], list.slice(1));
+      expect(doc.toString()).toBe(
+        ["name: a.example.com", "ssh: [admins]", "allow:", "  droplet:", "    # two", "    - from: c.example.com", "      ports: [2/tcp]   # two's port", ""].join("\n"),
+      );
+      roundTrips(doc);
+    });
+  });
+
   it("fresh droplet has the schema line", () => {
     const schemaLine = readFileSync(README, "utf8").split("\n").find((l) => l.startsWith("# yaml-language-server:"))!;
     const text = EditDoc.fresh("droplet", "new.example.com").toString();

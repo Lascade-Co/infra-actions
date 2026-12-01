@@ -41,6 +41,15 @@ const sameLine = (a: string, b: string) => {
   return norm(a) === norm(b);
 };
 
+// A comment line above a block list's first item is parsed onto the list itself (and printed above
+// that item either way): moved onto the item, it goes wherever the item goes.
+function liftListComment(seq: YAMLSeq): void {
+  const first = seq.items[0];
+  if (seq.flow || !seq.commentBefore || !isNode(first)) return;
+  first.commentBefore = first.commentBefore ? `${seq.commentBefore}\n${first.commentBefore}` : seq.commentBefore;
+  seq.commentBefore = undefined;
+}
+
 /**
  * A YAML file being edited. If the text doesn't parse (`errors` is not empty), edits are not
  * applied to the output: toString() returns the text as it was, so callers should block editing.
@@ -109,7 +118,10 @@ export class EditDoc {
   }
 
   remove(path: Path): void {
-    if (path.length > 0 && this.doc.hasIn(path)) this.doc.deleteIn(path);
+    if (path.length === 0 || !this.doc.hasIn(path)) return;
+    const parent = this.doc.getIn(path.slice(0, -1), true);
+    if (isSeq(parent)) liftListComment(parent);
+    this.doc.deleteIn(path);
   }
 
   toString(): string {
@@ -169,8 +181,7 @@ export class EditDoc {
       return true;
     }
     if (isSeq(node) && Array.isArray(value)) {
-      node.items.splice(value.length);
-      value.forEach((v, i) => this.put(node, path, i, v));
+      this.updateSeq(node, path, value);
       return true;
     }
     if (isMap(node) && isPlainObject(value)) {
@@ -179,6 +190,39 @@ export class EditDoc {
       return true;
     }
     return false;
+  }
+
+  // A list is matched item by item (longest common subsequence of the values), so a kept item keeps
+  // its node and comments wherever it moves; a removed item takes its comments with it. A removed run
+  // followed by an added run is an edit: those items are updated in place, keeping their comments.
+  private updateSeq(seq: YAMLSeq, path: Path, value: unknown[]): void {
+    liftListComment(seq);
+    const old = seq.items;
+    const json = (v: unknown) => JSON.stringify(isNode(v) ? v.toJSON() : v);
+    const parts = diffArrays(old.map(json), value.map(json));
+    const items: unknown[] = [];
+    let i = 0;
+    let j = 0;
+    for (let k = 0; k < parts.length; k++) {
+      const part = parts[k]!;
+      const n = part.value.length;
+      if (!part.added && !part.removed) {
+        items.push(...old.slice(i, i + n));
+        i += n;
+        j += n;
+        continue;
+      }
+      const added = part.removed ? (parts[k + 1]?.added ? parts[++k]!.value.length : 0) : n;
+      const removed = part.removed ? n : 0;
+      for (let x = 0; x < added; x++) {
+        const reuse = x < removed ? old[i + x] : undefined;
+        const v = value[j + x];
+        items.push(reuse !== undefined && this.update(reuse, [...path, items.length], v) ? reuse : this.doc.createNode(v));
+      }
+      i += removed;
+      j += added;
+    }
+    seq.items = items;
   }
 
   private place(parent: Collection, parentPath: Path, key: string | number, node: Node): void {
