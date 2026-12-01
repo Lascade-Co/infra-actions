@@ -1,4 +1,4 @@
-# Typecheck and unit tests. No secrets, no infra checkout.
+# Typecheck and unit tests, for the tool and the Infra UI (ui/). No secrets, no infra checkout.
 name: test
 
 on:
@@ -30,5 +30,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm ci --prefix ui
+      - run: npm --prefix ui run typecheck
+      - run: npm --prefix ui test
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@5bc5286391d635d3b8fa0a9c0a1a23fc61a07e5e # seal-v1
