@@ -84,6 +84,11 @@ export interface AccountConfig {
    * {} when the file has none. Never named `staff` or `everyone` (src/checks).
    */
   groups: Record<string, string[]>;
+  /**
+   * Addresses outside email_domain that web.access may name (never ssh: or owners:), lowercase, in file
+   * order. [] when the file has none. Each is listed on purpose: an outside person is a reviewed change.
+   */
+  external_people: string[];
   ssh_config: {
     /** First comment line of the generated file, e.g. "Example Co droplets". Keeps org names out of this repo. */
     title: string;

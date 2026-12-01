@@ -48,6 +48,7 @@ export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): Ac
     ssh_config: { title: "Example Co droplets", user: "ubuntu" },
     email_domain: "example.com",
     groups: { admins: [...ADMINS] },
+    external_people: [],
   };
 }
 

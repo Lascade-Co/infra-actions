@@ -282,8 +282,9 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
 
 // ---------- account ----------
 
-type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "oneuptime"> & {
+type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "external_people" | "oneuptime"> & {
   groups?: Record<string, string[]>;
+  external_people?: string[];
   oneuptime?: Omit<NonNullable<AccountConfig["oneuptime"]>, "probes"> & { probes?: Record<string, string> };
   cloudflare: Omit<AccountConfig["cloudflare"], "guards"> & { guards?: Partial<AccountConfig["cloudflare"]["guards"]> };
   github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string };
@@ -323,6 +324,7 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
         // Lowercased, in file order (so a check can point at groups.<name>[i]); desired.ts deduplicates and sorts.
         .map(([name, emails]) => [name, emails.map((e) => e.toLowerCase())]),
     ),
+    external_people: (raw.external_people ?? []).map((e) => e.toLowerCase()),
   };
 }
 
