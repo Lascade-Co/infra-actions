@@ -261,3 +261,33 @@ textarea.f-in { resize: vertical; line-height: 1.45; }
   .chips { order: 4; width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* editor output (Output.tsx) */
+.out { padding: 16px; display: grid; gap: 8px; box-sizing: border-box; min-width: 0; }
+.out h3 { margin: 12px 0 0; font: 600 11px var(--f-ui); letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
+.out-status { border-radius: 8px; padding: 10px 12px; font-size: 13px; background: var(--surface-2); }
+.out-status.ok b { color: var(--swarm); }
+.out-status.bad { background: var(--warn-soft); }
+.out-status.bad b { color: var(--warn); }
+.out-counts { color: var(--muted); }
+.out-note { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.out-yaml, .out-diff { margin: 0; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; white-space: pre; max-height: 360px; overflow-y: auto; }
+.out-diff .add { background: var(--swarm-soft); display: block; }
+.out-diff .del { background: var(--warn-soft); display: block; }
+.out-diff .same { color: var(--muted); display: block; }
+.out-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.out-btn { font: 600 13px var(--f-ui); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); cursor: pointer; text-decoration: none; }
+.out-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.out-next { margin: 0; padding-left: 20px; font-size: 12.5px; line-height: 1.6; color: var(--muted); }
+.out-draft { margin: 12px 16px 0; }
+.out-draft .out-diff { margin-top: 8px; }
+
+.panes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+.pane-tabs { display: none; }
+@media (max-width: 720px) {
+  .panes { grid-template-columns: minmax(0, 1fr); }
+  .pane-tabs { display: flex; position: sticky; top: 0; z-index: 3; background: var(--surface); border-bottom: 1px solid var(--line); }
+  .pane-tabs button { flex: 1; padding: 12px; font: 600 13px var(--f-ui); border: 0; background: none; color: var(--muted); border-bottom: 2px solid transparent; cursor: pointer; }
+  .pane-tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+  .show-form .pane-out, .show-output .pane-form { display: none; }
+}

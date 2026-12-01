@@ -1,0 +1,194 @@
+// The editor's output side: status, the YAML, the diff against main, Copy / Open on GitHub, what
+// happens next, and the draft notice. EditorPanes is the phone tab switch for Form and Output.
+import { diffLines, type Change } from "diff";
+import type { ComponentChildren } from "preact";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { InfraConfig } from "../../../src/core/model.js";
+import type { EditCheck } from "../model/validate";
+import { browserStorage, clearDraft, loadDraft, saveDraft, type Draft } from "./drafts";
+import type { Hint } from "./hints";
+import { editFileUrl, historyUrl, newFileUrl } from "./links";
+
+export interface OutputProps {
+  path: string;
+  /** The edited file's text. */
+  text: string;
+  /** The file on main as built; null for a new file. */
+  original: string | null;
+  check: EditCheck;
+  config: InfraConfig | undefined;
+  hints: Hint[];
+  commit: { sha: string; date: string } | null;
+}
+
+function DiffView({ parts, label }: { parts: Change[]; label: string }) {
+  return (
+    <pre class="out-diff mono" aria-label={label}>
+      {parts.map((p, i) => (
+        <span key={i} class={p.added ? "add" : p.removed ? "del" : "same"}>
+          {p.value.replace(/\n$/, "").split("\n").map((l) => `${p.added ? "+" : p.removed ? "-" : " "} ${l}\n`).join("")}
+        </span>
+      ))}
+    </pre>
+  );
+}
+
+export const PASS_COPY = "File checks pass. The PR plan adds live checks.";
+
+const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+export function Output({ path, text, original, check, config, hints, commit }: OutputProps) {
+  const repo = config?.account.github.infra_repo;
+  const isNew = original === null;
+  const errors = check.forFile.filter((d) => d.level === "error").length + check.elsewhere.length;
+  const warnings = check.forFile.filter((d) => d.level === "warning").length;
+  const counts = `${plural(errors, "error")}, ${plural(warnings, "warning")}`;
+
+  const [copied, setCopied] = useState<"done" | "manual" | null>(null);
+  const yamlRef = useRef<HTMLPreElement>(null);
+
+  // Drafts: saved once the text has moved off what the page opened with; removed when it moves back.
+  const opened = useRef(text);
+  const touched = useRef(false);
+  useEffect(() => {
+    if (!touched.current && text === opened.current) return;
+    touched.current = true;
+    if (text === opened.current) clearDraft(browserStorage(), path);
+    else saveDraft(browserStorage(), path, { text, baseSha: commit?.sha ?? null, savedAt: new Date().toISOString() });
+  }, [text, path, commit?.sha]);
+
+  const parts = useMemo(() => diffLines(original ?? "", text), [original, text]);
+  const changed = parts.some((p) => p.added || p.removed);
+
+  const select = () => {
+    const el = yamlRef.current;
+    const sel = globalThis.getSelection?.();
+    if (!el || !sel) return;
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  };
+  const copy = () => {
+    // Called inside the click handler, so the browser counts it as a user gesture.
+    let p: Promise<void> | undefined;
+    try {
+      p = navigator.clipboard?.writeText(text);
+    } catch {
+      p = undefined;
+    }
+    if (!p) {
+      select();
+      setCopied("manual");
+      return;
+    }
+    p.then(
+      () => setCopied("done"),
+      () => {
+        select();
+        setCopied("manual");
+      },
+    );
+  };
+
+  const open = repo ? (isNew ? newFileUrl(repo, path, text) : { url: editFileUrl(repo, path), prefilled: false }) : undefined;
+
+  return (
+    <div class="out">
+      <div class={`out-status ${errors > 0 ? "bad" : "ok"}`} role="status">
+        {errors > 0 ? <b>Fix {plural(errors, "error")} before opening a PR.</b> : <b>{PASS_COPY}</b>}
+        <span class="out-counts"> {counts}</span>
+      </div>
+      {check.hints.map((h) => <p key={h} class="out-note">{h}</p>)}
+      {hints.map((h) => (
+        <p key={h.text} class="out-note">
+          {h.text} <a href={h.href}>Open</a>
+        </p>
+      ))}
+
+      <h3>{isNew ? "New file" : "Edited file"}</h3>
+      <pre class="out-yaml mono" ref={yamlRef} tabIndex={0}>{text}</pre>
+      <div class="out-actions">
+        <button type="button" class="out-btn" onClick={copy}>Copy</button>
+        {open ? <a class="out-btn primary" href={open.url} target="_blank" rel="noopener noreferrer">Open on GitHub</a> : <span class="out-note">The infra repo is not known, so there is no GitHub link.</span>}
+        <span class="out-note" role="status">
+          {copied === "done" ? "Copied." : copied === "manual" ? "Couldn't copy. The text is selected: copy it yourself." : ""}
+        </span>
+      </div>
+      {open && isNew && !open.prefilled ? <p class="out-note">This file is too long for the link to carry. Copy it, then paste it into the GitHub editor that opens.</p> : null}
+      {open && !isNew ? <p class="out-note">GitHub opens the current file: paste the copied text over it.</p> : null}
+
+      <h3>Diff against main</h3>
+      {changed ? (
+        <DiffView parts={parts} label="Line diff" />
+      ) : (
+        <p class="out-note">No changes from main.</p>
+      )}
+
+      {!isNew && commit && repo ? (
+        <p class="out-note">
+          Built from main at <span class="mono">{commit.sha.slice(0, 7)}</span>, {commit.date}.{" "}
+          <a href={historyUrl(repo, path)} target="_blank" rel="noopener noreferrer">History of this file</a>. If it changed since, reload this page first.
+        </p>
+      ) : null}
+
+      <h3>What happens next</h3>
+      <ol class="out-next">
+        <li>GitHub opens a pull request. The plan runs and comments on it with the live changes.</li>
+        <li>An admin reads the plan and merges.</li>
+      </ol>
+    </div>
+  );
+}
+
+/** A saved draft for this file, never applied until the person says so. */
+export function DraftNotice({ path, currentSha, current, onApply }: { path: string; currentSha: string | null; current: string; onApply(text: string): void }) {
+  const [found, setFound] = useState(() => loadDraft(browserStorage(), path, currentSha));
+  const [reviewing, setReviewing] = useState(false);
+  if (!found || found.draft.text === current) return null;
+  const { draft, stale } = found;
+  const discard = () => {
+    clearDraft(browserStorage(), path);
+    setFound(null);
+  };
+  const apply = (d: Draft) => {
+    onApply(d.text);
+    setFound(null);
+  };
+  return (
+    <div class="callout out-draft" role="region" aria-label="Saved draft">
+      <b>{stale ? "Draft from an older version" : "Unsent draft"}</b> saved {draft.savedAt}.{" "}
+      {stale ? "The file has changed since, so it is not applied for you." : "It is not applied until you say so."}
+      <div class="out-actions">
+        <button type="button" class="out-btn" onClick={discard}>Discard</button>
+        {reviewing ? null : <button type="button" class="out-btn" onClick={() => setReviewing(true)}>Review against the current file</button>}
+        {!stale ? <button type="button" class="out-btn primary" onClick={() => apply(draft)}>Restore draft</button> : null}
+      </div>
+      {reviewing ? (
+        <>
+          <DiffView parts={diffLines(current, draft.text)} label="Draft against the current file" />
+          <div class="out-actions">
+            <button type="button" class="out-btn primary" onClick={() => apply(draft)}>Use this draft</button>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/** Form and Output side by side on wide screens, tabs on phones. */
+export function EditorPanes({ form, output, errors }: { form: ComponentChildren; output: ComponentChildren; errors?: number }) {
+  const [tab, setTab] = useState<"form" | "output">("form");
+  return (
+    <div class={`panes show-${tab}`}>
+      <div class="pane-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={tab === "form"} onClick={() => setTab("form")}>Form</button>
+        <button type="button" role="tab" aria-selected={tab === "output"} onClick={() => setTab("output")}>
+          Output{errors ? ` (${errors})` : ""}
+        </button>
+      </div>
+      <div class="pane pane-form">{form}</div>
+      <div class="pane pane-out">{output}</div>
+    </div>
+  );
+}
