@@ -7,6 +7,7 @@ import { data } from "../data";
 import { checkEdit } from "../model/validate";
 import { fileRoute, toHash, type Section } from "../route";
 import { EditDoc } from "./doc";
+import { browserStorage, pendingDraft } from "./drafts";
 import { fileOf } from "./fields";
 import { builtConfig, Form } from "./Form";
 import { crossFileHints, dropSelfLinks } from "./hints";
@@ -123,6 +124,8 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
   // Bumped when a draft replaces the doc, so the form's per-row state starts over.
   const [generation, setGeneration] = useState(0);
   const [retiring, setRetiring] = useState(false);
+  // A stored draft for this file waits for the person; until it is restored or discarded, Output doesn't save over it.
+  const [pending, setPending] = useState(() => pendingDraft(browserStorage(), path, data.commit?.sha ?? null, original ?? opened));
 
   // Errors the checkout already has are not this edit's: checked once, against the untouched files.
   const baseline = useMemo(() => checkEdit(data.files, path, data.files[path] ?? null), [path]);
@@ -172,7 +175,7 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
       {retiring ? <Retire name={name} path={path} files={data.files} repo={repo} onBack={() => setRetiring(false)} /> : null}
       {/* Hidden, not unmounted, while retiring: the draft notice and Output keep what they opened with. */}
       <div hidden={retiring}>
-        <DraftNotice key={path} path={path} currentSha={data.commit?.sha ?? null} current={original ?? opened} onApply={applyDraft} />
+        <DraftNotice key={path} path={path} found={pending} current={original ?? opened} onApply={applyDraft} onResolved={() => setPending(null)} />
         <EditorPanes
           errors={errors}
           form={
@@ -188,7 +191,7 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
               ) : null}
             </>
           }
-          output={<Output key={path} path={path} text={text} original={original} check={check} config={config} hints={hints} commit={data.commit} />}
+          output={<Output key={path} path={path} text={text} original={original} check={check} config={config} hints={hints} commit={data.commit} holdDraft={pending !== null} />}
         />
       </div>
     </div>

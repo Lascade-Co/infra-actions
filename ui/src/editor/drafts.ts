@@ -48,3 +48,24 @@ export function clearDraft(storage: Storage | undefined, path: string): void {
     // nothing to clear
   }
 }
+
+/** A stored draft the person still has to restore or discard: one whose text isn't the file shown. */
+export function pendingDraft(
+  storage: Storage | undefined,
+  path: string,
+  currentSha: string | null,
+  current: string,
+): { draft: Draft; stale: boolean } | null {
+  const found = loadDraft(storage, path, currentSha);
+  return found && found.draft.text !== current ? found : null;
+}
+
+/**
+ * What the editor does with its text: nothing until the text moves off what the page opened with
+ * (touched), then save it, or clear the draft once it is back. Nothing at all while a stored draft
+ * is unresolved (held), so it is never overwritten before the person restores or discards it.
+ */
+export function draftAction(s: { text: string; opened: string; touched: boolean; held: boolean }): "skip" | "save" | "clear" {
+  if (s.held || (!s.touched && s.text === s.opened)) return "skip";
+  return s.text === s.opened ? "clear" : "save";
+}

@@ -5,7 +5,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { InfraConfig } from "../../../src/core/model.js";
 import type { EditCheck } from "../model/validate";
-import { browserStorage, clearDraft, loadDraft, saveDraft, type Draft } from "./drafts";
+import { browserStorage, clearDraft, draftAction, saveDraft, type Draft } from "./drafts";
 import type { Hint } from "./hints";
 import { editFileUrl, historyUrl, newFileUrl } from "./links";
 import { FileProblems } from "./Retire";
@@ -20,6 +20,8 @@ export interface OutputProps {
   config: InfraConfig | undefined;
   hints: Hint[];
   commit: { sha: string; date: string } | null;
+  /** A stored draft for this path is still waiting to be restored or discarded: don't save over it. */
+  holdDraft: boolean;
 }
 
 function DiffView({ parts, label }: { parts: Change[]; label: string }) {
@@ -39,7 +41,7 @@ export const WAITING_COPY = "File checks couldn't run: these files don't load.";
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
-export function Output({ path, text, original, check, config, hints, commit }: OutputProps) {
+export function Output({ path, text, original, check, config, hints, commit, holdDraft }: OutputProps) {
   const repo = config?.account.github.infra_repo;
   const isNew = original === null;
   const errors = check.forFile.filter((d) => d.level === "error").length + check.elsewhere.length;
@@ -52,14 +54,16 @@ export function Output({ path, text, original, check, config, hints, commit }: O
   const yamlRef = useRef<HTMLPreElement>(null);
 
   // Drafts: saved once the text has moved off what the page opened with; removed when it moves back.
+  // Held while an older stored draft is unresolved; edits made meanwhile are saved once it is.
   const opened = useRef(text);
   const touched = useRef(false);
   useEffect(() => {
-    if (!touched.current && text === opened.current) return;
+    const action = draftAction({ text, opened: opened.current, touched: touched.current, held: holdDraft });
+    if (action === "skip") return;
     touched.current = true;
-    if (text === opened.current) clearDraft(browserStorage(), path);
+    if (action === "clear") clearDraft(browserStorage(), path);
     else saveDraft(browserStorage(), path, { text, baseSha: commit?.sha ?? null, savedAt: new Date().toISOString() });
-  }, [text, path, commit?.sha]);
+  }, [text, path, commit?.sha, holdDraft]);
 
   const parts = useMemo(() => diffLines(original ?? "", text), [original, text]);
   const changed = parts.some((p) => p.added || p.removed);
@@ -162,19 +166,28 @@ export function Output({ path, text, original, check, config, hints, commit }: O
   );
 }
 
+export interface DraftNoticeProps {
+  path: string;
+  /** The pending draft (pendingDraft), or null. */
+  found: { draft: Draft; stale: boolean } | null;
+  current: string;
+  onApply(text: string): void;
+  /** Restored or discarded: the caller drops `found` and draft saving resumes. */
+  onResolved(): void;
+}
+
 /** A saved draft for this file, never applied until the person says so. */
-export function DraftNotice({ path, currentSha, current, onApply }: { path: string; currentSha: string | null; current: string; onApply(text: string): void }) {
-  const [found, setFound] = useState(() => loadDraft(browserStorage(), path, currentSha));
+export function DraftNotice({ path, found, current, onApply, onResolved }: DraftNoticeProps) {
   const [reviewing, setReviewing] = useState(false);
-  if (!found || found.draft.text === current) return null;
+  if (!found) return null;
   const { draft, stale } = found;
   const discard = () => {
     clearDraft(browserStorage(), path);
-    setFound(null);
+    onResolved();
   };
   const apply = (d: Draft) => {
     onApply(d.text);
-    setFound(null);
+    onResolved();
   };
   return (
     <div class="callout out-draft" role="region" aria-label="Saved draft">
