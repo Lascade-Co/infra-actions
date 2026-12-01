@@ -5,11 +5,11 @@ import { useMemo, useState } from "preact/hooks";
 import type { SchemaKind } from "../../../src/core/schema.js";
 import { data } from "../data";
 import { checkEdit } from "../model/validate";
-import { toHash, type Section } from "../route";
+import { fileRoute, toHash, type Section } from "../route";
 import { EditDoc } from "./doc";
 import { fileOf } from "./fields";
 import { builtConfig, Form } from "./Form";
-import { crossFileHints } from "./hints";
+import { crossFileHints, dropSelfLinks } from "./hints";
 import { DraftNotice, EditorPanes, Output } from "./Output";
 import { FileProblems, Retire } from "./Retire";
 
@@ -128,12 +128,14 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
   const baseline = useMemo(() => checkEdit(data.files, path, data.files[path] ?? null), [path]);
   const check = useMemo(() => checkEdit(data.files, path, text, baseline), [path, text, baseline]);
   const config = builtConfig();
+  const section: Section | undefined = kind === "droplet" ? "droplets" : kind === "profile" ? "profiles" : undefined;
+  // The page's own hash: a new file is #droplets/new or #profiles/new, else its fileRoute.
+  const here = isNew && section ? toHash({ view: "edit", section, isNew: true }) : toHash(fileRoute(path) ?? { view: "map" });
   // The doc is edited in place, so `text` is what says it changed.
-  const hints = useMemo(() => (config ? crossFileHints(config, path, doc) : []), [config, path, doc, text]);
+  const hints = useMemo(() => (config ? dropSelfLinks(crossFileHints(config, path, doc), here) : []), [config, path, doc, text, here]);
 
   const errors = check.forFile.filter((d) => d.level === "error").length + check.elsewhere.length;
   const waiting = doc.errors.length === 0 && check.load.some((d) => d.level === "error" && d.file === path);
-  const section: Section | undefined = kind === "droplet" ? "droplets" : kind === "profile" ? "profiles" : undefined;
   const repo = config?.account.github.infra_repo;
 
   const applyDraft = (t: string) => {

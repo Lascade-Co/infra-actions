@@ -4,7 +4,7 @@ import { fileURLToPath } from "url";
 import { describe, expect, it } from "vitest";
 import { loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
 import { EditDoc } from "../src/editor/doc";
-import { crossFileHints } from "../src/editor/hints";
+import { crossFileHints, dropSelfLinks } from "../src/editor/hints";
 
 const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
 const files: InfraFiles = {};
@@ -43,5 +43,16 @@ describe("crossFileHints", () => {
 
   it("profile files get no hints", () => {
     expect(crossFileHints(config, "profiles/x.yaml", EditDoc.parse("name: x\n", "profile"))).toEqual([]);
+  });
+});
+
+describe("dropSelfLinks", () => {
+  it("keeps the text but drops a link to the page it is on", () => {
+    const hints = [
+      { text: '"new.example.com" is not a droplet yet. Add its file in its own PR.', href: "#droplets/new" },
+      { text: 'Group "ops" is not in account.yaml yet. Add it there first, in its own PR.', href: "#account" },
+    ];
+    expect(dropSelfLinks(hints, "#droplets/new")).toEqual([{ text: hints[0]!.text }, hints[1]]);
+    expect(dropSelfLinks(hints, "#droplets/shop.example.com")).toEqual(hints);
   });
 });

@@ -6,7 +6,13 @@ import type { EditDoc } from "./doc";
 
 export interface Hint {
   text: string;
-  href: string;
+  /** The other file's editor; absent when that is the page the hint is shown on. */
+  href?: string;
+}
+
+/** A link to the page already open would do nothing: keep the sentence, drop the link. */
+export function dropSelfLinks(hints: Hint[], here: string): Hint[] {
+  return hints.map((h) => (h.href === here ? { text: h.text } : h));
 }
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);

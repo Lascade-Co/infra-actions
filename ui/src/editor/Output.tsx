@@ -102,7 +102,7 @@ export function Output({ path, text, original, check, config, hints, commit }: O
       {check.hints.map((h) => <p key={h} class="out-note">{h}</p>)}
       {hints.map((h) => (
         <p key={h.text} class="out-note">
-          {h.text} <a href={h.href}>Open</a>
+          {h.text} {h.href ? <a href={h.href}>Open</a> : null}
         </p>
       ))}
 

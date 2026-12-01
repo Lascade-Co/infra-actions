@@ -4,7 +4,7 @@
   --bg: #f3f5f8; --canvas: #eef1f6; --surface: #ffffff; --surface-2: #f6f8fb;
   --line: #d9dfe8; --line-strong: #b9c2d0;
   --fg: #18202c; --muted: #5d6879; --faint: #8b95a5;
-  --accent: #2f5fe0; --accent-soft: #e3eafc;
+  --accent: #2f5fe0; --accent-soft: #e3eafc; --on-accent: #ffffff;
   --zone: #ffffff; --zone-line: #d5dce7;
   --swarm: #1f8a6e; --swarm-soft: #e1f3ed;
   --warn: #b7791f; --warn-soft: #fbf1e0;
@@ -19,7 +19,7 @@
   --bg: #0e1218; --canvas: #0b0f14; --surface: #151b24; --surface-2: #1a212c;
   --line: #263041; --line-strong: #364357;
   --fg: #e4e9f1; --muted: #9aa5b6; --faint: #6b7688;
-  --accent: #7ea2ff; --accent-soft: #1c2a48;
+  --accent: #7ea2ff; --accent-soft: #1c2a48; --on-accent: #0e1218;
   --zone: #121821; --zone-line: #232d3c;
   --swarm: #4cc3a0; --swarm-soft: #12302a;
   --warn: #e0a64a; --warn-soft: #33270f;
@@ -31,7 +31,7 @@
   --bg: #0e1218; --canvas: #0b0f14; --surface: #151b24; --surface-2: #1a212c;
   --line: #263041; --line-strong: #364357;
   --fg: #e4e9f1; --muted: #9aa5b6; --faint: #6b7688;
-  --accent: #7ea2ff; --accent-soft: #1c2a48;
+  --accent: #7ea2ff; --accent-soft: #1c2a48; --on-accent: #0e1218;
   --zone: #121821; --zone-line: #232d3c;
   --swarm: #4cc3a0; --swarm-soft: #12302a;
   --warn: #e0a64a; --warn-soft: #33270f;
@@ -277,7 +277,7 @@ textarea.f-in { resize: vertical; line-height: 1.45; }
 .out-diff .same { color: var(--muted); display: block; }
 .out-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 .out-btn { font: 600 13px var(--f-ui); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); cursor: pointer; text-decoration: none; }
-.out-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.out-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .out-next { margin: 0; padding-left: 20px; font-size: 12.5px; line-height: 1.6; color: var(--muted); }
 .out-draft { margin: 12px 16px 0; }
 .out-draft .out-diff { margin-top: 8px; }
