@@ -5,9 +5,12 @@
   "description": "Staff web UI: reads the infra files and runs the tool's loader and checks in the browser.",
   "type": "module",
   "scripts": {
+    "predev": "node --experimental-strip-types scripts/fetch-data.ts",
     "dev": "vite",
+    "prebuild": "node --experimental-strip-types scripts/fetch-data.ts",
     "build": "vite build",
     "test": "vitest run",
+    "pretypecheck": "node --experimental-strip-types scripts/fetch-data.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
