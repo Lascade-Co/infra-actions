@@ -51,9 +51,9 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
 - **`check`:** read-only, with one exception: in `oneuptime.mode: apply`, a passing check invites the owners the plan says are missing to the OneUptime project (decision 23), through a client that can send nothing else. Runs the checks, observes every API and plans. Its `--out` file is the PR comment, "What happens when this is merged": counts per provider, errors, warnings (awaiting cutover, held droplets and routes the tool doesn't build each have their own heading), the changes grouped by droplet, the OneUptime section (invites, on-call policies, monitors, people), then the report-only items (the firewall report collapsed per droplet, frozen droplets). `--base` is a checkout of the PR's base: with it, the check also compares the two (a removed droplet file whose droplet still exists is an error, decision 15).
 - **`apply`:** all-or-nothing (decision 16).
   1. Runs everything `check` runs. If any check, read or plan has an error, it writes nothing.
-  2. Creates droplets from their profiles, each with the old firewall tag of its `env` (create-only: it never resizes, rebuilds or deletes one, and never writes a tag on an existing droplet; decision 20).
+  2. Creates droplets from their profiles, with the old firewall tag of their `env` only if they have not opted into firewall enforcement (create-only: it never resizes, rebuilds or deletes one, and never writes a tag on an existing droplet; decision 20).
   3. Waits for the new droplets' IPs, then plans again. The new plan must be as clean as the first, or nothing else is applied.
-  4. Applies Cloudflare, firewall (report-only), OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config, in that order. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
+  4. Applies opted-in firewalls first, then Cloudflare, OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
   5. Sends the Telegram summary, also when apply was blocked or stopped.
 
   `--base` is the commit `main` was at before the push, so the decision-15 check also stops the apply. It catches a removed file only on the merge that removes it.
@@ -89,7 +89,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | Variable | Used by | For |
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules (permissions below) |
-| `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a new droplet is created with its env's firewall tag), firewalls (read) |
+| `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
@@ -114,9 +114,9 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | Module | What it manages | Notes |
 |---|---|---|
 | `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries), owners, monitored paths, UDP routes, swarm rules, removed files | pure; errors block check and apply |
-| `droplets` (B4) | creates droplets from profiles, with the env's old firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
+| `droplets` (B4) | creates droplets from profiles; only legacy droplets get the env's firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` routes, one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
-| `firewall` (B3) | what `allow:` and `swarm:` imply for the DigitalOcean firewalls | report-only until migration Phase 5 |
+| `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | report-only unless the droplet [opts in by name](src/firewall/README.md) |
 | `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one on-call policy per owner set (owners, then `admins` after 15 minutes), owners invited to the project from the check | `oneuptime.mode: observe` plans and writes nothing; down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
 | `snapshot` | `snapshot.json`: every DigitalOcean droplet (name, region, IPs, size, tags, whether it has a file) on the `snapshot` branch, for the Infra UI | written by `apply` (after a passing run) and `drift`; commits only when the droplets changed; see [`src/snapshot/README.md`](src/snapshot/README.md) |
@@ -136,7 +136,7 @@ There's one file per droplet: `droplets/<droplet name>.yaml`. The name is the do
 name: shop.example.com          # = file name; ssh-shop.example.com and vpc-shop.example.com are derived
 description: Storefront
 profile: ubuntu-6               # only for droplets the tool creates; adopted droplets have none
-env: prod                       # prod | staging | internal: the region (and firewall tag) of a droplet the tool creates
+env: prod                       # prod | staging | internal: the region of a droplet the tool creates (and its firewall tag in legacy mode)
 frozen: false                   # true: plans show its changes, apply skips them (except SSH access, below)
 ssh: [admins, someone@example.com, token:ci-prod]  # required who-list: who may SSH in, always as ubuntu
 owners: [shop-team]             # who is paged when a monitor fails: groups and emails only; required with a monitor
@@ -159,7 +159,7 @@ monitors:                       # leave out: one monitor for the droplet's own n
 # health:                       # droplets without web only: checked on the private IP by the region's probe
 #   http: 8080/healthz          # or tcp: 5432
 
-allow:                          # who may reach this droplet (firewall: report-only until Phase 5)
+allow:                          # who may reach this droplet (report-only unless firewall enforcement is enabled)
   droplet:                      # other managed droplets
     - from: worker.example.com
       ports: [8080/tcp]
@@ -178,7 +178,7 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name` and `ssh` are required. A minimal adopted droplet is `name: build.example.com` and `ssh: [admins]`. `env` matters only for a droplet the tool creates (its region, and the old firewall tag `production` / `staging` / `internal` it is created with). The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that gets a monitor (a site without `monitors: []`, or `health:`) also needs `owners:`, and a monitored path must be open without a login (e.g. `"/healthz": [everyone]` plus `health_path: /healthz`). Both are errors once `account.yaml` has a `oneuptime` section, warnings until then.
+Only `name` and `ssh` are required. A minimal adopted droplet is `name: build.example.com` and `ssh: [admins]`. `env` matters only for a droplet the tool creates (its region, and the old firewall tag `production` / `staging` / `internal` if not using `firewall: enforce`). The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that gets a monitor (a site without `monitors: []`, or `health:`) also needs `owners:`, and a monitored path must be open without a login (e.g. `"/healthz": [everyone]` plus `health_path: /healthz`). Both are errors once `account.yaml` has a `oneuptime` section, warnings until then.
 
 A new droplet name or site hostname must not already be in use in Cloudflare by something the tool didn't create: an Access app, a tunnel route, or a DNS record other than one pointing at the droplet itself (an A/AAAA record to its public IP, or a CNAME to its own name or site hostnames). Otherwise the check fails with `hostname-taken`, but only for names the pull request introduces. A droplet about to be created has no IP yet, so any such record counts, with or without a site. The name of an existing droplet without a site isn't checked at all: the tool writes nothing there, so adopting it never fails. Wildcard records never count. Names already on `main` only warn, so a change made in the dashboard can't block applies. The block lasts only for the push that introduces the name: a later push no longer counts it as new, so the name then gets today's warning and is skipped. The check also can't fire without a base: an apply with no `before`, a base that doesn't load, or an apply run superseded by a newer push (that run applies nothing, and the newer push's base already has the name). In those cases nothing is blocked.
 
@@ -395,8 +395,8 @@ src/core/            model types, loader, schema validation, desired state, plan
                      Provider interface, report, naming, values, http client, secrets
 src/cloudflare/      B1  Cloudflare reconcile (port of the Worker)
 src/checks/          B2  cross-file and account checks
-src/firewall/        B3  DigitalOcean firewall plan (report-only)
-src/droplets/        B4  droplet creation (create-only, with the env's firewall tag)
+src/firewall/        B3  DigitalOcean firewall plan and opted-in enforcement
+src/droplets/        B4  droplet creation (create-only; tag only legacy droplets)
 src/oneuptime/       B5  OneUptime monitors, on-call policies, members and invites (F1)
 src/sshconfig/       B6  ssh config on the ssh-config branch
 src/snapshot/        droplet snapshot (snapshot.json) on the snapshot branch
@@ -444,7 +444,7 @@ A plan is a list of ops:
 - **Taken names fail the check.** A droplet name or site hostname a pull request introduces, and that an Access app, tunnel route or DNS record the tool didn't create already holds, is the error `hostname-taken`. It blocks only the push that introduces the name, and only when that run has a base to compare with; without one (no `before`, a base that doesn't load, an apply superseded by a newer push) nothing is blocked. Names already on `main` only warn, and the name of an existing droplet without a site isn't checked.
 - **Create-only droplets.** The tool creates droplets but never resizes, rebuilds or deletes one.
 - **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`); everything else is left alone. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
-- **Firewalls are report-only.** `firewall` ops are always `report` until migration Phase 5, and `applyFirewall` refuses anything else.
+- **Firewall enforcement is opt-in.** Only a droplet with `firewall: enforce` may have a managed firewall created or updated, attached by the ID resolved from its name. Legacy overlap is reported as a warning. Other droplets stay report-only. No firewall is deleted or detached.
 - **Frozen droplets** (`frozen: true`) are planned but never applied, except their SSH access (the `ssh-access` tag on the existing target and the people on the existing `ssh-` app; see "SSH access").
 - **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/` and `profiles/`, so a pull request can't make the tool read other files.
 - **Never add real data to this repo.**

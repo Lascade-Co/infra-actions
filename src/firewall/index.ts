@@ -1,8 +1,5 @@
-// B3: firewall plan, REPORT-ONLY until migration Phase 5. See README.md in this folder.
-//
-// firewallRules derives the inbound rules the droplet files imply; planFirewall compares them
-// with today's DigitalOcean firewalls and shows, per droplet, what Phase 5 would add, narrow or
-// remove. Every op is a `report` op: nothing here ever writes a firewall.
+// DigitalOcean firewall reconciliation. Legacy droplets stay report-only. Only an explicit,
+// opt-in may create or update its own managed firewall; never delete one.
 
 import { KNOWN_AFTER_CREATE } from "../core/constants.js";
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
@@ -11,24 +8,36 @@ import { ApiClient } from "../core/http.js";
 import type { ObservedDroplet } from "../core/observed.js";
 import type { ApplyResult, Json, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { parseCidr, ValueError } from "../core/values.js";
+import { inspectFirewalls, legacyAttachmentIds, managedName, planManagedFirewalls, sameFirewall, settledFirewall, type FirewallBody } from "./managed.js";
 
-/** A DigitalOcean cloud firewall as read from GET /v2/firewalls (fields B3 needs). */
+type FirewallEndpoint = {
+  addresses?: string[];
+  droplet_ids?: number[];
+  tags?: string[];
+  load_balancer_uids?: string[];
+  kubernetes_ids?: string[];
+};
+
+/** A DigitalOcean cloud firewall as read from GET /v2/firewalls. */
 export interface DoFirewall {
   id: string;
   name: string;
   status?: string;
+  pending_changes?: Array<{ droplet_id: number; removing: boolean; status: string }>;
   droplet_ids: number[];
   tags: string[];
   inbound_rules: Array<{
     protocol: "tcp" | "udp" | "icmp";
     /** "8443", "8000-8010", "all" or "0" (icmp). */
     ports: string;
-    sources: { addresses?: string[]; droplet_ids?: number[]; tags?: string[]; load_balancer_uids?: string[] };
+    action?: "allow" | "deny";
+    sources: FirewallEndpoint;
   }>;
   outbound_rules: Array<{
     protocol: "tcp" | "udp" | "icmp";
     ports: string;
-    destinations: { addresses?: string[]; droplet_ids?: number[]; tags?: string[]; load_balancer_uids?: string[] };
+    action?: "allow" | "deny";
+    destinations: FirewallEndpoint;
   }>;
 }
 
@@ -365,7 +374,7 @@ export function planFirewall(desired: DesiredState, observed: FirewallObserved):
     }
   };
 
-  for (const d of desired.droplets.filter(placed)) {
+  for (const d of desired.droplets.filter((d) => placed(d) && !d.spec.firewall)) {
     const mine = rules.filter((r) => r.droplet === d.name);
     const atoms = atomsFor(d);
     const kept = new Set<Atom>();
@@ -430,15 +439,15 @@ export function planFirewall(desired: DesiredState, observed: FirewallObserved):
       level: "info",
       code: "firewall-undeclared",
       message:
-        "The firewall plan is report-only. Rules that no droplet file declares are shown as \"would remove\". " +
-        "That includes access the files can't declare yet, such as the tunnel connectors reaching SSH, web origins and allow.tunnel ports. " +
-        "Phase 5 must account for those before closing anything",
+        "For droplets without firewall enforcement, rules that no droplet file declares are shown as \"would remove\" but never applied. " +
+        "This legacy comparison omits access from tunnel connectors to SSH, web origins and allow.tunnel ports."
     });
   }
   for (const u of [...unreadable].sort()) {
     diagnostics.push({ level: "warning", code: "firewall-unreadable-rule", message: `firewall rule ${u} has ports the tool can't read; it is left out of the plan` });
   }
-  return { module: "firewall", ops, unchanged, diagnostics };
+  const managed = planManagedFirewalls(desired, observed.firewalls, rules);
+  return { module: "firewall", ops: [...managed.ops, ...ops], unchanged: unchanged + managed.unchanged, diagnostics: [...diagnostics, ...managed.diagnostics] };
 }
 
 function describeRule(r: DesiredFirewallRule, callee: DesiredDroplet): string {
@@ -474,6 +483,7 @@ const MAX_PAGES = 50;
 interface FirewallsPage {
   firewalls?: unknown[];
   links?: { pages?: { next?: string } };
+  meta?: { total?: number };
 }
 
 function toFirewall(raw: unknown): DoFirewall {
@@ -482,6 +492,7 @@ function toFirewall(raw: unknown): DoFirewall {
     id: String(f.id ?? ""),
     name: String(f.name ?? ""),
     ...(f.status !== undefined ? { status: f.status } : {}),
+    ...(Array.isArray(f.pending_changes) ? { pending_changes: f.pending_changes } : {}),
     droplet_ids: Array.isArray(f.droplet_ids) ? f.droplet_ids : [],
     tags: Array.isArray(f.tags) ? f.tags : [],
     inbound_rules: Array.isArray(f.inbound_rules) ? f.inbound_rules.map((r) => ({ ...r, sources: r.sources ?? {} })) : [],
@@ -489,36 +500,102 @@ function toFirewall(raw: unknown): DoFirewall {
   };
 }
 
-/** Read-only: GET /v2/firewalls (all pages). The client never writes, even in apply. */
-export async function observeFirewalls(ctx: RunContext): Promise<FirewallObserved> {
-  const client = new ApiClient({
-    baseUrl: DO_API,
-    headers: { Authorization: `Bearer ${ctx.secrets.require("DO_TOKEN")}` },
-    fetch: ctx.fetch,
-    allowWrites: false,
-    name: "digitalocean",
-  });
+const firewallClient = (ctx: RunContext, write: boolean) => new ApiClient({
+  baseUrl: DO_API,
+  headers: { Authorization: `Bearer ${ctx.secrets.require("DO_TOKEN")}` },
+  fetch: ctx.fetch,
+  allowWrites: write && ctx.mode === "apply" && ctx.allowWrites,
+  name: "digitalocean",
+});
+
+/** GET all pages. Enforcement needs complete attachment data to detect overlapping firewalls. */
+export async function observeFirewalls(ctx: RunContext, strict = false): Promise<FirewallObserved> {
+  const client = firewallClient(ctx, false);
   const firewalls: DoFirewall[] = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const body = await client.get<FirewallsPage>("/v2/firewalls", { page, per_page: PER_PAGE });
-    firewalls.push(...(body.firewalls ?? []).map(toFirewall));
-    if (!body.links?.pages?.next) return { firewalls };
+    if (strict && !Array.isArray(body.firewalls)) throw new Error("DigitalOcean did not return the firewall list");
+    for (const raw of body.firewalls ?? []) {
+      const f = raw as Partial<DoFirewall> | null;
+      if (strict && (!f?.id || !f.name || !(f.tags === null || Array.isArray(f.tags)) || !(f.droplet_ids === null || Array.isArray(f.droplet_ids)))) {
+        throw new Error("DigitalOcean did not return complete firewall attachments; check droplet:read and tag:read scopes");
+      }
+      firewalls.push(toFirewall(raw));
+    }
+    if (!body.links?.pages?.next) {
+      if (strict && (body.meta?.total !== firewalls.length || new Set(firewalls.map((f) => f.id)).size !== firewalls.length)) {
+        throw new Error("DigitalOcean returned an incomplete firewall listing; refusing managed firewall changes");
+      }
+      return { firewalls };
+    }
   }
   throw new Error(`digitalocean GET /v2/firewalls: more than ${MAX_PAGES} pages`);
 }
 
-/** Report-only: performs nothing. Returns every op as skipped; throws if handed a non-report op. */
-export async function applyFirewall(ops: PlanOp[]): Promise<ApplyResult> {
-  const bad = ops.find((o) => o.action !== "report");
-  if (bad) throw new Error(`firewall is report-only until migration Phase 5; refusing ${bad.action} ${bad.key}`);
-  return { module: "firewall", applied: [], failed: [], skipped: ops.map((op) => ({ op, reason: "report-only" })) };
+const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const POLLS = 18;
+
+async function reconcileFirewall(ctx: RunContext, op: PlanOp): Promise<void> {
+  const targetId = Number(op.ids?.droplet);
+  const desired = op.after as FirewallBody;
+  if (!op.droplet || !op.ids?.region || !Number.isSafeInteger(targetId) || targetId <= 0 ||
+      op.key !== managedName(op.droplet) || desired?.name !== op.key || desired.tags?.length !== 0 ||
+      desired.droplet_ids?.length !== 1 || desired.droplet_ids[0] !== targetId) {
+    throw new Error("managed firewall operation is missing its resolved target");
+  }
+  const client = firewallClient(ctx, true);
+  const { droplet: live } = await client.get<{ droplet?: { id: number; name: string; region?: { slug: string }; tags?: string[] | null } }>(`/v2/droplets/${targetId}`);
+  if (live?.id !== targetId || live.name !== op.droplet || live.region?.slug !== op.ids.region || !Array.isArray(live.tags)) {
+    throw new Error("the resolved droplet's identity or attachment metadata no longer matches the plan");
+  }
+  const { firewalls } = await observeFirewalls(ctx, true);
+  const { owned: current, legacy } = inspectFirewalls(firewalls, op.key, targetId, live.tags);
+  if (legacyAttachmentIds(legacy) !== op.ids.legacy) throw new Error("legacy firewall coverage changed after planning; re-plan before applying");
+  if (op.action === "create" ? current !== undefined :
+    !current || !ID.test(current.id) || current.id !== op.ids.firewall || !op.before || !settledFirewall(current) || !sameFirewall(current, op.before as FirewallBody)) {
+    throw new Error("the firewall changed after planning; re-plan before applying");
+  }
+  const method = current ? "PUT" : "POST";
+  const path = current ? `/v2/firewalls/${current.id}` : "/v2/firewalls";
+  const response = await client.request<{ firewall?: { id: string } }>(method, path, { body: desired });
+  const id = response.firewall?.id;
+  if (!id || !ID.test(id) || (current && id !== current.id)) {
+    throw new Error("DigitalOcean did not return the expected firewall ID; inspect the live firewall before retrying");
+  }
+  for (let i = 0; i < POLLS; i++) {
+    const read = await client.get<{ firewall?: unknown }>(`/v2/firewalls/${id}`);
+    const fw = toFirewall(read.firewall);
+    if (fw.status === "failed" || fw.pending_changes?.some((c) => c.status === "failed")) break;
+    if (fw.id === id && settledFirewall(fw) && sameFirewall(fw, desired)) return;
+    if (i + 1 < POLLS) await ctx.sleep(5_000);
+  }
+  throw new Error("DigitalOcean did not confirm the managed firewall policy and attachment; inspect it before publishing routes");
+}
+
+/** Apply creates/updates only. Do not proceed to other operations after a reconciliation failure. */
+export async function applyFirewall(ops: PlanOp[], ctx?: RunContext): Promise<ApplyResult> {
+  const writes = ops.filter((o) => o.action !== "report");
+  const bad = writes.find((o) => !ctx || ctx.mode !== "apply" || !ctx.allowWrites || o.provider !== "digitalocean" || o.module !== "firewall" ||
+    o.kind !== "firewall" || o.pending || (o.action !== "create" && o.action !== "update"));
+  if (bad) throw new Error(`refusing ${bad.action} ${bad.key}: only managed firewall creates and updates are allowed in apply mode`);
+  const result: ApplyResult = { module: "firewall", applied: [], failed: [], skipped: ops.filter((o) => o.action === "report").map((op) => ({ op, reason: "report-only" })) };
+  for (const op of writes) {
+    if (result.failed.length) { result.skipped.push({ op, reason: "an earlier firewall failed" }); continue; }
+    try {
+      await reconcileFirewall(ctx!, op);
+      result.applied.push(op);
+    } catch (e) {
+      result.failed.push({ op, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return result;
 }
 
 export function createFirewallProvider(ctx: RunContext): Provider<FirewallObserved> {
   return {
     module: "firewall",
-    observe: () => observeFirewalls(ctx),
+    observe: (desired) => observeFirewalls(ctx, desired.droplets.some((d) => d.spec.firewall !== undefined)),
     diff: (desired, observed) => planFirewall(desired, observed),
-    apply: (ops) => applyFirewall(ops),
+    apply: (ops) => applyFirewall(ops, ctx),
   };
 }

@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/Lascade-Co/infra-actions/schema/droplet.schema.json",
   "title": "Droplet file",
-  "description": "One droplet: droplets/<name>.yaml in the infra repo. The source of truth for the droplet's Cloudflare side (SSH route, Private name, site, tunnel routes), who may SSH in or reach its site, its firewall rules (report-only until migration Phase 5) and its OneUptime monitors. The tool writes no DigitalOcean tags (a droplet it creates gets its environment's firewall tag).",
+  "description": "One droplet: droplets/<name>.yaml in the infra repo. The source of truth for the droplet's Cloudflare side (SSH route, Private name, site, tunnel routes), who may SSH in or reach its site, its firewall rules (report-only unless the droplet opts in) and its OneUptime monitors. Existing tags are left alone. New droplets without firewall enforcement get their environment's legacy firewall tag.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -78,6 +78,14 @@
     },
     "swarm": {
       "$ref": "#/definitions/swarm"
+    },
+    "firewall": {
+      "description": "Write firewall: enforce to manage this droplet's DigitalOcean firewall by name. Omit for report-only. New opted-in droplets are created without a legacy firewall tag.",
+      "$ref": "#/definitions/firewall"
+    },
+    "tunnel": {
+      "description": "Declares this droplet the Cloudflare tunnel connector (cloudflared) for the DigitalOcean region named here, e.g. nyc1. Leave out on droplets that only sit behind a tunnel. Not the same as allow.tunnel, which lists tunnel routes to this droplet.",
+      "$ref": "#/definitions/region"
     }
   },
   "allOf": [
@@ -106,6 +114,11 @@
       "type": "string",
       "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
       "description": "A lowercase domain such as app.example.com."
+    },
+    "region": {
+      "type": "string",
+      "pattern": "^[a-z]{3}[0-9]$",
+      "description": "A DigitalOcean region slug such as nyc1."
     },
     "slug": {
       "type": "string",
@@ -255,7 +268,7 @@
       }
     },
     "allow": {
-      "description": "Who may reach this droplet, grouped by who the caller is. Report-only until migration Phase 5.",
+      "description": "Who may reach this droplet, grouped by who the caller is. Report-only unless the droplet opts into firewall enforcement.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -380,6 +393,12 @@
           "default": false
         }
       }
+    },
+    "firewall": {
+      "description": "Write firewall: enforce to opt this droplet in to an enforced DigitalOcean firewall built from its allow rules. The tool finds the droplet by its name. Leave out to keep today's behaviour.",
+      "enum": [
+        "enforce"
+      ]
     },
     "health": {
       "description": "A health check for a droplet without web (decision 25): OneUptime checks it on its private IP through the probe of its region (account.yaml oneuptime.probes). http: <port><path> (an HTTP GET, e.g. 8080/healthz) or tcp: <port> (a TCP connect). Nothing is published for it.",

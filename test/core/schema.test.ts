@@ -21,8 +21,10 @@ describe("schemas", () => {
   it("droplet file keys match the TypeScript model", () => {
     const s = readSchema("droplet") as { properties: Record<string, unknown>; definitions: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(
-      ["allow", "description", "env", "frozen", "health", "monitors", "name", "owners", "profile", "ssh", "swarm", "web"].sort(),
+      ["allow", "description", "env", "firewall", "frozen", "health", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
     );
+    expect(s.definitions.firewall).toMatchObject({ enum: ["enforce"] });
+    expect(s.definitions.firewall!.properties).toBeUndefined();
     expect(Object.keys(s.definitions.health!.properties!).sort()).toEqual(["http", "tcp"]);
     expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "origin"].sort());
     expect(Object.keys(s.definitions.allow!.properties!).sort()).toEqual(["droplet", "ip", "tunnel"]);
@@ -95,6 +97,25 @@ describe("schemas", () => {
     expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], web: { access: { "/": ["staff"], admin: ["staff"] } } })).toEqual([
       { segments: ["web", "access"], path: "web.access", message: 'a web.access key must be "/" or a path such as /admin' },
     ]);
+  });
+
+  it("firewall takes exactly the scalar enforce", () => {
+    const d = (firewall: unknown) => validate("droplet", { name: "x.example.com", ssh: ["admins"], firewall });
+    expect(d("enforce")).toEqual([]);
+    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"] })).toEqual([]);
+    for (const bad of ["report", "Enforce", "", { mode: "enforce" }, { mode: "enforce", droplet_id: 123456 }, true, 1, [], null]) {
+      expect(d(bad).map((i) => i.path), JSON.stringify(bad)).toEqual(["firewall"]);
+    }
+    expect(d({ mode: "enforce", droplet_id: 123456 }).map((i) => i.message)).toEqual(['must be one of: "enforce"']);
+  });
+
+  it("tunnel takes a DigitalOcean region slug", () => {
+    const d = (tunnel: unknown) => validate("droplet", { name: "x.example.com", ssh: ["admins"], tunnel });
+    expect(d("nyc1")).toEqual([]);
+    expect(d("blr1")).toEqual([]);
+    for (const bad of ["NYC1", "nyc", "nyc12", "", 1, {}, null]) {
+      expect(d(bad).map((i) => i.path), JSON.stringify(bad)).toEqual(["tunnel"]);
+    }
   });
 
   it("rejects a group named staff or everyone", () => {

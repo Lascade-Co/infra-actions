@@ -21,9 +21,9 @@ const op = (action: PlanOp["action"]): PlanOp => ({
 });
 
 describe("contracts", () => {
-  it("firewall apply is report-only: skips report ops, refuses anything else", async () => {
+  it("firewall apply skips legacy report ops and refuses a legacy rule write", async () => {
     expect(await applyFirewall([op("report")])).toEqual({ module: "firewall", applied: [], failed: [], skipped: [{ op: op("report"), reason: "report-only" }] });
-    await expect(applyFirewall([op("report"), op("create")])).rejects.toThrow("report-only until migration Phase 5");
+    await expect(applyFirewall([op("report"), op("create")])).rejects.toThrow("refusing create");
   });
 
   it("the registry plans and applies in the documented order", async () => {
@@ -41,7 +41,7 @@ describe("contracts", () => {
     };
     const m = createModules(ctx);
     expect(m.droplets.module).toBe("droplets");
-    expect(m.providers.map((p) => p.module)).toEqual(["cloudflare", "firewall", "oneuptime", "sshconfig"]);
+    expect(m.providers.map((p) => p.module)).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig"]);
   });
 
   it("the droplet file example in README.md is valid", async () => {

@@ -28,8 +28,9 @@ export interface Modules {
   droplets: DropletsProvider;
   /**
    * Planned and applied in this order, after droplets:
-   * cloudflare (needs the droplets' IPs), firewall (report-only), oneuptime (sites exist; inside it
-   * policies before the monitors that page them), sshconfig (last).
+   * firewall (before cloudflare, so a firewall that fails to apply stops the run
+   * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
+   * inside it policies before the monitors that page them), sshconfig (last).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -50,8 +51,8 @@ export function createModules(ctx: RunContext): Modules {
   return {
     droplets: createDropletsProvider(ctx),
     providers: [
-      createCloudflareProvider(ctx),
       createFirewallProvider(ctx),
+      createCloudflareProvider(ctx),
       createOneUptimeProvider(ctx),
       createSshConfigProvider(ctx),
     ] as Array<Provider<unknown>>,
