@@ -51,7 +51,7 @@ export type ResourceKind =
 
 /**
  * - create / update / delete: apply performs it.
- * - report: shown in the plan, never performed (firewall rules until migration Phase 5,
+ * - report: shown in the plan, never performed (firewall rules for droplets that did not opt in,
  *   changes for a frozen droplet, anything the tool may not touch).
  */
 export type Action = "create" | "update" | "delete" | "report";

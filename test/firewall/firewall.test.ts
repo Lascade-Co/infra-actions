@@ -243,7 +243,7 @@ describe("planFirewall (report-only)", () => {
     const res = await applyFirewall(plan.ops);
     expect(res.applied).toEqual([]);
     expect(res.skipped).toHaveLength(plan.ops.length);
-    await expect(applyFirewall([{ ...plan.ops[0]!, action: "create" }])).rejects.toThrow("report-only until migration Phase 5");
+    await expect(applyFirewall([{ ...plan.ops[0]!, action: "create" }])).rejects.toThrow("refusing create");
     await expect(applyFirewall([{ ...plan.ops[0]!, action: "delete" }])).rejects.toThrow("refusing delete");
   });
 });

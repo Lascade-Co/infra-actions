@@ -46,7 +46,7 @@ describe("renderPrComment", () => {
 
   it("puts report-only ops in their own collapsed sections, never under the changes", () => {
     const md = renderPrComment(checkReport());
-    const fw = md.indexOf("<details><summary>Firewall rules: report only, not enforced until Phase 5 (1 on 1 droplet(s))</summary>");
+    const fw = md.indexOf("<details><summary>Legacy firewall rules: report only (1 on 1 droplet(s))</summary>");
     expect(fw).toBeGreaterThan(md.indexOf("### Changes the apply will make (7)"));
     expect(md.indexOf("fw-db inbound tcp/5432")).toBeGreaterThan(fw);
     expect(md).toContain("<details><summary>Frozen droplets: changes shown, never applied (1)</summary>");
@@ -80,7 +80,7 @@ describe("renderPrComment", () => {
     const r = checkReport();
     r.plans = r.plans.map((p) => (p.module === "firewall" ? { ...p, ops } : p));
     const md = renderPrComment(r);
-    const outer = md.indexOf("<details><summary>Firewall rules: report only, not enforced until Phase 5 (4 on 2 droplet(s))</summary>");
+    const outer = md.indexOf("<details><summary>Legacy firewall rules: report only (4 on 2 droplet(s))</summary>");
     const db = md.indexOf("<details><summary>`db.example.com`: 1 to allow, 2 to remove</summary>");
     const shop = md.indexOf("<details><summary>`shop.example.com`: 1 to narrow</summary>");
     expect(outer).toBeGreaterThan(-1);
@@ -213,7 +213,7 @@ describe("renderApplySummary", () => {
     expect(md).toContain("- **delete** Cloudflare access-app `gone.example.com`: cloudflare DELETE /accounts/x/access/apps/y: HTTP 500");
     expect(md).toContain("### Applied (5)");
     expect(md).toContain("<details><summary>Skipped: waiting for a droplet that isn't up yet (1)</summary>");
-    expect(md).toContain("<details><summary>Firewall rules: report only, not enforced until Phase 5 (1 on 1 droplet(s))</summary>");
+    expect(md).toContain("<details><summary>Legacy firewall rules: report only (1 on 1 droplet(s))</summary>");
     expect(md.indexOf("### ❌ Errors")).toBeLessThan(md.indexOf("### Applied"));
     balanced(md);
   });

@@ -418,7 +418,14 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         return true;
       }
       if (oneuptime) ouWindow = "write";
-      const res = await stages.run(`apply ${p.provider.module}`, () => p.provider.apply(ready, p.observed)).finally(() => {
+      const res = await stages.run(`apply ${p.provider.module}`, () => {
+        // A managed firewall must resolve after the droplet re-plan. Skipping it here would
+        // let Cloudflare publish routes without a confirmed firewall.
+        if (p.provider.module === "firewall" && notReady.some((op) => op.kind === "firewall")) {
+          throw new Error("managed firewall still waiting for a droplet after provisioning; routes were not published");
+        }
+        return p.provider.apply(ready, p.observed);
+      }).finally(() => {
         ouWindow = "read";
       });
       if (!res.ok) return false;

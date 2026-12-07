@@ -90,6 +90,34 @@ function fakeGitHub(repo: string, branch: string, snapshotBranch?: string) {
   return { fetch, writes, snapshotPuts, snapshot: () => snap?.text, file: (name: string) => (ref ? trees.get(commits.get(ref)!.tree)![name] : undefined) };
 }
 
+/**
+ * DigitalOcean cloud firewalls: the list (one page, with meta.total), POST (answers "waiting", as
+ * DigitalOcean does) and GET by id (the stored body, "succeeded"). Any other route is a 404, and
+ * every non-GET is recorded.
+ */
+function fakeFirewalls() {
+  const firewalls: Array<Record<string, unknown> & { id: string }> = [];
+  const writes: Array<{ method: string; path: string; body: any }> = [];
+  let n = 0;
+  const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+    const p = new URL(input).pathname;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (method !== "GET") writes.push({ method, path: p, body });
+    if (method === "GET" && p === "/v2/firewalls") return json(200, { firewalls, links: {}, meta: { total: firewalls.length } });
+    if (method === "POST" && p === "/v2/firewalls") {
+      const fw = { ...structuredClone(body), id: `00000000-0000-4000-8000-${(++n).toString(16).padStart(12, "0")}`, status: "succeeded", created_at: "2026-11-19T00:00:00Z", pending_changes: [] };
+      firewalls.push(fw);
+      return json(202, { firewall: { ...fw, status: "waiting" } });
+    }
+    const m = /^\/v2\/firewalls\/([\w-]+)$/.exec(p);
+    const found = m && firewalls.find((f) => f.id === m[1]);
+    if (method === "GET" && found) return json(200, { firewall: found });
+    return json(404, { id: "not_found", message: `fake has no route ${method} ${p}` });
+  };
+  return { fetch, firewalls, writes };
+}
+
 /** Everyone the example's monitors need in the OneUptime project: owners and admins. */
 const NEEDED = ["admin@example.com", "dev@example.com", "ops@example.com", "tools-owner@example.com"];
 
@@ -117,13 +145,14 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
     account.github.ssh_config_branch,
     "snapshotBranch" in opts ? opts.snapshotBranch : account.github.snapshot_branch,
   );
+  const fw = fakeFirewalls();
   const other: string[] = [];
   const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
     const url = new URL(input);
     switch (url.origin) {
       case "https://api.digitalocean.com":
-        // No firewalls in the fake account: the firewall plan reports what the files ask for.
-        if (url.pathname === "/v2/firewalls") return json(200, { firewalls: [], links: {}, meta: { total: 0 } });
+        // No firewalls in the fake account until apply creates a managed one.
+        if (url.pathname.startsWith("/v2/firewalls")) return fw.fetch(input, init);
         return doApi.fetch(input, init);
       case "https://api.cloudflare.com":
         return cf.fetch(input, init);
@@ -137,12 +166,12 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
     }
   };
   const writes = () => ({
-    digitalocean: doApi.writes().length,
+    digitalocean: doApi.writes().length + fw.writes.length,
     cloudflare: cf.writes().length,
     oneuptime: ou.writes().length,
     github: gh.writes.length,
   });
-  return { cf, doApi, ou, gh, fetch, writes, other };
+  return { cf, doApi, fw, ou, gh, fetch, writes, other };
 }
 
 /** A check compares with a base, as the workflow's: by default the same checkout (account settings unchanged). */
@@ -171,7 +200,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(first.stages.filter((s) => s.status === "failed" || s.status === "not-implemented")).toEqual([]);
     expect(first.applied.flatMap((a) => a.failed)).toEqual([]);
     expect(reportPassed(first)).toBe(true);
-    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "cloudflare", "firewall", "oneuptime", "sshconfig"]);
+    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "oneuptime", "sshconfig"]);
     // The two new droplets, in their environment's region, with a private IP for the rest.
     const created = w.doApi.droplets.filter((d) => d.id >= 9000);
     expect(created.map((d) => [d.name, d.region?.slug])).toEqual([
@@ -225,7 +254,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(md).toContain("#### Tunnel routes not built: add them by hand (1)");
     expect(md).toContain("worker-2-metrics.example.com");
     // The firewall report: one collapsed block per droplet.
-    expect(md).toMatch(/<details><summary>Firewall rules: report only, not enforced until Phase 5 \(\d+ on \d+ droplet\(s\)\)<\/summary>/);
+    expect(md).toMatch(/<details><summary>Legacy firewall rules: report only \(\d+ on \d+ droplet\(s\)\)<\/summary>/);
     expect(md).toMatch(/<details><summary>`db\.example\.com`: \d+ to allow<\/summary>/);
     // Decision 21: the zone's WAF rule, with its hosts as the detail.
     expect(md).toContain('- **create** Cloudflare waf-rule `example.com`: block percent-encoded');
@@ -480,3 +509,113 @@ describe("end to end: OneUptime (F1.3)", () => {
   });
 });
 
+
+describe("end to end: a new droplet created and firewalled in the same pull request", () => {
+  const target = "staging-shop.example.com";
+  const fwName = `infra-${target}`;
+
+  /** The PR's checkout: staging-shop opts in, tools.example.net (blr1) is the blr1 connector. The base has neither. */
+  async function checkouts(): Promise<{ dir: string; base: string }> {
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const dir = join(tmp, "infra");
+    const base = join(tmp, "base");
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    await cp(EXAMPLE_DIR, base, { recursive: true });
+    await rm(join(base, "droplets", `${target}.yaml`));
+    const append = async (file: string, line: string) => {
+      const text = await readFile(file, "utf8");
+      await writeFile(file, `${text.trimEnd()}\n${line}\n`);
+      expect(await readFile(file, "utf8")).toContain(`\n${line}\n`);
+    };
+    const shop = join(dir, "droplets", `${target}.yaml`);
+    expect(await readFile(shop, "utf8")).toMatch(/^profile: ubuntu-6$/m);
+    expect(await readFile(shop, "utf8")).toMatch(/^env: staging$/m);
+    await append(shop, "firewall: enforce");
+    await append(join(dir, "droplets", "tools.example.net.yaml"), "tunnel: blr1");
+    return { dir, base };
+  }
+
+  it("check plans the droplet and a pending firewall and writes neither; apply creates it untagged, firewalls its assigned ID before Cloudflare; a rerun is a no-op", async () => {
+    const { dir, base } = await checkouts();
+    const w = await world();
+    const order: string[] = [];
+    let cfWritesAtFirewall: number | undefined;
+    const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.origin === "https://api.digitalocean.com") {
+        order.push(`${method} ${url.pathname}`);
+        if (method === "POST" && url.pathname === "/v2/firewalls") cfWritesAtFirewall = w.cf.writes().length;
+      }
+      return w.fetch(input, init);
+    };
+    const go = (mode: "check" | "apply") =>
+      runEngine({
+        mode,
+        infraDir: dir,
+        ...(mode === "check" ? { baseDir: base } : {}),
+        env: ENV,
+        fetch,
+        now: () => new Date("2026-11-19T00:00:00Z"),
+        sleep: async () => {},
+      });
+
+    // check: the droplet create and a pending managed firewall, nothing written anywhere.
+    const check = await go("check");
+    expect(check.diagnostics.concat(check.plans.flatMap((p) => p.diagnostics)).filter((d) => d.level === "error")).toEqual([]);
+    expect(reportPassed(check)).toBe(true);
+    const ops = check.plans.flatMap((p) => p.ops);
+    expect(ops.filter((o) => o.module === "droplets" && o.action === "create").map((o) => o.key)).toContain(target);
+    const pendingFw = ops.filter((o) => o.module === "firewall" && o.kind === "firewall");
+    expect(pendingFw.map((o) => [o.key, o.action, o.pending, o.droplet])).toEqual([[fwName, "create", true, target]]);
+    expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
+    expect(w.fw.firewalls).toEqual([]);
+    expect(w.doApi.droplets).toHaveLength(4);
+
+    // apply: create untagged, re-observe, firewall the assigned ID, then Cloudflare.
+    order.length = 0;
+    const first = await go("apply");
+    expect(first.stages.filter((s) => s.status === "failed" || s.status === "not-implemented")).toEqual([]);
+    expect(first.applied.flatMap((a) => a.failed)).toEqual([]);
+    expect(reportPassed(first)).toBe(true);
+    const created = w.doApi.droplets.find((d) => d.name === target)!;
+    expect(created).toBeDefined();
+    expect(created.id).not.toBe(13);
+    expect(created.tags).toEqual([]);
+    const createCall = w.doApi.writes().find((c) => c.method === "POST" && c.path === "/droplets" && (c.body as { name: string }).name === target)!;
+    expect((createCall.body as { tags?: string[] }).tags ?? []).toEqual([]);
+
+    expect(w.fw.writes.map((x) => `${x.method} ${x.path}`)).toEqual(["POST /v2/firewalls"]);
+    const posted = w.fw.writes[0]!.body;
+    expect(posted.name).toBe(fwName);
+    expect(posted.droplet_ids).toEqual([created.id]);
+    expect(posted.tags).toEqual([]);
+    // The blr1 connector (tools.example.net, id 13) reaches SSH on the new droplet.
+    expect(posted.inbound_rules).toContainEqual({ protocol: "tcp", ports: "22", sources: { droplet_ids: [13] } });
+    const applied = first.applied.find((a) => a.module === "firewall")!.applied;
+    expect(applied.map((o) => [o.key, o.action, o.ids?.["droplet"]])).toEqual([[fwName, "create", String(created.id)]]);
+
+    // Order: droplet POST, a re-observing list GET, the assigned droplet read, the firewall POST and its confirmation.
+    const at = (call: string, from = 0) => order.indexOf(call, from);
+    const createdAt = at("POST /v2/droplets");
+    const relistAt = at("GET /v2/droplets", createdAt);
+    const fwAt = at("POST /v2/firewalls");
+    expect(createdAt).toBeGreaterThan(-1);
+    expect(relistAt).toBeGreaterThan(createdAt);
+    expect(fwAt).toBeGreaterThan(relistAt);
+    expect(order.lastIndexOf(`GET /v2/droplets/${created.id}`, fwAt)).toBeGreaterThan(relistAt);
+    expect(at(`GET /v2/firewalls/${w.fw.firewalls[0]!.id}`, fwAt)).toBeGreaterThan(fwAt);
+    expect(cfWritesAtFirewall).toBe(0);
+    expect(w.cf.writes().length).toBeGreaterThan(0);
+
+    // rerun: nothing to change, nothing written, still one firewall.
+    const before = w.writes();
+    const second = await go("apply");
+    expect(reportPassed(second)).toBe(true);
+    expect(second.plans.flatMap((p) => p.diagnostics).filter((d) => d.level === "error")).toEqual([]);
+    expect(second.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
+    expect(w.writes()).toEqual(before);
+    expect(w.fw.firewalls).toHaveLength(1);
+    expect(w.other).toEqual([]);
+  });
+});

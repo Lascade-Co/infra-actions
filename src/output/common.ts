@@ -63,7 +63,7 @@ export const ONEUPTIME_PEOPLE_CODES: ReadonlySet<string> = new Set([
 ]);
 
 /** Report-only ops split the way people read them. */
-export const isFirewallReport = (op: PlanOp): boolean => op.action === "report" && op.module === "firewall";
+export const isFirewallReport = (op: PlanOp): boolean => op.action === "report" && op.module === "firewall" && op.kind === "firewall-rule";
 export const isFrozenReport = (op: PlanOp): boolean => op.action === "report" && !isFirewallReport(op) && op.reason.startsWith("frozen droplet");
 export const isOtherReport = (op: PlanOp): boolean => op.action === "report" && !isFirewallReport(op) && !isFrozenReport(op);
 

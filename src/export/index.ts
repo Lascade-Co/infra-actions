@@ -9,7 +9,7 @@
 //   - an account base (YAML in account.yaml's shape) for what the Worker doesn't hold: the
 //     regions new droplets go to, the github and ssh_config sections, zones and token names
 //     when the Cloudflare API isn't read, optional oneuptime;
-//   - optional drafts of allow:/swarm: per droplet (report-only until migration Phase 5).
+//   - optional drafts of allow:/swarm: per droplet (report-only unless firewall enforcement is enabled).
 //
 // Which droplets get a file: the Worker's own rule (its buildPlan): the name is a lowercase
 // domain under an account zone and its region has a tunnel. Droplets with no tags at all are
@@ -240,7 +240,7 @@ function renderDroplet(p: Planned, date: string): string {
   if (Object.keys(draft).length) {
     text +=
       "\n# DRAFT from server-to-server-map.md (2026-11-17 snapshots, not a 24-hour sample). Firewall rules are\n" +
-      "# report-only until migration Phase 5: review these entries before then.\n" +
+      "# report-only unless firewall enforcement is enabled: review these entries before then.\n" +
       stringify(draft, { lineWidth: 0 });
   }
   return text;

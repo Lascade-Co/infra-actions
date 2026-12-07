@@ -160,9 +160,9 @@ export interface DesiredState {
   introducedHostnames?: ReadonlySet<string>;
 }
 
-/** The tags a droplet the tool creates gets: the old firewall tag of its env (decision 20). */
+/** Only legacy droplets are created with the environment's firewall tag. */
 export function desiredTags(spec: DropletFile): string[] {
-  return spec.env ? [FIREWALL_TAGS[spec.env]] : [];
+  return spec.env && !spec.firewall ? [FIREWALL_TAGS[spec.env]] : [];
 }
 
 /** People in a who-list: groups expanded, emails lowercased, deduplicated, sorted. */

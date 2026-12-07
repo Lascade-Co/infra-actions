@@ -358,6 +358,8 @@ interface RawDroplet {
     ip?: Array<{ from: string; ports: string[]; note?: string }>;
   };
   swarm?: { cluster: string; role?: "manager" | "worker"; encrypted_overlay?: boolean };
+  firewall?: "enforce";
+  tunnel?: string;
 }
 
 const isReserved = (h: string) => RESERVED_PREFIXES.some((p) => h.startsWith(p));
@@ -495,6 +497,8 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
     ...(raw.swarm
       ? { swarm: { cluster: raw.swarm.cluster, role: raw.swarm.role ?? "worker", encrypted_overlay: raw.swarm.encrypted_overlay ?? false } }
       : {}),
+    ...(raw.firewall !== undefined ? { firewall: raw.firewall } : {}),
+    ...(raw.tunnel !== undefined ? { tunnel: raw.tunnel } : {}),
   };
 }
 

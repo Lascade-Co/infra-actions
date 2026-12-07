@@ -284,7 +284,7 @@ function firewallSection(doc: Doc, ops: PlanOp[]) {
   const groups = byDroplet(fw);
   doc.always(
     "",
-    `<details><summary>Firewall rules: report only, not enforced until Phase 5 (${fw.length} on ${groups.length} droplet(s))</summary>`,
+    `<details><summary>Legacy firewall rules: report only (${fw.length} on ${groups.length} droplet(s))</summary>`,
     "",
     "What the `allow:` and `swarm:` sections imply for the DigitalOcean firewalls, per droplet. Nothing here is applied.",
   );

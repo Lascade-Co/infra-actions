@@ -2,7 +2,7 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Diagnostic } from "../../src/core/diagnostics.js";
-import { loadInfraDir, loadInfraFiles, readInfraDir } from "../../src/core/loader.js";
+import { dropletFromData, loadInfraDir, loadInfraFiles, readInfraDir } from "../../src/core/loader.js";
 import { EXAMPLE_DIR, exampleFiles, exampleWith, tempDir } from "../helpers.js";
 
 const D = (name: string) => `droplets/${name}.yaml`;
@@ -336,6 +336,57 @@ describe("loader: droplet files", () => {
       const res = await loadWith({ "account.yaml": null });
       expect(only(res.diagnostics)).toMatchObject({ file: "account.yaml", message: "missing" });
     });
+  });
+});
+
+describe("loader: opt-in firewall and tunnel connector", () => {
+  const W = "droplets/worker.example.com.yaml";
+  const worker = async (extra: string) => {
+    const files = await exampleFiles();
+    const res = loadInfraFiles({ ...files, [W]: files[W]! + extra });
+    return { res, file: res.config?.droplets.find((d) => d.file.name === "worker.example.com")?.file };
+  };
+
+  it("keeps firewall and tunnel as written", async () => {
+    const { res, file } = await worker("firewall: enforce\ntunnel: nyc1\n");
+    expect(res.diagnostics).toEqual([]);
+    expect(file!.firewall).toBe("enforce");
+    expect(file!.tunnel).toBe("nyc1");
+  });
+
+  it("leaves both keys out when the file has neither", async () => {
+    const c = loadInfraFiles(await exampleFiles()).config!;
+    for (const d of c.droplets) {
+      expect("firewall" in d.file, d.file.name).toBe(false);
+      expect("tunnel" in d.file, d.file.name).toBe(false);
+    }
+  });
+
+  it("refuses the old object form, droplet_id included", async () => {
+    const { res } = await worker("firewall:\n  mode: enforce\n  droplet_id: 123456\n");
+    expect(res.config).toBeUndefined();
+    expect(only(res.diagnostics)).toMatchObject({ code: "schema", file: W, path: "firewall" });
+  });
+
+  it("refuses a firewall other than enforce, and a tunnel that isn't a region slug", async () => {
+    let r = await worker("firewall: report\n");
+    expect(only(r.res.diagnostics)).toMatchObject({ code: "schema", path: "firewall" });
+    r = await worker("firewall:\n");
+    expect(only(r.res.diagnostics)).toMatchObject({ code: "schema", path: "firewall" });
+    r = await worker("tunnel: NYC1\n");
+    expect(only(r.res.diagnostics)).toMatchObject({ code: "schema", path: "tunnel" });
+  });
+
+  it("dropletFromData keeps both keys too", () => {
+    const { file, diagnostics } = dropletFromData({
+      name: "x.example.com",
+      ssh: ["admins"],
+      firewall: "enforce",
+      tunnel: "blr1",
+    });
+    expect(diagnostics).toEqual([]);
+    expect(file!.firewall).toBe("enforce");
+    expect(file!.tunnel).toBe("blr1");
   });
 });
 
