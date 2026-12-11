@@ -257,6 +257,8 @@ describe("checkChange", () => {
     const ds = checkChange(base, head, buildDesired(head, EXISTING.filter((d) => d.name !== "tools.example.net")));
     expect(pick(ds)).toEqual([{ level: "warning", code: "droplet-file-removed", file: f("tools.example.net"), path: undefined, droplet: "tools.example.net" }]);
     expect(ds[0]!.message).toContain("SSH route, private name, site");
+    expect(ds[0]!.message).toContain("OneUptime monitors the tool owns");
+    expect(ds[0]!.message).not.toContain("by hand");
   });
 
   it("fails removing a droplet that other files still list as a caller, naming each field", async () => {
