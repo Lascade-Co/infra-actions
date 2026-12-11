@@ -645,7 +645,7 @@ export function checkChange(base: InfraConfig, head: InfraConfig, desired?: Desi
           removed,
           undefined,
           `${b.source} is removed and droplet ${name} no longer exists: merging deletes its Cloudflare side (SSH route, private name, site, tunnel routes, Access apps), ` +
-            "and its ssh config entry. Its monitors are listed in the plan for removal by hand (the tool never deletes monitors)",
+            "its ssh config entry and the OneUptime monitors the tool owns for it (behind the delete guard, decision 33)",
         ),
       );
     }
