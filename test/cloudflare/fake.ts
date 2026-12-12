@@ -307,7 +307,13 @@ export class FakeCloudflare {
         ? json({ success: false, errors: [{ code: 2053, message: `precedence ${precedence} is already used` }] }, 400)
         : undefined;
     if (p === `${acct}/gateway/rules`) {
-      if (method === "GET") return ok(structuredClone(this.gateway));
+      if (method === "GET") {
+        // Paged like the documented response (result_info without total_pages).
+        const perPage = Number(u.searchParams.get("per_page") ?? 20) || 20;
+        const page = Number(u.searchParams.get("page") ?? 1) || 1;
+        const slice = this.gateway.slice((page - 1) * perPage, page * perPage);
+        return ok(structuredClone(slice), { count: slice.length, page, per_page: perPage, total_count: this.gateway.length });
+      }
       if (method === "POST") {
         const bad = clash(body?.precedence);
         if (bad) return bad;

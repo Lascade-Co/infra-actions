@@ -47,8 +47,15 @@ describe("suggestWho", () => {
     expect(tokens).toEqual(Object.keys(account.cloudflare.service_tokens).map((n) => `token:${n}`));
   });
 
-  it("tunnel suggestions use the tunnel form", () => {
-    expect(values("tunnel")).toEqual(["staff", ...Object.keys(account.cloudflare.service_tokens).map((n) => `service-token:${n}`)]);
+  it("tunnel suggestions: people (over WARP) and service-token:<name>, never everyone, ip: or token: (decision 38)", () => {
+    const v = values("tunnel");
+    expect(v).toEqual([
+      "staff",
+      ...Object.keys(account.groups),
+      ...Object.keys(account.cloudflare.service_tokens).map((n) => `service-token:${n}`),
+      ...[...new Set(Object.values(account.groups).flat())].sort(),
+    ]);
+    expect(v.some((x) => x === "everyone" || x.startsWith("ip:") || x.startsWith("token:"))).toBe(false);
   });
 
   it("typed text filters, case-insensitively", () => {

@@ -62,7 +62,7 @@ function requiredKeys(schema: Schema): Set<string> {
 
 interface Step extends Resolved {
   required: boolean;
-  who: boolean; // allow.tunnel[].who: its own staff|service-token: pattern, not the whoEntry $ref
+  who: boolean; // allow.tunnel[].who: the whoEntry forms plus service-token:<name>, not the whoEntry $ref
 }
 
 function walk(kind: SchemaKind, path: Path): Step | undefined {

@@ -92,12 +92,31 @@ export class CfClient {
   }
 
   /**
-   * Every Gateway rule of the account (one request: the endpoint is not paginated).
+   * Every Gateway rule of the account. The docs show result_info with page, per_page and
+   * total_count (no total_pages) and name no page parameters, so pages are followed until
+   * total_count rules are read; a response without result_info is the whole list. A page that adds
+   * no new rule while some are missing throws: never a partial read (a missed rule of the tool's
+   * would be created twice, a missed default deny would block every apply).
    * Token permission: Zero Trust Read or Zero Trust Write ("Zero Trust: Edit" in the dashboard).
    */
   async listGatewayRules(): Promise<GatewayRule[]> {
-    const r = await this.result<GatewayRule[] | null>("GET", `${this.acct}/gateway/rules`);
-    return Array.isArray(r) ? r : [];
+    const path = `${this.acct}/gateway/rules`;
+    const perPage = 100;
+    const byId = new Map<string, GatewayRule>();
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const body = await this.api.get<{ result?: GatewayRule[] | null; result_info?: { per_page?: number; total_count?: number } }>(path, { page, per_page: perPage });
+      const result = Array.isArray(body.result) ? body.result : [];
+      const before = byId.size;
+      for (const r of result) byId.set(r.id, r);
+      const info = body.result_info;
+      if (!result.length || !info) break;
+      if (typeof info.total_count === "number") {
+        if (byId.size >= info.total_count) break;
+        if (byId.size === before) throw new Error(`cloudflare GET ${path}: page ${page} added no rule (${byId.size} of ${info.total_count}); refusing a partial read`);
+      } else if (result.length < (info.per_page ?? perPage)) break;
+      if (page === MAX_PAGES) throw new Error(`cloudflare GET ${path}: more than ${MAX_PAGES} pages; refusing a partial read`);
+    }
+    return [...byId.values()];
   }
 
   // ---------- writes ----------

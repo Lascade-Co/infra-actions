@@ -116,7 +116,7 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     for (const p of a.ports) add(formatPort(p), { kind: "droplet", name: a.from, note: a.note, known: hasFile(m, a.from) });
   }
   for (const a of file.allow.ip) for (const p of a.ports) add(formatPort(p), { kind: "ip", name: a.from, note: a.note });
-  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route, note: a.who.map(formatWho).join(", ") });
+  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route ?? "WARP (private address)", note: a.who.map(formatWho).join(", ") });
   const web = desiredWeb(file);
   if (web) {
     add(originPort(file), {

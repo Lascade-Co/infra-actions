@@ -196,6 +196,15 @@ describe("Gateway WARP rules (decision 38)", () => {
     expect(warpRules(g)).toEqual([]);
   });
 
+  it("reads every page of the Gateway rules (result_info has total_count, no total_pages)", async () => {
+    const f = world();
+    for (let i = 0; i < 250; i++) f.gateway.push({ id: `gw-many-${i}`, name: `hand ${i}`, action: "allow", filters: ["dns"], precedence: 10000 + i });
+    const r = await run(f, { account: account() });
+    expect(r.errors).toEqual([]);
+    expect(f.calls.filter((c) => c.method === "GET" && c.path.endsWith("/gateway/rules"))).toHaveLength(3);
+    expect(warpRules(f)).toHaveLength(1);
+  });
+
   it("expression helpers: traffic, staff and people identities, destination ranges", () => {
     expect(warpTraffic("10.0.0.5", parsePort("8443/tcp"))).toBe('net.dst.ip in {10.0.0.5/32} and net.dst.port == 8443 and net.protocol == "tcp"');
     expect(warpIdentity({ staffDomain: "example.co.uk", emails: ["a@example.co.uk"] })).toBe('identity.email matches "^[^@]+@example[.]co[.]uk$"');
