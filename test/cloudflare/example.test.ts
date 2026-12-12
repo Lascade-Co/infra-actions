@@ -7,7 +7,7 @@ import { loadInfraFiles } from "../../src/core/loader.js";
 import { isChange } from "../../src/core/plan.js";
 import { freezeOps } from "../../src/engine.js";
 import { exampleFiles, observedDroplet } from "../helpers.js";
-import { FakeCloudflare, testContext } from "./fake.js";
+import { defaultDeny, FakeCloudflare, testContext } from "./fake.js";
 
 describe("the example checkout", () => {
   it("plans and applies through the loader; the second plan only has pending, frozen and not-built ops", async () => {
@@ -20,6 +20,7 @@ describe("the example checkout", () => {
     ];
     f.dns = { "zone-com": [], "zone-net": [] };
     f.tunnels = {};
+    f.gateway = [defaultDeny(5000, "net.dst.ip in {10.0.0.0/8}")];
     for (const t of Object.values(cf.tunnels)) f.tunnels[t] = { tunnel_id: t, source: "cloudflare", version: 1, config: { ingress: [{ service: "http_status:404" }] } };
     const observed = [
       observedDroplet("db.example.com", { id: 1, privateIpv4: "10.0.0.11", publicIpv4: "203.0.113.11" }),

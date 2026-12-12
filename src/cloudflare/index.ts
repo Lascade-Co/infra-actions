@@ -10,6 +10,7 @@ import { PHASE } from "./ops.js";
 import { adaptDroplets, buildPlan, cfgFrom, snapshotFrom } from "./plan.js";
 import type { TakenHostname } from "./taken.js";
 import { planWaf } from "./waf.js";
+import { planWarp, warpSessionReport } from "./warp.js";
 import type { CloudflareObserved } from "./types.js";
 
 export type * from "./types.js";
@@ -27,8 +28,8 @@ export function cloudflareClient(ctx: RunContext): CfClient {
 
 /**
  * Read-only: zones (account), infrastructure targets, Access apps, the configuration of every
- * tunnel in account.cloudflare.tunnels, every DNS record of every zone, and each zone's WAF custom
- * rules (decision 21). A failed tunnel or zone read is kept as { error } so the plan can fail
+ * tunnel in account.cloudflare.tunnels, every DNS record of every zone, each zone's WAF custom
+ * rules (decision 21) and the account's Gateway rules (decision 38; a failed read is kept the same way). A failed tunnel or zone read is kept as { error } so the plan can fail
  * closed (no deletes), as in the Worker; a failed WAF read is kept the same way and becomes an
  * error in the plan (the rest of the plan is still shown). A failed zone, target or app listing
  * (or no zones at all) throws: nothing is planned.
@@ -63,7 +64,13 @@ export async function observeCloudflare(ctx: RunContext): Promise<CloudflareObse
       waf[z.id] = { error: errText(e) };
     }
   }
-  return { zones, targets, apps, tunnels, dns, waf };
+  let gateway: CloudflareObserved["gateway"];
+  try {
+    gateway = await cf.listGatewayRules();
+  } catch (e) {
+    gateway = { error: errText(e) };
+  }
+  return { zones, targets, apps, tunnels, dns, waf, gateway };
 }
 
 /**
@@ -103,8 +110,14 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     deletionsAllowed: plan.deletionsAllowed,
     ...(plan.deletionBlockReason ? { deletionBlockReason: plan.deletionBlockReason } : {}),
   });
-  const ops = [...built.ops, ...waf.ops];
-  const unchanged = built.unchanged + waf.unchanged;
+  // Decision 38: the Gateway WARP rules for allow.tunnel people, independent of the rest.
+  const warp = planWarp(desired, observed, {
+    phase: PHASE.gateway,
+    deletionsAllowed: plan.deletionsAllowed,
+    ...(plan.deletionBlockReason ? { deletionBlockReason: plan.deletionBlockReason } : {}),
+  });
+  const ops = [...built.ops, ...waf.ops, ...warp.ops];
+  const unchanged = built.unchanged + waf.unchanged + warp.unchanged;
   const sourceOf = new Map(desired.droplets.map((d) => [d.name, d.source]));
   const diagnostics: Diagnostic[] = plan.diagnostics.map((d) => ({
     level: d.level,
@@ -114,6 +127,8 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     ...(d.droplet && sourceOf.has(d.droplet) ? { file: sourceOf.get(d.droplet)! } : {}),
   }));
   diagnostics.push(...waf.diagnostics);
+  diagnostics.push(...warp.diagnostics);
+  diagnostics.push(...warpSessionReport(observed.apps));
   diagnostics.push(...hostnameTaken(desired, plan.taken));
   return { module: "cloudflare", ops, unchanged, diagnostics };
 }

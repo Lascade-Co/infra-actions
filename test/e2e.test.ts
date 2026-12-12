@@ -15,7 +15,7 @@ import { loadInfraFiles } from "../src/core/loader.js";
 import { isChange } from "../src/core/plan.js";
 import { reportPassed } from "../src/core/report.js";
 import { runEngine } from "../src/engine.js";
-import { CF_TOKEN, FakeCloudflare } from "./cloudflare/fake.js";
+import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
 import { EXAMPLE_DIR, exampleFiles } from "./helpers.js";
 import { fakeOneUptimeAll } from "./oneuptime/fake-all.js";
@@ -130,6 +130,8 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
   cf.dns = Object.fromEntries(cf.zones.map((z) => [z.id, []]));
   cf.tunnels = {};
   for (const t of Object.values(account.cloudflare.tunnels)) cf.tunnels[t] = { tunnel_id: t, source: "cloudflare", version: 1, config: { ingress: [{ service: "http_status:404" }] } };
+  // The hand-made Gateway default deny the WARP rules go above (decision 38).
+  cf.gateway = [defaultDeny(5000, "ip.dst in {10.0.0.0/8}")];
   const doApi = fakeDo({
     droplets: [
       doDroplet(11, "db.example.com"),
@@ -250,9 +252,9 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(stdout[0]).toMatch(/^infra check: PASS \| droplet files 6 \|/);
     const md = await readFile(out, "utf8");
     expect(md.split("\n")[0]).toBe("<!-- infra-actions:plan -->");
-    // B1's real warning code lands under its own heading.
-    expect(md).toContain("#### Tunnel routes not built: add them by hand (1)");
-    expect(md).toContain("worker-2-metrics.example.com");
+    // Decision 38: worker-2's people-only UDP port gets a Gateway WARP rule (pending: the droplet is created first), no route.
+    expect(md).toContain("infra-sync: warp worker-2.example.com 9100/udp");
+    expect(md).not.toContain("Tunnel routes not built");
     // The firewall report: one collapsed block per droplet.
     expect(md).toMatch(/<details><summary>Legacy firewall rules: report only \(\d+ on \d+ droplet\(s\)\)<\/summary>/);
     expect(md).toMatch(/<details><summary>`db\.example\.com`: \d+ to allow<\/summary>/);

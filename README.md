@@ -88,7 +88,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 
 | Variable | Used by | For |
 |---|---|---|
-| `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules (permissions below) |
+| `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
@@ -103,7 +103,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | Scope | Permission | For |
 |---|---|---|
 | Account | Access: Apps and Policies Write | Access apps (sites, `ssh-`, tunnel routes, SSH access sets), inline policies |
-| Account | Zero Trust Write | infrastructure targets |
+| Account | Zero Trust Write | infrastructure targets; Gateway rules (decision 38): listing every rule (Zero Trust Read or Write) and creating, replacing and deleting the tool's `infra-sync: warp …` rules (Zero Trust Write) ([Gateway rules API](https://developers.cloudflare.com/api/resources/zero_trust/subresources/gateway/subresources/rules/)). Without it the Gateway read fails: an error in the check, and nothing is applied. |
 | Account | Cloudflare Tunnel Write | tunnel configurations (read and written as one document) |
 | Zone, all zones | DNS Write | `ssh-`, `vpc-` and site records; reading every record |
 | Zone, all zones | Zone Read | listing the zones (and their plan, for the WAF rule limit) |
@@ -113,9 +113,9 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 
 | Module | What it manages | Notes |
 |---|---|---|
-| `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries), owners, monitored paths, UDP routes, swarm rules, removed files | pure; errors block check and apply |
+| `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries, `allow.tunnel` people), owners, monitored paths, UDP with service tokens, swarm rules, removed files | pure; errors block check and apply |
 | `droplets` (B4) | creates droplets from profiles; only legacy droplets get the env's firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
-| `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` routes, one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
+| `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` service-token routes and one Gateway WARP rule per `allow.tunnel` port with people (decision 38), one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
 | `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | report-only unless the droplet [opts in by name](src/firewall/README.md) |
 | `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one on-call policy per owner set (owners, then `admins` after 15 minutes), owners invited to the project from the check | `oneuptime.mode: observe` plans and writes nothing; down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
@@ -164,10 +164,12 @@ allow:                          # who may reach this droplet (report-only unless
     - from: worker.example.com
       ports: [8080/tcp]
       note: queue worker calls the internal API
-  tunnel:                       # outside callers through Cloudflare (route + Access app)
-    - route: shop-db.example.com
+  tunnel:                       # one port each, through Cloudflare (decision 38)
+    - route: shop-db.example.com  # only with a service token: the hostname the tokens use
       port: 5432/tcp
-      who: [service-token:etl, staff]   # /udp only with who: [staff]
+      who: [service-token:etl, shop-team]  # people over WARP (a Gateway rule), tokens through the route
+    - port: 9100/udp              # people only: no route; /udp only without tokens
+      who: [staff]
   ip:                           # fixed outside addresses that can't use Cloudflare
     - from: 192.0.2.10
       ports: [5432/tcp, 9000-9001/tcp]
@@ -184,18 +186,18 @@ A new droplet name or site hostname must not already be in use in Cloudflare by 
 
 ### Who-lists
 
-`ssh:` and each `web.access` path take the same kind of list:
+`ssh:`, each `web.access` path and each `allow.tunnel` entry take the same kind of list:
 
-| Entry | Who | In `ssh:` | In `web.access` |
-|---|---|---|---|
-| `admins` (a group) | the emails of `account.yaml` `groups.admins` | yes | yes: one Allow policy with the people |
-| `someone@example.com` | that person (must be in `account.yaml` `email_domain`) | yes | yes: in the same Allow policy |
-| `staff` | anyone with a staff login | yes: every address in `email_domain` | yes: the reusable "staff" Access policy (WARP sign-in kept) |
-| `everyone` | anyone, no login | **no** (error) | yes: no app on `/`, a Bypass app on any other path; must stand alone |
-| `token:<name>` | a machine with that Access service token (`account.yaml` `cloudflare.service_tokens`) | yes: Service Auth on the droplet's `ssh-` route (it still logs in with its own key); never in the infrastructure app | yes: Service Auth |
-| `ip:<address or CIDR>` | callers from that range | **no** (error) | yes: a Bypass for that range |
+| Entry | Who | In `ssh:` | In `web.access` | In `allow.tunnel` |
+|---|---|---|---|---|
+| `admins` (a group) | the emails of `account.yaml` `groups.admins` | yes | yes: one Allow policy with the people | yes: over WARP, the people's emails in the Gateway rule |
+| `someone@example.com` | that person (must be in `account.yaml` `email_domain`) | yes | yes: in the same Allow policy | yes: over WARP |
+| `staff` | anyone with a staff login | yes: every address in `email_domain` | yes: the reusable "staff" Access policy (WARP sign-in kept) | yes: over WARP, any address in `email_domain` (wins over groups and emails in the same entry) |
+| `everyone` | anyone, no login | **no** (error) | yes: no app on `/`, a Bypass app on any other path; must stand alone | **no** (error) |
+| `token:<name>` | a machine with that Access service token (`account.yaml` `cloudflare.service_tokens`) | yes: Service Auth on the droplet's `ssh-` route (it still logs in with its own key); never in the infrastructure app | yes: Service Auth | written `service-token:<name>`: Service Auth on the entry's `route:` |
+| `ip:<address or CIDR>` | callers from that range | **no** (error) | yes: a Bypass for that range | **no** (error: use `allow.ip`) |
 
-A group can't be named `staff` or `everyone`. The checks fail on an unknown group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, and `everyone` or `ip:` in `ssh:`.
+A group can't be named `staff` or `everyone`. The checks fail on an unknown group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone` or `ip:` in `ssh:`, and `everyone`, `ip:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
 
 ### Web access rules
 
@@ -272,6 +274,20 @@ web:
 ```
 
 The check warns when `ssh:` has a token whose name starts with `ci-` and the site's `web.access` has no `/healthcheck/`.
+
+### Tunnel access (`allow.tunnel`, decision 38)
+
+Each entry opens one port of the droplet (`8443/tcp`, `9100/udp`; no ranges) to a who-list:
+
+- **People** (`staff`, groups, emails) come in over WARP, straight to the droplet's private address. The tool keeps one Gateway network allow rule per droplet and port, `infra-sync: warp <droplet> <port>/<protocol>`. Its traffic is `net.dst.ip in {<private ip>/32} and net.dst.port == <port> and net.protocol == "<tcp|udp>"`. Its identity is `identity.email in {"a@example.com" "b@example.com"}` (groups expanded), or, when the entry has `staff`, `identity.email matches "^[^@]+@example[.]com$"` for the account's `email_domain`: Gateway has no email-domain selector, and its documented way to allow an organisation is this regex. Entries of one droplet on the same port share the rule (their people are joined). A rule never goes out without an identity: an entry whose groups resolve to no one keeps the rule it has, with a warning.
+- **Service tokens** (`service-token:<name>`) come in through `route:`, a hostname with a tunnel route (`tcp://<private ip>:<port>`), a CNAME and an Access app `infra-sync: tunnel <route>` for those tokens only. `route:` is required when the list has a token and is an error (`route-unused`) when it has none. An entry that loses its tokens loses its route: the CNAME, tunnel route and app are deleted like any other route no file wants (behind the delete guard). Tokens are TCP only, so `/udp` with a token is an error.
+- **The firewall** admits the region's tunnel connector on the port either way: WARP traffic to the private address also arrives from the connector.
+
+**Placement.** Gateway evaluates network rules from the lowest precedence up, and the account has a hand-made default deny on the private ranges. The tool finds that rule by what it does, not by its name: enabled, action block, network filter only, no identity or device posture, destination ranges (`net.dst.ip` or `ip.dst`) covering the private address of every droplet that gets a WARP rule. Its rules go just above it: a rule keeps its precedence while it is below the deny and no other rule has it; a new or misplaced rule gets the highest free value below the deny (never one any existing rule has). If no such deny rule exists, or more than one does, the check fails and nothing in Gateway changes. With no `allow.tunnel` people anywhere, no deny rule is needed.
+
+**Ownership.** Only Gateway rules whose name starts with `infra-sync: warp ` are created, updated or deleted; every other rule (the hand-made allow and deny rules included) is only read. Taking over the hand-made rules is a later, separate change. A Gateway read that fails is an error: the check fails and the apply writes nothing. Deletes follow the Cloudflare delete guard.
+
+**WARP session on Access apps.** The tool's `ssh-` route apps, like its site and admin apps, have `allow_authenticate_via_warp` on, so an enrolled device gets in without the login page. Hand-made self-hosted apps that let people in (an allow policy) with it off or unset are listed as notes (`cloudflare-warp-session-off`), never changed.
 
 ### SSH access
 
@@ -423,7 +439,7 @@ A plan is a list of ops:
   provider: "cloudflare",            // digitalocean | cloudflare | oneuptime | github
   module: "cloudflare",              // which module produced it
   kind: "dns-record",                // droplet | firewall | firewall-rule | infra-target | infra-app
-                                     // | access-app | tunnel-ingress | dns-record | waf-rule | monitor | ssh-config
+                                     // | access-app | tunnel-ingress | dns-record | waf-rule | gateway-rule | monitor | ssh-config
   key: "A vpc-shop.example.com",     // stable per kind (conventions in src/core/plan.ts)
   action: "create",                  // create | update | delete | report (shown, never applied)
   before: null,
@@ -443,7 +459,7 @@ A plan is a list of ops:
 - **Apply is all-or-nothing.** `apply` writes nothing if any check fails, any read fails or any plan has an error, and the first module that fails stops the run.
 - **Taken names fail the check.** A droplet name or site hostname a pull request introduces, and that an Access app, tunnel route or DNS record the tool didn't create already holds, is the error `hostname-taken`. It blocks only the push that introduces the name, and only when that run has a base to compare with; without one (no `before`, a base that doesn't load, an apply superseded by a newer push) nothing is blocked. Names already on `main` only warn, and the name of an existing droplet without a site isn't checked.
 - **Create-only droplets.** The tool creates droplets but never resizes, rebuilds or deletes one.
-- **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`); everything else is left alone. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
+- **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`; in Gateway, only rules named `infra-sync: warp …`); everything else is left alone. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
 - **Firewall enforcement is opt-in.** Only a droplet with `firewall: enforce` may have a managed firewall created or updated, attached by the ID resolved from its name. Legacy overlap is reported as a warning. Other droplets stay report-only. No firewall is deleted or detached.
 - **Frozen droplets** (`frozen: true`) are planned but never applied, except their SSH access (the `ssh-access` tag on the existing target and the people on the existing `ssh-` app; see "SSH access").
 - **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/` and `profiles/`, so a pull request can't make the tool read other files.

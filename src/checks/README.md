@@ -10,7 +10,8 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - YAML (one document per file, no duplicate keys);
 - the JSON Schema;
 - name = file name;
-- ports, CIDRs, `who` syntax (allow.tunnel) and who-list entries (`ssh`, `web.access`, `owners`);
+- ports, CIDRs, `who` syntax (allow.tunnel: `everyone`, `ip:` and `token:` refused with what to write instead) and who-list entries (`ssh`, `web.access`, `owners`);
+- `allow.tunnel[].route` only with a service token in `who` (`route-unused`; decision 38: people use WARP); the schema requires it with one;
 - `health:`: exactly one of `http: <port><path>` or `tcp: <port>`, a port of 1-65535, and never together with `web:` (`health-with-web`: a site is monitored on its hostnames);
 - `web.access` paths: `"/"` is required (`web-access-root`); no two spellings of one path once lowercased and stripped of a trailing slash, as Access compares them (`web-access-duplicate`); no `*`, `%` or `//` (`web-access-path`: a wildcard changes what an Access path covers, and Access doesn't decode `%`);
 - reserved `ssh-`/`vpc-` prefixes;
@@ -29,7 +30,8 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
   - `profile` exists in `profiles/`.
   - `allow.droplet[].from` names a droplet file. Code `unknown-droplet`: this also covers removing a droplet that others still list.
   - Every `service-token:<name>` (allow.tunnel) and `token:<name>` (who-lists) is a key of `account.cloudflare.service_tokens`.
-- **Tunnel UDP.** `allow.tunnel` with `/udp` is only valid with `who: [staff]`. The message gives the reason: service tokens are TCP only, and UDP goes through the client's private-network route.
+- **Tunnel UDP.** `allow.tunnel` with `/udp` is only valid without a service token (`udp-with-service-token`). The message gives the reason: service tokens are TCP only (through the route); people reach a UDP port over WARP.
+- **Tunnel people** (decision 38). Groups and emails in `allow.tunnel[].who` are checked like the other who-lists (unknown group, email outside `email_domain`, empty list). An `external_people` address is an error (`tunnel-external-person`): people come in over WARP, which only `email_domain` accounts can enroll.
 - **Swarm.** At least one `role: manager` per cluster. All members agree on `encrypted_overlay`.
 - **Who-lists** (`ssh`, decision 18, and `web.access`, decision 19). Each group must be a key of `account.yaml` `groups`. Each email, in a list or in a group, must be in `account.yaml` `email_domain`: the part after `@` must equal it exactly (case-insensitive), so a subdomain or a look-alike suffix fails. **Exception, `web.access` only:** an outside address listed in `account.yaml` `external_people` (each added on purpose, so an outside person is a reviewed change to `account.yaml`); never in `ssh:` or `owners:`, and `external_people` may not hold an `email_domain` address (`external-in-domain`). Outside people sign in to Access with the emailed one-time PIN. Group emails are reported at their place in `account.yaml` (`groups.<name>[i]`). `everyone` stands alone in a list. `everyone` and `ip:` are web only: an error in `ssh`. No group is named `staff` or `everyone`. An empty list or group is rejected again here, for configs built in code.
 - **Owners** (decision 26). `owners:` is checked like the other who-lists (unknown group, email outside `email_domain`), and takes groups and emails only: `staff`, `everyone`, `token:` and `ip:` are errors (`owners-not-person`). These are errors whether or not `account.yaml` has a `oneuptime` section.
@@ -67,15 +69,17 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `unknown-profile` | error | `profile` |
 | `unknown-droplet` | error | `allow.droplet[i].from` |
 | `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]` |
-| `udp-needs-staff` | error | `allow.tunnel[i].port` |
-| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]` |
-| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, or `groups.<name>[i]` in `account.yaml` |
+| `udp-with-service-token` | error | `allow.tunnel[i].port` |
+| `route-unused`, `route-missing` (loader) | error | `allow.tunnel[i].route`, `allow.tunnel[i]` |
+| `tunnel-external-person` | error | `allow.tunnel[i].who[j]` |
+| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
+| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
 | `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`) |
 | `owners-missing` | error with the `oneuptime` section, else warning | `owners` |
 | `monitor-health-weak` | error with the `oneuptime` section, else warning | `monitors[i]` or `web.health_path` |
 | `health-no-probe` | error (only with the `oneuptime` section) | `health` |
 | `ssh-missing` | error | `ssh` (empty list; the schema catches it first in a file) |
-| `who-list-empty` | error | `web.access["<path>"]` (the schema catches it first in a file) |
+| `who-list-empty` | error | `web.access["<path>"]`, `allow.tunnel[i].who` (the schema catches it first in a file) |
 | `everyone-mixed` | error | the list |
 | `ssh-web-only` | error | `ssh[i]` (`everyone`, `ip:`) |
 | `group-empty`, `group-reserved-name` | error | `groups.<name>` in `account.yaml` (the schema catches both first in a file) |

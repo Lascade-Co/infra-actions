@@ -27,6 +27,7 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "tunnel-ingress": "Tunnel routes",
   "dns-record": "DNS records",
   "waf-rule": "WAF custom rules",
+  "gateway-rule": "Gateway WARP rules",
   "team-member": "OneUptime invites",
   "on-call-policy": "On-call policies",
   monitor: "Monitors",

@@ -110,6 +110,8 @@ export interface AppBody {
   domain: string;
   app_launcher_visible: boolean;
   session_duration: string;
+  /** ssh- apps: on (decision 38), so a device enrolled in WARP gets in on its WARP session. */
+  allow_authenticate_via_warp?: boolean;
   policies: AccessPolicy[];
 }
 export interface InfraAppBody {
@@ -277,9 +279,18 @@ export function appBody(sshHostname: string, sshEmails: string[], tokenIds: stri
     domain: sshHostname,
     app_launcher_visible: false,
     session_duration: "24h",
+    // Its list always has people (decision 38: as the web and tunnel apps already did).
+    allow_authenticate_via_warp: true,
     policies,
   };
 }
+
+/** True when an existing ssh- app has the body's name, hostname, WARP session setting and policies. */
+export const sameSshApp = (existing: AccessApp, body: AppBody, hostname: string): boolean =>
+  existing.name === body.name &&
+  lc(existing.domain) === hostname &&
+  (body.allow_authenticate_via_warp === undefined || existing.allow_authenticate_via_warp === body.allow_authenticate_via_warp) &&
+  normPolicies(existing.policies) === normPolicies(body.policies);
 
 /** One SSH access set: port 22 of every target tagged ssh-access=<set id>, for these people, as ubuntu only. */
 /**
@@ -295,6 +306,8 @@ export function sshListOnlyAppBody(existing: AccessApp, sshEmails: string[], sta
     domain: existing.domain ?? "",
     app_launcher_visible: existing.app_launcher_visible ?? false,
     session_duration: existing.session_duration ?? "24h",
+    // A PUT replaces the app: keep its WARP session setting as it is (frozen: only the people change).
+    ...(existing.allow_authenticate_via_warp !== undefined ? { allow_authenticate_via_warp: existing.allow_authenticate_via_warp } : {}),
     policies: ps.map((p, i) => ({
       ...(p.id ? { id: p.id } : {}),
       name: p.name,
@@ -423,23 +436,19 @@ export function webExceptionAppBody(hostname: string, path: string, allow: "ever
 }
 
 /**
- * An allow.tunnel route: Service Auth for the named service tokens first, then the reusable staff
- * policy. Staff devices enrolled in the Cloudflare One client get in on their WARP session.
+ * An allow.tunnel route (decision 38): Service Auth for the entry's service tokens only. People in
+ * the entry reach the port over WARP (a Gateway network rule, warp.ts), never through the route.
  */
-export function routeAppBody(hostname: string, who: Who[], staffPolicyId: string, serviceTokens: Record<string, string>): WebAppBody {
+export function routeAppBody(hostname: string, who: Who[], serviceTokens: Record<string, string>): WebAppBody {
   const tokenIds = [...new Set(who.flatMap((w) => (w.kind === "service-token" && serviceTokens[w.name] ? [serviceTokens[w.name]!] : [])))].sort();
-  const staff = who.some((w) => w.kind === "staff");
   const policies: Array<AccessPolicy | PolicyLink> = [];
-  if (tokenIds.length) policies.push({ name: `${NAME_PREFIX} tunnel service tokens`, decision: "non_identity", include: tokenRules(tokenIds) });
-  if (staff) policies.push({ id: staffPolicyId, precedence: 0 });
-  policies.forEach((p, i) => (p.precedence = i + 1));
+  if (tokenIds.length) policies.push({ name: `${NAME_PREFIX} tunnel service tokens`, decision: "non_identity", include: tokenRules(tokenIds), precedence: 1 });
   return {
     name: TUNNEL_APP_PREFIX + hostname,
     type: "self_hosted",
     domain: hostname,
     app_launcher_visible: false,
     session_duration: STAFF_SESSION,
-    ...(staff ? { allow_authenticate_via_warp: true } : {}),
     policies,
   };
 }
@@ -490,11 +499,11 @@ export function samePolicies(existing: AccessPolicy[] | undefined, desired: Arra
       .map((x) => x.id);
     return JSON.stringify(ids) === JSON.stringify(desired.map((p) => lc(p.id)));
   }
-  if (desired.some(isLink)) return sameMixedPolicies(existing, desired); // new: allow.tunnel apps (tokens + staff)
+  if (desired.some(isLink)) return sameMixedPolicies(existing, desired); // new: who-lists with staff and tokens or people
   return normPolicies(existing) === normPolicies(desired as AccessPolicy[]);
 }
 
-/** Inline and reusable policies in one list (only allow.tunnel route apps build these; the Worker never did). */
+/** Inline and reusable policies in one list (web.access lists mixing staff with others; the Worker never built these). */
 function sameMixedPolicies(existing: AccessPolicy[] | undefined, desired: Array<AccessPolicy | PolicyLink>): boolean {
   const ex = (existing ?? []).map((p, i) => ({ order: p.precedence ?? i + 1, p })).sort((a, b) => a.order - b.order);
   if (ex.length !== desired.length) return false;

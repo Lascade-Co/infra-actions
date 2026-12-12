@@ -2,7 +2,7 @@
 // shared ApiClient: a client built for a read-only run refuses every write before any request.
 
 import { ApiClient, ApiError, type FetchFn } from "../core/http.js";
-import type { AccessApp, DnsRecord, InfraTarget, TunnelConfigDoc, TunnelConfiguration, WafRule, WafRuleset, Zone } from "./types.js";
+import type { AccessApp, DnsRecord, GatewayRule, InfraTarget, TunnelConfigDoc, TunnelConfiguration, WafRule, WafRuleset, Zone } from "./types.js";
 
 export const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 /** The phase of a zone's WAF custom rules (decision 21). */
@@ -91,6 +91,15 @@ export class CfClient {
     }
   }
 
+  /**
+   * Every Gateway rule of the account (one request: the endpoint is not paginated).
+   * Token permission: Zero Trust Read or Zero Trust Write ("Zero Trust: Edit" in the dashboard).
+   */
+  async listGatewayRules(): Promise<GatewayRule[]> {
+    const r = await this.result<GatewayRule[] | null>("GET", `${this.acct}/gateway/rules`);
+    return Array.isArray(r) ? r : [];
+  }
+
   // ---------- writes ----------
 
   createTarget(b: unknown): Promise<InfraTarget> {
@@ -140,5 +149,15 @@ export class CfClient {
   }
   async deleteWafRule(zoneId: string, rulesetId: string, ruleId: string): Promise<void> {
     await this.api.request("DELETE", `/zones/${zoneId}/rulesets/${rulesetId}/rules/${ruleId}`);
+  }
+  /** Gateway rules (decision 38; token permission Zero Trust Write). PUT replaces the rule: send every field. */
+  createGatewayRule(b: unknown): Promise<GatewayRule> {
+    return this.result("POST", `${this.acct}/gateway/rules`, b);
+  }
+  updateGatewayRule(id: string, b: unknown): Promise<GatewayRule> {
+    return this.result("PUT", `${this.acct}/gateway/rules/${id}`, b);
+  }
+  async deleteGatewayRule(id: string): Promise<void> {
+    await this.api.request("DELETE", `${this.acct}/gateway/rules/${id}`);
   }
 }

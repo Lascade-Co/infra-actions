@@ -8,6 +8,7 @@ import { WriteNotAllowedError } from "../../src/core/http.js";
 import { isChange } from "../../src/core/plan.js";
 import {
   changes,
+  defaultDeny,
   desiredFor,
   droplet,
   ETL_TOKEN,
@@ -33,6 +34,7 @@ function withDb(): FakeCloudflare {
   const f = new FakeCloudflare();
   f.droplets = [droplet(10, "db.example.com", "nyc1", "10.0.0.20", ["env-prod"])];
   f.routes["db.example.com"] = [{ route: "db-etl.example.com", port: "5432/tcp", who: ["service-token:etl", "staff"] }];
+  f.gateway = [defaultDeny()];
   return f;
 }
 
@@ -52,10 +54,11 @@ describe("allow.tunnel routes", () => {
 
     const app = f.apps.find((x) => x.domain === "db-etl.example.com")!;
     expect(app.name).toBe("infra-sync: tunnel db-etl.example.com");
-    expect(app.allow_authenticate_via_warp).toBe(true);
-    // Service Auth for the etl token first, then the reusable staff policy (expanded by the API).
+    // Decision 38: Service Auth for the etl token only; staff come in over WARP (the Gateway rule), not the route.
+    expect(app.allow_authenticate_via_warp).toBeUndefined();
+    expect(app.policies).toHaveLength(1);
     expect(app.policies?.[0]).toMatchObject({ decision: "non_identity", include: [{ service_token: { token_id: ETL_TOKEN } }], precedence: 1 });
-    expect(app.policies?.[1]).toMatchObject({ id: STAFF_POLICY, reusable: true, precedence: 2 });
+    expect(f.gateway.map((g) => g.name)).toContain("infra-sync: warp db.example.com 5432/tcp");
     expect(f.tunnels[T_NYC1]!.config!.ingress).toContainEqual({ hostname: "db-etl.example.com", service: "tcp://10.0.0.20:5432" });
     expect(f.dns[Z_COM]!.find((x) => x.name === "db-etl.example.com")).toMatchObject({ type: "CNAME", content: `${T_NYC1}.cfargotunnel.com`, proxied: true, comment: "managed-by:infra-sync" });
 
@@ -69,18 +72,52 @@ describe("allow.tunnel routes", () => {
     expect(p.ops.filter((o) => o.action === "delete" || o.action === "report")).toEqual([]);
   });
 
-  it("updates the app in place when `who` changes (staff only: the token policy goes)", async () => {
+  it("updates the app in place when the tokens change", async () => {
     const f = withDb();
     await run(f);
     const id = f.apps.find((x) => x.domain === "db-etl.example.com")!.id;
-    f.routes["db.example.com"] = [{ route: "db-etl.example.com", port: "5432/tcp", who: ["staff"] }];
+    f.routes["db.example.com"] = [{ route: "db-etl.example.com", port: "5432/tcp", who: ["service-token:etl", "service-token:uptime", "staff"] }];
     const r = await run(f);
     expect(opKeys(r.plan).filter((k) => !k.startsWith("report"))).toEqual(["update access-app db-etl.example.com"]);
     const app = f.apps.find((x) => x.domain === "db-etl.example.com")!;
     expect(app.id).toBe(id);
     expect(app.policies).toHaveLength(1);
-    expect(app.policies?.[0]).toMatchObject({ id: STAFF_POLICY });
+    expect(app.policies?.[0]!.include).toEqual(expect.arrayContaining([{ service_token: { token_id: ETL_TOKEN } }, { service_token: { token_id: UPTIME_TOKEN } }]));
     expect(changes(await planOnly(f))).toEqual([]);
+  });
+
+  it("an app made before decision 38 (tokens + staff) is updated to the tokens only", async () => {
+    const f = withDb();
+    await run(f);
+    const app = f.apps.find((x) => x.domain === "db-etl.example.com")!;
+    app.allow_authenticate_via_warp = true;
+    app.policies = [...(app.policies ?? []), { id: STAFF_POLICY, name: "staff", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], reusable: true, precedence: 2 }];
+    const r = await run(f);
+    expect(opKeys(r.plan).filter((k) => !k.startsWith("report"))).toEqual(["update access-app db-etl.example.com"]);
+    expect(f.apps.find((x) => x.domain === "db-etl.example.com")!.policies).toHaveLength(1);
+    expect(changes(await planOnly(f))).toEqual([]);
+  });
+
+  it("an entry that loses its tokens loses its route (CNAME, route, app); its people keep the WARP rule", async () => {
+    const f = withDb();
+    await run(f);
+    f.routes["db.example.com"] = [{ port: "5432/tcp", who: ["staff"] }];
+    const r = await run(f);
+    expect(r.errors).toEqual([]);
+    expect(opKeys(r.plan).filter((k) => !k.startsWith("report")).sort()).toEqual(
+      ["delete access-app db-etl.example.com", "delete dns-record CNAME db-etl.example.com", `delete tunnel-ingress ${T_NYC1} db-etl.example.com`].sort(),
+    );
+    expect(f.apps.some((a) => a.domain === "db-etl.example.com")).toBe(false);
+    expect(f.tunnels[T_NYC1]!.config!.ingress!.some((x) => x.hostname === "db-etl.example.com")).toBe(false);
+    expect(f.gateway.filter((g) => g.name?.startsWith("infra-sync: warp "))).toHaveLength(1);
+  });
+
+  it("a route on an entry with no service token is not built (the check refuses it)", async () => {
+    const f = withDb();
+    f.routes["db.example.com"] = [{ route: "db-etl.example.com", port: "5432/tcp", who: ["staff"] }];
+    await run(f);
+    expect(f.apps.some((a) => a.domain === "db-etl.example.com")).toBe(false);
+    expect(f.dns[Z_COM]!.some((x) => x.name === "db-etl.example.com")).toBe(false);
   });
 
   it("a removed route goes: CNAME, then the route, then the app", async () => {
@@ -95,16 +132,18 @@ describe("allow.tunnel routes", () => {
       expect.stringMatching(/^DELETE dns_records\//),
       `PUT ${T_NYC1}/configurations`,
       expect.stringMatching(/^DELETE apps\//),
+      // and the entry's WARP rule for staff (decision 38), last
+      expect.stringMatching(/^DELETE rules\//),
     ]);
     expect(f.apps.some((a) => a.domain === "db-etl.example.com")).toBe(false);
     expect(f.tunnels[T_NYC1]!.config!.ingress!.some((x) => x.hostname === "db-etl.example.com")).toBe(false);
   });
 
-  it("UDP and port ranges are shown as report ops with a warning, never built", async () => {
+  it("UDP and port ranges with service tokens (the checks refuse both) are shown as report ops with a warning, never built", async () => {
     const f = withDb();
     f.routes["db.example.com"] = [
-      { route: "metrics.example.com", port: "9100/udp", who: ["staff"] },
-      { route: "range.example.com", port: "8000-8010/tcp", who: ["staff"] },
+      { route: "metrics.example.com", port: "9100/udp", who: ["service-token:etl"] },
+      { route: "range.example.com", port: "8000-8010/tcp", who: ["service-token:etl"] },
     ];
     const r = await run(f);
     expect(r.plan.ops.filter((o) => o.key.startsWith("(not built)")).map((o) => o.action)).toEqual(["report", "report"]);

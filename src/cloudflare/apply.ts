@@ -5,7 +5,8 @@
 //   sites: exception apps, then gating apps -> route (only once every gating app is in place) -> CNAME
 //   deletes per hostname: DNS -> route -> Access app -> target, stopping at the first failure
 //   then vpc- records, healthcheck bypass apps, the infrastructure apps no set wants, and last
-//   the WAF custom rule of each zone (decision 21), one rule at a time
+//   the WAF custom rule of each zone (decision 21), one rule at a time, and the Gateway WARP rules
+//   (decision 38)
 //
 // An op runs only when every op it depends on (ids.deps) that is in this apply succeeded. Each
 // tunnel configuration is read fresh, changed and written back as one document; a route op whose
@@ -95,6 +96,12 @@ export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResu
         else await cf.deleteWafRule(zone, rs, id);
         return;
       }
+      case "gateway-rule":
+        // `after` is the whole rule (a PUT replaces it).
+        if (op.action === "create") await cf.createGatewayRule(op.after);
+        else if (op.action === "update") await cf.updateGatewayRule(id, op.after);
+        else await cf.deleteGatewayRule(id);
+        return;
       default:
         throw new Error(`cloudflare apply does not handle ${op.kind}`);
     }

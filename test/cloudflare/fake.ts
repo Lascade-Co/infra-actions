@@ -14,7 +14,7 @@ import { isChange, type ApplyResult, type ModulePlan, type PlanOp, type RunConte
 import { Secrets } from "../../src/core/secrets.js";
 import { freezeOps } from "../../src/engine.js";
 import { applyCloudflare, observeCloudflare, planCloudflare } from "../../src/cloudflare/index.js";
-import type { AccessApp, CloudflareObserved, DnsRecord, InfraTarget, TunnelConfiguration, WafRuleset, Zone } from "../../src/cloudflare/types.js";
+import type { AccessApp, CloudflareObserved, DnsRecord, GatewayRule, InfraTarget, TunnelConfiguration, WafRuleset, Zone } from "../../src/cloudflare/types.js";
 
 export const ACCOUNT = "0123456789abcdef0123456789abcdef";
 export const T_NYC1 = "00000000-0000-4000-8000-0000000000a1";
@@ -106,6 +106,8 @@ export class FakeCloudflare {
   dns: Record<string, DnsRecord[]> = {};
   /** By zone id: the http_request_firewall_custom entry point ruleset; absent = none yet (GET 404). */
   waf: Record<string, WafRuleset> = {};
+  /** The account's Gateway rules (decision 38). Like an assumed real API, two rules never share a precedence. */
+  gateway: GatewayRule[] = [];
   calls: Call[] = [];
   failers: Failer[] = [];
 
@@ -114,7 +116,7 @@ export class FakeCloudflare {
   /** web-config.json equivalent: per droplet name. */
   sites: Record<string, SiteCfg> = {};
   /** allow.tunnel entries per droplet name (written as in a droplet file). */
-  routes: Record<string, Array<{ route: string; port: string; who: string[] }>> = {};
+  routes: Record<string, Array<{ route?: string; port: string; who: string[] }>> = {};
   /** Droplets that exist but have no droplet file. */
   noFile = new Set<string>();
   /** Droplet files marked frozen. */
@@ -299,8 +301,42 @@ export class FakeCloudflare {
         return ok(structuredClone(rs));
       }
     }
+    // Gateway rules (decision 38): list, create, replace (PUT), delete.
+    const clash = (precedence: unknown, id?: string) =>
+      typeof precedence === "number" && this.gateway.some((r) => r.id !== id && r.precedence === precedence)
+        ? json({ success: false, errors: [{ code: 2053, message: `precedence ${precedence} is already used` }] }, 400)
+        : undefined;
+    if (p === `${acct}/gateway/rules`) {
+      if (method === "GET") return ok(structuredClone(this.gateway));
+      if (method === "POST") {
+        const bad = clash(body?.precedence);
+        if (bad) return bad;
+        const r = { id: newId("gw"), ...body };
+        this.gateway.push(r);
+        return ok(structuredClone(r));
+      }
+    }
+    if ((m = p.match(new RegExp(`^${acct}/gateway/rules/([^/]+)$`)))) {
+      const i = this.gateway.findIndex((r) => r.id === m![1]);
+      if (i < 0) return json({ success: false, errors: [{ code: 404, message: "rule not found" }] }, 404);
+      if (method === "PUT") {
+        const bad = clash(body?.precedence, m[1]);
+        if (bad) return bad;
+        this.gateway[i] = { id: m[1]!, ...body };
+        return ok(structuredClone(this.gateway[i]));
+      }
+      if (method === "DELETE") {
+        this.gateway.splice(i, 1);
+        return ok({ id: m[1] });
+      }
+    }
     return json({ success: false, errors: [{ code: 7000, message: `no route ${method} ${p}` }] }, 400);
   }
+}
+
+/** A hand-made Gateway default deny (decision 38): block, network filter, no identity, on private ranges. */
+export function defaultDeny(precedence = 5000, traffic = "net.dst.ip in {10.0.0.0/16 10.0.1.0/24}", over: Partial<GatewayRule> = {}): GatewayRule {
+  return { id: `gw-deny-${precedence}`, name: "Block direct access to private ranges", action: "block", enabled: true, filters: ["l4"], traffic, identity: "", device_posture: "", precedence, ...over };
 }
 
 function json(body: unknown, status = 200): Response {
@@ -372,7 +408,7 @@ function fileFor(f: FakeCloudflare, name: string, tags: string[]): DropletFile {
   const res = dropletFromData(spec, `droplets/${name}.yaml`);
   if (!res.file) throw new Error(`${name}: the converted droplet file does not load: ${JSON.stringify(res.diagnostics)}`);
   // allow.tunnel as written, without the loader's rules (some tests plan routes the loader rejects).
-  const tunnel: AllowTunnel[] = (f.routes[name] ?? []).map((r) => ({ route: r.route, port: parsePort(r.port), who: r.who.map(parseWho) }));
+  const tunnel: AllowTunnel[] = (f.routes[name] ?? []).map((r) => ({ ...(r.route ? { route: r.route } : {}), port: parsePort(r.port), who: r.who.map(parseWho) }));
   return { ...res.file, allow: { ...res.file.allow, tunnel } };
 }
 

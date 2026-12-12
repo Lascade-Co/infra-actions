@@ -71,7 +71,7 @@ describe("checkConfig", () => {
           "  tunnel:",
           "    - route: pg.app.example.com",
           "      port: 5432/tcp",
-          "      who: [staff]",
+          "      who: [service-token:etl]",
         ].join("\n"),
       }),
     );
@@ -96,7 +96,7 @@ describe("checkConfig", () => {
           "  tunnel:",
           "    - route: db-etl.example.com",
           "      port: 5432/tcp",
-          "      who: [staff]",
+          "      who: [service-token:etl]",
         ].join("\n"),
       }),
     );
@@ -150,15 +150,15 @@ describe("checkConfig", () => {
   });
 
 
-  it("accepts /udp only with who: [staff], and says why", async () => {
-    const tunnel = (who: string) =>
-      ["name: app.example.com", "ssh: [admins]", "allow:", "  tunnel:", "    - route: app-m.example.com", "      port: 9100/udp", `      who: ${who}`].join("\n");
-    expect(checkConfig(await config({ "droplets/app.example.com.yaml": tunnel("[staff]") }))).toEqual([]);
+  it("accepts /udp only without service tokens (people use WARP), and says why", async () => {
+    const tunnel = (who: string, route = false) =>
+      ["name: app.example.com", "ssh: [admins]", "allow:", "  tunnel:", ...(route ? ["    - route: app-m.example.com", "      port: 9100/udp"] : ["    - port: 9100/udp"]), `      who: ${who}`].join("\n");
+    for (const who of ["[staff]", "[admins, ops@example.com]"]) expect(checkConfig(await config({ "droplets/app.example.com.yaml": tunnel(who) }))).toEqual([]);
     for (const who of ["[service-token:etl]", "[staff, service-token:etl]"]) {
-      const ds = checkConfig(await config({ "droplets/app.example.com.yaml": tunnel(who) }));
-      expect(pick(ds)).toEqual([{ level: "error", code: "udp-needs-staff", file: f("app.example.com"), path: "allow.tunnel[0].port", droplet: "app.example.com" }]);
+      const ds = checkConfig(await config({ "droplets/app.example.com.yaml": tunnel(who, true) }));
+      expect(pick(ds)).toEqual([{ level: "error", code: "udp-with-service-token", file: f("app.example.com"), path: "allow.tunnel[0].port", droplet: "app.example.com" }]);
       expect(ds[0]!.message).toContain("Service tokens are TCP only");
-      expect(ds[0]!.message).toContain("private-network route");
+      expect(ds[0]!.message).toContain("over WARP");
     }
   });
 
@@ -510,5 +510,49 @@ describe("web access (decision 19)", () => {
       expect(checkConfig(await config({ "droplets/app.example.com.yaml": open("", "everyone") }))).toEqual([]);
       expect(checkConfig(await config({ "droplets/app.example.com.yaml": open("app.example.net", "staff") }))).toEqual([]);
     });
+  });
+});
+
+describe("allow.tunnel who-lists (decision 38)", () => {
+  const ACCOUNT = "account.yaml";
+  const tunnel = (entry: string[]) => ["name: app.example.com", "ssh: [admins]", "allow:", "  tunnel:", ...entry].join("\n");
+  const people = (who: string) => tunnel(["    - port: 8443/tcp", `      who: ${who}`]);
+  const loadErrors = async (text: string) =>
+    loadInfraFiles(await exampleWith({ "droplets/app.example.com.yaml": text })).diagnostics.filter((d) => d.level === "error");
+
+  it("accepts staff, groups and emails of the domain without a route, and a service token with one", async () => {
+    expect(checkConfig(await config({ "droplets/app.example.com.yaml": people("[staff, admins, dev@example.com]") }))).toEqual([]);
+    const both = tunnel(["    - route: app-etl.example.com", "      port: 8443/tcp", "      who: [service-token:etl, admins]"]);
+    expect(checkConfig(await config({ "droplets/app.example.com.yaml": both }))).toEqual([]);
+  });
+
+  it("requires route with a service token (schema) and refuses it without one (unused)", async () => {
+    const missing = await loadErrors(tunnel(["    - port: 8443/tcp", "      who: [staff, service-token:etl]"]));
+    expect(missing).toEqual([expect.objectContaining({ code: "schema", path: "allow.tunnel[0]", message: expect.stringContaining("route is required when who has a service-token") })]);
+    const unused = await loadErrors(tunnel(["    - route: app-x.example.com", "      port: 8443/tcp", "      who: [staff]"]));
+    expect(unused).toEqual([expect.objectContaining({ code: "route-unused", path: "allow.tunnel[0].route", message: expect.stringContaining("is unused") })]);
+  });
+
+  it("refuses everyone, ip: (allow.ip) and token: (service-token:) with what to write instead", async () => {
+    for (const [who, text] of [
+      ["everyone", "can't reach a private port"],
+      ["ip:192.0.2.1", "allow.ip"],
+      ["token:etl", "service-token:etl"],
+    ] as const) {
+      const ds = await loadErrors(people(`[${who}]`));
+      expect(ds).toEqual([expect.objectContaining({ path: "allow.tunnel[0].who[0]", message: expect.stringContaining(text) })]);
+    }
+  });
+
+  it("refuses an unknown group, an email outside the domain and an external person (no WARP enrollment)", async () => {
+    const text = (await exampleWith({}))[ACCOUNT]!;
+    const acct = `${text.trimEnd()}\nexternal_people: [seo@example.org]\n`;
+    const ds = checkConfig(await config({ [ACCOUNT]: acct, "droplets/app.example.com.yaml": people("[nobody, other@example.org, seo@example.org]") }));
+    expect(pick(ds)).toEqual([
+      { level: "error", code: "unknown-group", file: f("app.example.com"), path: "allow.tunnel[0].who[0]", droplet: "app.example.com" },
+      { level: "error", code: "email-domain", file: f("app.example.com"), path: "allow.tunnel[0].who[1]", droplet: "app.example.com" },
+      { level: "error", code: "tunnel-external-person", file: f("app.example.com"), path: "allow.tunnel[0].who[2]", droplet: "app.example.com" },
+    ]);
+    expect(ds[2]!.message).toContain("can enroll it");
   });
 });

@@ -7,6 +7,6 @@ swarm:
   cluster: jobs
 allow:
   tunnel:
-    - route: worker-2-metrics.example.com
-      port: 9100/udp
+    # People only: they reach the port over WARP (a Gateway rule), so there is no route.
+    - port: 9100/udp
       who: [staff]
