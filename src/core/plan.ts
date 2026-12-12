@@ -28,6 +28,7 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   tunnel-ingress    "<tunnel id> <hostname>[ <path>]"
  *  cloudflare   dns-record        "<type> <name>"
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
+ *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
  *  oneuptime    monitor           "<hostname><path>" (a site monitor) or "health:<droplet>" (a health: monitor)
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
@@ -44,6 +45,7 @@ export type ResourceKind =
   | "tunnel-ingress"
   | "dns-record"
   | "waf-rule"
+  | "gateway-rule"
   | "monitor"
   | "team-member"
   | "on-call-policy"

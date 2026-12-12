@@ -44,15 +44,42 @@ export function parseCidr(v: string): string {
 /** Lowercase, no trailing slash: how Access destinations and paths are compared. */
 export const normPath = (p: string): string => p.toLowerCase().replace(/\/+$/, "");
 
-/** `staff` | `service-token:<name>`. */
+/**
+ * One allow.tunnel who entry (decision 38): `service-token:<name>`, `staff`, a group name or an
+ * email address. `everyone`, `ip:` and `token:` are refused with what to write instead. References
+ * (the group or token exists, the email is in the domain, not an external person) are checked in
+ * src/checks.
+ */
 export function parseWho(v: string): Who {
   if (v === "staff") return { kind: "staff" };
   const m = /^service-token:([a-z0-9][a-z0-9_-]*)$/.exec(v);
   if (m) return { kind: "service-token", name: m[1]! };
-  throw new ValueError(`"${v}" must be "staff" or "service-token:<name>"`);
+  if (v === "everyone") throw new ValueError('"everyone" can\'t reach a private port: list people (staff, a group, an email) or service-token:<name>');
+  if (v.startsWith("ip:")) throw new ValueError(`"${v}": an address range is allow.ip (a firewall rule), not allow.tunnel`);
+  if (TOKEN_RE.test(v)) throw new ValueError(`"${v}": write service-token:${v.slice("token:".length)} in allow.tunnel`);
+  if (v.includes("@")) {
+    if (!EMAIL_RE.test(v)) throw new ValueError(`"${v}" is not an email address`);
+    return { kind: "email", email: v.toLowerCase() };
+  }
+  if (GROUP_RE.test(v)) return { kind: "group", name: v };
+  throw new ValueError(`"${v}" must be staff, a group name, an email or service-token:<name>`);
 }
 
-export const formatWho = (w: Who): string => (w.kind === "staff" ? "staff" : `service-token:${w.name}`);
+export function formatWho(w: Who): string {
+  switch (w.kind) {
+    case "service-token":
+      return `service-token:${w.name}`;
+    case "group":
+      return w.name;
+    case "email":
+      return w.email;
+    default:
+      return "staff";
+  }
+}
+
+/** A person in an allow.tunnel who-list (staff, a group, an email): reaches the port over WARP. */
+export const isTunnelPerson = (w: Who): boolean => w.kind !== "service-token";
 
 // ---------- who-lists (ssh:, web.access) ----------
 

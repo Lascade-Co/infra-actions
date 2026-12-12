@@ -2,7 +2,7 @@
 // shared ApiClient: a client built for a read-only run refuses every write before any request.
 
 import { ApiClient, ApiError, type FetchFn } from "../core/http.js";
-import type { AccessApp, DnsRecord, InfraTarget, TunnelConfigDoc, TunnelConfiguration, WafRule, WafRuleset, Zone } from "./types.js";
+import type { AccessApp, DnsRecord, GatewayRule, InfraTarget, TunnelConfigDoc, TunnelConfiguration, WafRule, WafRuleset, Zone } from "./types.js";
 
 export const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 /** The phase of a zone's WAF custom rules (decision 21). */
@@ -91,6 +91,34 @@ export class CfClient {
     }
   }
 
+  /**
+   * Every Gateway rule of the account. The docs show result_info with page, per_page and
+   * total_count (no total_pages) and name no page parameters, so pages are followed until
+   * total_count rules are read; a response without result_info is the whole list. A page that adds
+   * no new rule while some are missing throws: never a partial read (a missed rule of the tool's
+   * would be created twice, a missed default deny would block every apply).
+   * Token permission: Zero Trust Read or Zero Trust Write ("Zero Trust: Edit" in the dashboard).
+   */
+  async listGatewayRules(): Promise<GatewayRule[]> {
+    const path = `${this.acct}/gateway/rules`;
+    const perPage = 100;
+    const byId = new Map<string, GatewayRule>();
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const body = await this.api.get<{ result?: GatewayRule[] | null; result_info?: { per_page?: number; total_count?: number } }>(path, { page, per_page: perPage });
+      const result = Array.isArray(body.result) ? body.result : [];
+      const before = byId.size;
+      for (const r of result) byId.set(r.id, r);
+      const info = body.result_info;
+      if (!result.length || !info) break;
+      if (typeof info.total_count === "number") {
+        if (byId.size >= info.total_count) break;
+        if (byId.size === before) throw new Error(`cloudflare GET ${path}: page ${page} added no rule (${byId.size} of ${info.total_count}); refusing a partial read`);
+      } else if (result.length < (info.per_page ?? perPage)) break;
+      if (page === MAX_PAGES) throw new Error(`cloudflare GET ${path}: more than ${MAX_PAGES} pages; refusing a partial read`);
+    }
+    return [...byId.values()];
+  }
+
   // ---------- writes ----------
 
   createTarget(b: unknown): Promise<InfraTarget> {
@@ -140,5 +168,15 @@ export class CfClient {
   }
   async deleteWafRule(zoneId: string, rulesetId: string, ruleId: string): Promise<void> {
     await this.api.request("DELETE", `/zones/${zoneId}/rulesets/${rulesetId}/rules/${ruleId}`);
+  }
+  /** Gateway rules (decision 38; token permission Zero Trust Write). PUT replaces the rule: send every field. */
+  createGatewayRule(b: unknown): Promise<GatewayRule> {
+    return this.result("POST", `${this.acct}/gateway/rules`, b);
+  }
+  updateGatewayRule(id: string, b: unknown): Promise<GatewayRule> {
+    return this.result("PUT", `${this.acct}/gateway/rules/${id}`, b);
+  }
+  async deleteGatewayRule(id: string): Promise<void> {
+    await this.api.request("DELETE", `${this.acct}/gateway/rules/${id}`);
   }
 }

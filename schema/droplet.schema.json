@@ -299,39 +299,66 @@
           }
         },
         "tunnel": {
-          "description": "Outside callers through Cloudflare: a tunnel route plus an Access app for who.",
+          "description": "Who may reach one port of this droplet through Cloudflare (decision 38). People (staff, groups, emails) come in over WARP: a Gateway network rule lets them reach the droplet's private address and port. Service tokens come in through route:, a hostname with a tunnel route and an Access app for the tokens only. The region's tunnel connector is admitted on the port by the firewall either way.",
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "route",
               "port",
               "who"
             ],
             "properties": {
               "route": {
-                "description": "The public hostname outside callers use; the tool routes it through the tunnel to this droplet's port.",
+                "description": "The hostname the service tokens in who use (cloudflared access tcp); the tool routes it through the tunnel to this droplet's port, behind an Access app for those tokens only. Required when who has a service-token; not allowed without one (people use WARP, not a route).",
                 "$ref": "#/definitions/domain"
               },
               "port": {
-                "description": "The port on this droplet the route reaches, with its protocol, e.g. 8443/tcp.",
+                "description": "One port on this droplet, with its protocol, e.g. 8443/tcp. UDP only for people (service tokens are TCP only).",
                 "$ref": "#/definitions/port"
               },
               "who": {
-                "description": "Who may use the route: staff (a staff login) and/or service-token:<name> (a key of account.yaml cloudflare.service_tokens).",
+                "description": "A who-list: staff (anyone with a staff login), groups from account.yaml groups, email addresses in account.yaml email_domain (all over WARP), and service-token:<name> (a key of account.yaml cloudflare.service_tokens, through route). Not everyone, ip: (use allow.ip) or external_people (they can't enroll WARP).",
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": true,
+                "x-error": "a who-list needs at least one entry, each listed once",
                 "items": {
-                  "type": "string",
-                  "pattern": "^(staff|service-token:[a-z0-9][a-z0-9_-]*)$"
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/whoEntry"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^service-token:[a-z0-9][a-z0-9_-]*$"
+                    }
+                  ],
+                  "x-error": "must be staff, a group name, an email address or service-token:<name>"
                 }
               },
               "note": {
                 "description": "Why this access exists (shown in the plan).",
                 "$ref": "#/definitions/note"
               }
+            },
+            "if": {
+              "required": [
+                "who"
+              ],
+              "properties": {
+                "who": {
+                  "contains": {
+                    "type": "string",
+                    "pattern": "^service-token:"
+                  }
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "route"
+              ],
+              "x-error": "route is required when who has a service-token: the hostname the service tokens use"
             }
           }
         },

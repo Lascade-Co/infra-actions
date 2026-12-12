@@ -53,6 +53,7 @@ import {
   type ResolvedWho,
   routeAppBody,
   sameTags,
+  sameSshApp,
   sameWebApp,
   sshAccessOf,
   sshAccessSetId,
@@ -224,7 +225,7 @@ export interface RoutePlan {
   pending: boolean;
 }
 
-/** A route the plan shows but does not build (UDP, port ranges). */
+/** A route the plan shows but does not build (UDP or a port range with service tokens; the checks refuse both). */
 export interface RouteReport {
   name: string;
   hostname: string;
@@ -647,7 +648,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     const existingA = ownedAppByHost.get(h)?.[0];
     if (!existingA) hp.app = { op: "create", body: aBody };
     else {
-      const same = existingA.name === aBody.name && lc(existingA.domain) === h && normPolicies(existingA.policies) === normPolicies(aBody.policies);
+      const same = sameSshApp(existingA, aBody, h);
       hp.app = same
         ? { op: "noop", existingId: existingA.id, existing: existingA, body: aBody }
         : { op: "update", existingId: existingA.id, existing: existingA, body: { ...aBody, policies: withPolicyIds(aBody.policies, existingA.policies) } };
@@ -1583,9 +1584,13 @@ function planRoutes(
   const dropletNames = new Set(drops.map((d) => lc(d.name)));
 
   // Declared routes, by hostname. Every declared hostname is held: never deleted while a file names it.
+  // Decision 38: only an entry with a service token has a route (people come in over WARP, warp.ts);
+  // a route on an entry without one is a check error and is not built (fail closed: no app that
+  // lets no one in), so its objects go as stale.
   const declared = new Map<string, Array<{ drop: Drop; port: { from: number; to: number; protocol: string; raw: string }; who: Who[] }>>();
   for (const d of drops) {
     for (const t of d.dd?.spec.allow.tunnel ?? []) {
+      if (!t.route || !t.who.some((w) => w.kind === "service-token")) continue;
       const h = lc(t.route);
       declared.set(h, [...(declared.get(h) ?? []), { drop: d, port: t.port, who: t.who }]);
     }
@@ -1645,7 +1650,7 @@ function planRoutes(
     if (port.protocol !== "tcp" || port.from !== port.to) {
       const reason =
         port.protocol !== "tcp"
-          ? `${port.raw}: UDP goes through the Cloudflare One client's private-network route, which the tool does not build; add it by hand`
+          ? `${port.raw}: service tokens are TCP only (cloudflared access tcp); people reach a UDP port over WARP, but a route can't carry it`
           : `${port.raw}: a tunnel route carries one TCP port; list each port as its own route`;
       reports.push({ name: drop.name, hostname: h, port: port.raw, who, reason });
       out.diag("warning", "cloudflare-route-not-built", `${h}: ${reason}`, drop.name);
@@ -1682,7 +1687,7 @@ function planRoutes(
       continue;
     }
 
-    const body = routeAppBody(h, who, cfg.staffPolicyId, cfg.serviceTokens);
+    const body = routeAppBody(h, who, cfg.serviceTokens);
     const existing = ownedByHost.get(h)?.[0];
     let app: RoutePlan["app"];
     if (!existing) app = { op: "create", body };

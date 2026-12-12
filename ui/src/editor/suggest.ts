@@ -21,9 +21,11 @@ export function suggestWho(context: WhoContext, account: AccountConfig, typed: s
   const add = (value: string, detail?: string) => out.push(detail ? { value, label: value, detail } : { value, label: value });
 
   if (context === "tunnel") {
-    // allow.tunnel[].who has its own form: staff or service-token:<name>.
-    add("staff", "a staff login");
-    for (const t of tokens) add(`service-token:${t}`, "service token");
+    // allow.tunnel[].who (decision 38): people over WARP (staff, groups, emails), service-token:<name> through route:.
+    add("staff", "anyone with a staff login, over WARP");
+    for (const [name, members] of groups) add(name, `${people(members.length)}, over WARP`);
+    for (const t of tokens) add(`service-token:${t}`, "service token, through route:");
+    for (const e of emails) add(e);
   } else {
     if (context !== "owners") add("staff", "anyone with a staff login");
     if (context === "web") add("everyone", "no login");

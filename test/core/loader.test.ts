@@ -156,13 +156,13 @@ describe("loader: droplet files", () => {
 
   it("rejects a tunnel route with a port range or a bad who", async () => {
     let res = await loadWith({
-      [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  tunnel:\n    - route: x-api.example.com\n      port: 80-81/tcp\n      who: [staff]\n",
+      [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  tunnel:\n    - port: 80-81/tcp\n      who: [staff]\n",
     });
     expect(only(res.diagnostics)).toMatchObject({ path: "allow.tunnel[0].port", message: expect.stringContaining("one port") });
     res = await loadWith({
-      [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  tunnel:\n    - route: x-api.example.com\n      port: 80/tcp\n      who: [everyone]\n",
+      [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  tunnel:\n    - port: 80/tcp\n      who: [everyone]\n",
     });
-    expect(only(res.diagnostics)).toMatchObject({ path: "allow.tunnel[0].who[0]" });
+    expect(only(res.diagnostics)).toMatchObject({ path: "allow.tunnel[0].who[0]", message: expect.stringContaining("can't reach a private port") });
   });
 
   it("rejects invalid addresses", async () => {

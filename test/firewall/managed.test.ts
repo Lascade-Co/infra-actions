@@ -264,3 +264,15 @@ describe("managed firewall apply", () => {
     expect(writes).toEqual([]);
   });
 });
+
+describe("allow.tunnel people (decision 38)", () => {
+  it("admits the region's connector on a people-only port: WARP traffic arrives from the connector, with or without a route", async () => {
+    const desired = await state();
+    const spec = desired.droplets.find((d) => d.name === site)!.spec;
+    spec.allow.tunnel = [{ port: { from: 8443, to: 8443, protocol: "tcp", raw: "8443/tcp" }, who: [{ kind: "group", name: "admins" }] }];
+    const plan = planFirewall(desired, { firewalls: [] });
+    expect(errors(plan)).toEqual([]);
+    const inbound = (changes(plan)[0]!.after as { inbound_rules: unknown[] }).inbound_rules;
+    expect(inbound).toContainEqual({ protocol: "tcp", ports: "8443", sources: { droplet_ids: [15] } });
+  });
+});

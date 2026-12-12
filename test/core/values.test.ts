@@ -54,13 +54,22 @@ describe("parseCidr", () => {
 });
 
 describe("parseWho", () => {
-  it("parses staff and service tokens", () => {
+  it("parses staff, service tokens, groups and emails (decision 38)", () => {
     expect(parseWho("staff")).toEqual({ kind: "staff" });
     expect(parseWho("service-token:etl")).toEqual({ kind: "service-token", name: "etl" });
+    expect(parseWho("db-team")).toEqual({ kind: "group", name: "db-team" });
+    expect(parseWho("Dev@Example.com")).toEqual({ kind: "email", email: "dev@example.com" });
     expect(formatWho({ kind: "service-token", name: "etl" })).toBe("service-token:etl");
+    expect(formatWho({ kind: "group", name: "admins" })).toBe("admins");
+    expect(formatWho({ kind: "email", email: "a@example.com" })).toBe("a@example.com");
   });
-  it.each(["everyone", "service-token:", "service-token:ETL", "email:a@example.com"])("rejects %s", (v) => {
+  it.each(["service-token:", "service-token:ETL", "Admins", "a@b"])("rejects %s", (v) => {
     expect(() => parseWho(v)).toThrow(ValueError);
+  });
+  it("says what to write instead of everyone, ip: and token:", () => {
+    expect(() => parseWho("everyone")).toThrow(/can't reach a private port/);
+    expect(() => parseWho("ip:192.0.2.1")).toThrow(/allow\.ip/);
+    expect(() => parseWho("token:etl")).toThrow(/service-token:etl/);
   });
 });
 

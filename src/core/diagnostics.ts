@@ -7,7 +7,7 @@ export type Level = "error" | "warning" | "info";
 
 export interface Diagnostic {
   level: Level;
-  /** Stable machine code, e.g. "schema", "file-name", "unknown-profile", "udp-needs-staff". */
+  /** Stable machine code, e.g. "schema", "file-name", "unknown-profile", "udp-with-service-token". */
   code: string;
   message: string;
   /** File relative to the infra checkout, e.g. droplets/app.example.com.yaml. */

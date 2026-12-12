@@ -24,6 +24,24 @@ export interface WafRuleset {
   rules?: WafRule[];
 }
 
+/** A Zero Trust Gateway rule (GET /accounts/{account}/gateway/rules; decision 38). */
+export interface GatewayRule {
+  id: string;
+  name?: string;
+  description?: string;
+  /** allow, block, ... */
+  action?: string;
+  enabled?: boolean;
+  /** One of http, dns, l4, egress, dns_resolver ("l4": a network policy). */
+  filters?: string[];
+  /** Wirefilter expressions; "" when unset. */
+  traffic?: string;
+  identity?: string;
+  device_posture?: string;
+  /** Lower values are evaluated first. */
+  precedence?: number;
+}
+
 export interface InfraTarget {
   id: string;
   hostname: string;
@@ -118,6 +136,11 @@ export interface CloudflareObserved {
    * has none yet (404). A failed read is an error in the plan (it blocks the apply).
    */
   waf: Record<string, WafRuleset | null | ReadError>;
+  /**
+   * Every Gateway rule of the account (decision 38: the tool's WARP rules and the hand-made default
+   * deny they go above). A failed read is an error in the plan (it blocks the apply).
+   */
+  gateway: GatewayRule[] | ReadError;
 }
 
 // ---------- Dependents (names that point at a site; guard rail 1) ----------

@@ -183,7 +183,7 @@ export const WARNING_GROUPS: ReadonlyArray<{ title: string; codes: readonly stri
   {
     title: "Tunnel routes not built: add them by hand",
     codes: ["cloudflare-route-not-built"],
-    intro: "UDP ports and port ranges in `allow.tunnel` need a private-network route the tool does not build.",
+    intro: "A route carries one TCP port for service tokens: UDP and port ranges with a `service-token:` in `allow.tunnel` are not built (people reach any port over WARP instead).",
   },
 ];
 

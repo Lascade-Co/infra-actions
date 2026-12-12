@@ -16,6 +16,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { Json, PlanOp } from "../core/plan.js";
 import { flattenName } from "../core/naming.js";
 import { LEGACY_INFRA_APP_NAME } from "../core/constants.js";
+import { formatWho } from "../core/values.js";
 import { appDestinations, appDomains, cleanTargetIp, lc, normPolicies, webAppKind } from "./bodies.js";
 import { mergeIngress, rulesFor, type UpsertTarget } from "./ingress.js";
 import type { Plan, Snapshot } from "./plan.js";
@@ -46,6 +47,8 @@ export const PHASE = {
   infraAppDelete: 19,
   /** WAF custom rules (decision 21, waf.ts): one per zone, independent of every other op. */
   waf: 20,
+  /** Gateway WARP rules (decision 38, warp.ts): independent of every other op. */
+  gateway: 21,
 } as const;
 
 /** Role of an op in its hostname's chain (see deps below). */
@@ -104,7 +107,7 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
     if (d.vpcHostname) byGenerated.set(d.vpcHostname, d.name);
   }
   const routeOwner = new Map<string, string>();
-  for (const d of desired.droplets) for (const t of d.spec.allow.tunnel) routeOwner.set(lc(t.route), d.name);
+  for (const d of desired.droplets) for (const t of d.spec.allow.tunnel) if (t.route) routeOwner.set(lc(t.route), d.name);
   // A hostname no file lists any more (e.g. removed from a frozen droplet's web.hostnames): the
   // droplet whose private IP its current route points at.
   const byIp = new Map<string, string>();
@@ -366,7 +369,7 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
             action: opAction(r.app.op),
             before: r.app.existing ? appView(r.app.existing) : null,
             after: j(r.app.body),
-            reason: r.app.op === "create" ? `Access app for the tunnel route ${r.hostname} (allow.tunnel)` : `who may use the tunnel route ${r.hostname} changed`,
+            reason: r.app.op === "create" ? `Access app for the tunnel route ${r.hostname} (allow.tunnel service tokens)` : `which service tokens may use the tunnel route ${r.hostname} changed`,
             droplet: r.name,
             ids: { ...(r.app.existingId ? { id: r.app.existingId } : {}), ...(r.app.op === "create" ? failRemove(snap, r.tunnelId, r.hostname) : {}) },
           },
@@ -403,7 +406,7 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
         key: `(not built) ${r.hostname}`,
         action: "report",
         before: null,
-        after: j({ route: r.hostname, port: r.port, who: r.who.map((w) => (w.kind === "staff" ? "staff" : `service-token:${w.name}`)) }),
+        after: j({ route: r.hostname, port: r.port, who: r.who.map(formatWho) }),
         reason: r.reason,
         droplet: r.name,
       },

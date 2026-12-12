@@ -37,7 +37,9 @@ const listNames = (names: readonly string[]): string => names.join(", ");
  *    claimed by two files (or equal to another droplet's name);
  *  - references: profile exists; allow.droplet.from names a droplet file; service-token
  *    names (allow.tunnel who) exist in account.cloudflare.service_tokens;
- *  - allow.tunnel: /udp only with who: [staff] (reason in the message);
+ *  - allow.tunnel: /udp only without service tokens (tokens are TCP only; people use WARP);
+ *  - allow.tunnel who (decision 38): groups exist, emails are in email_domain, no external_people
+ *    (they can't enroll WARP); everyone, ip: and token: are refused by the loader;
  *  - swarm: at least one manager per cluster; members agree on encrypted_overlay;
  *  - who-lists (ssh: and web.access, decisions 18 and 19): every group is in account.yaml groups,
  *    every token in cloudflare.service_tokens, every email (also in groups) in email_domain; no
@@ -113,6 +115,7 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
       });
     }
     spec.allow.tunnel.forEach((t, i) => {
+      if (t.route === undefined) return;
       const path = `allow.tunnel[${i}].route`;
       oneLevel(e, t.route, path, "tunnel route");
       claim(t.route, { entry: e, path, what: "a tunnel route" });
@@ -170,15 +173,15 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
     // ---------- tunnel UDP ----------
     spec.allow.tunnel.forEach((t, i) => {
       if (t.port.protocol !== "udp") return;
-      if (t.who.length > 0 && t.who.every((w) => w.kind === "staff")) return;
+      if (!t.who.some((w) => w.kind === "service-token")) return;
       out.push(
         diag(
           "error",
-          "udp-needs-staff",
+          "udp-with-service-token",
           e,
           `allow.tunnel[${i}].port`,
-          `${formatPort(t.port)} is UDP, which is only allowed with who: [staff] (got [${t.who.map(formatWho).join(", ")}]). ` +
-            "Service tokens are TCP only (cloudflared access tcp); UDP reaches a droplet only through the Cloudflare One client's private-network route, which only staff have",
+          `${formatPort(t.port)} is UDP, which service tokens can't use (got [${t.who.map(formatWho).join(", ")}]). ` +
+            "Service tokens are TCP only (cloudflared access tcp, through the route); people reach a UDP port over WARP. List the tokens' TCP port as its own entry",
         ),
       );
     });
@@ -330,6 +333,31 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   };
 
   for (const e of config.droplets) {
+    // allow.tunnel (decision 38): people come in over WARP, so groups and emails are checked as in
+    // the other lists, and an external person (who can't enroll WARP) is refused.
+    e.file.allow.tunnel.forEach((t, i) => {
+      if (!t.who.length) {
+        out.push(diag("error", "who-list-empty", e, `allow.tunnel[${i}].who`, "the who-list is empty: list who may reach this port"));
+      }
+      t.who.forEach((w, j) => {
+        const p = `allow.tunnel[${i}].who[${j}]`;
+        if (w.kind === "group" && !Object.hasOwn(groups, w.name)) {
+          out.push(diag("error", "unknown-group", e, p, `group "${w.name}" is not in account.yaml groups (${groupHint})`));
+        } else if (w.kind === "email" && domainOf(w.email) !== domain) {
+          out.push(
+            diag(
+              "error",
+              external.has(w.email) ? "tunnel-external-person" : "email-domain",
+              e,
+              p,
+              external.has(w.email)
+                ? `${w.email} is in account.yaml external_people, but people reach allow.tunnel ports over WARP, and only @${domain} accounts can enroll it. Use a service token (service-token:<name>, with route:) for an outside caller`
+                : outside(w.email),
+            ),
+          );
+        }
+      });
+    });
     checkList(e, e.file.ssh ?? [], ["ssh"], "ssh");
     if (e.file.owners) checkList(e, e.file.owners, ["owners"], "owners");
     const web = e.file.web;

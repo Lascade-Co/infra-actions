@@ -182,12 +182,25 @@ export interface AllowDroplet {
   note?: string;
 }
 
-/** `staff` or `service-token:<name>` (name: a key of account service_tokens). */
-export type Who = { kind: "staff" } | { kind: "service-token"; name: string };
+/**
+ * One allow.tunnel who entry (decision 38), parsed (core/values.ts parseWho):
+ *  - service-token: a named Access service token (a key of account service_tokens); it comes in
+ *    through the entry's route: hostname;
+ *  - staff, group, email: people, who come in over WARP (a Gateway network rule), straight to the
+ *    droplet's private address and port. everyone and ip: are refused (ip: is allow.ip).
+ */
+export type Who =
+  | { kind: "staff" }
+  | { kind: "service-token"; name: string }
+  | { kind: "group"; name: string }
+  | { kind: "email"; email: string };
 
 export interface AllowTunnel {
-  /** Hostname of the tunnel route (one level under an account zone). */
-  route: string;
+  /**
+   * Hostname of the tunnel route (one level under an account zone), for the service tokens in who.
+   * Required when who has a service token; refused when it has none (the loader and the schema).
+   */
+  route?: string;
   port: PortSpec;
   who: Who[];
   note?: string;
