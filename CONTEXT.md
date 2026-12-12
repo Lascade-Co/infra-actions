@@ -12,8 +12,12 @@ files in the private `infra` repo, plus the staff-only Infra UI that edits those
 _Avoid_: droplet config, droplet yaml
 
 **Who-list**:
-A list of who may do something (`ssh`, `web.access` values, `owners`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`.
+A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone` or `ip:`).
 _Avoid_: ACL, allow list
+
+**Tunnel allow** (`allow.tunnel`):
+Who may reach one port of a droplet through Cloudflare, as a **Who-list**. People come in over WARP, straight to the droplet's private address (a Gateway rule the tool owns). Service tokens come in through the entry's `route:` hostname, which exists only when the list has a token (decision 38).
+_Avoid_: tunnel route (that is only the token path)
 
 **Owners**:
 The people alerted when a droplet's monitors fail: groups and emails from a droplet file's `owners`.
