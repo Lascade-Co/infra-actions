@@ -37,9 +37,11 @@ export const isOwnedGatewayRule = (r: GatewayRule): boolean => (r.name ?? "").st
 /**
  * Traffic: the droplet's private IPv4 and the port, with its protocol. `net.dst.ip` as in the API's
  * examples (the dashboard shows the same selector as `ip.dst`; the block rule is read in both forms).
+ * The address is written bare, because Cloudflare stores `{10.0.0.5/32}` as `{10.0.0.5}`: writing
+ * `/32` made every plan show the rule as changed.
  */
 export function warpTraffic(ip: string, port: PortSpec): string {
-  return `net.dst.ip in {${ip}/32} and net.dst.port == ${port.from} and net.protocol == "${port.protocol}"`;
+  return `net.dst.ip in {${ip}} and net.dst.port == ${port.from} and net.protocol == "${port.protocol}"`;
 }
 
 /**
@@ -245,11 +247,14 @@ const ruleView = (r: Partial<GatewayRule>): Json =>
     }),
   ) as Json;
 
+/** Cloudflare drops a "/32" on a single address when it stores a rule; compare without it. */
+const sameTraffic = (a: string | undefined, b: string): boolean => (a ?? "").replace(/\/32\b/g, "") === b.replace(/\/32\b/g, "");
+
 const sameRule = (r: GatewayRule, w: WantedRule): boolean =>
   r.action === "allow" &&
   r.enabled === true &&
   JSON.stringify(r.filters ?? []) === JSON.stringify(["l4"]) &&
-  r.traffic === w.traffic &&
+  sameTraffic(r.traffic, w.traffic) &&
   r.identity === w.identity &&
   !(r.device_posture ?? "").trim();
 

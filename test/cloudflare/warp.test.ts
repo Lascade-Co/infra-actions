@@ -13,7 +13,7 @@ import { changes, defaultDeny, desiredFor, droplet, FakeCloudflare, opKeys, plan
 const DB = "db.example.com";
 const RULE = "infra-sync: warp db.example.com 8443/tcp";
 const STAFF_ID = 'identity.email matches "^[^@]+@example[.]com$"';
-const TRAFFIC = 'net.dst.ip in {10.0.0.20/32} and net.dst.port == 8443 and net.protocol == "tcp"';
+const TRAFFIC = 'net.dst.ip in {10.0.0.20} and net.dst.port == 8443 and net.protocol == "tcp"';
 
 const account = () => ({ ...testAccount(), groups: { admins: ["admin@example.com", "ops@example.com"], "db-team": ["dev@example.com", "ana@example.com"] } });
 
@@ -73,6 +73,14 @@ describe("Gateway WARP rules (decision 38)", () => {
     expect(f.gateway).toHaveLength(2);
   });
 
+  it("treats a rule stored with or without /32 on the address as the same (no update every plan)", async () => {
+    const f = world();
+    await run(f, { account: account() });
+    const rule = warpRules(f)[0]!;
+    expect(rule.traffic).toBe(TRAFFIC);
+    rule.traffic = TRAFFIC.replace("{10.0.0.20}", "{10.0.0.20/32}");
+    expect(gwOps((await planOnly(f, account())).ops)).toEqual([]);
+  });
   it("puts back a rule edited by hand (identity, enabled, posture), keeping its precedence", async () => {
     const f = world();
     await run(f, { account: account() });
@@ -92,7 +100,7 @@ describe("Gateway WARP rules (decision 38)", () => {
     expect(r.result.failed).toEqual([]);
     const byName = Object.fromEntries(warpRules(f).map((g) => [g.name, g.precedence]));
     expect(byName).toEqual({ [RULE]: 4998, "infra-sync: warp db.example.com 9100/udp": 4997 });
-    expect(warpRules(f).find((g) => g.name?.endsWith("9100/udp"))!.traffic).toBe('net.dst.ip in {10.0.0.20/32} and net.dst.port == 9100 and net.protocol == "udp"');
+    expect(warpRules(f).find((g) => g.name?.endsWith("9100/udp"))!.traffic).toBe('net.dst.ip in {10.0.0.20} and net.dst.port == 9100 and net.protocol == "udp"');
   });
 
   it("keeps an owned rule's precedence when it is below the block rule; moves one that is not", async () => {
@@ -206,7 +214,7 @@ describe("Gateway WARP rules (decision 38)", () => {
   });
 
   it("expression helpers: traffic, staff and people identities, destination ranges", () => {
-    expect(warpTraffic("10.0.0.5", parsePort("8443/tcp"))).toBe('net.dst.ip in {10.0.0.5/32} and net.dst.port == 8443 and net.protocol == "tcp"');
+    expect(warpTraffic("10.0.0.5", parsePort("8443/tcp"))).toBe('net.dst.ip in {10.0.0.5} and net.dst.port == 8443 and net.protocol == "tcp"');
     expect(warpIdentity({ staffDomain: "example.co.uk", emails: ["a@example.co.uk"] })).toBe('identity.email matches "^[^@]+@example[.]co[.]uk$"');
     expect(warpIdentity({ emails: ["b@example.com", "a@example.com"] })).toBe('identity.email in {"a@example.com" "b@example.com"}');
     expect(dstRanges("ip.dst in {10.0.0.0/8 10.1.0.0/16} and net.dst.port == 22")).toHaveLength(2);
