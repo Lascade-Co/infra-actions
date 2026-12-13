@@ -132,9 +132,13 @@ export function planManagedFirewalls(desired: DesiredState, firewalls: readonly 
     });
     const region = d.region;
     const connectors = region ? desired.droplets.filter((c) => c.spec.tunnel === region) : [];
-    if (!region || !d.tunnelId || (!creating && !d.privateIpv4) || !connectors.length || d.spec.tunnel || connectors.some((c) =>
+    // A connector may opt in for its own region only. Its SSH arrives from whichever of the region's
+    // connectors carries the WARP flow (itself or a peer), so it gets the same 22-from-connectors rule.
+    // A connector of another region, or one that is not created yet, would be locked out of SSH.
+    const ownRegion = !d.spec.tunnel || (d.spec.tunnel === region && !creating);
+    if (!region || !d.tunnelId || (!creating && !d.privateIpv4) || !connectors.length || !ownRegion || connectors.some((c) =>
       c.region !== region || c.status !== "exists" || c.observed?.status !== "active" || !c.privateIpv4)) {
-      fail("firewall-connectors", `enforcement needs a private target and existing active tunnel connector(s) declared for ${region ?? "the target region"}; connectors themselves cannot opt in`);
+      fail("firewall-connectors", `enforcement needs a private target and existing active tunnel connector(s) declared for ${region ?? "the target region"}; a connector may opt in only as an existing connector of its own region`);
       continue;
     }
     const encrypted = d.spec.swarm && desired.droplets.some((peer) => peer.spec.swarm?.cluster === d.spec.swarm?.cluster && peer.spec.swarm?.encrypted_overlay);

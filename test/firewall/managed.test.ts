@@ -11,6 +11,7 @@ import { exampleFiles, observedDroplet } from "../helpers.js";
 const site = "shop.example.com";
 const connector = "connector.example.com";
 const caller = "worker.example.com";
+const peer = "connector-2.example.com";
 const firewallId = "e140cbda-8dc5-4a74-9b3f-d845abae25a9";
 const world = ["0.0.0.0/0", "::/0"];
 const body = {
@@ -29,7 +30,7 @@ const body = {
   ],
 } satisfies Omit<DoFirewall, "id" | "status">;
 
-async function state(opts: { siteId?: number; create?: boolean; duplicate?: boolean; siteTags?: string[]; connectorRegion?: string; callerRegion?: string; callerMissing?: boolean } = {}) {
+async function state(opts: { siteId?: number; create?: boolean; duplicate?: boolean; siteTags?: string[]; connectorRegion?: string; callerRegion?: string; callerMissing?: boolean; connectorEnforce?: boolean; connectorTunnel?: string; peer?: boolean } = {}) {
   const loaded = loadInfraFiles(await exampleFiles());
   if (!loaded.config) throw new Error("fixtures did not load");
   const cfg = loaded.config;
@@ -44,12 +45,20 @@ async function state(opts: { siteId?: number; create?: boolean; duplicate?: bool
   siteSpec.web!.origin = "http://{ip}:8080";
   cfg.droplets.push({
     source: "droplets/connector.example.com.yaml",
-    file: { ...callerSpec, name: connector, allow: { droplet: [], ip: [], tunnel: [] }, swarm: undefined, tunnel: "nyc1" },
+    file: {
+      ...callerSpec, name: connector, allow: { droplet: [], ip: [], tunnel: [] }, swarm: undefined, tunnel: opts.connectorTunnel ?? "nyc1",
+      ...(opts.connectorEnforce ? { firewall: "enforce" as const, health: undefined, web: undefined } : {}),
+    },
+  });
+  if (opts.peer) cfg.droplets.push({
+    source: "droplets/connector-2.example.com.yaml",
+    file: { ...callerSpec, name: peer, allow: { droplet: [], ip: [], tunnel: [] }, swarm: undefined, tunnel: "nyc1" },
   });
   return buildDesired(cfg, [
     ...(opts.create ? [] : [observedDroplet(site, { id: opts.siteId ?? 12, privateIpv4: "10.0.0.12", tags: opts.siteTags ?? [] })]),
     ...(opts.duplicate ? [observedDroplet(site, { id: 91 })] : []),
     observedDroplet(connector, { id: 15, region: opts.connectorRegion ?? "nyc1", privateIpv4: "10.0.0.15" }),
+    ...(opts.peer ? [observedDroplet(peer, { id: 16, region: "nyc1", privateIpv4: "10.0.0.16" })] : []),
     ...(opts.callerMissing ? [] : [observedDroplet(caller, { id: 14, region: opts.callerRegion ?? "nyc1", privateIpv4: "10.0.0.14", publicIpv4: "192.0.2.14" })]),
   ]);
 }
@@ -143,6 +152,26 @@ describe("managed firewall planning", () => {
     const plan = planFirewall(await state({ connectorRegion: "blr1" }), { firewalls: [] });
     expect(changes(plan)).toEqual([]);
     expect(errors(plan)).toMatchObject([{ code: "firewall-connectors", droplet: site }]);
+  });
+
+  it("lets a connector opt in: SSH from its region's connectors (itself and peers), nothing else inbound", async () => {
+    const plan = planFirewall(await state({ connectorEnforce: true, peer: true }), { firewalls: [] });
+    expect(errors(plan)).toEqual([]);
+    const op = changes(plan).find((o) => o.droplet === connector)!;
+    expect(op).toMatchObject({ action: "create", key: "infra-connector.example.com" });
+    const after = op.after as typeof body;
+    expect(after.droplet_ids).toEqual([15]);
+    expect(after.inbound_rules).toEqual([
+      { protocol: "icmp", ports: "0", sources: { addresses: world } },
+      { protocol: "tcp", ports: "22", sources: { droplet_ids: [15, 16] } },
+    ]);
+    expect(after.outbound_rules).toEqual(body.outbound_rules);
+  });
+
+  it("blocks a connector that opts in outside its own region", async () => {
+    const plan = planFirewall(await state({ connectorEnforce: true, connectorTunnel: "blr1" }), { firewalls: [] });
+    expect(changes(plan).filter((o) => o.droplet === connector)).toEqual([]);
+    expect(errors(plan)).toContainEqual(expect.objectContaining({ code: "firewall-connectors", droplet: connector }));
   });
 
   it("blocks instead of silently omitting an unavailable required caller", async () => {
