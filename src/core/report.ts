@@ -14,6 +14,22 @@ export interface StageResult {
   status: StageStatus;
   /** Error text without secrets. Goes to the detail file only. */
   error?: string;
+  /**
+   * A short code for a failed stage that is safe for the public Actions log line: fixed text and
+   * status numbers only, never names, hostnames, IPs, ids or free error text. Set only by errors
+   * that carry a `publicCode` (see PublicCodeError).
+   */
+  code?: string;
+}
+
+/** An error whose `publicCode` may be printed in the public log line (see StageResult.code). */
+export class PublicCodeError extends Error {
+  constructor(
+    message: string,
+    readonly publicCode: string,
+  ) {
+    super(message);
+  }
 }
 
 export interface CredentialStatus {
