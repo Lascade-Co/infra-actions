@@ -7,6 +7,8 @@
 
 `infra-actions` holds the code and workflows that keep our infrastructure in step with a private data repo. It replaces the infra-sync Cloudflare Worker: droplet files become the input in place of DigitalOcean tags and `web-config.json`.
 
+The principles behind it are recorded as [architecture decision records](docs/adr/README.md), and its terms in [CONTEXT.md](CONTEXT.md).
+
 **Status:** phase B done and the workflows are in place (B8). Every module is built and tested against fakes of the APIs, never against the live accounts. There has been no run against the real accounts yet (phase D: the plan against the live account must show zero changes before the tool takes over from the Worker).
 
 ## Two repos
