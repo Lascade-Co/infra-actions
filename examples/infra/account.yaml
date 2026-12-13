@@ -19,6 +19,10 @@ cloudflare:
   guards:
     max_deletes: 20
     max_delete_fraction: 0.3
+    # The tunnels above are the tool's alone: every route no droplet file wants is deleted. One run
+    # may delete at most this many routes from one tunnel, and never all of them.
+    max_tunnel_deletes: 5
+    allow_emptying_tunnels: false
 
 digitalocean:
   regions:

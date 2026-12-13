@@ -1,9 +1,12 @@
-// Ported from the infra-sync Worker's test/ingress.test.ts, with fake names and addresses.
+// Ported from the infra-sync Worker's test/ingress.test.ts, with fake names and addresses. Since
+// decision 37 every rule with a hostname is the tool's: the rules a change doesn't name are kept as
+// they are, the ones it names are rewritten or removed.
 
 import { describe, expect, it } from "vitest";
-import { mergeIngress, protectedPathRegex, routeLive, rulesFor, sameGroup, toGroup, type UpsertTarget } from "../../src/cloudflare/ingress.js";
+import { hostnamesIn, mergeIngress, protectedPathRegex, routeLive, rulesFor, sameGroup, toGroup, type UpsertTarget } from "../../src/cloudflare/ingress.js";
 import type { IngressRule, TunnelConfigDoc } from "../../src/cloudflare/types.js";
 
+// Rules this change doesn't name (made by an earlier run, or by hand before decision 37).
 const manualDashboard = {
   hostname: "manual-dashboard.example.com",
   service: "https://10.0.1.13:443",
@@ -22,11 +25,10 @@ function base(): TunnelConfigDoc {
 }
 
 describe("mergeIngress", () => {
-  it("adds an owned rule and preserves every manual rule, top-level keys and the catch-all", () => {
+  it("adds a rule and keeps every rule it doesn't name, the top-level keys and the catch-all", () => {
     const r = mergeIngress(base(), {
       upserts: new Map([["ssh-staging-esim.example.com", "ssh://10.0.1.5:22"]]),
       removes: new Set(),
-      owned: new Set(),
     });
     expect(r.changed).toBe(true);
     expect(r.added).toEqual(["ssh-staging-esim.example.com"]);
@@ -42,34 +44,26 @@ describe("mergeIngress", () => {
     expect(r.config.someFutureKey).toEqual({ x: 1 });
   });
 
-  it("never removes or rewrites an ssh-* rule it cannot prove it owns (ssh-spike)", () => {
-    const r = mergeIngress(base(), {
-      upserts: new Map(),
-      removes: new Set(["ssh-spike.example.com", "manual-dashboard.example.com"]),
-      owned: new Set(), // no Access app of the tool for ssh-spike
-    });
-    expect(r.changed).toBe(false);
-    expect(r.config.ingress).toEqual(base().ingress);
+  it("removes any hostname it is asked to, with no proof of ownership (decision 37)", () => {
+    const r = mergeIngress(base(), { upserts: new Map(), removes: new Set(["ssh-spike.example.com", "Manual-Dashboard.example.com"]) });
+    expect(r.changed).toBe(true);
+    expect(r.removed).toEqual(["manual-dashboard.example.com", "ssh-spike.example.com"]);
+    expect(r.config.ingress).toEqual([spikePg, { service: "http_status:404" }]);
+    expect(r.config["warp-routing"]).toEqual({ enabled: true });
   });
 
-  it("reports an upsert that collides with a foreign rule and leaves the foreign rule alone", () => {
-    const r = mergeIngress(base(), {
-      upserts: new Map([["ssh-spike.example.com", "ssh://10.0.1.7:22"]]),
-      removes: new Set(),
-      owned: new Set(),
-    });
-    expect(r.conflicts).toEqual(["ssh-spike.example.com"]);
-    expect(r.changed).toBe(false);
-    expect(r.config.ingress).toEqual(base().ingress);
+  it("rewrites an existing rule for an upserted hostname in place, whoever made it", () => {
+    const r = mergeIngress(base(), { upserts: new Map([["ssh-spike.example.com", "ssh://10.0.1.7:22"]]), removes: new Set() });
+    expect(r.updated).toEqual(["ssh-spike.example.com"]);
+    expect(r.config.ingress).toEqual([manualDashboard, { hostname: "ssh-spike.example.com", service: "ssh://10.0.1.7:22" }, spikePg, { service: "http_status:404" }]);
   });
 
-  it("updates and removes only owned rules", () => {
+  it("updates and removes only the hostnames it names", () => {
     const cfg = base();
     cfg.ingress!.splice(3, 0, { hostname: "ssh-click.example.com", service: "ssh://10.0.0.3:22" }, { hostname: "ssh-gone.example.com", service: "ssh://10.0.0.4:22" });
     const r = mergeIngress(cfg, {
       upserts: new Map([["ssh-click.example.com", "ssh://10.0.0.99:22"]]),
       removes: new Set(["ssh-gone.example.com"]),
-      owned: new Set(["ssh-click.example.com", "ssh-gone.example.com"]),
     });
     expect(r.updated).toEqual(["ssh-click.example.com"]);
     expect(r.removed).toEqual(["ssh-gone.example.com"]);
@@ -77,45 +71,43 @@ describe("mergeIngress", () => {
   });
 
   it("adds a catch-all when the tunnel had none, and keeps it last", () => {
-    const r = mergeIngress({ ingress: [manualDashboard] }, { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set(), owned: new Set() });
+    const r = mergeIngress({ ingress: [manualDashboard] }, { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set() });
     expect(r.config.ingress?.at(-1)).toEqual({ service: "http_status:404" });
     expect(r.config.ingress?.[0]).toEqual(manualDashboard);
   });
 
-  it("inserts new owned rules before a wildcard rule that would shadow them", () => {
+  it("inserts new rules before a wildcard rule that would shadow them", () => {
     const r = mergeIngress(
       { ingress: [manualDashboard, { hostname: "*.example.com", service: "http://10.0.0.2:80" }, { service: "http_status:404" }] },
-      { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set(), owned: new Set() },
+      { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set() },
     );
     expect(r.config.ingress?.map((x) => x.hostname)).toEqual(["manual-dashboard.example.com", "ssh-a.example.com", "*.example.com", undefined]);
   });
 
-  it("is a no-op when the owned rule is already correct", () => {
+  it("is a no-op when the rule is already correct", () => {
     const cfg = base();
     cfg.ingress!.splice(3, 0, { hostname: "ssh-click.example.com", service: "ssh://10.0.0.3:22" });
-    const r = mergeIngress(cfg, { upserts: new Map([["ssh-click.example.com", "ssh://10.0.0.3:22"]]), removes: new Set(), owned: new Set(["ssh-click.example.com"]) });
+    const r = mergeIngress(cfg, { upserts: new Map([["ssh-click.example.com", "ssh://10.0.0.3:22"]]), removes: new Set() });
     expect(r.changed).toBe(false);
   });
 
   it("does not mutate its input", () => {
     const cfg = base();
     const snapshot = JSON.stringify(cfg);
-    mergeIngress(cfg, { upserts: new Map([["ssh-x.example.com", "ssh://10.0.0.1:22"]]), removes: new Set(), owned: new Set() });
+    mergeIngress(cfg, { upserts: new Map([["ssh-x.example.com", "ssh://10.0.0.1:22"]]), removes: new Set() });
     expect(JSON.stringify(cfg)).toBe(snapshot);
   });
 
-  it("owns site rules only through ownedWeb, writes their originRequest, and leaves a correct one alone", () => {
+  it("writes a site rule's originRequest, and leaves a correct one alone", () => {
     const site = { service: "https://10.0.1.40:443", originRequest: { noTLSVerify: true } };
-    const add = mergeIngress(base(), { upserts: new Map([["staging-pilot.example.com", site]]), removes: new Set(), owned: new Set() });
+    const add = mergeIngress(base(), { upserts: new Map([["staging-pilot.example.com", site]]), removes: new Set() });
     expect(add.added).toEqual(["staging-pilot.example.com"]);
     expect(add.config.ingress?.[3]).toEqual({ hostname: "staging-pilot.example.com", ...site });
 
-    // A correct owned rule with originRequest is not rewritten (no write every run).
+    // A correct rule with originRequest is not rewritten (no write every run).
     const same = mergeIngress(add.config, {
       upserts: new Map([["staging-pilot.example.com", { service: site.service, originRequest: { noTLSVerify: true } }]]),
       removes: new Set(),
-      owned: new Set(),
-      ownedWeb: new Set(["staging-pilot.example.com"]),
     });
     expect(same.changed).toBe(false);
 
@@ -123,27 +115,52 @@ describe("mergeIngress", () => {
     const http = mergeIngress(add.config, {
       upserts: new Map([["staging-pilot.example.com", "http://10.0.1.40:80"]]),
       removes: new Set(),
-      owned: new Set(),
-      ownedWeb: new Set(["staging-pilot.example.com"]),
     });
     expect(http.updated).toEqual(["staging-pilot.example.com"]);
     expect(http.config.ingress?.[3]).toEqual({ hostname: "staging-pilot.example.com", service: "http://10.0.1.40:80" });
   });
 
-  it("never takes over a manual site rule, even when asked to upsert or remove it", () => {
+  it("replaces a rule's originRequest with what the file implies; an upsert wins over a remove", () => {
     const r = mergeIngress(base(), {
       upserts: new Map([["manual-dashboard.example.com", { service: "https://10.0.1.13:443", originRequest: { noTLSVerify: true } }]]),
       removes: new Set(["manual-dashboard.example.com"]),
-      owned: new Set(["manual-dashboard.example.com"]), // the ssh- set never makes a non-ssh rule owned
     });
-    expect(r.conflicts).toEqual(["manual-dashboard.example.com"]);
-    expect(r.changed).toBe(false);
-    expect(r.config.ingress?.[0]).toEqual(manualDashboard);
+    expect(r.updated).toEqual(["manual-dashboard.example.com"]);
+    expect(r.removed).toEqual([]);
+    expect(r.config.ingress?.[0]).toEqual({ hostname: "manual-dashboard.example.com", service: "https://10.0.1.13:443", originRequest: { noTLSVerify: true } });
   });
 
-  it("an ssh-* rule is never owned through ownedWeb", () => {
-    const r = mergeIngress(base(), { upserts: new Map(), removes: new Set(["ssh-spike.example.com"]), owned: new Set(), ownedWeb: new Set(["ssh-spike.example.com"]) });
-    expect(r.changed).toBe(false);
+  it("keeps rules without a hostname where they are; only the last one is the catch-all", () => {
+    const pathOnly = { path: "^/status$", service: "http_status:204" };
+    const cfg: TunnelConfigDoc = { ingress: [spikeSsh, pathOnly, spikePg, { service: "http_status:404" }] };
+    const r = mergeIngress(cfg, { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set([spikePg.hostname]) });
+    expect(r.config.ingress).toEqual([spikeSsh, { hostname: "ssh-a.example.com", service: "ssh://10.0.0.1:22" }, pathOnly, { service: "http_status:404" }]);
+  });
+
+  it("a configuration with no ingress key: left without one when nothing is written, given one (and the catch-all) when a rule is", () => {
+    const cfg: TunnelConfigDoc = { "warp-routing": { enabled: true } };
+    const none = mergeIngress(cfg, { upserts: new Map(), removes: new Set(["ssh-gone.example.com"]) });
+    expect(none.changed).toBe(false);
+    expect(none.config).toEqual({ "warp-routing": { enabled: true } });
+    const one = mergeIngress(cfg, { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set() });
+    expect(one.config).toEqual({ "warp-routing": { enabled: true }, ingress: [{ hostname: "ssh-a.example.com", service: "ssh://10.0.0.1:22" }, { service: "http_status:404" }] });
+  });
+
+  it("drops a shadowed copy of a hostname it doesn't name only when asked (the plan), never in apply", () => {
+    const cfg = base();
+    cfg.ingress!.splice(3, 0, { hostname: "ssh-spike.example.com", service: "ssh://10.0.0.9:22" });
+    const planned = mergeIngress(cfg, { upserts: new Map(), removes: new Set(), dropShadowed: true });
+    expect(planned.updated).toEqual(["ssh-spike.example.com"]);
+    expect(planned.config.ingress).toEqual(base().ingress);
+    const applied = mergeIngress(cfg, { upserts: new Map(), removes: new Set() });
+    expect(applied.changed).toBe(false);
+  });
+
+  it("hostnamesIn lists each hostname once, lowercase, in order of its first rule", () => {
+    const cfg = base();
+    cfg.ingress!.splice(1, 0, { hostname: "PG-Spike.example.com", path: "^/x$", service: "http_status:404" });
+    expect(hostnamesIn(cfg)).toEqual(["manual-dashboard.example.com", "pg-spike.example.com", "ssh-spike.example.com"]);
+    expect(hostnamesIn({})).toEqual([]);
   });
 });
 
@@ -174,26 +191,25 @@ describe("mergeIngress: rule groups (404 path rules + main rule)", () => {
     { hostname: BRAND, path: "^/staff(/.*)?$", service: "http_status:404" },
     { hostname: BRAND, service: "http://10.0.0.7:80" },
   ];
-  const ownedWeb = new Set([BRAND]);
   const ssh = { hostname: "ssh-click.example.com", service: "ssh://10.0.0.3:22" };
 
   it("adds a new group before any wildcard rule, path rules first, reported once", () => {
     const r = mergeIngress(
       { ingress: [manualDashboard, { hostname: "*.example.com", service: "http://10.0.0.2:80" }, { service: "http_status:404" }] },
-      { upserts: new Map([[BRAND, site]]), removes: new Set(), owned: new Set() },
+      { upserts: new Map([[BRAND, site]]), removes: new Set() },
     );
     expect(r.added).toEqual([BRAND]);
     expect(r.config.ingress).toEqual([manualDashboard, ...group, { hostname: "*.example.com", service: "http://10.0.0.2:80" }, { service: "http_status:404" }]);
   });
 
-  it("rewrites an old single rule into the group in place, keeping its position among foreign and ssh- rules", () => {
+  it("rewrites an old single rule into the group in place, keeping its position among the other rules", () => {
     const cfg = base();
     cfg.ingress!.splice(1, 0, { hostname: BRAND, service: "http://10.0.0.7:80" }, ssh);
     const upserts = new Map<string, UpsertTarget>([
       [BRAND, site],
       [ssh.hostname, ssh.service],
     ]);
-    const r = mergeIngress(cfg, { upserts, removes: new Set(), owned: new Set([ssh.hostname]), ownedWeb });
+    const r = mergeIngress(cfg, { upserts, removes: new Set() });
     expect(r.updated).toEqual([BRAND]);
     expect(r.added).toEqual([]);
     expect(r.removed).toEqual([]);
@@ -201,7 +217,7 @@ describe("mergeIngress: rule groups (404 path rules + main rule)", () => {
     expect(r.config["warp-routing"]).toEqual({ enabled: true });
 
     // Idempotent: the same change against the result writes nothing.
-    const again = mergeIngress(r.config, { upserts, removes: new Set(), owned: new Set([ssh.hostname]), ownedWeb });
+    const again = mergeIngress(r.config, { upserts, removes: new Set() });
     expect(again.changed).toBe(false);
     expect(again.updated).toEqual([]);
   });
@@ -210,7 +226,7 @@ describe("mergeIngress: rule groups (404 path rules + main rule)", () => {
     const cfg = base();
     cfg.ingress!.splice(1, 0, group[0]!, { hostname: BRAND, service: "http://10.0.0.7:80" }); // old group: /admin only
     cfg.ingress!.splice(4, 0, { hostname: BRAND, service: "http://10.0.0.99:80" }); // stray copy between spikeSsh and spikePg
-    const r = mergeIngress(cfg, { upserts: new Map([[BRAND, site]]), removes: new Set(), owned: new Set(), ownedWeb });
+    const r = mergeIngress(cfg, { upserts: new Map([[BRAND, site]]), removes: new Set() });
     expect(r.updated).toEqual([BRAND]);
     expect(r.removed).toEqual([]);
     expect(r.config.ingress).toEqual([manualDashboard, ...group, spikeSsh, spikePg, { service: "http_status:404" }]);
@@ -219,7 +235,7 @@ describe("mergeIngress: rule groups (404 path rules + main rule)", () => {
   it("back to a single rule (e.g. switched to staff): the 404 rules go, in place", () => {
     const cfg = base();
     cfg.ingress!.splice(1, 0, ...group);
-    const r = mergeIngress(cfg, { upserts: new Map([[BRAND, "http://10.0.0.7:80"]]), removes: new Set(), owned: new Set(), ownedWeb });
+    const r = mergeIngress(cfg, { upserts: new Map([[BRAND, "http://10.0.0.7:80"]]), removes: new Set() });
     expect(r.updated).toEqual([BRAND]);
     expect(r.config.ingress).toEqual([manualDashboard, { hostname: BRAND, service: "http://10.0.0.7:80" }, spikeSsh, spikePg, { service: "http_status:404" }]);
   });
@@ -227,25 +243,25 @@ describe("mergeIngress: rule groups (404 path rules + main rule)", () => {
   it("removing the hostname removes the whole group, reported once", () => {
     const cfg = base();
     cfg.ingress!.splice(1, 0, ...group);
-    const r = mergeIngress(cfg, { upserts: new Map(), removes: new Set([BRAND]), owned: new Set(), ownedWeb });
+    const r = mergeIngress(cfg, { upserts: new Map(), removes: new Set([BRAND]) });
     expect(r.removed).toEqual([BRAND]);
     expect(r.config.ingress).toEqual(base().ingress);
   });
 
-  it("an owned group that is not upserted this run is kept as it is, 404 rules included", () => {
+  it("a group that is not upserted this run is kept as it is, 404 rules included", () => {
     const cfg = base();
     cfg.ingress!.splice(1, 0, ...group);
-    const r = mergeIngress(cfg, { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set(), owned: new Set(), ownedWeb });
+    const r = mergeIngress(cfg, { upserts: new Map([["ssh-a.example.com", "ssh://10.0.0.1:22"]]), removes: new Set() });
     expect(r.updated).toEqual([]);
     expect(r.config.ingress).toEqual([manualDashboard, ...group, spikeSsh, spikePg, { hostname: "ssh-a.example.com", service: "ssh://10.0.0.1:22" }, { service: "http_status:404" }]);
   });
 
-  it("a group for a hostname it does not own is a conflict and nothing is written", () => {
+  it("a group replaces whatever single rule the hostname had", () => {
     const cfg = base();
     cfg.ingress!.splice(1, 0, { hostname: BRAND, service: "http://10.9.9.9:80" });
-    const r = mergeIngress(cfg, { upserts: new Map([[BRAND, site]]), removes: new Set(), owned: new Set() });
-    expect(r.conflicts).toEqual([BRAND]);
-    expect(r.changed).toBe(false);
+    const r = mergeIngress(cfg, { upserts: new Map([[BRAND, site]]), removes: new Set() });
+    expect(r.updated).toEqual([BRAND]);
+    expect(r.config.ingress).toEqual([manualDashboard, ...group, spikeSsh, spikePg, { service: "http_status:404" }]);
   });
 });
 
@@ -266,10 +282,10 @@ describe("explicit rule groups (what apply replays from a planned op)", () => {
   });
 
   it("upserting an explicit group adds it, and is a no-op once it is there", () => {
-    const add = mergeIngress(base(), { upserts: new Map([[H, { rules: planned }]]), removes: new Set(), owned: new Set() });
+    const add = mergeIngress(base(), { upserts: new Map([[H, { rules: planned }]]), removes: new Set() });
     expect(add.added).toEqual([H]);
     expect(add.config.ingress).toEqual([manualDashboard, spikeSsh, spikePg, ...planned, { service: "http_status:404" }]);
-    const again = mergeIngress(add.config, { upserts: new Map([[H, { rules: planned }]]), removes: new Set(), owned: new Set(), ownedWeb: new Set([H]) });
+    const again = mergeIngress(add.config, { upserts: new Map([[H, { rules: planned }]]), removes: new Set() });
     expect(again.changed).toBe(false);
     expect(routeLive(add.config, H, { rules: planned })).toBe(true);
     expect(routeLive(base(), H, { rules: planned })).toBe(false);

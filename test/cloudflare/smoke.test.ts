@@ -34,7 +34,6 @@ describe("first run against the example fixture", () => {
 
     expect(f.tunnels[T_BLR1]!.config).toEqual({
       ingress: [
-        { hostname: "manual-dashboard.example.com", service: "https://10.0.1.13:443", originRequest: { originServerName: "dashboard.internal.example.com" } },
         { hostname: "ssh-staging-esim.example.com", service: "ssh://10.0.1.5:22" },
         { service: "http_status:404" },
       ],

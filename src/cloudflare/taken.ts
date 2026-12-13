@@ -61,14 +61,14 @@ export function pointsAtDroplet(r: DnsRecord, self: DropletSelf): boolean {
 
 /**
  * Why `hostname` is taken, or [] when it isn't. `foreignApps`: hostname -> app name or id;
- * `foreignIngress`: hostname -> tunnel id; `records`: the zone's records named `hostname` (only
- * exact names count, so a wildcard never takes a name). The tool's own records, and records that
- * point at the droplet itself, don't count.
+ * `records`: the zone's records named `hostname` (only exact names count, so a wildcard never takes
+ * a name). The tool's own records, and records that point at the droplet itself, don't count. A
+ * tunnel ingress rule never takes a name: only the tunnels in account.yaml are read, and those are
+ * the tool's (decision 37).
  */
 export function takenReasons(
   hostname: string,
   foreignApps: ReadonlyMap<string, string>,
-  foreignIngress: ReadonlyMap<string, string>,
   records: readonly DnsRecord[],
   self: DropletSelf,
 ): string[] {
@@ -76,8 +76,6 @@ export function takenReasons(
   const reasons: string[] = [];
   const app = foreignApps.get(h);
   if (app !== undefined) reasons.push(`Access app "${app}" covers ${h}`);
-  const tid = foreignIngress.get(h);
-  if (tid !== undefined) reasons.push(`tunnel ${tid} has an ingress rule for ${h}`);
   for (const r of records) {
     if (lc(r.name) !== h || isOwnedDns(r) || pointsAtDroplet(r, self)) continue;
     reasons.push(`DNS record ${r.type} ${h} -> ${r.content}`);
@@ -96,7 +94,6 @@ export function takenHostnames(
   drops: readonly Drop[],
   recordsOf: (hostname: string) => readonly DnsRecord[],
   foreignApps: ReadonlyMap<string, string>,
-  foreignIngress: ReadonlyMap<string, string>,
 ): TakenHostname[] {
   const out: TakenHostname[] = [];
   for (const d of drops) {
@@ -104,7 +101,7 @@ export function takenHostnames(
     const names = [...new Set([d.name, ...(d.dd.web?.extraHostnames ?? [])].map(lc))].filter((h) => !isReservedName(h));
     const self: DropletSelf = d.pending ? { publicIps: [], ownHostnames: [] } : { publicIps: d.publicIps, ownHostnames: names };
     for (const h of names) {
-      const reasons = takenReasons(h, foreignApps, foreignIngress, recordsOf(h), self);
+      const reasons = takenReasons(h, foreignApps, recordsOf(h), self);
       if (reasons.length) out.push({ hostname: h, droplet: d.name, reasons });
     }
   }

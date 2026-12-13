@@ -414,12 +414,13 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
   }
 
   // ---------- tunnel ingress: one merge per tunnel, one op per hostname ----------
+  // The managed tunnels are authoritative (decision 37): every rule with a hostname is the tool's,
+  // so a route no droplet file wants is a delete, never someone else's rule left alone.
 
   const sshHost = new Map(plan.hosts.filter((h) => !h.hostnameBlocked).map((h) => [h.sshHostname, h]));
   const siteHost = new Map(plan.web.map((s) => [s.hostname, s]));
   const routeHost = new Map(plan.routes.map((r) => [r.hostname, r]));
-  const chainOf = (h: string) => (routeHost.has(h) || plan.ownedRouteHostnames.has(h) ? `route ${h}` : h.startsWith("ssh-") ? `ssh ${h}` : `site ${h}`);
-  const ownedWeb = new Set([...plan.ownedWebHostnames, ...plan.ownedRouteHostnames]);
+  const chainOf = (h: string) => (h.startsWith("ssh-") ? `ssh ${h}` : routeHost.has(h) || plan.routeHostnames.has(h) ? `route ${h}` : `site ${h}`);
   const gone = [...plan.staleIngress, ...plan.staleWebIngress, ...plan.staleRouteIngress].filter((s) => s.reason === "gone");
   const moved = [...plan.staleIngress, ...plan.staleWebIngress, ...plan.staleRouteIngress].filter((s) => s.reason === "moved");
 
@@ -448,9 +449,9 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
     }
     const removes = new Set<string>();
     if (plan.deletionsAllowed) for (const s of gone) if (s.tunnelId === tid) removes.add(s.hostname);
-    const merged = mergeIngress(tc.config, { upserts, removes, owned: plan.ownedHostnames, ownedWeb });
+    const merged = mergeIngress(tc.config, { upserts, removes, dropShadowed: true });
     for (const h of upserts.keys()) {
-      if (!merged.added.includes(h) && !merged.updated.includes(h) && !merged.conflicts.includes(h)) unchanged++;
+      if (!merged.added.includes(h) && !merged.updated.includes(h)) unchanged++;
     }
     const groupOf = (h: string) => ({ rules: rulesFor(merged.config, h) });
     for (const h of [...merged.added, ...merged.updated]) {
@@ -475,21 +476,6 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
         pendingHosts.has(h),
       );
     }
-    for (const h of merged.conflicts) {
-      add({
-        phase: PHASE.ingress,
-        role: "free",
-        op: {
-          kind: "tunnel-ingress",
-          key: `${tid} ${h}`,
-          action: "report",
-          before: j({ rules: rulesFor(tc.config, h) }),
-          after: null,
-          reason: `${h} collides with a rule the tool does not own; not changed`,
-          ...(ownerOfName(h) ? { droplet: ownerOfName(h)! } : {}),
-        },
-      });
-    }
     // Gone routes (merged.removed when deletions are allowed; report ops otherwise).
     for (const s of gone) {
       if (s.tunnelId !== tid) continue;
@@ -504,7 +490,11 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
           action: del,
           before: j({ rules: rulesFor(tc.config, s.hostname) }),
           after: null,
-          reason: delReason(`no droplet file wants the route ${s.hostname} any more`),
+          reason: delReason(
+            ownerOfName(s.hostname)
+              ? `no droplet file wants the route ${s.hostname} any more`
+              : `no droplet file declares the route ${s.hostname}; every route in this tunnel is the tool's (decision 37)`,
+          ),
           ...(ownerOfName(s.hostname) ? { droplet: ownerOfName(s.hostname)! } : {}),
           ids: { tunnel: tid },
         },
@@ -769,7 +759,7 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
 }
 
 function groupRules(h: string, t: UpsertTarget): IngressRule[] {
-  const m = mergeIngress({ ingress: [] }, { upserts: new Map([[h, t]]), removes: new Set(), owned: new Set(), ownedWeb: new Set() });
+  const m = mergeIngress({ ingress: [] }, { upserts: new Map([[h, t]]), removes: new Set() });
   return (m.config.ingress ?? []).filter((r) => lc(r.hostname) === h);
 }
 

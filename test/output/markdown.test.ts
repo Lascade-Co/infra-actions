@@ -44,6 +44,29 @@ describe("renderPrComment", () => {
     expect(md).toContain('`hosts: 3 → 4; added: (none) → ["new.example.com"]`');
   });
 
+  it("lists the tunnel routes to delete under their own heading, before the other changes (decision 37)", () => {
+    const gone = op({
+      kind: "tunnel-ingress",
+      key: "00000000-0000-4000-8000-000000000001 hand-made.example.com",
+      action: "delete",
+      before: { rules: [{ hostname: "hand-made.example.com", service: "http://10.0.0.5:80" }] },
+      after: null,
+      reason: "no droplet file declares the route hand-made.example.com; every route in this tunnel is the tool's (decision 37)",
+    });
+    const r = checkReport();
+    r.plans = r.plans.map((p) => (p.module === "cloudflare" ? { ...p, ops: [...p.ops, gone] } : p));
+    const md = renderPrComment(r);
+    const at = md.indexOf("### 🗑️ Tunnel routes to delete (1)");
+    expect(at).toBeGreaterThan(0);
+    expect(at).toBeLessThan(md.indexOf("### Changes the apply will make (7)"));
+    expect(md).toContain("- tunnel-ingress `00000000-0000-4000-8000-000000000001 hand-made.example.com`: no droplet file declares the route hand-made.example.com");
+    // Listed once: not again under the changes.
+    expect(count(md, "hand-made.example.com`")).toBe(1);
+    expect(md).toContain("| Cloudflare | 2 | 2 | 2 | 0 |");
+    // No section when nothing goes.
+    expect(renderPrComment(checkReport())).not.toContain("Tunnel routes to delete");
+  });
+
   it("puts report-only ops in their own collapsed sections, never under the changes", () => {
     const md = renderPrComment(checkReport());
     const fw = md.indexOf("<details><summary>Legacy firewall rules: report only (1 on 1 droplet(s))</summary>");
