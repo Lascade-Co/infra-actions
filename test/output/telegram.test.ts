@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { loadInfraFiles } from "../../src/core/loader.js";
 import type { PlanOp, RunContext } from "../../src/core/plan.js";
+import { PublicCodeError } from "../../src/core/report.js";
 import { MissingSecretError, Secrets } from "../../src/core/secrets.js";
-import { MESSAGE_MAX, packMessages, renderTelegram, sendTelegram, stripHtml } from "../../src/output/index.js";
+import { MESSAGE_MAX, packMessages, renderLogLine, renderTelegram, sendTelegram, stripHtml } from "../../src/output/index.js";
 import { exampleFiles } from "../helpers.js";
 import { applyReport, checkReport, cleanReport, driftReport, op, stoppedReport } from "./fixtures.js";
 
@@ -159,6 +160,36 @@ describe("sendTelegram", () => {
     expect(String(err)).toBe("Error: telegram sendMessage failed with HTTP 500 (part 1/1)");
   });
 
+  it("names Telegram's reason, with ids removed, in the error and in its public code", async () => {
+    const fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error_code: 403, description: "Forbidden: bot was kicked from the supergroup chat -1001234567890 <b>" }), { status: 403 });
+    const err = (await sendTelegram(await ctx(fetch), ["x"]).catch((e: unknown) => e)) as PublicCodeError;
+    expect(err).toBeInstanceOf(PublicCodeError);
+    expect(String(err)).toBe("Error: telegram sendMessage failed with HTTP 403 (Forbidden: bot was kicked from the supergroup chat -<id> b) (part 1/1)");
+    expect(err.publicCode).toBe("telegram HTTP 403 Forbidden: bot was kicked from the supergroup chat -<id> b");
+  });
+
+  it("gives the bare status when the body is not Telegram's JSON", async () => {
+    const { fetch } = recorder([401]);
+    const err = (await sendTelegram(await ctx(fetch), ["x"]).catch((e: unknown) => e)) as PublicCodeError;
+    expect(err.publicCode).toBe("telegram HTTP 401");
+  });
+
+  it("retries a 429 once after its retry_after", async () => {
+    const sent: number[] = [];
+    const statuses = [429, 200];
+    const fetch = async () => {
+      const status = statuses.shift()!;
+      sent.push(status);
+      return new Response(JSON.stringify(status === 429 ? { ok: false, description: "Too Many Requests: retry after 3", parameters: { retry_after: 3 } } : { ok: true }), { status });
+    };
+    const slept: number[] = [];
+    const c = { ...(await ctx(fetch)), sleep: async (ms: number) => void slept.push(ms) };
+    await sendTelegram(c, ["x"]);
+    expect(sent).toEqual([429, 200]);
+    expect(slept).toEqual([3000]);
+  });
+
   it("never passes on a fetch error, which may carry the URL with the token", async () => {
     const fetch = async (url: string) => {
       throw new TypeError(`fetch failed for ${url}`);
@@ -175,5 +206,18 @@ describe("sendTelegram", () => {
     delete (c.account as { telegram?: unknown }).telegram;
     await expect(sendTelegram(c, ["x"])).rejects.toThrow("no telegram.chat_id");
     expect(sent).toEqual([]);
+  });
+});
+
+describe("renderLogLine", () => {
+  it("names failed stages and their public codes, and nothing else from the stage", () => {
+    const r = applyReport({ applied: applyReport().applied.map((a) => ({ ...a, failed: [] })) });
+    r.stages.push(
+      { stage: "notify telegram", status: "failed", error: "Error: telegram sendMessage failed with HTTP 403 (shop.example.com) (part 1/1)", code: "telegram HTTP 403 Forbidden: bot was kicked from the supergroup chat" },
+      { stage: "apply cloudflare", status: "failed", error: "cloudflare PUT shop.example.com: HTTP 500" },
+    );
+    const line = renderLogLine(r);
+    expect(line).toMatch(/\| failed stages 2 \(notify telegram: telegram HTTP 403 Forbidden: bot was kicked from the supergroup chat; apply cloudflare\)$/);
+    expect(line).not.toContain("shop.example.com");
   });
 });

@@ -4,7 +4,7 @@
 
 import { formatDiagnostic } from "../core/diagnostics.js";
 import { isChange, type PlanOp, type RunContext } from "../core/plan.js";
-import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
+import { PublicCodeError, reportCounts, reportPassed, type RunReport } from "../core/report.js";
 import { allDiagnostics, allOps, applyStopped, brokenStages, byKind, credentialChecks, isInvite, isObserveHeld, KIND_LABEL, opLabel, reportTime } from "./common.js";
 
 export const MESSAGE_MAX = 3800; // Telegram allows 4096; leaves room for the "(1/3) " prefix
@@ -200,11 +200,38 @@ async function post(ctx: RunContext, token: string, payload: Record<string, unkn
   });
 }
 
+/** Longest wait honoured from a 429's retry_after, in seconds. */
+const RETRY_AFTER_MAX = 60;
+
+/**
+ * Telegram's own reason for a failed call ("Forbidden: bot was kicked from the supergroup chat"),
+ * reduced to text that is safe for the public log: letters, digits and a little punctuation, any
+ * run of 5+ digits (a chat or user id) replaced, at most 100 characters. undefined when the body
+ * isn't Telegram's JSON error.
+ */
+export function telegramReason(body: string): { description?: string; retryAfter?: number } {
+  try {
+    const j = JSON.parse(body) as { description?: unknown; parameters?: { retry_after?: unknown } };
+    const raw = typeof j.description === "string" ? j.description : "";
+    const description = raw
+      .replace(/[^A-Za-z0-9 :,.'_-]/g, " ")
+      .replace(/\d{5,}/g, "<id>")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100);
+    const retryAfter = typeof j.parameters?.retry_after === "number" ? j.parameters.retry_after : undefined;
+    return { ...(description ? { description } : {}), ...(retryAfter !== undefined ? { retryAfter } : {}) };
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Sends the messages in order to account.telegram.chat_id with TELEGRAM_BOT_TOKEN, numbering
  * them when there are several. A message whose HTML Telegram rejects (400) is re-sent as plain
- * text. Throws on failure with a fixed message (HTTP status, part number): the token is in the
- * URL, so no error text from fetch is ever passed on.
+ * text; a 429 is retried once after its retry_after (up to a minute). Throws on failure with a
+ * fixed message (HTTP status, Telegram's reason, part number) that is also the stage's public code:
+ * the token is in the URL, so no error text from fetch is ever passed on.
  */
 export async function sendTelegram(ctx: RunContext, messages: string[]): Promise<void> {
   const chatId = ctx.account.telegram?.chat_id;
@@ -214,12 +241,26 @@ export async function sendTelegram(ctx: RunContext, messages: string[]): Promise
     const part = `part ${i + 1}/${messages.length}`;
     const text = messages.length > 1 ? `(${i + 1}/${messages.length}) ${messages[i]}` : messages[i]!;
     let res: Response;
+    let body = "";
     try {
-      res = await post(ctx, token, { chat_id: chatId, text, parse_mode: "HTML" });
+      const html = { chat_id: chatId, text, parse_mode: "HTML" };
+      res = await post(ctx, token, html);
+      if (res.status === 429) {
+        const wait = telegramReason(await res.text()).retryAfter ?? 1;
+        if (wait <= RETRY_AFTER_MAX) {
+          await ctx.sleep(wait * 1000);
+          res = await post(ctx, token, html);
+        }
+      }
       if (res.status === 400) res = await post(ctx, token, { chat_id: chatId, text: stripHtml(text) });
+      if (!res.ok) body = await res.text().catch(() => "");
     } catch {
-      throw new Error(`telegram sendMessage failed: network error (${part})`);
+      throw new PublicCodeError(`telegram sendMessage failed: network error (${part})`, "telegram network error");
     }
-    if (!res.ok) throw new Error(`telegram sendMessage failed with HTTP ${res.status} (${part})`);
+    if (!res.ok) {
+      const why = telegramReason(body).description;
+      const code = `telegram HTTP ${res.status}${why ? ` ${why}` : ""}`;
+      throw new PublicCodeError(`telegram sendMessage failed with HTTP ${res.status}${why ? ` (${why})` : ""} (${part})`, code);
+    }
   }
 }

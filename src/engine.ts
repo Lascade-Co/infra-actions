@@ -34,7 +34,7 @@ import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
-import { newReport, reportPassed, type RunReport } from "./core/report.js";
+import { newReport, PublicCodeError, reportPassed, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
@@ -81,7 +81,8 @@ class Stages {
       return { ok: true, value };
     } catch (e) {
       const status = e instanceof NotImplementedError ? "not-implemented" : "failed";
-      this.report.stages.push({ stage, status, error: this.secrets.redact(errText(e)) });
+      const code = e instanceof PublicCodeError ? this.secrets.redact(e.publicCode) : undefined;
+      this.report.stages.push({ stage, status, error: this.secrets.redact(errText(e)), ...(code ? { code } : {}) });
       return { ok: false };
     }
   }

@@ -1,6 +1,6 @@
 // B7: everything people read. See README.md in this folder.
 //
-// renderLogLine (counts only: the one thing that goes to the public logs) and
+// renderLogLine (counts, plus the names and public codes of failed stages: the one thing that goes to the public logs) and
 // renderBasicDetail (plain fallback detail file) are here; the B7 renderers are in
 // markdown.ts (PR comment, apply summary, drift report) and telegram.ts.
 
@@ -11,16 +11,18 @@ import { renderApplySummary, renderDriftReport, renderPrComment } from "./markdo
 
 export { PR_COMMENT_MARKER, PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
 export { EXPIRY_WARN_DAYS } from "./common.js";
-export { MESSAGE_MAX, packMessages, renderTelegram, sendTelegram, stripHtml } from "./telegram.js";
+export { MESSAGE_MAX, packMessages, renderTelegram, sendTelegram, stripHtml, telegramReason } from "./telegram.js";
 
 /**
- * The single line printed to stdout. Counts and pass/fail ONLY: no names, hostnames, IPs,
- * ids, paths inside the checkout or error text. This is what the public Actions log shows.
+ * The single line printed to stdout. Counts and pass/fail, plus the fixed names of failed stages
+ * and their public codes (StageResult.code): no droplet names, hostnames, IPs, ids, paths inside
+ * the checkout or free error text. This is what the public Actions log shows.
  */
 export function renderLogLine(r: RunReport): string {
   const c = reportCounts(r);
   const notImpl = r.stages.filter((s) => s.status === "not-implemented").length;
-  const failedStages = r.stages.filter((s) => s.status === "failed").length;
+  const failed = r.stages.filter((s) => s.status === "failed");
+  const failedStages = failed.length;
   const parts = [
     `infra ${r.mode}: ${reportPassed(r) ? "PASS" : "FAIL"}`,
     `droplet files ${c.dropletFiles}`,
@@ -32,7 +34,9 @@ export function renderLogLine(r: RunReport): string {
   if (r.oneuptime?.mode === "observe") parts.push("oneuptime observe");
   const inv = r.oneuptime?.invites;
   if (inv) parts.push(`invites sent ${inv.applied.length} failed ${inv.failed.length} not sent ${inv.skipped.length}`);
-  if (failedStages) parts.push(`failed stages ${failedStages}`);
+  // Stage names are fixed strings ("notify telegram", "apply cloudflare"); a code is only ever set
+  // from a PublicCodeError, so both are safe here. Error text stays in the detail file.
+  if (failedStages) parts.push(`failed stages ${failedStages} (${failed.map((s) => (s.code ? `${s.stage}: ${s.code}` : s.stage)).join("; ")})`);
   if (notImpl) parts.push(`stages not implemented ${notImpl}`);
   return parts.join(" | ");
 }

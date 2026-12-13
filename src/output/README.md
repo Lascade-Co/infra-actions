@@ -9,7 +9,7 @@ Telegram gets a summary after every apply (also when it was blocked or failed, s
 
 ## Already written in B0 (keep the rules)
 
-- **`renderLogLine(report)`:** counts and PASS/FAIL **only**. It holds no names, hostnames, IPs, ids, file paths or error text. `test/cli.test.ts` enforces this against every fixture value.
+- **`renderLogLine(report)`:** counts and PASS/FAIL, plus, when stages failed, their fixed stage names (`notify telegram`, `apply cloudflare`) and any public code (`StageResult.code`, set only from a `PublicCodeError`, e.g. `telegram HTTP 403 Forbidden: bot was kicked from the supergroup chat`). It holds no droplet names, hostnames, IPs, ids, file paths or free error text. `test/cli.test.ts` enforces this against every fixture value.
 - **`renderBasicDetail(report)`:** a plain dump of the stages, diagnostics, ops and unmanaged droplets. It's the fallback.
 - **`renderDetail(report)`:** dispatches by mode to the B7 renderers below. It falls back to the basic dump while they throw `NotImplementedError`.
 

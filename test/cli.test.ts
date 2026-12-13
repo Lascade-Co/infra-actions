@@ -155,7 +155,7 @@ describe("cli", () => {
     delete x.modules;
     const code = await main(["check", EXAMPLE_DIR, "--out", join(dir, "r.md")], x);
     expect(code).toBe(1);
-    expect(stdout[0]).toMatch(/failed stages \d+$/);
+    expect(stdout[0]).toMatch(/failed stages \d+ \(observe [a-z]+(; [a-z ]+)*\)$/);
   });
 });
 
