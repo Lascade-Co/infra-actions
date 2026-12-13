@@ -1,5 +1,6 @@
 // What the tool adds to the Worker's behaviour: allow.tunnel routes, service-token exceptions,
-// the zone check, frozen and new droplets, report ops for blocked deletes, apply from ops alone.
+// the zone check, frozen and new droplets, report ops for blocked deletes, authoritative managed
+// tunnels and their per-tunnel delete guard (decision 37), apply from ops alone.
 
 import { describe, expect, it } from "vitest";
 import { applyCloudflare, createCloudflareProvider, observeCloudflare, planCloudflare } from "../../src/cloudflare/index.js";
@@ -11,9 +12,11 @@ import {
   defaultDeny,
   desiredFor,
   droplet,
+  emptyingAllowed,
   ETL_TOKEN,
   exampleFixture,
   FakeCloudflare,
+  GUARDS,
   isAppPost,
   isDnsPost,
   isTunnelPutWith,
@@ -23,6 +26,7 @@ import {
   STAFF_POLICY,
   T_BLR1,
   T_NYC1,
+  T_SFO3,
   testAccount,
   testContext,
   UPTIME_TOKEN,
@@ -118,6 +122,30 @@ describe("allow.tunnel routes", () => {
     await run(f);
     expect(f.apps.some((a) => a.domain === "db-etl.example.com")).toBe(false);
     expect(f.dns[Z_COM]!.some((x) => x.name === "db-etl.example.com")).toBe(false);
+  });
+
+  it("takes over a hand-made rule on the route's name and deletes an undeclared tcp rule in the same tunnel (decision 37)", async () => {
+    const f = withDb();
+    f.tunnels[T_NYC1]!.config = {
+      ingress: [
+        { hostname: "db-etl.example.com", service: "tcp://10.0.0.99:5432" },
+        { hostname: "pg-spike.example.com", service: "tcp://localhost:55432" },
+        { service: "http_status:404" },
+      ],
+      "warp-routing": { enabled: true },
+    };
+    const r = await run(f);
+    expect(r.errors).toEqual([]);
+    expect(r.plan.diagnostics.filter((d) => d.code === "cloudflare-conflict")).toEqual([]);
+    expect(opKeys(r.plan).filter((k) => k.includes("tunnel-ingress")).sort()).toEqual(
+      [`create tunnel-ingress ${T_NYC1} ssh-db.example.com`, `delete tunnel-ingress ${T_NYC1} pg-spike.example.com`, `update tunnel-ingress ${T_NYC1} db-etl.example.com`].sort(),
+    );
+    expect(f.tunnels[T_NYC1]!.config).toEqual({
+      ingress: [{ hostname: "db-etl.example.com", service: "tcp://10.0.0.20:5432" }, { hostname: "ssh-db.example.com", service: "ssh://10.0.0.20:22" }, { service: "http_status:404" }],
+      "warp-routing": { enabled: true },
+    });
+    expect(f.apps.find((x) => x.domain === "db-etl.example.com")?.name).toBe("infra-sync: tunnel db-etl.example.com");
+    expect(changes(await planOnly(f))).toEqual([]);
   });
 
   it("a removed route goes: CNAME, then the route, then the app", async () => {
@@ -287,13 +315,72 @@ describe("frozen and new droplets", () => {
   });
 });
 
+describe("authoritative managed tunnels (decision 37)", () => {
+  it("leaves a tunnel configuration with no ingress key alone until a rule is wanted there, keeping its top-level keys", async () => {
+    const f = exampleFixture();
+    f.tunnels[T_SFO3]!.config = { "warp-routing": { enabled: true } };
+    await run(f);
+    expect(f.writes().some((c) => c.path.includes(T_SFO3))).toBe(false);
+    expect(f.tunnels[T_SFO3]!.config).toEqual({ "warp-routing": { enabled: true } });
+
+    f.droplets.push(droplet(30, "edge.example.com", "sfo3", "10.0.3.5", ["env-prod"]));
+    const r = await run(f);
+    expect(r.errors).toEqual([]);
+    expect(f.tunnels[T_SFO3]!.config).toEqual({
+      "warp-routing": { enabled: true },
+      ingress: [{ hostname: "ssh-edge.example.com", service: "ssh://10.0.3.5:22" }, { service: "http_status:404" }],
+    });
+  });
+});
+
 describe("guard rails", () => {
+  /** n droplets in nyc1 (plus the fixture's), applied once. */
+  async function fleet(n: number): Promise<FakeCloudflare> {
+    const f = exampleFixture();
+    for (let i = 0; i < n; i++) f.droplets.push(droplet(60 + i, `n${i}.example.com`, "nyc1", `10.0.0.${60 + i}`, ["env-prod"]));
+    await run(f);
+    return f;
+  }
+  // The per-tunnel guard is checked on its own: the account-wide rails are opened up.
+  const wide = { ...GUARDS, max_deletes: 1000, max_delete_fraction: 1 };
+
+  it("per tunnel: more than max_tunnel_deletes routes from one tunnel is an error that blocks the apply; the deletes still show", async () => {
+    const f = await fleet(6);
+    f.droplets = f.droplets.filter((d) => !/^n\d\.example\.com$/.test(d.name));
+    const r = await run(f, { account: testAccount({ guards: wide }), apply: false });
+    const guard = r.plan.diagnostics.filter((d) => d.code === "cloudflare-tunnel-guard");
+    expect(guard.map((d) => [d.level, d.message])).toEqual([
+      ["error", expect.stringMatching(new RegExp(`^tunnel ${T_NYC1} \\(nyc1\\): this run would delete 6 of its 7 routes \\(more than guards\\.max_tunnel_deletes=5\\); nothing is applied\\. If this is intended, raise account\\.cloudflare\\.guards\\.max_tunnel_deletes in its own pull request$`))],
+    ]);
+    // The reviewer still sees what would go.
+    expect(opKeys(r.plan, "delete").filter((k) => k.includes("tunnel-ingress"))).toHaveLength(6);
+    // Five is within the limit; raising the limit lifts the block.
+    f.droplets.push(droplet(60, "n0.example.com", "nyc1", "10.0.0.60", ["env-prod"]));
+    expect((await run(f, { account: testAccount({ guards: wide }), apply: false })).errors).toEqual([]);
+    f.droplets = f.droplets.filter((d) => d.name !== "n0.example.com");
+    const raised = await run(f, { account: testAccount({ guards: { ...wide, max_tunnel_deletes: 6 } }) });
+    expect(raised.errors).toEqual([]);
+    expect(f.tunnels[T_NYC1]!.config!.ingress!.map((x) => x.hostname)).toEqual(["ssh-click.example.com", undefined]);
+  });
+
+  it("per tunnel: deleting every route of a tunnel is an error unless allow_emptying_tunnels; a tunnel with no routes never trips it", async () => {
+    const f = await fleet(0);
+    f.droplets = f.droplets.filter((d) => d.name !== "click.example.com");
+    const r = await run(f, { account: testAccount({ guards: wide }), apply: false });
+    expect(r.errors).toEqual([expect.stringMatching(new RegExp(`^tunnel ${T_NYC1} \\(nyc1\\): this run would delete every route it has \\(1\\); nothing is applied\\. If this is intended, set account\\.cloudflare\\.guards\\.allow_emptying_tunnels: true in its own pull request$`))]);
+    const ok = await run(f, { account: emptyingAllowed() });
+    expect(ok.errors).toEqual([]);
+    expect(f.tunnels[T_NYC1]!.config!.ingress).toEqual([{ service: "http_status:404" }]);
+    // Now empty: a tunnel with no routes never trips it.
+    expect((await run(f)).errors).toEqual([]);
+  });
+
   it("deletes over the limit become report ops with the reason (a warning); creates still apply", async () => {
     const f = exampleFixture();
     await run(f);
     f.droplets = f.droplets.filter((d) => d.name !== "click.example.com" && d.name !== "staging.esim.example.com");
     f.droplets.push(droplet(20, "fresh.example.com", "nyc1", "10.0.0.40", ["env-prod"]));
-    const r = await run(f, { account: testAccount({ guards: { max_deletes: 3, max_delete_fraction: 0.3 } }) });
+    const r = await run(f, { account: testAccount({ guards: { max_deletes: 3, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false } }) });
     const reports = r.plan.ops.filter((o) => o.action === "report");
     expect(reports.length).toBeGreaterThan(3);
     expect(reports.every((o) => /not deleted this run: refusing to delete/.test(o.reason))).toBe(true);

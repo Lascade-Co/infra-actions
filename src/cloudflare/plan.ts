@@ -73,7 +73,7 @@ import {
   withPolicyIds,
 } from "./bodies.js";
 import { findDependents, type SiteHosts } from "./dependents.js";
-import { type IngressTarget, isOwnedRule, NOT_FOUND_SERVICE, ownedHostnamesIn } from "./ingress.js";
+import { hostnamesIn, type IngressTarget, NOT_FOUND_SERVICE } from "./ingress.js";
 import { foreignAppsByHost, isToolApp, type TakenHostname, takenHostnames } from "./taken.js";
 import type { AccessApp, CloudflareObserved, Dependent, DnsRecord, InfraTarget, ReadError, TunnelConfiguration, Zone } from "./types.js";
 
@@ -99,6 +99,10 @@ export interface Cfg {
   staffPolicyId: string;
   maxDeletes: number;
   maxDeleteFraction: number;
+  /** Most routes (hostnames) one run may delete from one tunnel (decision 37). */
+  maxTunnelDeletes: number;
+  /** A run may delete every route of a tunnel that has some. */
+  allowEmptyingTunnels: boolean;
   /** name -> token id */
   serviceTokens: Record<string, string>;
   tunnelsByRegion: Record<string, string>;
@@ -271,8 +275,6 @@ export interface Diag {
 
 export interface Plan {
   hosts: HostPlan[];
-  /** domains of the tool's ssh- apps + names of marked ssh- DNS records */
-  ownedHostnames: Set<string>;
   staleDns: Array<{ zoneId: string; record: DnsRecord }>;
   staleIngress: StaleIngress[];
   staleApps: AccessApp[];
@@ -282,14 +284,13 @@ export interface Plan {
   health: HealthPlan[];
   staleHealthApps: AccessApp[];
   web: WebSitePlan[];
-  /** site hosts of "infra-sync: web..." apps + names of marked site CNAMEs + declared hostnames */
-  ownedWebHostnames: Set<string>;
   staleWebDns: Array<{ zoneId: string; record: DnsRecord }>;
   staleWebIngress: StaleIngress[];
   staleWebApps: AccessApp[];
   routes: RoutePlan[];
   routeReports: RouteReport[];
-  ownedRouteHostnames: Set<string>;
+  /** allow.tunnel route hostnames: declared in a file, or carrying a tunnel-route app (planRoutes owns their rules). */
+  routeHostnames: Set<string>;
   staleRouteDns: Array<{ zoneId: string; record: DnsRecord }>;
   staleRouteIngress: StaleIngress[];
   staleRouteApps: AccessApp[];
@@ -342,6 +343,8 @@ export function cfgFrom(account: AccountConfig): Cfg {
     staffPolicyId: cf.staff_policy_id.trim().toLowerCase(),
     maxDeletes: cf.guards.max_deletes,
     maxDeleteFraction: cf.guards.max_delete_fraction,
+    maxTunnelDeletes: cf.guards.max_tunnel_deletes,
+    allowEmptyingTunnels: cf.guards.allow_emptying_tunnels,
     serviceTokens: { ...cf.service_tokens },
     tunnelsByRegion: { ...cf.tunnels },
     account,
@@ -536,34 +539,10 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     }
   }
 
-  // A DNS record carrying the marker is a second proof of ownership: the tool creates the CNAME
-  // only after its ingress rule and deletes it before the rule. This lets a run repair a route whose
-  // Access app was deleted out-of-band instead of calling it foreign.
-  const appOwnedHostnames = new Set(ownedHostnames);
-  for (const [name, list] of dnsByName) {
-    if (name.startsWith("ssh-") && list.some((x) => isOwnedDns(x.record))) ownedHostnames.add(name);
-  }
-
-  // Foreign ingress rules by hostname (in any configured tunnel).
-  const foreignIngress = new Map<string, string>();
-  for (const [tid, tc] of Object.entries(snap.tunnels)) {
-    if (isErr(tc)) continue;
-    for (const r of tc.config?.ingress ?? []) {
-      const h = lc(r.hostname);
-      if (h && !(h.startsWith("ssh-") && ownedHostnames.has(h))) foreignIngress.set(h, tid);
-    }
-  }
-
-  // Routes the tool owns that have lost their Access app: unprotected until repaired. A warning,
-  // not an error: an error would block the very apply that repairs it.
-  for (const [tid, tc] of Object.entries(snap.tunnels)) {
-    if (isErr(tc)) continue;
-    for (const h of ownedHostnamesIn(tc.config, ownedHostnames)) {
-      if (!appOwnedHostnames.has(h)) {
-        diag("warning", "cloudflare-repair", `tunnel ${tid}: route ${h} has no "${NAME_PREFIX}" Access app (deleted out-of-band?); recreating it, or removing the route if that fails`);
-      }
-    }
-  }
+  // The managed tunnels are authoritative (decision 37): every rule with a hostname in a tunnel of
+  // account.yaml is the tool's (only those tunnels are read). Their ssh- hostnames are planned here,
+  // allow.tunnel route hostnames in planRoutes, every other hostname in planWeb.
+  const sshIngressIn = (tc: TunnelConfiguration) => hostnamesIn(tc.config).filter((h) => h.startsWith("ssh-"));
 
   const claimedTargetIds = new Set<string>(); // owned targets matched to a droplet this run (by name or, after a rename, by IP)
   // 4. Per-host plan
@@ -627,7 +606,6 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     const h = c.sshHostname;
     const reasons: string[] = [];
     if (foreignAppHosts.has(h)) reasons.push(`Access app "${foreignAppHosts.get(h)}" already covers ${h}`);
-    if (foreignIngress.has(h)) reasons.push(`tunnel ${foreignIngress.get(h)} has an ingress rule for ${h} that the tool does not own`);
     const foreignDns = (dnsByName.get(h) ?? []).filter((x) => !isOwnedDns(x.record));
     if (foreignDns.length) {
       reasons.push(`DNS ${foreignDns.map((x) => `${x.record.type} ${x.record.name} -> ${x.record.content}`).join(", ")} has no "${DNS_COMMENT_MARKER}" comment; not overwritten`);
@@ -636,7 +614,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     if (dnsErrors.has(c.zoneId)) reasons.push(`DNS records of zone ${c.zone} unavailable`);
     if (reasons.length) {
       hp.hostnameBlocked = reasons.join("; ");
-      const isConflict = foreignAppHosts.has(h) || foreignIngress.has(h) || foreignDns.length > 0;
+      const isConflict = foreignAppHosts.has(h) || foreignDns.length > 0;
       if (isConflict) conflict(c.name, hp.hostnameBlocked);
       else skipped(c.name, `hostname ${h} not managed this run: ${hp.hostnameBlocked}`);
       heldHostnames.add(h);
@@ -786,10 +764,10 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     { diag, conflict, skipped, warn, readError },
   );
 
-  // Taken names, for droplets with a site and droplets about to be created: "foreign" ingress is what the sites' conflicts use;
-  // a foreign app is any app the tool didn't create (so its own healthcheck app on <name>/healthcheck
-  // never takes <name>).
-  const taken = takenHostnames(drops, (h) => (web.recsByName.get(h) ?? []).map((x) => x.record), foreignAppsByHost(snap.apps, isToolApp), web.foreignIngress);
+  // Taken names, for droplets with a site and droplets about to be created: a foreign app is any app
+  // the tool didn't create (so its own healthcheck app on <name>/healthcheck never takes <name>).
+  // Tunnel rules never take a name: the managed tunnels are the tool's (decision 37).
+  const taken = takenHostnames(drops, (h) => (web.recsByName.get(h) ?? []).map((x) => x.record), foreignAppsByHost(snap.apps, isToolApp));
 
   // 5. Stale objects (owned, and no longer wanted)
   const wantedHost = new Map(hosts.filter((x) => !x.hostnameBlocked).map((x) => [x.sshHostname, x]));
@@ -807,13 +785,30 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   const staleIngress: StaleIngress[] = [];
   for (const [tid, tc] of Object.entries(snap.tunnels)) {
     if (isErr(tc)) continue;
-    for (const h of new Set(ownedHostnamesIn(tc.config, ownedHostnames))) {
+    for (const h of sshIngressIn(tc)) {
       const w = wantedHost.get(h);
       if (w) {
         if (w.tunnelId !== tid) staleIngress.push({ tunnelId: tid, hostname: h, reason: "moved" });
       } else if (!keepHost(h)) {
         staleIngress.push({ tunnelId: tid, hostname: h, reason: "gone" });
       }
+    }
+  }
+
+  // SSH routes with no Access app on their name (deleted out-of-band?): unprotected until repaired.
+  // A warning, not an error: an error would block the very apply that repairs it. A route under
+  // someone else's Access app is held (a conflict above), not unprotected.
+  const goneSsh = new Set(staleIngress.map((x) => `${x.tunnelId} ${x.hostname}`));
+  for (const [tid, tc] of Object.entries(snap.tunnels)) {
+    if (isErr(tc)) continue;
+    for (const h of sshIngressIn(tc)) {
+      if (ownedHostnames.has(h) || foreignAppHosts.has(h)) continue;
+      const next = goneSsh.has(`${tid} ${h}`)
+        ? "removing it"
+        : wantedHost.get(h)?.tunnelId === tid
+          ? "recreating it, or removing the route if that fails"
+          : "kept as it is: its SSH route is not managed this run";
+      diag("warning", "cloudflare-repair", `tunnel ${tid}: route ${h} has no "${NAME_PREFIX}" Access app (deleted out-of-band?); ${next}`);
     }
   }
 
@@ -858,7 +853,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     routes.staleRouteApps.length;
   let ownedIngressCount = 0;
   for (const tc of Object.values(snap.tunnels)) {
-    if (!isErr(tc)) ownedIngressCount += ownedHostnamesIn(tc.config, ownedHostnames).length;
+    if (!isErr(tc)) ownedIngressCount += sshIngressIn(tc).length;
   }
   let ownedDnsCount = 0;
   for (const list of dnsByName.values()) ownedDnsCount += list.filter((x) => isOwnedDns(x.record)).length;
@@ -911,6 +906,32 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   // failure is already an error above.
   if (deletionBlockReason && deleteCount > 0) diag("warning", "cloudflare-guard", deletionBlockReason);
 
+  // 6b. Per-tunnel mass-delete guard (decision 37). The managed tunnels are authoritative, so a bad
+  // desired state (say a loader bug that yields no sites) would delete their routes. An error, which
+  // blocks the whole apply, when one run would delete more than guards.max_tunnel_deletes routes
+  // (hostnames, "gone" or "moved") from one tunnel, or every route of a tunnel that has some unless
+  // guards.allow_emptying_tunnels. Counted whether or not the guard rails above hold deletes back.
+  const regionOf = new Map(Object.entries(cfg.tunnelsByRegion).map(([region, tid]) => [tid, region]));
+  for (const [tid, tc] of Object.entries(snap.tunnels)) {
+    if (isErr(tc)) continue;
+    const names = hostnamesIn(tc.config);
+    const deleting = new Set([...staleIngress, ...web.staleWebIngress, ...routes.staleRouteIngress].filter((x) => x.tunnelId === tid).map((x) => x.hostname));
+    const where = `tunnel ${tid}${regionOf.has(tid) ? ` (${regionOf.get(tid)})` : ""}`;
+    if (deleting.size > cfg.maxTunnelDeletes) {
+      diag(
+        "error",
+        "cloudflare-tunnel-guard",
+        `${where}: this run would delete ${deleting.size} of its ${names.length} routes (more than guards.max_tunnel_deletes=${cfg.maxTunnelDeletes}); nothing is applied. If this is intended, raise account.cloudflare.guards.max_tunnel_deletes in its own pull request`,
+      );
+    } else if (names.length && deleting.size === names.length && !cfg.allowEmptyingTunnels) {
+      diag(
+        "error",
+        "cloudflare-tunnel-guard",
+        `${where}: this run would delete every route it has (${names.length}); nothing is applied. If this is intended, set account.cloudflare.guards.allow_emptying_tunnels: true in its own pull request`,
+      );
+    }
+  }
+
   // 7. Who may SSH into each droplet now and after this apply (the PR comment shows the change).
   // Unwanted apps stay when they are kept for a target, and all of them when deletions are blocked.
   const appsAfter: AccessApp[] = [
@@ -925,7 +946,6 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
 
   return {
     hosts,
-    ownedHostnames,
     staleDns,
     staleIngress,
     staleApps,
@@ -935,13 +955,12 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     health,
     staleHealthApps,
     web: web.sites,
-    ownedWebHostnames: web.ownedWebHostnames,
     staleWebDns: web.staleWebDns,
     staleWebIngress: web.staleWebIngress,
     staleWebApps: web.staleWebApps,
     routes: routes.routes,
     routeReports: routes.reports,
-    ownedRouteHostnames: routes.ownedRouteHostnames,
+    routeHostnames: routes.routeHosts,
     staleRouteDns: routes.staleRouteDns,
     staleRouteIngress: routes.staleRouteIngress,
     staleRouteApps: routes.staleRouteApps,
@@ -1061,7 +1080,6 @@ export interface WebCand {
 
 interface WebResult {
   sites: WebSitePlan[];
-  ownedWebHostnames: Set<string>;
   staleWebDns: Array<{ zoneId: string; record: DnsRecord }>;
   staleWebIngress: StaleIngress[];
   staleWebApps: AccessApp[];
@@ -1071,8 +1089,6 @@ interface WebResult {
   ownerOf: (h: string) => string;
   /** Every record of every zone read, by name (lowercase). */
   recsByName: Map<string, Array<{ zoneId: string; record: DnsRecord }>>;
-  /** Hostname -> tunnel id of an ingress rule the tool does not own (what the sites' conflicts use). */
-  foreignIngress: Map<string, string>;
 }
 
 interface Sink {
@@ -1146,9 +1162,9 @@ export function planWeb(
   /** The droplet has a site (a web section): the Worker's web tag. */
   const hasSite = (name: string) => Object.hasOwn(sitesCfg, lc(name));
 
-  // Guard rail 1: names in any zone that point at a site ("dependents"). Worked out before ownership,
-  // because an implicit extra hostname (a proxied CNAME to a site hostname) is owned by the same
-  // declaration rule as a hostname listed in a droplet file, and needs a route before the site's cutover.
+  // Guard rail 1: names in any zone that point at a site ("dependents"). An implicit extra hostname
+  // (a proxied CNAME to a site hostname) is claimed like a hostname listed in a droplet file, and
+  // needs a route before the site's cutover.
   const oneLevel = (h: string) => {
     const f = flattenName(h, zoneNames);
     return f.ok && !h.slice(0, h.length - f.zone.length - 1).includes(".");
@@ -1187,51 +1203,29 @@ export function planWeb(
     if (!ownerByHost.has(d.name)) ownerByHost.set(d.name, d.site);
   }
 
-  // Ownership of site routes: an "infra-sync: web..." app or a marked site CNAME for that exact host.
-  // (The healthcheck bypass app does NOT count: it sits on <droplet name>/healthcheck.)
-  const ownedWebHostnames = new Set(ownedAppHosts);
+  // The site CNAMEs the tool owns (marked). The healthcheck bypass app sits on <droplet name>/healthcheck.
   let ownedDnsCount = 0;
   for (const [name, list] of recsByName) {
     if (routeHosts.has(name)) continue; // an allow.tunnel route's CNAME (planRoutes)
-    const n = list.filter((x) => isOwnedWebDns(x.record)).length;
-    if (n) {
-      ownedWebHostnames.add(name);
-      ownedDnsCount += n;
-    }
+    ownedDnsCount += list.filter((x) => isOwnedWebDns(x.record)).length;
   }
-  // Ownership by declaration: an extra hostname listed in a reviewed droplet file under a droplet with
-  // a site is the tool's. Brand hostnames of public sites have no Access app, and no marked CNAME before
-  // cutover, so nothing else could prove it. Never a droplet's own name (any droplet's), never ssh-/vpc-.
-  const declaredHosts = new Set<string>();
-  for (const [name, s] of Object.entries(sitesCfg)) {
-    if (!dropletNames.has(lc(name))) continue;
-    for (const raw of s.extraHostnames) {
-      const h = lc(raw);
-      if (!isReservedName(h) && !dropletNames.has(h)) declaredHosts.add(h);
-    }
-  }
-  for (const h of implicitHosts) declaredHosts.add(h); // never a droplet name or ssh-/vpc- (checked in findDependents)
-  for (const h of declaredHosts) ownedWebHostnames.add(h);
 
-  const noSsh = new Set<string>();
-  const foreignIngress = new Map<string, string>();
-  const ownedRoutes = new Map<string, string[]>(); // host -> tunnels carrying an owned route (group)
+  // Site routes: the managed tunnels are authoritative (decision 37), so every hostname in them that
+  // is not ssh- (buildPlan) or an allow.tunnel route (planRoutes) is planned here: wanted, held, or
+  // stale (deleted). No Access app or marked CNAME is needed to prove a route is the tool's.
+  const ownedRoutes = new Map<string, string[]>(); // host -> tunnels carrying a route (group) for it
   const notFoundRoutes = new Set<string>(); // `${tid} ${host}`: the host's rules include a 404 path rule
   let ownedRouteCount = 0;
   for (const [tid, tc] of Object.entries(snap.tunnels)) {
     if (isErr(tc)) continue;
     for (const r of tc.config?.ingress ?? []) {
       const h = lc(r.hostname);
-      if (!h) continue;
+      if (!h || h.startsWith("ssh-") || routeHosts.has(h)) continue;
       if (r.path && r.service === NOT_FOUND_SERVICE) notFoundRoutes.add(`${tid} ${h}`);
-      if (isOwnedRule(r, noSsh, ownedWebHostnames)) {
-        // A host's rules (404 path rules + main rule) are one route.
-        if (!(ownedRoutes.get(h) ?? []).includes(tid)) {
-          ownedRoutes.set(h, [...(ownedRoutes.get(h) ?? []), tid]);
-          ownedRouteCount++;
-        }
-      } else if (!foreignIngress.has(h)) {
-        foreignIngress.set(h, tid);
+      // A host's rules (404 path rules + main rule) are one route.
+      if (!(ownedRoutes.get(h) ?? []).includes(tid)) {
+        ownedRoutes.set(h, [...(ownedRoutes.get(h) ?? []), tid]);
+        ownedRouteCount++;
       }
     }
   }
@@ -1317,9 +1311,10 @@ export function planWeb(
       pathApps.push({ kind: a.needsLogin ? "admin" : "exception", rule: a, dest: h + a.norm, gating });
     }
 
-    // Fail closed: a route or gating Access app the tool does not own => nothing for this hostname.
+    // Fail closed: a gating Access app the tool does not own => nothing for this hostname. A site
+    // open to everyone with nothing that needs a login has no gating app: it gets its route and
+    // CNAME like any other site (decision 37: the route needs no app to prove it is the tool's).
     const reasons: string[] = [];
-    if (foreignIngress.has(h)) reasons.push(`tunnel ${foreignIngress.get(h)} has an ingress rule for ${h} that the tool does not own`);
     const appName = (x: PathApp) => `${x.kind === "admin" ? WEB_ADMIN_APP_PREFIX : WEB_EXCEPTION_APP_PREFIX}${h}${x.rule.path}`;
     const gating: Array<{ dest: string; name: string }> = [
       ...(site.rootOpen ? [] : [{ dest: h, name: WEB_APP_PREFIX + h }]),
@@ -1328,16 +1323,6 @@ export function planWeb(
     for (const g of gating) {
       const f = foreignDest.get(g.dest);
       if (f) reasons.push(`Access app "${f}" already covers ${g.dest}; rename it to "${g.name}" to let the tool adopt it, or delete it`);
-    }
-    if (!gating.length && !notFoundPaths.length) {
-      // e.g. "/": [everyone] and nothing that needs a login: no Access app and no 404 rule would prove
-      // the route is the tool's (the Worker refused such a site too).
-      out.warn(
-        `${h}: web.access opens the whole site to everyone and nothing on it needs a login, so no Access app or 404 rule would mark its route as the tool's; nothing created for it (add a path that needs a login, e.g. "/admin": [staff])`,
-        c.name,
-      );
-      blockedHosts.add(h);
-      continue;
     }
     if (reasons.length) {
       out.conflict(c.name, `site ${h}: ${reasons.join("; ")}; nothing created for it`);
@@ -1473,35 +1458,22 @@ export function planWeb(
     out.warn(
       ownedDnsNames.has(h)
         ? `${h}: no web section but still on the tunnel; to roll back re-add its A record in place of the "${DNS_COMMENT_MARKER}" CNAME, then remove its tunnel route and "infra-sync: web..." Access apps by hand (or add the web section back)`
-        : `${h}: no web section; its "infra-sync: web..." Access apps and tunnel route are kept while the droplet exists (the apps still apply if ${h} is proxied); remove them by hand if the site should leave Access`,
+        : ownedAppHosts.has(h)
+          ? `${h}: no web section; its "infra-sync: web..." Access apps and tunnel route are kept while the droplet exists (the apps still apply if ${h} is proxied); remove them by hand if the site should leave Access`
+          : `${h}: no web section; its tunnel route is kept while the droplet exists; remove it by hand if the site should leave the tunnel (or add the web section back)`,
     );
   }
 
-  // Routes that lost every site app (deleted out-of-band): unprotected until repaired. A warning:
-  // an error would block the apply that repairs it.
+  // Wanted sites that gate someone out but have lost every site app (deleted out-of-band):
+  // unprotected until repaired. A warning: an error would block the apply that repairs it. A site
+  // open to everyone has no app to lose, and an extra hostname's 404 rules need none.
   for (const [h, tids] of ownedRoutes) {
     if (ownedAppHosts.has(h)) continue;
-    if (wanted.get(h)?.ingress.notFoundPaths?.length) continue;
-    const next = wanted.has(h)
-      ? "recreating its Access apps, or removing the route if that fails"
-      : held.has(h)
-        ? "nothing recreates them while the droplet has no web section; add it back or remove the route by hand"
-        : "removing it";
+    const w = wanted.get(h);
+    if (!w || w.ingress.notFoundPaths?.length || !w.apps.some((a) => a.gating)) continue;
     for (const tid of tids) {
       if (notFoundRoutes.has(`${tid} ${h}`)) continue;
-      out.diag("warning", "cloudflare-repair", `tunnel ${tid}: site route ${h} has no "infra-sync: web..." Access app (deleted out-of-band?); ${next}`);
-    }
-  }
-
-  // A route built for an extra hostname (404 path rules before it) that the tool can no longer prove it
-  // owns: kept as it is, like any rule the tool does not own.
-  for (const [tid, tc] of Object.entries(snap.tunnels)) {
-    if (isErr(tc)) continue;
-    for (const h of new Set((tc.config?.ingress ?? []).map((r) => lc(r.hostname)))) {
-      if (!h || isReservedName(h) || routeHosts.has(h) || ownedWebHostnames.has(h) || !notFoundRoutes.has(`${tid} ${h}`)) continue;
-      out.warn(
-        `${h}: tunnel ${tid} has a route with 404 rules for protected paths, but the tool can no longer prove it owns it (${h} is not declared under a droplet with a site, has no Access app and no "${DNS_COMMENT_MARKER}" CNAME); kept as it is. Remove it by hand if the site should leave the tunnel, or declare it again`,
-      );
+      out.diag("warning", "cloudflare-repair", `tunnel ${tid}: site route ${h} has no "infra-sync: web..." Access app (deleted out-of-band?); recreating its Access apps, or removing the route if that fails`);
     }
   }
 
@@ -1517,7 +1489,8 @@ export function planWeb(
   const staleWebIngress: StaleIngress[] = [];
   for (const [tid, tc] of Object.entries(snap.tunnels)) {
     if (isErr(tc)) continue;
-    for (const h of new Set(ownedHostnamesIn(tc.config, noSsh, ownedWebHostnames))) {
+    for (const h of hostnamesIn(tc.config)) {
+      if (h.startsWith("ssh-") || routeHosts.has(h)) continue; // buildPlan, planRoutes
       const w = wanted.get(h);
       if (w) {
         if (w.tunnelId !== tid) staleWebIngress.push({ tunnelId: tid, hostname: h, reason: "moved" });
@@ -1542,7 +1515,6 @@ export function planWeb(
 
   return {
     sites,
-    ownedWebHostnames,
     staleWebDns,
     staleWebIngress,
     staleWebApps,
@@ -1551,7 +1523,6 @@ export function planWeb(
     dependents: scan.dependents,
     ownerOf,
     recsByName,
-    foreignIngress,
   };
 }
 
@@ -1560,10 +1531,8 @@ export function planWeb(
 interface RouteResult {
   routes: RoutePlan[];
   reports: RouteReport[];
-  /** Hostnames that belong to routes: declared in a file, or carrying a tunnel-route app. */
+  /** Hostnames that belong to routes: declared in a file, or carrying a tunnel-route app. Their tunnel rules are planned here. */
   routeHosts: Set<string>;
-  /** Route hostnames whose ingress rules the tool owns (a route app, or a marked CNAME on a declared route). */
-  ownedRouteHostnames: Set<string>;
   staleRouteDns: Array<{ zoneId: string; record: DnsRecord }>;
   staleRouteIngress: StaleIngress[];
   staleRouteApps: AccessApp[];
@@ -1609,30 +1578,19 @@ function planRoutes(
     if (!recs || isErr(recs)) continue;
     for (const r of recs) recsByName.set(lc(r.name), [...(recsByName.get(lc(r.name)) ?? []), { zoneId: z.id, record: r }]);
   }
-  const ownedRouteHostnames = new Set<string>(ownedByHost.keys());
   let ownedDnsCount = 0;
-  for (const h of routeHosts) {
-    const n = (recsByName.get(h) ?? []).filter((x) => isOwnedWebDns(x.record)).length;
-    if (n) {
-      ownedRouteHostnames.add(h);
-      ownedDnsCount += n;
-    }
-  }
+  for (const h of routeHosts) ownedDnsCount += (recsByName.get(h) ?? []).filter((x) => isOwnedWebDns(x.record)).length;
   const foreignApps = new Map<string, string>();
   for (const a of snap.apps) {
     if (isOwnedRouteApp(a)) continue;
     for (const d of appDestinations(a)) foreignApps.set(d, a.name ?? a.id);
   }
-  const foreignIngress = new Map<string, string>();
+  // The managed tunnels are authoritative (decision 37): every rule for a route hostname is the tool's.
   const ownedIngress = new Map<string, string[]>();
   for (const [tid, tc] of Object.entries(snap.tunnels)) {
     if (isErr(tc)) continue;
-    for (const r of tc.config?.ingress ?? []) {
-      const h = lc(r.hostname);
-      if (!h || !routeHosts.has(h)) continue;
-      if (ownedRouteHostnames.has(h)) {
-        if (!(ownedIngress.get(h) ?? []).includes(tid)) ownedIngress.set(h, [...(ownedIngress.get(h) ?? []), tid]);
-      } else if (!foreignIngress.has(h)) foreignIngress.set(h, tid);
+    for (const h of hostnamesIn(tc.config)) {
+      if (routeHosts.has(h) && !h.startsWith("ssh-")) ownedIngress.set(h, [...(ownedIngress.get(h) ?? []), tid]);
     }
   }
 
@@ -1678,7 +1636,6 @@ function planRoutes(
     const reasons: string[] = [];
     const fa = foreignApps.get(h);
     if (fa) reasons.push(`Access app "${fa}" already covers ${h}`);
-    if (foreignIngress.has(h)) reasons.push(`tunnel ${foreignIngress.get(h)} has an ingress rule for ${h} that the tool does not own`);
     const recs = recsByName.get(h) ?? [];
     const foreignDns = recs.filter((x) => !isOwnedWebDns(x.record));
     if (foreignDns.length) reasons.push(`DNS ${foreignDns.map((x) => `${x.record.type} ${x.record.name}`).join(", ")} has no "${DNS_COMMENT_MARKER}" comment; not overwritten`);
@@ -1744,7 +1701,6 @@ function planRoutes(
     routes,
     reports,
     routeHosts,
-    ownedRouteHostnames,
     staleRouteDns,
     staleRouteIngress,
     staleRouteApps,

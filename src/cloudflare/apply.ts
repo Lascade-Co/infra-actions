@@ -139,7 +139,6 @@ export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResu
       }
       const upserts = new Map<string, UpsertTarget>();
       const removes = new Set<string>();
-      const owned = new Set<string>();
       const included: PlanOp[] = [];
       const alreadyDone: PlanOp[] = [];
       for (const op of runnable) {
@@ -156,7 +155,6 @@ export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResu
         }
         if (op.action === "delete") removes.add(h);
         else upserts.set(h, { rules: after });
-        if (op.action !== "create") owned.add(h);
         included.push(op);
       }
       const removalOps: PlanOp[] = [];
@@ -169,24 +167,21 @@ export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResu
           continue;
         }
         removes.add(r.hostname);
-        owned.add(r.hostname);
         removalOps.push(op);
       }
-      const merged = mergeIngress(fresh.config, { upserts, removes, owned, ownedWeb: owned });
-      const conflicted = included.filter((op) => merged.conflicts.includes(hostOf(op)));
-      for (const op of conflicted) fail(op, `tunnel ${tid}: ${hostOf(op)} collides with a rule the tool does not own`);
-      const written = included.filter((op) => !conflicted.includes(op));
+      // Only the hostnames of this apply's ops change; every other rule is written back as it is.
+      const merged = mergeIngress(fresh.config, { upserts, removes });
       for (const op of alreadyDone) ok(op);
       if (!merged.changed) {
-        for (const op of written) ok(op);
+        for (const op of included) ok(op);
         continue;
       }
       try {
         await cf.putTunnelConfig(tid, merged.config);
-        for (const op of written) ok(op);
+        for (const op of included) ok(op);
         applied.push(...removalOps);
       } catch (e) {
-        for (const op of written) fail(op, `tunnel ${tid} configuration: ${errText(e)}`);
+        for (const op of included) fail(op, `tunnel ${tid} configuration: ${errText(e)}`);
         for (const op of removalOps) failed.push({ op, error: `tunnel ${tid} configuration: ${errText(e)}` });
       }
     }

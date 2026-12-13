@@ -1,13 +1,13 @@
 // Taken hostnames: a droplet name or web.hostnames entry the PR introduces that something the tool
-// didn't create already holds in Cloudflare (an Access app, a tunnel ingress rule, a DNS record) is a
-// `hostname-taken` error. Names the PR doesn't introduce keep today's warnings. The name of an existing
+// didn't create already holds in Cloudflare (an Access app or a DNS record) is a `hostname-taken`
+// error. A rule in a managed tunnel never takes a name: those tunnels are the tool's (decision 37). Names the PR doesn't introduce keep today's warnings. The name of an existing
 // droplet without a site isn't checked: the tool writes nothing there. Everything here is fake.
 
 import { describe, expect, it } from "vitest";
 import type { ModulePlan } from "../../src/core/plan.js";
 import { pointsAtDroplet } from "../../src/cloudflare/taken.js";
 import type { DnsRecord } from "../../src/cloudflare/types.js";
-import { droplet, exampleFixture, type FakeCloudflare, planOnly, run, T_NYC1, testAccount, Z_COM, Z_NET } from "./fake.js";
+import { droplet, exampleFixture, type FakeCloudflare, opKeys, planOnly, run, T_NYC1, testAccount, Z_COM, Z_NET } from "./fake.js";
 
 const NEW = "new.example.com";
 const SHOP = "shop.example.com";
@@ -58,12 +58,13 @@ describe("hostname-taken", () => {
     expect(codes(p, "cloudflare-conflict")).toEqual([expect.stringContaining(`site ${BRAND}: Access app "Infra UI" already covers ${BRAND}`)]);
   });
 
-  it("errors when a foreign tunnel ingress rule serves the name", async () => {
+  it("never cites a rule in a managed tunnel: the rule becomes the site's route", async () => {
     const f = withSite(NEW);
     f.tunnels[T_NYC1]!.config!.ingress!.unshift({ hostname: NEW, service: "http://10.0.0.99:80" });
     const p = await plan(f, [NEW]);
-    expect(taken(p)).toEqual([expect.objectContaining({ level: "error", path: "name", droplet: NEW })]);
-    expect(taken(p)[0]!.message).toContain(`tunnel ${T_NYC1}`);
+    expect(taken(p)).toEqual([]);
+    expect(codes(p, "cloudflare-conflict")).toEqual([]);
+    expect(opKeys(p, "update")).toContain(`update tunnel-ingress ${T_NYC1} ${NEW}`);
   });
 
   it("only warns, as today, for the same taken name when it isn't introduced", async () => {
@@ -129,7 +130,7 @@ describe("hostname-taken", () => {
     expect(taken(p)).toEqual([expect.objectContaining({ level: "error", path: "name", droplet: "db.example.com", file: "droplets/db.example.com.yaml" })]);
     const m = taken(p)[0]!.message;
     expect(m).toContain(`"Legacy DB"`);
-    expect(m).toContain(`tunnel ${T_NYC1}`);
+    expect(m).not.toContain("tunnel");
     expect(m).toContain("TXT db.example.com -> v=spf1 -all");
     expect(m).toContain("A db.example.com -> 203.0.113.11");
   });

@@ -34,11 +34,7 @@ import {
 
 const PILOT = "staging-pilot.example.com";
 const PILOT_IP = "10.0.1.40";
-const MANUAL_DASHBOARD = {
-  hostname: "manual-dashboard.example.com",
-  service: "https://10.0.1.13:443",
-  originRequest: { originServerName: "dashboard.internal.example.com" },
-};
+const SSH_ESIM = { hostname: "ssh-staging-esim.example.com", service: "ssh://10.0.1.5:22" };
 
 const pilot = (tags: string[], region = "blr1", ip = PILOT_IP) => droplet(40, PILOT, region, ip, ["env-staging", ...tags]);
 const withPilot = (tags: string[], sites: Record<string, SiteCfg> = {}) => {
@@ -91,8 +87,9 @@ describe("sites: staff", () => {
     expect(siteDns(f, PILOT)).toEqual([
       expect.objectContaining({ type: "CNAME", content: `${T_BLR1}.cfargotunnel.com`, proxied: true, ttl: 1, comment: "managed-by:infra-sync" }),
     ]);
-    // The manual rule with originRequest is untouched and still first; the SSH side still exists.
-    expect(f.tunnels[T_BLR1]!.config?.ingress?.[0]).toEqual(MANUAL_DASHBOARD);
+    // The other droplet's route is still first, WARP routing (a top-level key) survives; the SSH side still exists.
+    expect(f.tunnels[T_BLR1]!.config?.ingress?.[0]).toEqual(SSH_ESIM);
+    expect(f.tunnels[T_BLR1]!.config?.["warp-routing"]).toEqual({ enabled: true });
     expect(appAt(f, "ssh-staging-pilot.example.com")).toBeDefined();
     expect(applied(r)).toEqual(
       expect.arrayContaining([`create access-app ${PILOT}`, `create tunnel-ingress ${T_BLR1} ${PILOT}`, `create dns-record CNAME ${PILOT}`]),
@@ -182,21 +179,23 @@ describe("sites: staff", () => {
     expect(siteDns(f, PILOT)[0]).toMatchObject({ type: "CNAME", content: `${T_BLR1}.cfargotunnel.com`, proxied: true });
   });
 
-  it("never touches a manual rule; giving that droplet a site is a conflict with nothing created", async () => {
+  it("adopts a hand-made rule on the site's name (decision 37): its originRequest becomes what the file implies, apps and CNAME follow", async () => {
     const f = exampleFixture();
     const name = "manual-dashboard.example.com";
+    f.tunnels[T_BLR1]!.config!.ingress!.unshift({ hostname: name, service: "https://10.0.1.13:443", originRequest: { originServerName: "dashboard.internal.example.com" } });
     f.droplets.push(droplet(43, name, "blr1", "10.0.1.13", ["env-staging", "web-staff"]));
-    for (let n = 0; n < 2; n++) {
-      const r = await run(f);
-      expect(diags(r, "cloudflare-conflict").join("\n")).toMatch(
-        new RegExp(`site ${name.replace(/\./g, "\\.")}: tunnel ${T_BLR1} has an ingress rule for ${name.replace(/\./g, "\\.")} that the tool does not own`),
-      );
-      expect(r.plan.diagnostics.find((d) => d.code === "cloudflare-conflict")?.level).toBe("warning");
-      expect(f.tunnels[T_BLR1]!.config?.ingress?.[0]).toEqual(MANUAL_DASHBOARD);
-      expect(rules(f, name)).toHaveLength(1);
-    }
-    expect(f.writes().some(isAppPost(name))).toBe(false);
-    expect(f.writes().some(isDnsPost(name))).toBe(false);
+    const r = await run(f);
+    expect(diags(r, "cloudflare-conflict")).toEqual([]);
+    expect(r.errors).toEqual([]);
+    // Unprotected until its app is created: the repair warning says so.
+    expect(diags(r, "cloudflare-repair").join("\n")).toMatch(/site route manual-dashboard\.example\.com has no "infra-sync: web\.\.\." Access app/);
+    expect(applied(r)).toEqual(expect.arrayContaining([`create access-app ${name}`, `update tunnel-ingress ${T_BLR1} ${name}`, `create dns-record CNAME ${name}`]));
+    expect(rules(f, name)).toEqual([{ hostname: name, service: "https://10.0.1.13:443", originRequest: { noTLSVerify: true } }]);
+    // Steady on the next run.
+    const before = f.calls.length;
+    const again = await run(f);
+    expect(newWrites(f, before)).toEqual([]);
+    expect(diags(again, "cloudflare-repair")).toEqual([]);
   });
 
   it("fails closed: if the site app cannot be created, no route and no DNS", async () => {
@@ -220,7 +219,7 @@ describe("sites: staff", () => {
     expect(diags(r, "cloudflare-repair").join("\n")).toMatch(/site route staging-pilot\.example\.com has no "infra-sync: web\.\.\." Access app/);
     expect(r.errors).toEqual([]);
     expect(route(f, PILOT)).toBeUndefined();
-    expect(f.tunnels[T_BLR1]!.config?.ingress?.[0]).toEqual(MANUAL_DASHBOARD);
+    expect(f.tunnels[T_BLR1]!.config?.ingress?.[0]).toEqual(SSH_ESIM);
     expect(r.result.applied.find((o) => o.kind === "tunnel-ingress")?.reason).toMatch(/fail closed/);
   });
 });
@@ -359,7 +358,7 @@ describe("sites: exposure changes and removal", () => {
     expect(f.waf[Z_COM]!.rules).toEqual([]);
     expect(route(f, PILOT)).toBeUndefined();
     expect(f.apps.some((a) => (a.name ?? "").includes(PILOT))).toBe(false);
-    expect(f.tunnels[T_BLR1]!.config?.ingress?.[0]).toEqual(MANUAL_DASHBOARD);
+    expect(f.tunnels[T_BLR1]!.config?.ingress).toEqual([SSH_ESIM, { service: "http_status:404" }]);
   });
 
   it("an unreadable zone listing blocks all deletions and that zone's sites", async () => {
@@ -402,12 +401,27 @@ describe("sites: exposure changes and removal", () => {
     );
   });
 
-  it("a public site with no usable protected path gets nothing (never a route without a login)", async () => {
-    const f = withPilot(["web-public", "ci-deploy"], { [PILOT]: { protected_paths: ["/healthcheck"] } });
+  it("a site open to everyone with nothing that needs a login gets its route and CNAME like any other (decision 37)", async () => {
+    const BRAND = "open-brand.example.net";
+    const f = withPilot(["web-public"]);
+    f.web[PILOT] = { hostnames: [BRAND], access: { "/": ["everyone"] } };
     const r = await run(f);
-    expect(r.warnings.join("\n")).toMatch(/nothing on it needs a login/);
-    expect(route(f, PILOT)).toBeUndefined();
-    expect(siteDns(f, PILOT)).toEqual([]);
+    expect(r.errors).toEqual([]);
+    expect(r.result.failed).toEqual([]);
+    // No warning beyond the fixture's unrelated "skipped" one, and no login-path advice.
+    expect(r.plan.diagnostics.filter((d) => d.level === "warning" && d.code !== "cloudflare-skipped")).toEqual([]);
+    expect(r.warnings.join("\n")).not.toMatch(/needs a login/);
+    for (const [host, zone] of [[PILOT, Z_COM], [BRAND, Z_NET]] as const) {
+      expect(rules(f, host)).toEqual([{ hostname: host, service: `https://${PILOT_IP}:443`, originRequest: { noTLSVerify: true } }]);
+      expect(siteDns(f, host, zone)).toEqual([expect.objectContaining({ type: "CNAME", content: `${T_BLR1}.cfargotunnel.com`, proxied: true })]);
+      expect(f.apps.some((a) => (a.domain ?? "").startsWith(host))).toBe(false);
+    }
+    // A second run changes nothing and warns about nothing (no "lost its Access app" repair).
+    const before = f.calls.length;
+    const again = await run(f);
+    expect(newWrites(f, before)).toEqual([]);
+    expect(changes(again.plan)).toEqual([]);
+    expect(again.plan.diagnostics.filter((d) => d.level === "warning" && d.code !== "cloudflare-skipped")).toEqual([]);
   });
 
   it("switching staff -> public creates the /admin app before deleting the whole-host app; the route stays", async () => {
@@ -516,12 +530,11 @@ describe("sites: public extra hostnames (404 instead of the staff login)", () =>
     expect(f.apps.filter((a) => (a.domain ?? "").startsWith(EXTRA)).map((a) => a.name)).toEqual([`infra-sync: web-exception ${EXTRA}/api/webhooks/payments/`]);
     expect(f.writes().some((c) => (c.body?.name ?? "").startsWith(`infra-sync: web-admin ${EXTRA}`))).toBe(false);
 
-    // The group: 404 path rule immediately before the main rule; manual rule first, catch-all last.
+    // The group: 404 path rule immediately before the main rule; catch-all last.
     const ing = f.tunnels[T_BLR1]!.config!.ingress!;
     const at = ing.findIndex((x) => x.hostname === EXTRA);
     expect(ing.slice(at, at + 2)).toEqual([notFound(EXTRA), httpMain(EXTRA)]);
     expect(rules(f, EXTRA)).toHaveLength(2);
-    expect(ing[0]).toEqual(MANUAL_DASHBOARD);
     expect(ing.at(-1)).toEqual({ service: "http_status:404" });
 
     // Route before CNAME; the route is one op (the whole group).
@@ -598,33 +611,34 @@ describe("sites: public extra hostnames (404 instead of the staff login)", () =>
     expect(rules(f, EXTRA)).toEqual([notFound(EXTRA), httpMain(EXTRA)]);
   });
 
-  it("ownership by declaration: a route for a declared hostname with no app or marked DNS is updated, not a conflict; a manual rule for the base name still conflicts", async () => {
+  it("every rule in a managed tunnel is the tool's (decision 37): hand-made rules on a site's names are rewritten; one on a name no file declares is deleted", async () => {
     const cfg = { [PILOT]: { hostnames: [EXTRA] } };
     const f = withPilot(["web-public"], cfg);
-    f.tunnels[T_BLR1]!.config!.ingress!.splice(1, 0, { hostname: EXTRA, service: "http://10.0.1.99:80" }); // e.g. added by hand
+    f.tunnels[T_BLR1]!.config!.ingress!.unshift({ hostname: EXTRA, service: "http://10.0.1.99:80" }); // e.g. added by hand
     const r = await run(f);
     expect(diags(r, "cloudflare-conflict")).toEqual([]);
     expect(r.errors).toEqual([]);
-    expect(f.tunnels[T_BLR1]!.config!.ingress!.slice(0, 3)).toEqual([MANUAL_DASHBOARD, notFound(EXTRA), httpsMain(EXTRA)]);
+    expect(f.tunnels[T_BLR1]!.config!.ingress!.slice(0, 2)).toEqual([notFound(EXTRA), httpsMain(EXTRA)]);
     expect(applied(r)).toContain(`update tunnel-ingress ${T_BLR1} ${EXTRA}`);
 
-    // The droplet's own name is never owned by declaration.
+    // The droplet's own name too: no conflict, the site is built as usual.
     const g = withPilot(["web-public"], cfg);
-    g.tunnels[T_BLR1]!.config!.ingress!.splice(1, 0, { hostname: PILOT, service: "http://10.0.1.99:80" });
+    g.tunnels[T_BLR1]!.config!.ingress!.unshift({ hostname: PILOT, service: "http://10.0.1.99:80" });
     const r2 = await run(g);
-    expect(diags(r2, "cloudflare-conflict").join("\n")).toMatch(
-      new RegExp(`site ${PILOT.replace(/\./g, "\\.")}: tunnel ${T_BLR1} has an ingress rule for ${PILOT.replace(/\./g, "\\.")} that the tool does not own`),
-    );
-    expect(rules(g, PILOT)).toEqual([{ hostname: PILOT, service: "http://10.0.1.99:80" }]);
-    expect(g.writes().some(isAppPost(`${PILOT}/admin`))).toBe(false);
-    expect(rules(g, EXTRA)).toEqual([notFound(EXTRA), httpsMain(EXTRA)]); // the extra hostname is still built
+    expect(diags(r2, "cloudflare-conflict")).toEqual([]);
+    expect(rules(g, PILOT)).toEqual([httpsMain(PILOT)]);
+    expect(g.writes().some(isAppPost(`${PILOT}/admin`))).toBe(true);
+    expect(rules(g, EXTRA)).toEqual([notFound(EXTRA), httpsMain(EXTRA)]);
 
-    // Only for a droplet with a site: without one, a rule for the listed name is left alone.
+    // A droplet without a site declares no extra hostname: a rule for that name is deleted.
     const u = withPilot([], cfg);
-    u.tunnels[T_BLR1]!.config!.ingress!.splice(1, 0, { hostname: EXTRA, service: "http://10.0.1.99:80" });
+    await run(u);
+    u.tunnels[T_BLR1]!.config!.ingress!.unshift({ hostname: EXTRA, service: "http://10.0.1.99:80" });
     const ur = await run(u);
     expect(diags(ur, "cloudflare-conflict")).toEqual([]);
-    expect(rules(u, EXTRA)).toEqual([{ hostname: EXTRA, service: "http://10.0.1.99:80" }]);
+    expect(ur.errors).toEqual([]);
+    expect(op(ur, "tunnel-ingress", `${T_BLR1} ${EXTRA}`)).toMatchObject({ action: "delete", reason: expect.stringMatching(/no droplet file declares the route/) });
+    expect(rules(u, EXTRA)).toEqual([]);
   });
 
   it("pre-cutover: a foreign A record holds the brand name; the route group is created without DNS, then the CNAME after the record goes", async () => {
@@ -648,7 +662,7 @@ describe("sites: public extra hostnames (404 instead of the staff login)", () =>
     expect(applied(after)).toEqual([`create dns-record CNAME ${EXTRA}`]);
   });
 
-  it("a declared hostname removed from the file: with a marked CNAME it is deleted (CNAME -> route group); without one it is kept, with a warning", async () => {
+  it("a declared hostname removed from the file is deleted: CNAME -> route group, or the route alone before cutover", async () => {
     // Post-cutover: the CNAME proves ownership.
     const f = withPilot(["web-public"], { [PILOT]: { hostnames: [EXTRA] } });
     await run(f);
@@ -661,19 +675,19 @@ describe("sites: public extra hostnames (404 instead of the staff login)", () =>
     expect(rules(f, EXTRA)).toEqual([]);
     expect(applied(r)).toEqual([`delete dns-record CNAME ${EXTRA}`, `delete tunnel-ingress ${T_BLR1} ${EXTRA}`]);
 
-    // Pre-cutover: nothing proves ownership any more; the route stays and the run warns.
+    // Pre-cutover: no marked CNAME, but the route is the tool's all the same (decision 37); the
+    // hand-made A record is left alone.
     const g = withPilot(["web-public"], { [PILOT]: { hostnames: [EXTRA] } });
     g.dns[Z_NET]!.push({ id: "brand-a", name: EXTRA, type: "A", content: "203.0.113.40", proxied: true, comment: null });
     await run(g);
     g.sites = { [PILOT]: {} };
     const b2 = g.calls.length;
     const r2 = await run(g);
-    expect(newWrites(g, b2)).toEqual([]);
+    expect(writeLines(newWrites(g, b2))).toEqual([`PUT /cfd_tunnel/${T_BLR1}/configurations`]);
     expect(r2.errors).toEqual([]);
-    expect(rules(g, EXTRA)).toEqual([notFound(EXTRA), httpsMain(EXTRA)]);
-    expect(r2.warnings.join("\n")).toMatch(
-      new RegExp(`${EXTRA.replace(/\./g, "\\.")}: tunnel ${T_BLR1} has a route with 404 rules for protected paths, but the tool can no longer prove it owns it`),
-    );
+    expect(rules(g, EXTRA)).toEqual([]);
+    expect(applied(r2)).toEqual([`delete tunnel-ingress ${T_BLR1} ${EXTRA}`]);
+    expect(g.dns[Z_NET]!.some((x) => x.id === "brand-a")).toBe(true);
   });
 
   it("staff extra hostnames are unchanged: whole-host app, single route", async () => {

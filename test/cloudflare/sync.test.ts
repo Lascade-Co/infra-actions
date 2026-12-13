@@ -9,8 +9,10 @@ import {
   changes,
   desiredFor,
   droplet,
+  emptyingAllowed,
   exampleFixture,
   FakeCloudflare,
+  GUARDS,
   idx,
   isAppPost,
   isDnsPost,
@@ -116,14 +118,36 @@ describe("ownership and conflicts", () => {
     expect(f.dns[Z_COM]!.find((r) => r.id === rec.id)?.content).toBe(`${T_NYC1}.cfargotunnel.com`);
   });
 
-  it("treats the manual ssh-spike rule and its manual Access app as someone else's", async () => {
+  it("treats the manual Access app on ssh-spike as someone else's: the SSH route is held, its rule kept as it is", async () => {
     const f = exampleFixture();
+    f.tunnels[T_NYC1]!.config!.ingress!.unshift({ hostname: "ssh-spike.example.com", service: "ssh://localhost:22" });
     f.droplets.push(droplet(7, "spike.example.com", "nyc1", "10.0.0.30", ["env-staging"]));
     const r = await run(f);
     expect(diagFor(r, "cloudflare-conflict", "spike.example.com")).toMatch(/spike-a \(temporary\)/);
     expect(f.writes().some(isAppPost("ssh-spike.example.com"))).toBe(false);
     expect(f.tunnels[T_NYC1]!.config?.ingress?.[0]).toEqual({ hostname: "ssh-spike.example.com", service: "ssh://localhost:22" });
     expect(f.apps.find((a) => a.id === "manual-spike-a")).toBeDefined();
+    // Someone else's app covers it, so it is not an unprotected route either.
+    expect(diags(r, "cloudflare-repair")).toEqual([]);
+  });
+
+  it("deletes a rule no droplet file declares from a managed tunnel (decision 37), and never touches an unlisted tunnel", async () => {
+    const f = exampleFixture();
+    await run(f);
+    const UNLISTED = "00000000-0000-4000-8000-0000000000e9";
+    f.tunnels[UNLISTED] = { tunnel_id: UNLISTED, source: "cloudflare", version: 1, config: { ingress: [{ hostname: "pg-spike.example.com", service: "tcp://localhost:55432" }, { service: "http_status:404" }] } };
+    f.tunnels[T_NYC1]!.config!.ingress!.unshift({ hostname: "pg-spike.example.com", service: "tcp://localhost:55432" });
+    const before = f.calls.length;
+    const r = await run(f);
+    // Exactly one op: a delete, in the tunnel that has the rule, under its own reason.
+    expect(changes(r.plan).map((o) => `${o.action} ${o.kind} ${o.key}`)).toEqual([`delete tunnel-ingress ${T_NYC1} pg-spike.example.com`]);
+    expect(changes(r.plan)[0]!.reason).toMatch(/no droplet file declares the route pg-spike\.example\.com; every route in this tunnel is the tool's/);
+    expect(r.errors).toEqual([]);
+    expect(f.tunnels[T_NYC1]!.config?.ingress?.map((x) => x.hostname)).toEqual(["ssh-click.example.com", undefined]);
+    expect(f.tunnels[T_NYC1]!.config?.originRequest).toEqual({ connectTimeout: 30 });
+    // The unlisted tunnel is never read or written.
+    expect(f.calls.slice(before).some((c) => c.path.includes(UNLISTED))).toBe(false);
+    expect(f.tunnels[UNLISTED]!.config?.ingress?.[0]).toEqual({ hostname: "pg-spike.example.com", service: "tcp://localhost:55432" });
   });
 
   it("does not adopt a target it did not create", async () => {
@@ -165,8 +189,9 @@ describe("ownership and conflicts", () => {
 });
 
 describe("deletion", () => {
-  it("deletes DNS -> ingress -> app -> target for a droplet that is gone, keeping manual rules", async () => {
+  it("deletes DNS -> ingress -> app -> target for a droplet that is gone, keeping the other routes", async () => {
     const f = exampleFixture();
+    f.droplets.push(droplet(7, "keep.example.com", "nyc1", "10.0.0.31", ["env-prod"]));
     await run(f);
     f.droplets = f.droplets.filter((d) => d.name !== "click.example.com");
     const before = f.calls.length;
@@ -180,11 +205,7 @@ describe("deletion", () => {
     expect(iDns).toBeLessThan(iTun);
     expect(iTun).toBeLessThan(iApp);
     expect(iApp).toBeLessThan(iTgt);
-    expect(f.tunnels[T_NYC1]!.config?.ingress).toEqual([
-      { hostname: "ssh-spike.example.com", service: "ssh://localhost:22" },
-      { hostname: "pg-spike.example.com", service: "tcp://localhost:55432" },
-      { service: "http_status:404" },
-    ]);
+    expect(f.tunnels[T_NYC1]!.config?.ingress).toEqual([{ hostname: "ssh-keep.example.com", service: "ssh://10.0.0.31:22" }, { service: "http_status:404" }]);
     expect(f.apps.some((a) => a.id === "manual-spike-a")).toBe(true);
     expect(appliedDeletes(r)).toHaveLength(5);
     expect(appliedDeletes(r).map((o) => `${o.kind} ${o.key}`)).toContain("dns-record A vpc-click.example.com");
@@ -224,7 +245,7 @@ describe("deletion", () => {
     // Eight of ten droplet files removed at once.
     f.droplets = f.droplets.slice(0, 2);
     let before = f.calls.length;
-    const blocked = await run(f, { account: testAccount({ guards: { max_deletes: 100, max_delete_fraction: 0.3 } }) });
+    const blocked = await run(f, { account: testAccount({ guards: { ...GUARDS, max_deletes: 100, max_tunnel_deletes: 100 } }) });
     expect(f.calls.slice(before).filter((c) => c.method === "DELETE")).toEqual([]);
     expect(f.calls.slice(before).some((c) => c.method === "PUT" && c.path.includes("cfd_tunnel"))).toBe(false);
     expect(diags(blocked, "cloudflare-guard").map((d) => [d.level, d.message])).toEqual([["warning", expect.stringMatching(/refusing to delete 40 of 51 managed objects/)]]);
@@ -233,11 +254,11 @@ describe("deletion", () => {
     expect(blocked.plan.ops.filter((o) => o.action === "delete")).toEqual([]);
     expect(f.targets).toHaveLength(10);
 
-    const byCount = await run(f, { account: testAccount({ guards: { max_deletes: 20, max_delete_fraction: 1 } }) });
+    const byCount = await run(f, { account: testAccount({ guards: { ...GUARDS, max_delete_fraction: 1, max_tunnel_deletes: 100 } }) });
     expect(diags(byCount, "cloudflare-guard")[0]?.message).toMatch(/refusing to delete 40 objects \(> guards\.max_deletes=20\)/);
 
     before = f.calls.length;
-    await run(f, { account: testAccount({ guards: { max_deletes: 100, max_delete_fraction: 1 } }) });
+    await run(f, { account: testAccount({ guards: { ...GUARDS, max_deletes: 100, max_delete_fraction: 1, max_tunnel_deletes: 100 } }) });
     expect(f.calls.slice(before).filter((c) => c.method === "DELETE").length).toBe(32); // 8 ssh- DNS + 8 vpc- DNS + 8 apps + 8 targets
     expect(f.targets).toHaveLength(2);
   });
@@ -275,8 +296,8 @@ describe("repair and partial reads", () => {
     f.apps = f.apps.filter((a) => a.domain !== "ssh-click.example.com");
     f.failWhen((c) => (isAppPost("ssh-click.example.com")(c) ? { status: 500 } : undefined));
     const r = await run(f);
-    expect(f.tunnels[T_NYC1]!.config?.ingress?.some((x) => x.hostname === "ssh-click.example.com")).toBe(false);
-    expect(f.tunnels[T_NYC1]!.config?.ingress?.[0]).toEqual({ hostname: "ssh-spike.example.com", service: "ssh://localhost:22" });
+    expect(f.tunnels[T_NYC1]!.config?.ingress).toEqual([{ service: "http_status:404" }]);
+    expect(f.tunnels[T_NYC1]!.config?.originRequest).toEqual({ connectTimeout: 30 });
     expect(r.result.applied.find((o) => o.kind === "tunnel-ingress")).toMatchObject({ action: "delete", key: `${T_NYC1} ssh-click.example.com`, reason: expect.stringMatching(/fail closed/) });
   });
 
@@ -314,7 +335,10 @@ describe("updates", () => {
     const f = exampleFixture();
     await run(f);
     f.droplets = f.droplets.map((d) => (d.name === "click.example.com" ? droplet(2, d.name, "blr1", "10.0.1.77", ["env-prod"]) : d));
-    const r = await run(f);
+    // Its route was nyc1's only one: the per-tunnel guard holds the move until the override is set.
+    const held = await run(f, { apply: false });
+    expect(held.errors).toEqual([expect.stringMatching(/\(nyc1\): this run would delete every route it has \(1\)/)]);
+    const r = await run(f, { account: emptyingAllowed() });
     expect(r.errors).toEqual([]);
     expect(r.result.failed).toEqual([]);
     expect(f.targets.find((t) => t.hostname === "click.example.com")?.ip.ipv4?.ip_addr).toBe("10.0.1.77");
@@ -506,7 +530,7 @@ describe('public /healthcheck (web.access "/healthcheck/": [everyone])', () => {
     const f = withSite();
     await run(f);
     f.droplets = f.droplets.filter((d) => d.name !== "staging.esim.example.com");
-    const r = await run(f);
+    const r = await run(f, { account: emptyingAllowed() }); // its route is blr1's only one
     expect(r.errors).toEqual([]);
     expect(appliedDeletes(r)).toHaveLength(6);
     expect(health(f, "staging.esim.example.com")).toBeUndefined();

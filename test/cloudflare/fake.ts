@@ -31,6 +31,12 @@ export const Z_COM = "zone-com";
 export const Z_NET = "zone-net";
 export const Z_ORG = "zone-org";
 
+/** The account guard rails' defaults (src/core/loader.ts). */
+export const GUARDS: AccountConfig["cloudflare"]["guards"] = { max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false };
+
+/** testAccount with the per-tunnel guard's override on (decision 37): a run may delete every route of a tunnel. */
+export const emptyingAllowed = (): AccountConfig => testAccount({ guards: { ...GUARDS, allow_emptying_tunnels: true } });
+
 export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): AccountConfig {
   return {
     cloudflare: {
@@ -40,7 +46,7 @@ export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): Ac
       tunnels: { nyc1: T_NYC1, blr1: T_BLR1, sfo3: T_SFO3 },
       staff_policy_id: STAFF_POLICY,
       service_tokens: { "ci-staging": STAGING_TOKEN, etl: ETL_TOKEN, uptime: UPTIME_TOKEN },
-      guards: { max_deletes: 20, max_delete_fraction: 0.3 },
+      guards: { ...GUARDS },
       ...over,
     },
     digitalocean: { regions: { prod: "nyc1", staging: "blr1", internal: "blr1" } },
@@ -349,26 +355,24 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-/** The example fixture: tunnels with manual rules that must survive, a few droplets. */
+/**
+ * The example fixture: a few droplets, and tunnels with top-level keys that must survive. The
+ * managed tunnels are the tool's alone (decision 37), so they hold no hand-made rules; the tests
+ * that need an undeclared rule add one.
+ */
 export function exampleFixture(): FakeCloudflare {
   const f = new FakeCloudflare();
-  // The blr1 tunnel carries a MANUAL published application with originRequest.
+  // The blr1 tunnel has WARP routing on (a top-level key the tool never touches).
   f.tunnels[T_BLR1]!.config = {
-    ingress: [
-      { hostname: "manual-dashboard.example.com", service: "https://10.0.1.13:443", originRequest: { originServerName: "dashboard.internal.example.com" } },
-      { service: "http_status:404" },
-    ],
+    ingress: [{ service: "http_status:404" }],
     "warp-routing": { enabled: true },
   };
-  // The nyc1 tunnel carries manual spike-* rules, one of which starts with ssh-.
+  // The nyc1 tunnel has a top-level originRequest.
   f.tunnels[T_NYC1]!.config = {
-    ingress: [
-      { hostname: "ssh-spike.example.com", service: "ssh://localhost:22" },
-      { hostname: "pg-spike.example.com", service: "tcp://localhost:55432" },
-      { service: "http_status:404" },
-    ],
+    ingress: [{ service: "http_status:404" }],
     originRequest: { connectTimeout: 30 },
   };
+  // A hand-made Access app on an ssh- name no droplet has yet (Access apps keep their markers).
   f.apps.push({ id: "manual-spike-a", name: "spike-a (temporary)", type: "self_hosted", domain: "ssh-spike.example.com" });
   f.droplets = [
     droplet(1, "staging.esim.example.com", "blr1", "10.0.1.5", ["env-staging", "ci-deploy"]),

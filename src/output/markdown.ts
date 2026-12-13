@@ -262,6 +262,29 @@ function opsByDroplet(doc: Doc, title: string, ops: PlanOp[], opts: { action?: b
   }
 }
 
+/** A tunnel route the apply deletes (decision 37: every route in a managed tunnel is the tool's). */
+export const isTunnelRouteDelete = (op: PlanOp): boolean => op.provider === "cloudflare" && op.kind === "tunnel-ingress" && op.action === "delete";
+
+/**
+ * The tunnel routes this merge deletes, under their own heading, before the other changes (so only
+ * a comment already at its size limit cuts any): the managed tunnels are authoritative, so a route
+ * no droplet file wants (a hand-made one included) is deleted, and the reviewer should see each one.
+ */
+function tunnelRouteDeletes(doc: Doc, ops: PlanOp[]) {
+  if (!ops.length) return;
+  doc.always(
+    "",
+    `### 🗑️ Tunnel routes to delete (${ops.length})`,
+    "",
+    "Every route in the tunnels listed in `account.yaml` belongs to the tool, so a route no droplet file wants is deleted. Check that each one is meant to go.",
+    "",
+  );
+  doc.section(
+    "",
+    ops.map((op) => opItem(op.droplet ? { ...op, reason: `${op.reason} (droplet file ${op.droplet})` } : op, { action: false })),
+  );
+}
+
 function collapsed(doc: Doc, summary: string, items: string[], intro?: string) {
   doc.section(`\n<details><summary>${summary} (${items.length})</summary>\n${intro ? `\n${intro}\n` : ""}`, items, "\n</details>");
 }
@@ -482,8 +505,9 @@ export function renderPrComment(r: RunReport): string {
   );
   errorsSection(doc, r);
   warningsSections(doc, r, { except: ONEUPTIME_PEOPLE_CODES });
+  tunnelRouteDeletes(doc, changes.filter(isTunnelRouteDelete));
   const notOneUptime = (op: PlanOp) => op.provider !== "oneuptime";
-  opsByDroplet(doc, "Changes the apply will make", changes.filter(notOneUptime), { provider: true });
+  opsByDroplet(doc, "Changes the apply will make", changes.filter((op) => notOneUptime(op) && !isTunnelRouteDelete(op)), { provider: true });
   reportOnlySections(doc, ops.filter(notOneUptime));
   unmanagedSection(doc, r, "Droplets in DigitalOcean that have no droplet file. The tool never touches them; add a file to manage one.");
   // OneUptime next (a first run plans a monitor per site name), then the firewall report: when the

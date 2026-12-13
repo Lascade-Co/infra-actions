@@ -312,7 +312,12 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
     cloudflare: {
       ...cf,
       zones: [...cf.zones].sort(),
-      guards: { max_deletes: cf.guards?.max_deletes ?? 20, max_delete_fraction: cf.guards?.max_delete_fraction ?? 0.3 },
+      guards: {
+        max_deletes: cf.guards?.max_deletes ?? 20,
+        max_delete_fraction: cf.guards?.max_delete_fraction ?? 0.3,
+        max_tunnel_deletes: cf.guards?.max_tunnel_deletes ?? 5,
+        allow_emptying_tunnels: cf.guards?.allow_emptying_tunnels ?? false,
+      },
     },
     github: {
       infra_repo: raw.github.infra_repo,

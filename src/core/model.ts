@@ -43,8 +43,11 @@ export interface AccountConfig {
     staff_policy_id: string;
     /** Every Access service token the files may name (`token:<name>` in a who-list), by name -> token UUID. */
     service_tokens: Record<string, string>;
-    /** Delete guard rails (the Worker's MAX_DELETES / MAX_DELETE_FRACTION). */
-    guards: { max_deletes: number; max_delete_fraction: number };
+    /**
+     * Delete guard rails: the Worker's MAX_DELETES / MAX_DELETE_FRACTION, and the per-tunnel route
+     * limits of decision 37 (the managed tunnels are authoritative).
+     */
+    guards: { max_deletes: number; max_delete_fraction: number; max_tunnel_deletes: number; allow_emptying_tunnels: boolean };
   };
   digitalocean: {
     /** Region a new droplet of each environment is created in (decision 10: prod -> nyc1, else blr1). */

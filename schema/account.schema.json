@@ -72,7 +72,7 @@
           }
         },
         "guards": {
-          "description": "Delete guard rails. Defaults: 20 deletes, 30% of owned objects.",
+          "description": "Delete guard rails. Defaults: 20 deletes, 30% of owned objects; at most 5 routes from one tunnel, and never every route of a tunnel.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -88,6 +88,17 @@
               "minimum": 0,
               "maximum": 1,
               "default": 0.3
+            },
+            "max_tunnel_deletes": {
+              "description": "Most routes (hostnames) one run may delete from one tunnel in cloudflare.tunnels; more is an error that blocks the whole apply. Every rule in those tunnels is the tool's, so this catches a bad desired state before it empties a tunnel. Default 5.",
+              "type": "integer",
+              "minimum": 0,
+              "default": 5
+            },
+            "allow_emptying_tunnels": {
+              "description": "Let one run delete every route of a tunnel that has some (otherwise an error that blocks the whole apply). Set it in its own pull request, and back to false after. Default false.",
+              "type": "boolean",
+              "default": false
             }
           }
         }

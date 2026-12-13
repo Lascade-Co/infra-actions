@@ -24,8 +24,12 @@ The people alerted when a droplet's monitors fail: groups and emails from a drop
 _Avoid_: notified, on-call, contacts
 
 **Taken hostname**:
-A droplet's name or site hostname that a Cloudflare Access app, tunnel route or DNS record the tool didn't create already holds. The exception is a DNS record pointing at that droplet's own IP.
+A droplet's name or site hostname that a Cloudflare Access app or DNS record the tool didn't create already holds. The exception is a DNS record pointing at that droplet's own IP. A tunnel route never takes a name: every route in a **Managed tunnel** is the tool's.
 _Avoid_: conflict, clash, occupied domain
+
+**Managed tunnel**:
+A Cloudflare tunnel listed in `account.yaml` (`cloudflare.tunnels`). It is the tool's alone (decision 37): every route in it is the tool's, and one no **Droplet file** wants is deleted. Other tunnels are never read or written.
+_Avoid_: owned route, foreign rule
 
 ### Infra UI
 
