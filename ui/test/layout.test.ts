@@ -192,4 +192,21 @@ describe("lit", () => {
     expect(lit(m, "worker.example.com", "5432/tcp").nodes.has("worker-2.example.com")).toBe(false);
     expect(lit(m, "worker.example.com", "7946/udp").nodes.has("worker-2.example.com")).toBe(true);
   });
+  it("droplet callers light up with no port picked, never on a port", () => {
+    const SHOP = "droplets/shop.example.com.yaml";
+    const shop = base[SHOP]!.replace(/^ {4}\/api\/jobs:.*\n/m, "").replace("/internal: [staff]", "/internal: [staff, droplet:caller.example.com]");
+    const m2 = buildMap(load({ [SHOP]: shop, "droplets/caller.example.com.yaml": "name: caller.example.com\nssh: [admins]\n" }), null);
+    const web = m2.webEdges.find((e) => e.from === "caller.example.com")!;
+    const c = lit(m2, "caller.example.com", null);
+    expect(c.web).toEqual([web]);
+    expect(c.out.has("shop.example.com")).toBe(true);
+    expect(c.edges).toEqual([]);
+    const s = lit(m2, "shop.example.com", null);
+    expect(s.web).toEqual([web]);
+    expect(s.nodes.has("caller.example.com")).toBe(true);
+    // The site's origin port lists the tunnel, not the droplet caller.
+    const p = lit(m2, "shop.example.com", "80/tcp");
+    expect(p.web).toEqual([]);
+    expect(p.nodes.has("caller.example.com")).toBe(false);
+  });
 });

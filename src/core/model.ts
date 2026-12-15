@@ -130,7 +130,8 @@ export interface Profile extends ProfileFile {
  *  - staff:    anyone with a staff login (the reusable "staff" Access policy);
  *  - everyone: no login at all (web only);
  *  - token:    a named Access service token (a key of account.cloudflare.service_tokens);
- *  - ip:       a fixed address range, normalised CIDR (web only).
+ *  - ip:       a fixed address range, normalised CIDR (web only);
+ *  - droplet:  a droplet caller (decision 39): another droplet file, by its public addresses (web only).
  */
 export type WhoEntry =
   | { kind: "group"; name: string }
@@ -138,7 +139,8 @@ export type WhoEntry =
   | { kind: "staff" }
   | { kind: "everyone" }
   | { kind: "token"; name: string }
-  | { kind: "ip"; cidr: string };
+  | { kind: "ip"; cidr: string }
+  | { kind: "droplet"; name: string };
 
 /** One web.access rule: a path and who may reach everything under it. */
 export interface AccessRule {

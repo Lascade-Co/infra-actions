@@ -23,9 +23,10 @@ export function Combo({ label, text, suggestions, placeholder, mono = true, onTe
   const [active, setActive] = useState(-1);
   const shown = open && suggestions.length > 0;
   // The list closes once something is added; typing opens it again.
+  // A prefix such as "droplet:" goes into the box to be completed, so the list stays open for it.
   const pick = (s: Suggestion) => {
     setActive(-1);
-    setOpen(false);
+    setOpen(s.value.endsWith(":"));
     onPick(s);
   };
   const onKeyDown = (e: KeyboardEvent) => {
@@ -142,7 +143,8 @@ export function Chips({ label, value, onChange, suggest, placeholder }: ChipsPro
     setNote("");
     onChange([...list, t]);
   };
-  const suggestions = (suggest?.(typed) ?? []).filter((s) => !list.includes(s.value));
+  // A prefix already in the box (ip:) is not offered again.
+  const suggestions = (suggest?.(typed) ?? []).filter((s) => !list.includes(s.value) && s.value !== typed.trim());
   return (
     <div class="f-chips">
       <ChipList list={list} onChange={onChange} />
@@ -181,16 +183,20 @@ export interface WhoChipsProps {
   context: WhoContext;
   value: readonly unknown[];
   account: AccountConfig | undefined;
+  /** Droplet file names, for droplet callers (web.access only). */
+  droplets?: readonly string[];
+  /** The droplet being edited: offered last as a droplet caller. */
+  self?: string;
   onChange(list: string[]): void;
 }
 
-export function WhoChips({ label, context, value, account, onChange }: WhoChipsProps) {
+export function WhoChips({ label, context, value, account, droplets, self, onChange }: WhoChipsProps) {
   return (
     <Chips
       label={label}
       value={value}
       onChange={onChange}
-      suggest={(typed) => (account ? suggestWho(context, account, typed) : [])}
+      suggest={(typed) => (account ? suggestWho(context, account, typed, droplets, self) : [])}
       placeholder={PLACEHOLDER[context]}
     />
   );

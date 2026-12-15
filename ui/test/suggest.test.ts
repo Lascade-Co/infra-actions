@@ -58,6 +58,27 @@ describe("suggestWho", () => {
     expect(v.some((x) => x === "everyone" || x.startsWith("ip:") || x.startsWith("token:"))).toBe(false);
   });
 
+  it("droplet: is offered in web only, as a prefix to complete", () => {
+    const s = suggestWho("web", account, "");
+    expect(s.find((x) => x.value === "droplet:")!.detail).toBe("another droplet, by its public address");
+    for (const ctx of ["ssh", "owners", "tunnel"] as const) expect(values(ctx).some((x) => x.startsWith("droplet:"))).toBe(false);
+    expect(values("web", "drop")).toEqual(["droplet:"]);
+  });
+
+  it("after droplet: the droplet file names complete, this droplet last", () => {
+    const names = config.droplets.map((d) => d.file.name);
+    const s = suggestWho("web", account, "droplet:", names, "shop.example.com");
+    const others = names.filter((n) => n !== "shop.example.com");
+    expect(s.map((x) => x.value)).toEqual([...others, "shop.example.com"].map((n) => `droplet:${n}`));
+    expect(s.at(-1)!.detail).toBe("this droplet, by its public address");
+    expect(suggestWho("web", account, "droplet:WORKER", names, "shop.example.com").map((x) => x.value)).toEqual([
+      "droplet:worker-2.example.com",
+      "droplet:worker.example.com",
+    ]);
+    // Not a web list: no droplet callers, whatever is typed.
+    expect(suggestWho("ssh", account, "droplet:", names, "shop.example.com")).toEqual([]);
+  });
+
   it("typed text filters, case-insensitively", () => {
     expect(values("ssh", "CI-PR")).toEqual(["token:ci-prod"]);
     expect(values("tunnel", "etl")).toEqual(["service-token:etl"]);

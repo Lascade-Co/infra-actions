@@ -44,12 +44,12 @@ const listNames = (names: readonly string[]): string => names.join(", ");
  *  - who-lists (ssh: and web.access, decisions 18 and 19): every group is in account.yaml groups,
  *    every token in cloudflare.service_tokens, every email (also in groups) in email_domain; no
  *    empty list or group (the schema rejects those first; checked again for configs built in
- *    code); everyone stands alone; everyone and ip: are web only; no group is named staff or
- *    everyone;
+ *    code); everyone stands alone; everyone, ip: and droplet: are web only; a droplet: caller names
+ *    a droplet file (decision 39); no group is named staff or everyone;
  *  - web.access: an ssh: token named ci-* (CI deploys) with no /healthcheck/ in web.access
  *    (warning: CI's post-deploy check would get the login); a path open without a login under one
  *    that answers 404 on the extra hostnames (warning).
- *  - owners: (decision 26): groups and emails only (staff, everyone, token: and ip: are errors),
+ *  - owners: (decision 26): groups and emails only (staff, everyone, token:, ip: and droplet: are errors),
  *    checked like the other who-lists;
  *  - monitors (decisions 26 and 29): a droplet with a monitor and no owners, and a site monitor whose
  *    path needs a login (or is open only to tokens or IP ranges, or is the tunnel's 404): errors
@@ -234,6 +234,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   const tokens = account.cloudflare.service_tokens;
   const knownTokens = Object.keys(tokens).sort();
   const tokenHint = knownTokens.length ? `known: ${listNames(knownTokens)}` : "account.yaml lists none";
+  const names = new Set(config.droplets.map((d) => d.file.name));
   const outside = (email: string) => `${email} is not an @${domain} address: only ${domain} addresses (account.yaml email_domain) may be listed`;
   const external = new Set(account.external_people);
   account.external_people.forEach((x, i) => {
@@ -261,7 +262,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
     });
   }
 
-  /** Checks one who-list; `where` is "ssh" or "web" (everyone and ip: are web only) or "owners" (groups and emails only). */
+  /** Checks one who-list; `where` is "ssh" or "web" (everyone, ip: and droplet: are web only) or "owners" (groups and emails only). */
   const checkList = (e: DropletEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web" | "owners") => {
     const path = dottedPath(segs);
     if (!list.length) {
@@ -308,12 +309,12 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             "owners-not-person",
             e,
             p,
-            `${list[i]} can't own a droplet: owners are the people paged when its monitors fail, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token: or ip:)`,
+            `${list[i]} can't own a droplet: owners are the people paged when its monitors fail, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token:, ip: or droplet:)`,
           ),
         );
       } else if (w.kind === "token" && !(w.name in tokens)) {
         out.push(diag("error", "unknown-service-token", e, p, `service token "${w.name}" is not in account.yaml cloudflare.service_tokens (${tokenHint})`));
-      } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip")) {
+      } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip" || w.kind === "droplet")) {
         out.push(
           diag(
             "error",
@@ -322,7 +323,19 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             p,
             w.kind === "everyone"
               ? "everyone is web only: SSH always needs a login (a group, an email or staff) or a service token"
-              : `${list[i]}: an IP range is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`,
+              : w.kind === "ip"
+                ? `${list[i]}: an IP range is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`
+                : `${list[i]}: a droplet caller is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`,
+          ),
+        );
+      } else if (where === "web" && w.kind === "droplet" && !names.has(w.name)) {
+        out.push(
+          diag(
+            "error",
+            "unknown-droplet",
+            e,
+            p,
+            `${w.name} has no droplet file (${fileOf(w.name)}); a droplet caller must be a managed droplet (use ip:<address> for an outside address)`,
           ),
         );
       }
@@ -582,6 +595,17 @@ export function introducedHostnames(base: InfraConfig, head: InfraConfig): Set<s
   return new Set([...claimedHostnames(head)].filter((h) => !before.has(h)));
 }
 
+/** A who-list entry that is droplet:<name>; an entry that doesn't parse is the loader's to report. */
+function whoNamesDroplet(v: string, name: string): boolean {
+  try {
+    const w = parseWhoEntry(v);
+    return w.kind === "droplet" && w.name === name;
+  } catch (err) {
+    if (err instanceof ValueError) return false;
+    throw err;
+  }
+}
+
 /**
  * Checks that compare the PR's head with its base (the current main), when the CLI gets --base.
  * `desired` is the head's desired state (it holds the observed droplets); undefined when the
@@ -589,7 +613,8 @@ export function introducedHostnames(base: InfraConfig, head: InfraConfig): Set<s
  *  - a removed droplet file whose droplet still exists in DigitalOcean (error, decision 15:
  *    delete the droplet by hand first, then remove its file); without observed droplets the
  *    removal can't be confirmed (error);
- *  - a removed droplet file that another file still lists in allow.droplet (error);
+ *  - a removed droplet file that another file still lists in allow.droplet or as a web.access
+ *    droplet: caller (error);
  *  - a removed droplet file whose droplet is gone: warning that its Cloudflare side (SSH route,
  *    private name, site, tunnel routes), monitors and ssh config entry will be deleted;
  *  - a changed profile on an existing droplet: info (create-only; nothing happens).
@@ -627,6 +652,12 @@ export function checkChange(base: InfraConfig, head: InfraConfig, desired?: Desi
       e.file.allow.droplet.forEach((a, i) => {
         if (a.from === name) referrers.push(`${e.source} allow.droplet[${i}].from`);
       });
+      // web.access droplet callers (decision 39).
+      for (const r of e.file.web?.access ?? []) {
+        r.who.forEach((v, i) => {
+          if (whoNamesDroplet(v, name)) referrers.push(`${e.source} ${dottedPath(["web", "access", r.path, i])}`);
+        });
+      }
     }
     if (referrers.length) {
       out.push(

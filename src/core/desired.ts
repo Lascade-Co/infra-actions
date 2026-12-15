@@ -261,7 +261,7 @@ export const hasMonitor = (spec: DropletFile): boolean => !!spec.health || desir
  * Why a site monitor can't tell the app is down, or undefined when it can (decision 29; the
  * Worker's healthWeak flag). Through Access, a path whose web.access rule needs a login answers
  * 302 to the login whatever its origin does, and on an extra hostname of a site open to everyone at
- * "/" a login path is the tunnel's 404. A rule open only to tokens or IP ranges refuses the monitor.
+ * "/" a login path is the tunnel's 404. A rule open only to tokens, IP ranges or droplet callers refuses the monitor.
  * "/healthcheck/": [everyone] counts only on the droplet's own name.
  */
 export function monitorPathProblem(name: string, web: DesiredWeb, m: Pick<DesiredMonitor, "hostname" | "path">): string | undefined {
@@ -272,7 +272,7 @@ export function monitorPathProblem(name: string, web: DesiredWeb, m: Pick<Desire
   if (rule.needsLogin) {
     return `${m.path} on ${m.hostname} needs a login (web.access ${rule.path}): the monitor only sees the staff login (302), so it stays up while the app is down`;
   }
-  return `${m.path} on ${m.hostname} is open only to service tokens or IP ranges (web.access ${rule.path}): the monitor is refused whatever the app does`;
+  return `${m.path} on ${m.hostname} is open only to service tokens, IP ranges or droplet callers (web.access ${rule.path}): the monitor is refused whatever the app does`;
 }
 
 /** The health: monitor, placed in the droplet's region (its probe and private IP when known). */

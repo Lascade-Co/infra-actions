@@ -1,6 +1,6 @@
 # An adopted droplet (it existed before the repo; no profile): a public site with a brand
 # hostname, two paths behind the staff login, a webhook open to everyone, and an API path open to a
-# partner's addresses and a service token. CI deploys over SSH with its token and checks
+# partner's addresses and a service token, and a jobs API the worker droplet calls by name. CI deploys over SSH with its token and checks
 # /healthcheck/ afterwards. Monitors (the default): shop.example.com and shop.example.net at
 # /healthcheck/, both paging the shop-team owners.
 name: shop.example.com
@@ -17,6 +17,7 @@ web:
     /internal: [staff]
     /webhooks/payments: [everyone]
     /api/partner: [ip:198.51.100.0/24, ip:203.0.113.9, token:uptime]
+    /api/jobs: [droplet:worker.example.com]   # the worker's public addresses (decision 39)
     /healthcheck/: [everyone]        # CI's post-deploy check, on shop.example.com only
   health_path: /healthcheck/
 allow:

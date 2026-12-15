@@ -269,6 +269,18 @@ describe("checkChange", () => {
     expect(ds[0]!.message).toContain("droplets/db.example.com.yaml allow.droplet[0].from");
   });
 
+  it("fails removing a droplet that another file's web.access still names as a droplet caller (decision 39)", async () => {
+    const app = ["name: app.example.com", "ssh: [admins]", "web:", "  access:", '    "/": [staff]', "    /api: [token:uptime, droplet:tools.example.net]", ""].join("\n");
+    const base = await config({ "droplets/app.example.com.yaml": app });
+    const head = await config({ "droplets/app.example.com.yaml": app, "droplets/tools.example.net.yaml": null });
+    const ds = checkChange(base, head, buildDesired(head, EXISTING.filter((d) => d.name !== "tools.example.net")));
+    expect(pick(ds)).toEqual([
+      { level: "error", code: "removed-droplet-referenced", file: f("tools.example.net"), path: undefined, droplet: "tools.example.net" },
+      { level: "warning", code: "droplet-file-removed", file: f("tools.example.net"), path: undefined, droplet: "tools.example.net" },
+    ]);
+    expect(ds[0]!.message).toContain('still list tools.example.net as a caller: droplets/app.example.com.yaml web.access["/api"][1]. Remove those entries');
+  });
+
   it("fails safe when the droplets could not be read", async () => {
     const base = await config();
     const head = await config({ "droplets/tools.example.net.yaml": null });
@@ -323,6 +335,20 @@ describe("SSH access (decision 18)", () => {
     ds = checkConfig(await config({ "droplets/app.example.com.yaml": shop("[admins, ip:192.0.2.0/24]") }));
     expect(pick(ds)).toEqual([{ level: "error", code: "ssh-web-only", file: f("app.example.com"), path: "ssh[1]", droplet: "app.example.com" }]);
     expect(ds[0]!.message).toContain("ip:192.0.2.0/24: an IP range is web only");
+  });
+
+  it("rejects droplet: in ssh (a droplet caller is web only)", async () => {
+    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": shop("[admins, droplet:shop.example.com]") }));
+    expect(pick(ds)).toEqual([{ level: "error", code: "ssh-web-only", file: f("app.example.com"), path: "ssh[1]", droplet: "app.example.com" }]);
+    expect(ds[0]!.message).toContain("droplet:shop.example.com: a droplet caller is web only");
+    expect(ds[0]!.message).toContain("token:<name>");
+  });
+
+  it("rejects droplet: in owners (owners are people)", async () => {
+    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": "name: app.example.com\nssh: [admins]\nowners: [admins, droplet:shop.example.com]\nmonitors: []\n" }));
+    expect(pick(ds)).toEqual([{ level: "error", code: "owners-not-person", file: f("app.example.com"), path: "owners[1]", droplet: "app.example.com" }]);
+    expect(ds[0]!.message).toContain("droplet:shop.example.com can't own a droplet");
+    expect(ds[0]!.message).toContain("token:, ip: or droplet:");
   });
 
   it("rejects an unknown group, with the file, field and the known groups", async () => {
@@ -458,6 +484,18 @@ describe("web access (decision 19)", () => {
 
   it("allows everyone and ip: on the web", async () => {
     expect(checkConfig(await config({ "droplets/app.example.com.yaml": site('"/": [everyone]', "/hook: [ip:192.0.2.0/24, token:uptime]") }))).toEqual([]);
+  });
+
+  it("accepts a droplet: caller that names a droplet file, itself included (decision 39)", async () => {
+    expect(checkConfig(await config({ "droplets/app.example.com.yaml": site('"/": [staff]', "/api: [droplet:shop.example.com, droplet:app.example.com, ip:192.0.2.1]") }))).toEqual([]);
+  });
+
+  it("rejects a droplet: caller with no droplet file, at the entry, pointing to ip:", async () => {
+    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": site('"/": [staff]', "/api: [token:uptime, droplet:gone.example.com]") }));
+    expect(pick(ds)).toEqual([{ level: "error", code: "unknown-droplet", file: f("app.example.com"), path: 'web.access["/api"][1]', droplet: "app.example.com" }]);
+    expect(ds[0]!.message).toBe(
+      "gone.example.com has no droplet file (droplets/gone.example.com.yaml); a droplet caller must be a managed droplet (use ip:<address> for an outside address)",
+    );
   });
 
   it("requires everyone to stand alone", async () => {

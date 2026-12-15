@@ -76,7 +76,9 @@ export interface FakeDroplet {
   name: string;
   region: string;
   privateIp: string | null;
+  /** "" for a droplet DigitalOcean reports no public IPv4 for. */
   publicIp: string;
+  publicIpv6?: string;
   tags: string[];
 }
 
@@ -135,6 +137,8 @@ export class FakeCloudflare {
   ciTokens: Partial<Record<EnvName, string[]>> = { staging: ["ci-staging"] };
   /** Droplet files with a profile for a droplet that does not exist yet (status create): name -> env. */
   toCreate: Record<string, { env: "prod" | "staging" | "internal"; tags?: string[] }> = {};
+  /** Droplet files with no profile whose droplet does not exist (status missing). */
+  missing = new Set<string>();
 
   // Account-level (reusable) Access policies. An app body may attach one as {id, precedence};
   // like the real API, the app is then returned with the policy expanded.
@@ -431,6 +435,7 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
   for (const [name, c] of Object.entries(f.toCreate)) {
     files.push({ file: { ...fileFor(f, name, [`env-${c.env}`, ...(c.tags ?? [])]), profile: "ubuntu-6" }, source: `droplets/${name}.yaml` });
   }
+  for (const name of f.missing) files.push({ file: fileFor(f, name, ["env-prod"]), source: `droplets/${name}.yaml` });
   files.sort((a, b) => a.file.name.localeCompare(b.file.name));
   const profiles = { "ubuntu-6": { name: "ubuntu-6", size: "s-1vcpu-1gb", image: "ubuntu-26-04-x64", user_data: "x.yaml", userDataText: "", source: "profiles/ubuntu-6.yaml" } };
   const config: InfraConfig = { account, profiles, droplets: files };
@@ -439,7 +444,8 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
     name: d.name,
     region: d.region,
     ...(d.privateIp ? { privateIpv4: d.privateIp } : {}),
-    publicIpv4: d.publicIp,
+    ...(d.publicIp ? { publicIpv4: d.publicIp } : {}),
+    ...(d.publicIpv6 ? { publicIpv6: d.publicIpv6 } : {}),
     tags: d.tags,
     status: "active",
   }));

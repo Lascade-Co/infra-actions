@@ -35,6 +35,25 @@ describe("crossFileHints", () => {
     expect(hints).toContainEqual({ text: expect.stringContaining("shop.example.com"), href: "#droplets/shop.example.com" });
   });
 
+  it("a droplet caller of another site links to that site's file, not as an allow.droplet rule", () => {
+    const WORKER = "droplets/worker-2.example.com.yaml";
+    const shop = files[SHOP]!.replace(/^ {4}\/api\/jobs:.*\n/m, "").replace("/internal: [staff]", "/internal: [staff, droplet:worker-2.example.com]");
+    const c = loadInfraFiles({ ...files, [SHOP]: shop }).config!;
+    const hints = crossFileHints(c, WORKER, EditDoc.parse(files[WORKER]!, "droplet"));
+    const web = hints.filter((h) => h.href === "#droplets/shop.example.com");
+    expect(web).toEqual([
+      { text: "This droplet calls shop.example.com's site via Cloudflare (/internal). It is a droplet caller in shop.example.com's web.access.", href: "#droplets/shop.example.com" },
+    ]);
+  });
+
+  it("a droplet caller with no droplet file links to a new droplet; naming itself does not", () => {
+    const text = files[SHOP]!.replace("/internal: [staff]", "/internal: [staff, droplet:ghost.example.com, droplet:shop.example.com]");
+    const hints = crossFileHints(config, SHOP, EditDoc.parse(text, "droplet"));
+    expect(hints.filter((x) => x.href === "#droplets/new").map((x) => x.text)).toEqual([
+      '"ghost.example.com" is not a droplet yet. A droplet caller needs its file: add it in its own PR, or use ip:<address>.',
+    ]);
+  });
+
   it("a caller that is not a known droplet links to a new droplet", () => {
     const text = files[SHOP]!.replace("from: worker.example.com", "from: ghost.example.com");
     const hints = crossFileHints(config, SHOP, EditDoc.parse(text, "droplet"));

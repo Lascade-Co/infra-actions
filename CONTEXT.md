@@ -12,7 +12,11 @@ files in the private `infra` repo, plus the staff-only Infra UI that edits those
 _Avoid_: droplet config, droplet yaml
 
 **Who-list**:
-A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone` or `ip:`).
+A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`, `droplet:<name>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone`, `ip:` or `droplet:`).
+
+**Droplet caller** (`droplet:<name>`):
+A `web.access` entry that lets another droplet in by its addresses, as `ip:` does for a fixed range. It names a **Droplet file**, never a droplet the tool doesn't manage (use `ip:` for those). Web only.
+_Avoid_: droplet IP, droplet allow
 _Avoid_: ACL, allow list
 
 **Tunnel allow** (`allow.tunnel`):

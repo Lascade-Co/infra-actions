@@ -621,3 +621,39 @@ describe("end to end: a new droplet created and firewalled in the same pull requ
     expect(w.other).toEqual([]);
   });
 });
+
+describe("end to end: a droplet caller created in the same apply (decision 39)", () => {
+  it("check shows the bypass known after create; apply creates the caller, re-plans and puts its public IP in the bypass; a rerun is a no-op", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const dir = join(tmp, "infra");
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    const shop = join(dir, "droplets", "shop.example.com.yaml");
+    const text = await readFile(shop, "utf8");
+    const line = "    /api/jobs: [droplet:worker.example.com]";
+    expect(text).toContain(line);
+    await writeFile(shop, text.replace(line, "    /api/jobs: [droplet:worker.example.com, droplet:worker-2.example.com]"));
+    const w = await world();
+    const jobsApp = () => w.cf.apps.find((a) => a.domain === "shop.example.com/api/jobs");
+    const bypass = () => jobsApp()?.policies?.find((p) => p.decision === "bypass")?.include?.map((i: any) => i.ip?.ip);
+
+    const check = await run(w, "check", dir);
+    expect(reportPassed(check)).toBe(true);
+    const appOp = check.plans.flatMap((p) => p.ops).find((o) => o.kind === "access-app" && o.key === "shop.example.com/api/jobs")!;
+    expect(appOp.pending).toBe(true);
+    expect(JSON.stringify(appOp.after)).toContain("(known after create)");
+    expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
+
+    const first = await run(w, "apply", dir);
+    expect(first.applied.flatMap((a) => a.failed)).toEqual([]);
+    expect(reportPassed(first)).toBe(true);
+    const created = w.doApi.droplets.find((d) => d.name === "worker-2.example.com")!;
+    const createdIp = created.networks!.v4!.find((n) => n.type === "public")!.ip_address;
+    expect(bypass()).toEqual([`${createdIp}/32`, "203.0.113.14/32"].sort());
+
+    const before = w.writes();
+    const second = await run(w, "apply", dir);
+    expect(reportPassed(second)).toBe(true);
+    expect(second.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
+    expect(w.writes()).toEqual(before);
+  });
+});

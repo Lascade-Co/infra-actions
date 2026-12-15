@@ -5,7 +5,18 @@ import { Fragment, type Ref } from "preact";
 import type { AccountConfig, DropletFile } from "../../../src/core/model.js";
 import { desiredWeb } from "../../../src/core/desired.js";
 import type { UiData } from "../data";
-import { alerts, inboundByPort, nothingReachesIt, outbound, portVerdict, type Caller, type MapModel, type MapNode } from "../model/graph";
+import {
+  alerts,
+  inboundByPort,
+  nothingReachesIt,
+  outbound,
+  portVerdict,
+  webInbound,
+  webOutbound,
+  type Caller,
+  type MapModel,
+  type MapNode,
+} from "../model/graph";
 import { shortName, utc } from "../names";
 
 export interface InspectorProps {
@@ -49,6 +60,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
   const noOwners = monitored.filter((n) => !n.file!.owners);
   const noEnv = files.filter((n) => !n.file!.env);
   const noFile = m.nodes.filter((n) => !n.file);
+  const webCount = m.webEdges.filter((e) => e.from !== e.to).length;
   const list = (nodes: MapNode[], note: (n: MapNode) => string) => (
     <div class="list">
       {nodes.map((n) => (
@@ -94,6 +106,12 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
             <b>{m.edges.length}</b>
             <span>droplet-to-droplet rules</span>
           </div>
+          {webCount > 0 && (
+            <div class="stat">
+              <b>{webCount}</b>
+              <span>droplet callers via Cloudflare</span>
+            </div>
+          )}
           <div class="stat w">
             <b>
               {noOwners.length}/{monitored.length}
@@ -240,21 +258,74 @@ function NoFile(p: InspectorProps & { node: MapNode }) {
 
 function CallsOut({ m, node, account, onGo }: InspectorProps & { node: MapNode }) {
   const outs = outbound(m, node.name);
+  const sites = webOutbound(m, node.name);
   return (
     <div class="sec">
       <h3>Calls out to</h3>
-      {outs.length ? (
+      {outs.length > 0 && (
         <div class="list">
-          {outs.map((e) => (
-            <button key={e.to} onClick={() => onGo(e.to)}>
+          {outs.map((e, i) => (
+            <button key={`${e.to}#${i}`} onClick={() => onGo(e.to)}>
               {shortName(e.to, account)}
               <span>{e.ports.join(", ")}</span>
             </button>
           ))}
         </div>
-      ) : (
-        <p class="desc">No other droplet lists this one as a caller.</p>
       )}
+      {sites.length > 0 && (
+        <>
+          <p class="desc">
+            Sites that list it as a droplet caller (<span class="mono">droplet:</span> in their <span class="mono">web.access</span>). It calls
+            them via Cloudflare, by its public address.
+          </p>
+          <div class="list">
+            {sites.map((e) => (
+              <button key={e.to} onClick={() => onGo(e.to)}>
+                {shortName(e.to, account)}
+                <span>via Cloudflare · {e.paths.join(", ")}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {!outs.length && !sites.length && <p class="desc">No other droplet lists this one as a caller.</p>}
+    </div>
+  );
+}
+
+/** A site's droplet callers: they come in through Cloudflare and the tunnel, never the firewall. */
+function WebCallers({ m, node, account, onGo }: InspectorProps & { node: MapNode }) {
+  const callers = webInbound(m, node.name);
+  if (!callers.length) return null;
+  const onMap = (n: string) => m.nodes.some((x) => x.name === n);
+  return (
+    <div class="sec">
+      <h3>Droplet callers via Cloudflare</h3>
+      <p class="desc">
+        Its <span class="mono">web.access</span> lets these droplets in by their public address. They reach the site through the tunnel, not
+        through a firewall port.
+      </p>
+      <div class="list">
+        {callers.map((e) =>
+          onMap(e.from) ? (
+            <button key={e.from} onClick={() => onGo(e.from)}>
+              {shortName(e.from, account)}
+              <span>
+                {e.paths.join(", ")}
+                {!e.known && " · no file"}
+              </span>
+            </button>
+          ) : (
+            <div key={e.from} class="row">
+              <span class="mono">{e.from}</span>
+              <span>
+                {e.paths.join(", ")}
+                {!e.known && " · no file"}
+              </span>
+            </div>
+          ),
+        )}
+      </div>
     </div>
   );
 }
@@ -305,7 +376,7 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
     <>
       {nothingReachesIt(m, node.name) && (
         <div class="callout">
-          <b>Nothing reaches it.</b> No site, no health probe, not in a swarm, no inbound rule and no other droplet calls it. Only SSH reaches it. {NOTE}
+          <b>Nothing reaches it.</b> No site, no health probe, not in a swarm, no inbound rule, and no other droplet or site lists it as a caller. Only SSH reaches it. {NOTE}
         </div>
       )}
       <div class="sec">
@@ -331,6 +402,7 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
         )}
       </div>
       <CallsOut {...p} />
+      <WebCallers {...p} />
       <div class="sec">
         <h3>Site</h3>
         {web ? (

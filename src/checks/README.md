@@ -29,12 +29,13 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **References.**
   - `profile` exists in `profiles/`.
   - `allow.droplet[].from` names a droplet file. Code `unknown-droplet`: this also covers removing a droplet that others still list.
+  - A `droplet:<name>` caller in `web.access` (decision 39) names a droplet file, also `unknown-droplet`. A droplet without a file is listed with `ip:` instead. A droplet may name itself.
   - Every `service-token:<name>` (allow.tunnel) and `token:<name>` (who-lists) is a key of `account.cloudflare.service_tokens`.
 - **Tunnel UDP.** `allow.tunnel` with `/udp` is only valid without a service token (`udp-with-service-token`). The message gives the reason: service tokens are TCP only (through the route); people reach a UDP port over WARP.
 - **Tunnel people** (decision 38). Groups and emails in `allow.tunnel[].who` are checked like the other who-lists (unknown group, email outside `email_domain`, empty list). An `external_people` address is an error (`tunnel-external-person`): people come in over WARP, which only `email_domain` accounts can enroll.
 - **Swarm.** At least one `role: manager` per cluster. All members agree on `encrypted_overlay`.
-- **Who-lists** (`ssh`, decision 18, and `web.access`, decision 19). Each group must be a key of `account.yaml` `groups`. Each email, in a list or in a group, must be in `account.yaml` `email_domain`: the part after `@` must equal it exactly (case-insensitive), so a subdomain or a look-alike suffix fails. **Exception, `web.access` only:** an outside address listed in `account.yaml` `external_people` (each added on purpose, so an outside person is a reviewed change to `account.yaml`); never in `ssh:` or `owners:`, and `external_people` may not hold an `email_domain` address (`external-in-domain`). Outside people sign in to Access with the emailed one-time PIN. Group emails are reported at their place in `account.yaml` (`groups.<name>[i]`). `everyone` stands alone in a list. `everyone` and `ip:` are web only: an error in `ssh`. No group is named `staff` or `everyone`. An empty list or group is rejected again here, for configs built in code.
-- **Owners** (decision 26). `owners:` is checked like the other who-lists (unknown group, email outside `email_domain`), and takes groups and emails only: `staff`, `everyone`, `token:` and `ip:` are errors (`owners-not-person`). These are errors whether or not `account.yaml` has a `oneuptime` section.
+- **Who-lists** (`ssh`, decision 18, and `web.access`, decision 19). Each group must be a key of `account.yaml` `groups`. Each email, in a list or in a group, must be in `account.yaml` `email_domain`: the part after `@` must equal it exactly (case-insensitive), so a subdomain or a look-alike suffix fails. **Exception, `web.access` only:** an outside address listed in `account.yaml` `external_people` (each added on purpose, so an outside person is a reviewed change to `account.yaml`); never in `ssh:` or `owners:`, and `external_people` may not hold an `email_domain` address (`external-in-domain`). Outside people sign in to Access with the emailed one-time PIN. Group emails are reported at their place in `account.yaml` (`groups.<name>[i]`). `everyone` stands alone in a list. `everyone`, `ip:` and `droplet:` are web only: an error in `ssh`. No group is named `staff` or `everyone`. An empty list or group is rejected again here, for configs built in code.
+- **Owners** (decision 26). `owners:` is checked like the other who-lists (unknown group, email outside `email_domain`), and takes groups and emails only: `staff`, `everyone`, `token:`, `ip:` and `droplet:` are errors (`owners-not-person`). These are errors whether or not `account.yaml` has a `oneuptime` section.
 - **Monitors, gated on the `oneuptime` section.** Two rules are **errors when `account.yaml` has a `oneuptime` section and warnings until then**, so a repo from before owners (no `owners:` anywhere, no section) keeps passing until the owners pull request has merged and the section is added:
   - `owners-missing`: a droplet that gets a monitor (a site without `monitors: []`, or `health:`) has no `owners:`.
   - `monitor-health-weak` (decision 29): a site monitor can't tell the app is down. Its path needs a login (Cloudflare answers the login's 302, so the monitor stays up with the droplet off), or is open only to tokens or IP ranges (refused), or is a login path on an extra hostname of a site open to everyone (the tunnel's 404). `"/healthcheck/": [everyone]` counts on the droplet's own name only. The rule is `monitorPathProblem` in `src/core/desired.ts` (the Worker's `healthWeak`); the fix is an open health path (`"/healthz": [everyone]` and `health_path: /healthz`), or `monitors: []` until there is one. It is reported at `monitors[i]` for an explicit list, else at `web.health_path`.
@@ -53,7 +54,7 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 
 - **A removed droplet file whose droplet still exists in DigitalOcean is an error** (`removed-droplet-exists`, decision 15). Retiring a droplet means deleting it by hand first (the tool is create-only), then merging the PR that removes its file. A renamed file counts as a removal, so the droplet must be renamed in DigitalOcean first.
 - **If the droplets couldn't be read, a removed file is an error** (`removed-droplet-unverified`): the check fails safe.
-- **A removed droplet file that other files still list in `allow.droplet` is an error** (`removed-droplet-referenced`). It is one diagnostic on the removed file, naming each referrer and its field. `checkConfig` also reports `unknown-droplet` on each referrer.
+- **A removed droplet file that other files still list in `allow.droplet`, or as a `droplet:` caller in `web.access` (decision 39), is an error** (`removed-droplet-referenced`). It is one diagnostic on the removed file, naming each referrer and its field. `checkConfig` also reports `unknown-droplet` on each referrer.
 - **A removed file whose droplet is gone gets a warning** (`droplet-file-removed`). Its Cloudflare side is deleted on merge (SSH route, private name, site, tunnel routes, Access apps), along with its ssh config entry. The OneUptime monitors the tool owns for it are deleted too (decision 33, behind the same delete guard as Cloudflare); hand-made monitors are never touched.
 - **A changed `profile` on an existing droplet gets an info diagnostic** (`profile-changed`): nothing happens.
 
@@ -67,21 +68,21 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `not-in-zone`, `not-one-level` | error | `name` (with `web`), `web.hostnames[i]`, `allow.tunnel[i].route` |
 | `hostname-claimed` | error | each claimer except a droplet's own name |
 | `unknown-profile` | error | `profile` |
-| `unknown-droplet` | error | `allow.droplet[i].from` |
+| `unknown-droplet` | error | `allow.droplet[i].from`, `web.access["<path>"][i]` (`droplet:`) |
 | `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]` |
 | `udp-with-service-token` | error | `allow.tunnel[i].port` |
 | `route-unused`, `route-missing` (loader) | error | `allow.tunnel[i].route`, `allow.tunnel[i]` |
 | `tunnel-external-person` | error | `allow.tunnel[i].who[j]` |
 | `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
 | `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
-| `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`) |
+| `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`, `droplet:`) |
 | `owners-missing` | error with the `oneuptime` section, else warning | `owners` |
 | `monitor-health-weak` | error with the `oneuptime` section, else warning | `monitors[i]` or `web.health_path` |
 | `health-no-probe` | error (only with the `oneuptime` section) | `health` |
 | `ssh-missing` | error | `ssh` (empty list; the schema catches it first in a file) |
 | `who-list-empty` | error | `web.access["<path>"]`, `allow.tunnel[i].who` (the schema catches it first in a file) |
 | `everyone-mixed` | error | the list |
-| `ssh-web-only` | error | `ssh[i]` (`everyone`, `ip:`) |
+| `ssh-web-only` | error | `ssh[i]` (`everyone`, `ip:`, `droplet:`) |
 | `group-empty`, `group-reserved-name` | error | `groups.<name>` in `account.yaml` (the schema catches both first in a file) |
 | `ci-token-no-healthcheck` | warning | `web.access` |
 | `web-access-under-404` | warning | `web.access["<path>"]` |
