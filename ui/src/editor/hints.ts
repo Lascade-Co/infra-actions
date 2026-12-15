@@ -2,6 +2,7 @@
 // so each is a sentence and a link.
 import type { InfraConfig } from "../../../src/core/model.js";
 import { parseWhoEntry } from "../../../src/core/values.js";
+import { dropletCallers } from "../model/graph";
 import type { EditDoc } from "./doc";
 
 export interface Hint {
@@ -17,11 +18,16 @@ export function dropSelfLinks(hints: Hint[], here: string): Hint[] {
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
+/** web.access as written in the doc, as path -> who strings; {} when it isn't a map. */
+function accessRules(doc: EditDoc): Array<{ path: string; who: string[] }> {
+  const access = doc.get(["web", "access"]);
+  if (typeof access !== "object" || access === null || Array.isArray(access)) return [];
+  return Object.entries(access).map(([path, who]) => ({ path, who: strings(who) }));
+}
+
 // Groups named by ssh, owners and every web.access who-list, in file order, once each.
 function namedGroups(doc: EditDoc): string[] {
-  const lists = [strings(doc.get(["ssh"])), strings(doc.get(["owners"]))];
-  const access = doc.get(["web", "access"]);
-  if (typeof access === "object" && access !== null && !Array.isArray(access)) lists.push(...Object.values(access).map(strings));
+  const lists = [strings(doc.get(["ssh"])), strings(doc.get(["owners"])), ...accessRules(doc).map((r) => r.who)];
   const out: string[] = [];
   for (const entry of lists.flat()) {
     try {
@@ -54,12 +60,28 @@ export function crossFileHints(config: InfraConfig, path: string, doc: EditDoc):
     }
   }
 
-  // "This droplet calls X": the rule that lets it in is X's allow.droplet, so it is X's file to change.
+  // A droplet caller (droplet: in web.access) names a droplet file too.
   const self = doc.get(["name"]);
+  for (const c of dropletCallers(accessRules(doc))) {
+    if (c.name !== self && !known.has(c.name)) {
+      hints.push({ text: `"${c.name}" is not a droplet yet. A droplet caller needs its file: add it in its own PR, or use ip:<address>.`, href: "#droplets/new" });
+    }
+  }
+
+  // "This droplet calls X": the rule that lets it in is X's allow.droplet, so it is X's file to change.
+  // A droplet caller entry in X's web.access is also in X's file, but it is not a firewall rule.
   if (typeof self === "string") {
     for (const d of config.droplets) {
-      if (d.file.name !== self && d.file.allow.droplet.some((a) => a.from === self)) {
+      if (d.file.name === self) continue;
+      if (d.file.allow.droplet.some((a) => a.from === self)) {
         hints.push({ text: `This droplet calls ${d.file.name}. The rule that lets it in is in ${d.file.name}'s file.`, href: `#droplets/${d.file.name}` });
+      }
+      const web = dropletCallers(d.file.web?.access ?? []).find((c) => c.name === self);
+      if (web) {
+        hints.push({
+          text: `This droplet calls ${d.file.name}'s site via Cloudflare (${web.paths.join(", ")}). It is a droplet caller in ${d.file.name}'s web.access.`,
+          href: `#droplets/${d.file.name}`,
+        });
       }
     }
   }

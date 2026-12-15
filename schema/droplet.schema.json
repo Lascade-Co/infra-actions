@@ -41,7 +41,7 @@
       "default": false
     },
     "ssh": {
-      "description": "SSH access list, a who-list: who may SSH into this droplet, always as ubuntu (root only through the DigitalOcean web console). Groups from account.yaml groups, email addresses in account.yaml email_domain, staff (anyone with a staff login) and token:<name> (a machine caller such as CI: it may reach sshd through the droplet's ssh- route and still logs in with its own key). everyone and ip: are web only.",
+      "description": "SSH access list, a who-list: who may SSH into this droplet, always as ubuntu (root only through the DigitalOcean web console). Groups from account.yaml groups, email addresses in account.yaml email_domain, staff (anyone with a staff login) and token:<name> (a machine caller such as CI: it may reach sshd through the droplet's ssh- route and still logs in with its own key). everyone, ip: and droplet: are web only.",
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
@@ -51,7 +51,7 @@
       }
     },
     "owners": {
-      "description": "Who is alerted when this droplet's monitors fail (decision 26): group names from account.yaml groups and email addresses in account.yaml email_domain; groups expand to their members. Required whenever the droplet gets a monitor (web: without monitors: [], or health:). Not allowed: staff, everyone, token:<name>, ip:<range>. Droplets with the same people share one OneUptime on-call policy.",
+      "description": "Who is alerted when this droplet's monitors fail (decision 26): group names from account.yaml groups and email addresses in account.yaml email_domain; groups expand to their members. Required whenever the droplet gets a monitor (web: without monitors: [], or health:). Not allowed: staff, everyone, token:<name>, ip:<range>, droplet:<name>. Droplets with the same people share one OneUptime on-call policy.",
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
@@ -126,9 +126,9 @@
       "description": "Lowercase letters, digits and dashes."
     },
     "whoEntry": {
-      "description": "A who-list entry: a group name from account.yaml groups (lowercase letters, digits and dashes, starting with a letter; not staff or everyone), an email address, staff (anyone with a staff login), everyone (no login; web only), token:<name> (a key of cloudflare.service_tokens) or ip:<address or CIDR> (web only).",
+      "description": "A who-list entry: a group name from account.yaml groups (lowercase letters, digits and dashes, starting with a letter; not staff or everyone), an email address, staff (anyone with a staff login), everyone (no login; web only), token:<name> (a key of cloudflare.service_tokens), ip:<address or CIDR> (web only) or droplet:<name> (another droplet file, by its public addresses; web only).",
       "type": "string",
-      "pattern": "^(staff|everyone|token:[a-z0-9][a-z0-9_-]*|ip:[0-9A-Fa-f.:]+(/[0-9]{1,3})?|[a-z][a-z0-9-]*|[^@\\s:]+@[a-z0-9.-]+\\.[a-z]{2,})$"
+      "pattern": "^(staff|everyone|token:[a-z0-9][a-z0-9_-]*|ip:[0-9A-Fa-f.:]+(/[0-9]{1,3})?|droplet:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?|[a-z][a-z0-9-]*|[^@\\s:]+@[a-z0-9.-]+\\.[a-z]{2,})$"
     },
     "whoList": {
       "type": "array",
@@ -194,7 +194,7 @@
           }
         },
         "access": {
-          "description": "Web access rules: path -> who may reach it. A path covers everything under it (segment by segment: /admin covers /admin/x, not /administrator), the most specific path wins, and \"/\" is required. \"/\": [everyone] puts no Access app on the root; everyone elsewhere opens that path; staff, groups and emails need a login; token:<name> is Service Auth; ip:<cidr> is a Bypass for that range. On a site whose \"/\" is [everyone], paths that need a login answer 404 on the extra hostnames. /healthcheck/: [everyone] (CI's post-deploy check) applies on the droplet's own name only.",
+          "description": "Web access rules: path -> who may reach it. A path covers everything under it (segment by segment: /admin covers /admin/x, not /administrator), the most specific path wins, and \"/\" is required. \"/\": [everyone] puts no Access app on the root; everyone elsewhere opens that path; staff, groups and emails need a login; token:<name> is Service Auth; ip:<cidr> is a Bypass for that range; droplet:<name> is a Bypass for that droplet file's public IPv4 and IPv6 (decision 39). On a site whose \"/\" is [everyone], paths that need a login answer 404 on the extra hostnames. /healthcheck/: [everyone] (CI's post-deploy check) applies on the droplet's own name only.",
           "type": "object",
           "minProperties": 1,
           "propertyNames": {
@@ -318,7 +318,7 @@
                 "$ref": "#/definitions/port"
               },
               "who": {
-                "description": "A who-list: staff (anyone with a staff login), groups from account.yaml groups, email addresses in account.yaml email_domain (all over WARP), and service-token:<name> (a key of account.yaml cloudflare.service_tokens, through route). Not everyone, ip: (use allow.ip) or external_people (they can't enroll WARP).",
+                "description": "A who-list: staff (anyone with a staff login), groups from account.yaml groups, email addresses in account.yaml email_domain (all over WARP), and service-token:<name> (a key of account.yaml cloudflare.service_tokens, through route). Not everyone, ip: (use allow.ip), droplet: (use allow.droplet) or external_people (they can't enroll WARP).",
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": true,

@@ -40,7 +40,7 @@ describe("loader: the example checkout", () => {
     expect(shop.frozen).toBe(false);
     expect(shop.ssh).toEqual(["admins", "shop-team", "token:ci-prod"]);
     // web.access in file order, who-lists as written (desired.ts parses them).
-    expect(shop.web!.access.map((r) => r.path)).toEqual(["/", "/admin", "/internal", "/webhooks/payments", "/api/partner", "/healthcheck/"]);
+    expect(shop.web!.access.map((r) => r.path)).toEqual(["/", "/admin", "/internal", "/webhooks/payments", "/api/partner", "/api/jobs", "/healthcheck/"]);
     expect(shop.web!.access[4]).toEqual({ path: "/api/partner", who: ["ip:198.51.100.0/24", "ip:203.0.113.9", "token:uptime"] });
     expect(shop.allow.droplet[0]!.ports[0]).toMatchObject({ from: 8080, to: 8080, protocol: "tcp" });
 

@@ -320,7 +320,7 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
                 ? `web.access "/": who may reach the whole site ${s.hostname}`
                 : a.kind === "admin"
                   ? `web.access: the path ${a.destination} needs a login`
-                  : `web.access: the path ${a.destination} is open without a login (everyone, service tokens or IP ranges)`,
+                  : `web.access: the path ${a.destination} is open without a login (everyone, service tokens, IP ranges or droplet callers)`,
             droplet: s.name,
             ids: {
               ...(a.existingId ? { id: a.existingId } : {}),

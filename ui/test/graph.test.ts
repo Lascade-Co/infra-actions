@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
 import type { InfraConfig } from "../../src/core/model.js";
 import type { Snapshot } from "../../src/snapshot/index.js";
-import { alerts, buildMap, inboundByPort, nothingReachesIt, outbound, portVerdict } from "../src/model/graph";
+import { alerts, buildMap, dropletCallers, inboundByPort, nothingReachesIt, outbound, portVerdict, webInbound, webOutbound } from "../src/model/graph";
 
 const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
 const base: InfraFiles = {};
@@ -242,5 +242,73 @@ describe("alerts", () => {
     const w = c.droplets.find((d) => d.file.name === "worker.example.com")!.file;
     expect(alerts(w, c.account).checks).toEqual(["8080/healthz"]);
     expect(alerts({ ...w, owners: undefined }, c.account).owners).toBeNull();
+  });
+});
+
+describe("droplet callers (web edges)", () => {
+  const CALLER = "droplets/caller.example.com.yaml";
+  const caller = "name: caller.example.com\nssh: [admins]\n";
+  // The examples' shop without its own droplet caller (/api/jobs), so these fixtures stand alone.
+  const shop = base[SHOP]!.replace(/^ {4}\/api\/jobs:.*\n/m, "");
+  // shop names caller.example.com on two paths and a droplet with no file.
+  const shopWithCallers = shop.replace("/internal: [staff]", "/internal: [staff, droplet:caller.example.com]").replace(
+    "/api/partner: [ip:198.51.100.0/24",
+    "/api/partner: [droplet:ghost.example.com, droplet:caller.example.com, ip:198.51.100.0/24",
+  );
+
+  it("one web edge per caller and site, paths in file order and once each, known when the caller has a file", () => {
+    const m = buildMap(load({ [CALLER]: caller, [SHOP]: shopWithCallers }), null);
+    expect(m.webEdges).toEqual([
+      { from: "caller.example.com", to: "shop.example.com", paths: ["/internal", "/api/partner"], known: true },
+      { from: "ghost.example.com", to: "shop.example.com", paths: ["/api/partner"], known: false },
+    ]);
+    expect(webOutbound(m, "caller.example.com").map((e) => e.to)).toEqual(["shop.example.com"]);
+    expect(webInbound(m, "shop.example.com").map((e) => e.from)).toEqual(["caller.example.com", "ghost.example.com"]);
+  });
+
+  it("web edges stay out of edges, inboundByPort and the port verdicts", () => {
+    const plain = buildMap(load({ [CALLER]: caller, [SHOP]: shop }), null);
+    const withWeb = buildMap(load({ [CALLER]: caller, [SHOP]: shopWithCallers }), null);
+    expect(withWeb.edges).toEqual(plain.edges);
+    expect(outbound(withWeb, "caller.example.com")).toEqual([]);
+    // The site caller's note quotes the who-lists, so compare everything but notes.
+    const view = (m: ReturnType<typeof buildMap>, name: string) =>
+      inboundByPort(m, name).map(([port, callers]) => [port, callers.map((c) => `${c.kind}:${c.name}`), portVerdict(callers)]);
+    for (const n of ["shop.example.com", "caller.example.com"]) expect(view(withWeb, n)).toEqual(view(plain, n));
+    expect(inboundByPort(withWeb, "caller.example.com").flatMap(([, c]) => c).some((c) => c.kind === "droplet")).toBe(false);
+  });
+
+  it("a droplet that only calls a site through droplet: is not Nothing reaches it", () => {
+    expect(nothingReachesIt(buildMap(load({ [CALLER]: caller, [SHOP]: shop }), null), "caller.example.com")).toBe(true);
+    expect(nothingReachesIt(buildMap(load({ [CALLER]: caller, [SHOP]: shopWithCallers }), null), "caller.example.com")).toBe(false);
+  });
+
+  it("a site may name itself: kept as an edge, but not its own caller or callee", () => {
+    const text = shop.replace("/internal: [staff]", "/internal: [staff, droplet:shop.example.com]");
+    const m = buildMap(load({ [SHOP]: text }), null);
+    expect(m.webEdges).toEqual([{ from: "shop.example.com", to: "shop.example.com", paths: ["/internal"], known: true }]);
+    expect(webInbound(m, "shop.example.com")).toEqual([]);
+    expect(webOutbound(m, "shop.example.com")).toEqual([]);
+  });
+
+  it("the examples: the worker calls the shop's /api/jobs through Cloudflare, with no firewall rule for it", () => {
+    const m = buildMap(load(), null);
+    expect(m.webEdges).toContainEqual({ from: "worker.example.com", to: "shop.example.com", paths: ["/api/jobs"], known: true });
+    expect(inboundByPort(m, "shop.example.com").flatMap(([, c]) => c).filter((c) => c.kind === "droplet").map((c) => c.name)).toEqual(
+      m.edges.filter((e) => e.to === "shop.example.com").map((e) => e.from),
+    );
+  });
+
+  it("dropletCallers skips entries that don't parse and other kinds", () => {
+    expect(
+      dropletCallers([
+        { path: "/", who: ["everyone", "droplet:Bad", "ip:203.0.113.9"] },
+        { path: "/api", who: ["droplet:a.example.com", "droplet:b.example.com"] },
+        { path: "/x", who: ["droplet:a.example.com", "droplet:a.example.com"] },
+      ]),
+    ).toEqual([
+      { name: "a.example.com", paths: ["/api", "/x"] },
+      { name: "b.example.com", paths: ["/api"] },
+    ]);
   });
 });

@@ -136,6 +136,7 @@ describe("buildDesired", () => {
         everyone: false,
         needsLogin: false,
       },
+      { path: "/api/jobs", norm: "/api/jobs", who: [{ kind: "droplet", name: "worker.example.com" }], everyone: false, needsLogin: false },
       { path: "/healthcheck/", norm: "/healthcheck", who: [{ kind: "everyone" }], everyone: true, needsLogin: false },
     ]);
     const tools = d.droplets.find((x) => x.name === "tools.example.net")!.web!;

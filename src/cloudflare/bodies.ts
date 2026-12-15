@@ -27,6 +27,7 @@ import {
 } from "../core/constants.js";
 import type { EnvName, Who } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
+import { canonicalCidr } from "../core/values.js";
 import { type IngressTarget, protectedPathRegex } from "./ingress.js";
 import type { AccessApp, AccessPolicy, AccessRule, DnsRecord, InfraTarget } from "./types.js";
 
@@ -375,11 +376,12 @@ export interface ResolvedWho {
 export const WEB_BYPASS_POLICY = `${NAME_PREFIX} web exception`;
 export const WEB_TOKENS_POLICY = `${NAME_PREFIX} web exception service tokens`;
 export const WEB_PEOPLE_POLICY = `${NAME_PREFIX} web people`;
+export const WEB_NOBODY_POLICY = `${NAME_PREFIX} web nobody`;
 
 /**
  * The policies of a who-list, in this order: Bypass for everyone (alone), Bypass for the IP ranges,
  * Service Auth for the tokens, the reusable staff policy, one Allow policy for the groups' and
- * emails' people. [staff] is the Worker's site/admin body; [everyone] and IP lists its exception body.
+ * emails' people; a list that resolves to nobody is one Block policy for everyone. [staff] is the Worker's site/admin body; [everyone] and IP lists its exception body.
  */
 export function accessPolicies(who: ResolvedWho, staffPolicyId: string): Array<AccessPolicy | PolicyLink> {
   if (who.everyone) return [{ name: WEB_BYPASS_POLICY, decision: "bypass", include: [{ everyone: {} }], precedence: 1 }];
@@ -388,6 +390,9 @@ export function accessPolicies(who: ResolvedWho, staffPolicyId: string): Array<A
   if (who.tokenIds.length) policies.push({ name: WEB_TOKENS_POLICY, decision: "non_identity", include: tokenRules(who.tokenIds) });
   if (who.staff) policies.push({ id: staffPolicyId, precedence: 0 });
   if (who.emails.length) policies.push({ name: WEB_PEOPLE_POLICY, decision: "allow", include: emailRules(who.emails) });
+  // A list left with nobody (its only droplet callers have no address, decision 39): Block everyone,
+  // so the path stays closed and an address that was in its bypass is taken out.
+  if (!policies.length) policies.push({ name: WEB_NOBODY_POLICY, decision: "deny", include: [{ everyone: {} }] });
   policies.forEach((p, i) => (p.precedence = i + 1));
   return policies;
 }
@@ -470,9 +475,18 @@ export function webIngress(origin: string | undefined, privateIp: string, notFou
 export const isLink = (p: AccessPolicy | PolicyLink): p is PolicyLink => !("decision" in p);
 
 function normRule(r: AccessRule): string {
-  const any = r as Record<string, { email?: string; token_id?: string } | undefined>;
+  const any = r as Record<string, { email?: string; token_id?: string; ip?: string } | undefined>;
   if (any.email?.email) return `email:${lc(any.email.email)}`;
   if (any.service_token?.token_id) return `token:${lc(any.service_token.token_id)}`;
+  // One spelling per address (decision 39): DigitalOcean and Cloudflare may write an IPv6 address
+  // expanded or in capitals, or a single address without /32, which must not plan an update each run.
+  if (any.ip?.ip && Object.keys(r).length === 1) {
+    try {
+      return `ip:${canonicalCidr(any.ip.ip)}`;
+    } catch {
+      // not an address the tool writes: compared as it is
+    }
+  }
   return JSON.stringify(r);
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { flattenName, isOneLevel } from "../../src/core/naming.js";
-import { formatPort, formatWho, normPath, parseCidr, parsePort, parseWho, ValueError } from "../../src/core/values.js";
+import { canonicalCidr, formatPort, formatWho, formatWhoEntry, normPath, parseCidr, parsePort, parseWho, parseWhoEntry, ValueError } from "../../src/core/values.js";
 
 const ZONES = ["example.com", "example.net", "sub.example.net"];
 
@@ -70,6 +70,42 @@ describe("parseWho", () => {
     expect(() => parseWho("everyone")).toThrow(/can't reach a private port/);
     expect(() => parseWho("ip:192.0.2.1")).toThrow(/allow\.ip/);
     expect(() => parseWho("token:etl")).toThrow(/service-token:etl/);
+  });
+  it("refuses a droplet caller, which is web only (decision 39)", () => {
+    expect(() => parseWho("droplet:worker-1.example.com")).toThrow(/web only/);
+  });
+});
+
+describe("parseWhoEntry: droplet callers (decision 39)", () => {
+  it("parses droplet:<name> and formats it back", () => {
+    const w = parseWhoEntry("droplet:worker-1.example.com");
+    expect(w).toEqual({ kind: "droplet", name: "worker-1.example.com" });
+    expect(formatWhoEntry(w)).toBe("droplet:worker-1.example.com");
+  });
+  it.each(["droplet:", "droplet:Worker.example.com", "droplet:worker", "droplet:192.0.2.1/32x"])("rejects %s", (v) => {
+    expect(() => parseWhoEntry(v)).toThrow(/droplet: takes the name of a droplet file/);
+  });
+  it("lists droplet:<name> among the entries it takes", () => {
+    expect(() => parseWhoEntry("Not A Name")).toThrow(/droplet:<name>/);
+  });
+});
+
+describe("canonicalCidr", () => {
+  it.each([
+    ["192.0.2.10", "192.0.2.10/32"],
+    ["198.51.100.0/24", "198.51.100.0/24"],
+    ["2001:DB8:0:0:0:0:0:1", "2001:db8::1/128"],
+    ["2001:0db8:0000:0000:0001:0000:0000:0001", "2001:db8::1:0:0:1/128"],
+    ["2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1/128"],
+    ["2001:db8::/32", "2001:db8::/32"],
+    ["::1", "::1/128"],
+    ["::", "::/128"],
+    ["fe80::", "fe80::/128"],
+  ])("%s -> %s", (v, want) => {
+    expect(canonicalCidr(v)).toBe(want);
+  });
+  it.each(["2001:db8::1::2", "1:2:3:4:5:6:7:8:9", "1:2:3", "12345::1"])("rejects %s", (v) => {
+    expect(() => canonicalCidr(v)).toThrow(ValueError);
   });
 });
 

@@ -3,7 +3,7 @@
 // droplets grouped by env; zones side by side (landscape) or stacked (portrait).
 
 import { ENV_NAMES, type AccountConfig, type EnvName } from "../../../src/core/model.js";
-import { inboundByPort, type Edge, type MapModel, type MapNode } from "../model/graph";
+import { inboundByPort, type Edge, type MapModel, type MapNode, type WebEdge } from "../model/graph";
 import { shortName } from "../names";
 
 export const NODE_H = 28;
@@ -163,19 +163,36 @@ function zoneText(key: string, count: number, envRegions: Array<[EnvName, string
   return { kind: "region", title, subtitle };
 }
 
-/** What a selection lights up: the droplet, its callers (only those on `port` when set), its callees and swarm peers. */
+/**
+ * What a selection lights up: the droplet, its callers (only those on `port` when set), its callees and
+ * swarm peers. Droplet callers through Cloudflare (web edges) only when no port is picked: they never
+ * come in through a port of the firewall.
+ */
 export interface Lit {
   nodes: Set<string>;
   /** Droplets the selection calls (drawn in the swarm colour). */
   out: Set<string>;
   edges: Edge[];
+  web: WebEdge[];
 }
 
 export function lit(m: MapModel, sel: string, port: string | null): Lit {
   const nodes = new Set([sel]);
   const out = new Set<string>();
   const edges: Edge[] = [];
+  const web: WebEdge[] = [];
   if (!port) {
+    for (const e of m.webEdges) {
+      if (e.from === e.to) continue;
+      if (e.to === sel) {
+        web.push(e);
+        nodes.add(e.from);
+      } else if (e.from === sel) {
+        web.push(e);
+        nodes.add(e.to);
+        out.add(e.to);
+      }
+    }
     for (const e of m.edges) {
       if (e.to === sel) {
         edges.push(e);
@@ -188,22 +205,26 @@ export function lit(m: MapModel, sel: string, port: string | null): Lit {
     }
     const cluster = m.nodes.find((n) => n.name === sel)?.file?.swarm?.cluster;
     for (const p of cluster ? (m.clusters.get(cluster) ?? []) : []) nodes.add(p);
-    return { nodes, out, edges };
+    return { nodes, out, edges, web };
   }
   const callers = inboundByPort(m, sel).find(([p]) => p === port)?.[1] ?? [];
   const from = new Set(callers.filter((c) => c.kind === "droplet").map((c) => c.name));
   for (const e of m.edges) if (e.to === sel && from.has(e.from)) edges.push(e);
   for (const n of from) nodes.add(n);
   for (const c of callers) for (const p of c.peers ?? []) nodes.add(p);
-  return { nodes, out, edges };
+  return { nodes, out, edges, web };
 }
 
-/** A gentle curve from the edge of card a to the edge of card b, and the label's anchor. */
-export function edgePath(a: Pos, b: Pos): { d: string; mx: number; my: number } {
+/**
+ * A gentle curve from the edge of card a to the edge of card b, and the label's anchor. `extra` deepens
+ * the bend by a fixed amount: web edges use it, so they stay clear of a firewall edge between the same
+ * two cards even when the cards are close.
+ */
+export function edgePath(a: Pos, b: Pos, extra = 0): { d: string; mx: number; my: number } {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const len = Math.hypot(dx, dy) || 1;
-  const bend = Math.min(60, len * 0.18);
+  const bend = Math.min(60, len * 0.18) + extra;
   const c = { x: (a.x + b.x) / 2 - (dy / len) * bend, y: (a.y + b.y) / 2 + (dx / len) * bend };
   const clip = (p: Pos, ex: number, ey: number) => {
     const t = Math.min((p.w / 2 + 3) / Math.abs(ex || 1e-6), (NODE_H / 2 + 3) / Math.abs(ey || 1e-6), 0.5);

@@ -102,7 +102,7 @@ describe("a monitored path must not need a login (decision 29)", () => {
       "tools.example.net",
     );
     expect(ds.map((d) => [d.path, d.message.split(". ")[0]])).toEqual([
-      ["monitors[0]", "/api/health on tools.example.net is open only to service tokens or IP ranges (web.access /api): the monitor is refused whatever the app does"],
+      ["monitors[0]", "/api/health on tools.example.net is open only to service tokens, IP ranges or droplet callers (web.access /api): the monitor is refused whatever the app does"],
     ]);
   });
 
@@ -152,7 +152,7 @@ describe("a monitored path must not need a login (decision 29)", () => {
     );
     expect(ds.map((d) => [d.path, d.message.split(". ")[0]])).toEqual([
       ["monitors[1]", expect.stringMatching(/^\/reports\/daily on tools\.example\.net needs a login \(web\.access \/reports\)/)],
-      ["monitors[2]", "/office on tools.example.net is open only to service tokens or IP ranges (web.access /office): the monitor is refused whatever the app does"],
+      ["monitors[2]", "/office on tools.example.net is open only to service tokens, IP ranges or droplet callers (web.access /office): the monitor is refused whatever the app does"],
     ]);
   });
 

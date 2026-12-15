@@ -196,8 +196,9 @@ A new droplet name or site hostname must not already be in use in Cloudflare by 
 | `everyone` | anyone, no login | **no** (error) | yes: no app on `/`, a Bypass app on any other path; must stand alone | **no** (error) |
 | `token:<name>` | a machine with that Access service token (`account.yaml` `cloudflare.service_tokens`) | yes: Service Auth on the droplet's `ssh-` route (it still logs in with its own key); never in the infrastructure app | yes: Service Auth | written `service-token:<name>`: Service Auth on the entry's `route:` |
 | `ip:<address or CIDR>` | callers from that range | **no** (error) | yes: a Bypass for that range | **no** (error: use `allow.ip`) |
+| `droplet:<name>` | a **droplet caller**: another droplet file, by its public addresses (decision 39) | **no** (error) | yes: a Bypass for its public IPv4 (/32) and, when it has one, IPv6 (/128) | **no** (error) |
 
-A group can't be named `staff` or `everyone`. The checks fail on an unknown group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone` or `ip:` in `ssh:`, and `everyone`, `ip:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
+A group can't be named `staff` or `everyone`. The checks fail on an unknown group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone`, `ip:` or `droplet:` in `ssh:`, a `droplet:` that names no droplet file (`unknown-droplet`), and `everyone`, `ip:`, `droplet:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
 
 ### Web access rules
 
@@ -205,7 +206,12 @@ A group can't be named `staff` or `everyone`. The checks fail on an unknown grou
 
 - `"/"`: `[everyone]` means no app (a public site; it needs no path with a login: it gets its route and CNAME like any other site); anything else is the whole-site app `infra-sync: web <host>`;
 - a path whose list has a person (`staff`, a group, an email) is `infra-sync: web-admin <host><path>`, and it needs a login;
-- a path open without one (`everyone`, `token:`, `ip:`) is `infra-sync: web-exception <host><path>`.
+- a path open without one (`everyone`, `token:`, `ip:`, `droplet:`) is `infra-sync: web-exception <host><path>`.
+
+**Droplet callers** (`droplet:<name>`, decision 39). Another droplet can call a site through Cloudflare by name. A request through Cloudflare carries the caller's public address, never its private one, so the tool puts that droplet's public IPv4, plus its public IPv6 when DigitalOcean reports one, in the path's Bypass, next to the `ip:` ranges. Only droplet files can be named. Use `ip:` for anything else. A pull request that removes a file a `web.access` still names fails (`removed-droplet-referenced`).
+- A caller the same apply creates is "known after create". The site's apps, route and CNAME wait for the re-plan after the droplets are up, so a route never goes up before its gating app.
+- A caller with no address (its droplet is gone, several droplets share the name, or it has no public IPv4) is left out with a warning, and the rest of the rule is built. If that leaves the rule with nobody, its app gets a single Block-everyone policy (`infra-sync: web nobody`): the path stays closed and a dead caller's old address leaves the bypass.
+- The addresses are copied when apply runs. If the caller's address changes, for example because it was destroyed and recreated, the daily drift report shows the update, and the next apply makes it.
 
 A list that mixes them is one app with up to four policies, in this order: Bypass for the IP ranges, Service Auth for the tokens, the reusable staff policy, one Allow policy for the groups' and emails' people. People get in on their Cloudflare One (WARP) session when the list has a person. The apps open without a login are created before the ones that keep people out, so a webhook never gets the login in between; under `"/": [everyone]`, a token or IP path keeps everyone else out and is created with them.
 

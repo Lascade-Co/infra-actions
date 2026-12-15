@@ -2,9 +2,9 @@
 // to which callers. Everything here is from the files (plus the snapshot's droplet list), not live
 // traffic. Ported from the approved map prototype.
 
-import type { AccountConfig, DropletFile, InfraConfig } from "../../../src/core/model.js";
+import type { AccessRule, AccountConfig, DropletFile, InfraConfig } from "../../../src/core/model.js";
 import { desiredMonitors, desiredWeb } from "../../../src/core/desired.js";
-import { formatPort, formatWho } from "../../../src/core/values.js";
+import { formatPort, formatWho, parseWhoList } from "../../../src/core/values.js";
 import type { Snapshot, SnapshotDroplet } from "../../../src/snapshot/index.js";
 
 export type CallerKind = "droplet" | "ip" | "tunnel" | "site" | "ssh" | "swarm" | "health";
@@ -22,6 +22,21 @@ export interface Edge {
   note?: string;
   known: boolean;
 }
+/**
+ * A droplet caller (`droplet:<name>` in the site's web.access): the caller may call the site's paths
+ * through Cloudflare, by its public address. Not a firewall rule: the traffic reaches the site through
+ * its tunnel, so it never shows in inboundByPort or the port verdicts.
+ */
+export interface WebEdge {
+  /** The caller. */
+  from: string;
+  /** The site's droplet. */
+  to: string;
+  /** The web.access paths that name the caller, in file order, once each. */
+  paths: string[];
+  /** The caller has a droplet file. */
+  known: boolean;
+}
 export interface MapNode {
   name: string;
   file?: DropletFile;
@@ -32,17 +47,35 @@ export interface MapNode {
 export interface MapModel {
   nodes: MapNode[];
   edges: Edge[];
+  /** Droplet callers of each site, one per caller and site. Kept out of edges. */
+  webEdges: WebEdge[];
   /** Swarm cluster -> member names, managers first, then by name. */
   clusters: Map<string, string[]>;
+}
+
+/** The droplet callers a web.access names, each with its paths in file order (once each), in order of first mention. */
+export function dropletCallers(access: ReadonlyArray<Pick<AccessRule, "path" | "who">>): Array<{ name: string; paths: string[] }> {
+  const out: Array<{ name: string; paths: string[] }> = [];
+  for (const r of access) {
+    for (const w of parseWhoList(r.who)) {
+      if (w.kind !== "droplet") continue;
+      let c = out.find((x) => x.name === w.name);
+      if (!c) out.push((c = { name: w.name, paths: [] }));
+      if (!c.paths.includes(r.path)) c.paths.push(r.path);
+    }
+  }
+  return out;
 }
 
 export function buildMap(config: InfraConfig, snapshot: Snapshot | null): MapModel {
   const files = new Map(config.droplets.map((e) => [e.file.name, e.file]));
   const edges: Edge[] = [];
+  const webEdges: WebEdge[] = [];
   for (const { file } of config.droplets) {
     for (const a of file.allow.droplet) {
       edges.push({ from: a.from, to: file.name, ports: a.ports.map(formatPort), note: a.note, known: files.has(a.from) });
     }
+    for (const c of dropletCallers(file.web?.access ?? [])) webEdges.push({ from: c.name, to: file.name, paths: c.paths, known: files.has(c.name) });
   }
 
   const clusters = new Map<string, string[]>();
@@ -79,7 +112,7 @@ export function buildMap(config: InfraConfig, snapshot: Snapshot | null): MapMod
   }
   for (const [name, snap] of snaps) if (!files.has(name)) nodes.push({ name, snap, region: snap.region, managed: false });
   nodes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return { nodes, edges, clusters };
+  return { nodes, edges, webEdges, clusters };
 }
 
 const fileOf = (m: MapModel, name: string): DropletFile | undefined => m.nodes.find((n) => n.name === name)?.file;
@@ -152,15 +185,34 @@ export function outbound(m: MapModel, name: string): Edge[] {
   return m.edges.filter((e) => e.from === name);
 }
 
+/** Sites this droplet calls through Cloudflare (another site's droplet: entry names it), itself left out. */
+export function webOutbound(m: MapModel, name: string): WebEdge[] {
+  return m.webEdges.filter((e) => e.from === name && e.to !== name);
+}
+
+/** Droplet callers of this droplet's site (its own web.access droplet: entries), itself left out. */
+export function webInbound(m: MapModel, name: string): WebEdge[] {
+  return m.webEdges.filter((e) => e.to === name && e.from !== name);
+}
+
 /**
  * Nothing the files declare reaches this droplet but SSH: no site, no health probe, no swarm, no allow
- * entry, and no other droplet it calls. From the files, not live traffic. A droplet with no file has nothing declared
- * either way, so it is never reported.
+ * entry, and no other droplet or site it calls (allow.droplet or a droplet caller in web.access). From
+ * the files, not live traffic. A droplet with no file has nothing declared either way, so it is never reported.
  */
 export function nothingReachesIt(m: MapModel, name: string): boolean {
   const f = fileOf(m, name);
   if (!f) return false;
-  return !f.web && !f.health && !f.swarm && !f.allow.droplet.length && !f.allow.ip.length && !f.allow.tunnel.length && outbound(m, name).length === 0;
+  return (
+    !f.web &&
+    !f.health &&
+    !f.swarm &&
+    !f.allow.droplet.length &&
+    !f.allow.ip.length &&
+    !f.allow.tunnel.length &&
+    outbound(m, name).length === 0 &&
+    webOutbound(m, name).length === 0
+  );
 }
 
 const SYSTEM: readonly CallerKind[] = ["site", "ssh", "swarm", "health"];

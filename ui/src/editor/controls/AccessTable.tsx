@@ -10,7 +10,8 @@ import { WhoChips } from "./WhoChips";
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function AccessTable({ path, value }: { path: Path; value: unknown }) {
-  const { doc, kind, config, change } = useForm();
+  const { doc, kind, config, self, change } = useForm();
+  const droplets = (config?.droplets ?? []).map((d) => d.file.name);
   const [typed, setTyped] = useState("");
   const [tried, setTried] = useState(false);
   const map = isObject(value) ? value : {};
@@ -51,6 +52,8 @@ export function AccessTable({ path, value }: { path: Path; value: unknown }) {
                 context="web"
                 value={who ?? []}
                 account={config?.account}
+                droplets={droplets}
+                self={self}
                 onChange={(list) => {
                   doc.set(at, list);
                   change();

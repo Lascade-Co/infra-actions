@@ -3,6 +3,7 @@
 // the loader adds the file and path).
 
 import type { PortSpec, Who, WhoEntry } from "./model.js";
+import { DOMAIN_RE } from "./naming.js";
 
 export class ValueError extends Error {}
 
@@ -41,6 +42,44 @@ export function parseCidr(v: string): string {
   throw bad();
 }
 
+/**
+ * The one spelling of an address or CIDR, for comparing what DigitalOcean and Cloudflare report with
+ * what the tool writes: a bare address gets /32 or /128, IPv6 is lowercased and compressed (RFC
+ * 5952: the longest run of two or more zero groups becomes ::, leading zeros dropped). Throws
+ * ValueError as parseCidr does.
+ */
+export function canonicalCidr(v: string): string {
+  const cidr = parseCidr(v);
+  const slash = cidr.lastIndexOf("/");
+  const ip = cidr.slice(0, slash);
+  if (!ip.includes(":")) return cidr;
+  const bad = () => new ValueError(`must be an IP address or CIDR, got ${JSON.stringify(v)}`);
+  const halves = ip.split("::");
+  if (halves.length > 2) throw bad();
+  const groups = (h: string) => (h === "" ? [] : h.split(":"));
+  const head = groups(halves[0]!);
+  const tail = halves.length === 2 ? groups(halves[1]!) : [];
+  const fill = 8 - head.length - tail.length;
+  if (halves.length === 2 ? fill < 1 : fill !== 0) throw bad();
+  const all = [...head, ...Array<string>(halves.length === 2 ? fill : 0).fill("0"), ...tail];
+  if (all.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) throw bad();
+  const words = all.map((g) => g.replace(/^0+(?=.)/, ""));
+  let best = -1;
+  let bestLen = 1;
+  for (let i = 0; i < 8; ) {
+    if (words[i] !== "0") {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && words[j] === "0") j++;
+    if (j - i > bestLen) [best, bestLen] = [i, j - i];
+    i = j;
+  }
+  const text = best < 0 ? words.join(":") : `${words.slice(0, best).join(":")}::${words.slice(best + bestLen).join(":")}`;
+  return `${text}${cidr.slice(slash)}`;
+}
+
 /** Lowercase, no trailing slash: how Access destinations and paths are compared. */
 export const normPath = (p: string): string => p.toLowerCase().replace(/\/+$/, "");
 
@@ -56,6 +95,9 @@ export function parseWho(v: string): Who {
   if (m) return { kind: "service-token", name: m[1]! };
   if (v === "everyone") throw new ValueError('"everyone" can\'t reach a private port: list people (staff, a group, an email) or service-token:<name>');
   if (v.startsWith("ip:")) throw new ValueError(`"${v}": an address range is allow.ip (a firewall rule), not allow.tunnel`);
+  if (v.startsWith("droplet:")) {
+    throw new ValueError(`"${v}": a droplet caller is web only; a droplet reaches a private port with allow.droplet (same VPC) or service-token:<name> through the route`);
+  }
   if (TOKEN_RE.test(v)) throw new ValueError(`"${v}": write service-token:${v.slice("token:".length)} in allow.tunnel`);
   if (v.includes("@")) {
     if (!EMAIL_RE.test(v)) throw new ValueError(`"${v}" is not an email address`);
@@ -88,8 +130,8 @@ const EMAIL_RE = /^[^@\s]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
 const TOKEN_RE = /^token:([a-z0-9][a-z0-9_-]*)$/;
 
 /**
- * One who-list entry: `staff`, `everyone`, `token:<name>`, `ip:<address or CIDR>`, an email
- * address or a group name. Throws ValueError for anything else. References (does the group or
+ * One who-list entry: `staff`, `everyone`, `token:<name>`, `ip:<address or CIDR>`,
+ * `droplet:<droplet file name>` (decision 39), an email address or a group name. Throws ValueError for anything else. References (does the group or
  * token exist, is the email in the domain) are checked in src/checks.
  */
 export function parseWhoEntry(v: string): WhoEntry {
@@ -98,12 +140,17 @@ export function parseWhoEntry(v: string): WhoEntry {
   const t = TOKEN_RE.exec(v);
   if (t) return { kind: "token", name: t[1]! };
   if (v.startsWith("ip:")) return { kind: "ip", cidr: parseCidr(v.slice(3)) };
+  if (v.startsWith("droplet:")) {
+    const name = v.slice("droplet:".length);
+    if (!DOMAIN_RE.test(name)) throw new ValueError(`"${v}": droplet: takes the name of a droplet file, a lowercase domain`);
+    return { kind: "droplet", name };
+  }
   if (v.includes("@")) {
     if (!EMAIL_RE.test(v)) throw new ValueError(`"${v}" is not an email address`);
     return { kind: "email", email: v.toLowerCase() };
   }
   if (GROUP_RE.test(v)) return { kind: "group", name: v };
-  throw new ValueError(`"${v}" must be a group name, an email, staff, everyone, token:<name> or ip:<address>`);
+  throw new ValueError(`"${v}" must be a group name, an email, staff, everyone, token:<name>, ip:<address> or droplet:<name>`);
 }
 
 /** The entry as written in a file (an ip: entry with its normalised CIDR). */
@@ -117,6 +164,8 @@ export function formatWhoEntry(w: WhoEntry): string {
       return `token:${w.name}`;
     case "ip":
       return `ip:${w.cidr}`;
+    case "droplet":
+      return `droplet:${w.name}`;
     default:
       return w.kind;
   }

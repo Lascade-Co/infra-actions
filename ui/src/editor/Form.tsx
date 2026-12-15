@@ -7,6 +7,7 @@ import { loadInfraFiles } from "../../../src/core/loader.js";
 import type { InfraConfig } from "../../../src/core/model.js";
 import type { SchemaKind } from "../../../src/core/schema.js";
 import { data } from "../data";
+import { dropletCallers } from "../model/graph";
 import { AccessTable } from "./controls/AccessTable";
 import { DropletPicker } from "./controls/DropletPicker";
 import { EnumSelect } from "./controls/EnumSelect";
@@ -279,7 +280,7 @@ function NumberInput({ label, value, onChange }: { label: string; value: unknown
 
 /** An object, a map or a list: a nested group of rows, or chips for a list of short values. */
 function Group({ f, row, value }: { f: FieldSchema; row: { path: Path; label: string; description?: string; onRemove: () => void }; value: unknown }) {
-  const { kind, doc, config, change } = useForm();
+  const { kind, doc, config, self, change } = useForm();
   const { path, label } = row;
   const isList = f.schema.type === "array";
   const set = (v: unknown) => {
@@ -294,7 +295,15 @@ function Group({ f, row, value }: { f: FieldSchema; row: { path: Path; label: st
     if (f.kind === "who") {
       return (
         <Row {...row}>
-          <WhoChips label={label} context={whoContext(path)} value={value} account={config?.account} onChange={set} />
+          <WhoChips
+            label={label}
+            context={whoContext(path)}
+            value={value}
+            account={config?.account}
+            droplets={(config?.droplets ?? []).map((d) => d.file.name)}
+            self={self}
+            onChange={set}
+          />
         </Row>
       );
     }
@@ -412,15 +421,23 @@ function AddEntry({ label, keys, onAdd }: { label: string; keys: string[]; onAdd
   );
 }
 
-/** Droplets only: who calls this droplet, from its own allow.droplet rules. Read-only. */
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/**
+ * Droplets only: who calls this droplet, from its own file. Read-only. Firewall callers are its
+ * allow.droplet rules; droplet callers are droplet: entries in its web.access, which come in through
+ * Cloudflare and the tunnel, not through a firewall port.
+ */
 function CalledBy({ value }: { value: Record<string, unknown> }) {
   const allow = isObject(value.allow) ? value.allow : {};
   const rules = Array.isArray(allow.droplet) ? allow.droplet.filter(isObject) : [];
   const callers = rules.filter((r) => typeof r.from === "string" && r.from);
+  const web = isObject(value.web) && isObject(value.web.access) ? value.web.access : {};
+  const viaCloudflare = dropletCallers(Object.entries(web).map(([path, who]) => ({ path, who: strings(who) })));
   return (
     <section class="f-calledby">
       <h3>Called by</h3>
-      {callers.length ? (
+      {callers.length > 0 && (
         <ul>
           {callers.map((r, i) => (
             <li key={i}>
@@ -431,9 +448,23 @@ function CalledBy({ value }: { value: Record<string, unknown> }) {
             </li>
           ))}
         </ul>
-      ) : (
-        <p class="f-note">No droplet calls it (allow.droplet).</p>
       )}
+      {viaCloudflare.length > 0 && (
+        <>
+          <p class="f-note">Droplet callers in web.access, via Cloudflare by their public address (not a firewall rule):</p>
+          <ul>
+            {viaCloudflare.map((c) => (
+              <li key={c.name}>
+                <a class="go" href={`#droplets/${c.name}`}>
+                  {c.name}
+                </a>
+                <span class="mono"> {c.paths.join(", ")}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {!callers.length && !viaCloudflare.length && <p class="f-note">No droplet calls it (allow.droplet, or droplet: in web.access).</p>}
     </section>
   );
 }

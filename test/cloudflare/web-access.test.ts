@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { ADMINS, droplet, ETL_TOKEN, FakeCloudflare, idx, isAppPost, planOnly, run, STAFF_POLICY, T_NYC1, testAccount, UPTIME_TOKEN, changes } from "./fake.js";
 import type { AccountConfig } from "../../src/core/model.js";
+import { KNOWN_AFTER_CREATE } from "../../src/core/constants.js";
 
 const SITE = "shop.example.com";
 const EXTRA = "shop.example.net";
@@ -131,6 +132,120 @@ describe("web.access -> Access apps (one row of the mapping each)", () => {
     await run(f, { account: account() });
     expect(policiesOf(f, `${SITE}/admin/hooks`)).toEqual([{ name: "infra-sync: web exception", decision: "bypass", include: [{ everyone: {} }] }]);
     expect(policiesOf(f, `${SITE}/admin`)).toEqual([{ reusable: STAFF_POLICY }]);
+  });
+});
+
+describe("droplet callers (decision 39)", () => {
+  const WORKER = "worker.example.com"; // droplet(42, ...): public IPv4 203.0.113.42
+  const GONE = "gone.example.com";
+  const PARTNER = "198.51.100.7";
+  const bypassOf = (f: FakeCloudflare, domain: string) =>
+    (appAt(f, domain)?.policies ?? []).find((p) => p.decision === "bypass")?.include?.map((i: any) => i.ip?.ip);
+  /** The site, plus the caller droplet (or none) and the web section. */
+  function withCaller(web: Record<string, unknown>, caller?: Partial<ReturnType<typeof droplet>>): FakeCloudflare {
+    const f = site(web);
+    if (caller) f.droplets.push({ ...droplet(42, WORKER, "nyc1", "10.0.0.42", ["env-prod"]), ...caller });
+    return f;
+  }
+
+  it("is a Bypass for the caller's public IPv4, merged and sorted with the ip: entries", async () => {
+    const f = withCaller({ access: { "/": ["staff"], "/api": [`droplet:${WORKER}`, `ip:${PARTNER}`] } }, {});
+    const r = await run(f, { account: account() });
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([]);
+    expect(bypassOf(f, `${SITE}/api`)).toEqual([`${PARTNER}/32`, "203.0.113.42/32"]);
+    expect(changes(await planOnly(f, account()))).toEqual([]);
+  });
+
+  it("adds the caller's public IPv6 when DigitalOcean reports one, and an expanded or capitalised form plans no change", async () => {
+    const f = withCaller({ access: { "/": ["staff"], "/api": [`droplet:${WORKER}`] } }, { publicIpv6: "2001:0DB8:0000:0000:0000:0000:0000:0042" });
+    await run(f, { account: account() });
+    expect(bypassOf(f, `${SITE}/api`)).toEqual(["2001:db8::42/128", "203.0.113.42/32"]);
+    // Cloudflare may hand the addresses back in another spelling: still the same app.
+    const bypass = appAt(f, `${SITE}/api`)!.policies!.find((p) => p.decision === "bypass")!;
+    bypass.include = [{ ip: { ip: "2001:DB8:0:0:0:0:0:42/128" } }, { ip: { ip: "203.0.113.42" } }];
+    expect(changes(await planOnly(f, account()))).toEqual([]);
+  });
+
+  it("a caller about to be created makes the site pending (apps, route and CNAME) with its address known after create", async () => {
+    const f = site({ access: { "/": ["everyone"], "/api": [`droplet:${WORKER}`] } });
+    f.toCreate[WORKER] = { env: "prod" };
+    const r = await run(f, { account: account() });
+    expect(r.errors).toEqual([]);
+    // The site's own ops (not its ssh- and vpc- names, which don't wait for the caller).
+    const siteOps = r.plan.ops.filter((o) => o.droplet === SITE && !/(ssh|vpc)-/.test(o.key) && ["access-app", "dns-record", "tunnel-ingress"].includes(o.kind));
+    expect(siteOps.map((o) => o.kind).sort()).toEqual(["access-app", "dns-record", "tunnel-ingress"]);
+    expect(siteOps.every((o) => o.pending === true)).toBe(true);
+    expect(r.plan.ops.filter((o) => o.droplet === SITE && /ssh-/.test(o.key)).every((o) => !o.pending)).toBe(true);
+    expect(JSON.stringify(siteOps.find((o) => o.kind === "access-app")!.after)).toContain(KNOWN_AFTER_CREATE);
+    // Nothing for the site was written: the route never goes up before its gating app.
+    expect(appAt(f, `${SITE}/api`)).toBeUndefined();
+    expect(rulesOf(f, SITE)).toEqual([]);
+  });
+
+  it("on a live site, a new caller about to be created only holds back the app update; the route and CNAME stay", async () => {
+    const f = site({ access: { "/": ["everyone"], "/api": [`ip:${PARTNER}`] } });
+    await run(f, { account: account() });
+    expect(rulesOf(f, SITE)).not.toEqual([]);
+    f.web[SITE] = { access: { "/": ["everyone"], "/api": [`ip:${PARTNER}`, `droplet:${WORKER}`] } };
+    f.toCreate[WORKER] = { env: "prod" };
+    const siteChanges = changes(await planOnly(f, account())).filter((o) => o.droplet === SITE);
+    expect(siteChanges.map((o) => `${o.action} ${o.kind}`)).toEqual(["update access-app"]);
+    expect(siteChanges[0]!.pending).toBe(true);
+  });
+
+  it("a caller with no droplet is left out with a warning; the rest of the rule is built", async () => {
+    const f = site({ access: { "/": ["staff"], "/api": [`droplet:${GONE}`, `ip:${PARTNER}`] } });
+    f.missing.add(GONE);
+    const r = await run(f, { account: account() });
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([`${SITE}: web.access "/api": droplet caller ${GONE} has no public address (its droplet does not exist); it is left out of the bypass`]);
+    expect(bypassOf(f, `${SITE}/api`)).toEqual([`${PARTNER}/32`]);
+  });
+
+  it("a caller with no public IPv4 is left out the same way", async () => {
+    const f = withCaller({ access: { "/": ["staff"], "/api": [`droplet:${WORKER}`, `ip:${PARTNER}`] } }, { publicIp: "" });
+    const r = await run(f, { account: account() });
+    expect(r.warnings).toEqual([expect.stringContaining("DigitalOcean reports no public IPv4 for it")]);
+    expect(bypassOf(f, `${SITE}/api`)).toEqual([`${PARTNER}/32`]);
+  });
+
+  it("a gating rule left with nobody is a Block-everyone app, and the site still goes up behind it", async () => {
+    const f = site({ access: { "/": ["everyone"], "/api": [`droplet:${GONE}`] } });
+    f.missing.add(GONE);
+    const r = await run(f, { account: account() });
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([expect.stringContaining(`droplet caller ${GONE} has no public address`)]);
+    expect(policiesOf(f, `${SITE}/api`)).toEqual([{ name: "infra-sync: web nobody", decision: "deny", include: [{ everyone: {} }] }]);
+    expect(idx(f.calls, isAppPost(`${SITE}/api`))).toBeLessThan(idx(f.calls, (c) => c.method === "PUT" && c.path.includes("/cfd_tunnel/")));
+    expect(rulesOf(f, SITE)).not.toEqual([]);
+  });
+
+  for (const root of [["everyone"], ["staff"]]) {
+    it(`a live path whose only entry is a caller that is now gone closes, without its old address (root ${root[0]})`, async () => {
+      const f = withCaller({ access: { "/": root, "/api": [`droplet:${WORKER}`] } }, {});
+      await run(f, { account: account() });
+      expect(bypassOf(f, `${SITE}/api`)).toEqual(["203.0.113.42/32"]);
+      f.droplets = f.droplets.filter((d) => d.name !== WORKER);
+      f.missing.add(WORKER);
+      const r = await run(f, { account: account() });
+      expect(r.errors).toEqual([]);
+      expect(JSON.stringify(appAt(f, `${SITE}/api`) ?? {})).not.toContain("203.0.113.42");
+      expect(policiesOf(f, `${SITE}/api`)).toEqual([{ name: "infra-sync: web nobody", decision: "deny", include: [{ everyone: {} }] }]);
+      expect(rulesOf(f, SITE)).not.toEqual([]);
+      expect(changes(await planOnly(f, account()))).toEqual([]);
+    });
+  }
+
+  it("a caller whose droplet is gone is taken out of the live bypass", async () => {
+    const f = withCaller({ access: { "/": ["staff"], "/api": [`droplet:${WORKER}`, `ip:${PARTNER}`] } }, {});
+    await run(f, { account: account() });
+    expect(bypassOf(f, `${SITE}/api`)).toEqual([`${PARTNER}/32`, "203.0.113.42/32"]);
+    f.droplets = f.droplets.filter((d) => d.name !== WORKER);
+    f.missing.add(WORKER);
+    const r = await run(f, { account: account() });
+    expect(r.errors).toEqual([]);
+    expect(bypassOf(f, `${SITE}/api`)).toEqual([`${PARTNER}/32`]);
   });
 });
 

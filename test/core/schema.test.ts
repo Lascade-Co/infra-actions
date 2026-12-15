@@ -79,10 +79,11 @@ describe("schemas", () => {
       ["someone@example.com"],
       ["token:uptime"],
       ["ip:192.0.2.1", "ip:198.51.100.0/24", "ip:2001:db8::/32"],
+      ["droplet:worker-1.example.com", "ip:192.0.2.1"],
     ]) {
       expect(validate("droplet", d(who)), JSON.stringify(who)).toEqual([]);
     }
-    for (const who of [[], ["Admins"], ["token:"], ["ip:example.com"], ["staff", "staff"]]) {
+    for (const who of [[], ["Admins"], ["token:"], ["ip:example.com"], ["staff", "staff"], ["droplet:"], ["droplet:Worker.example.com"], ["droplet:worker"]]) {
       expect(validate("droplet", d(who)), JSON.stringify(who)).toHaveLength(1);
     }
     // ssh takes the same entries (everyone and ip: are refused later, by src/checks).

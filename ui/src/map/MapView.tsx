@@ -38,6 +38,8 @@ export function MapView(props: MapViewProps) {
 }
 
 const NARROW = "(max-width: 720px)";
+/** How much deeper a web edge bends than a firewall edge, in world units. */
+const WEB_BEND = 36;
 const isNarrow = (): boolean => window.matchMedia(NARROW).matches;
 const reducedMotion = (): boolean => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -75,6 +77,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
   const noEnv = useMemo(() => m.nodes.filter((n) => n.file && !n.file.env).map((n) => n.name), [m]);
   const shown = useMemo(() => (sel ? lit(m, sel, port) : null), [m, sel, port]);
   const edges = m.edges.filter((e) => e.from !== e.to && pos.has(e.from) && pos.has(e.to));
+  const webEdges = m.webEdges.filter((e) => e.from !== e.to && pos.has(e.from) && pos.has(e.to));
 
   const setView = (v: View): void => {
     view.current = v;
@@ -118,7 +121,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
     const p = pos.get(name);
     if (!p) return;
     const near = new Set([name]);
-    for (const e of m.edges) {
+    for (const e of [...m.edges, ...m.webEdges]) {
       if (e.to === name && pos.has(e.from)) near.add(e.from);
       if (e.from === name && pos.has(e.to)) near.add(e.to);
     }
@@ -384,6 +387,20 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
                   </g>
                 );
               })}
+              {webEdges.map((e) => {
+                const on = !!shown?.web.includes(e);
+                // Deeper bend: clear of a firewall edge between the same two cards.
+                const g = edgePath(pos.get(e.from)!, pos.get(e.to)!, WEB_BEND);
+                return (
+                  <g key={`${e.from}>${e.to}@web`} class={`edge web${on ? " hl" : ""}`}>
+                    <path d={g.d} marker-end={on ? "url(#map-ahh)" : "url(#map-ah)"} />
+                    <text x={g.mx} y={g.my + 3} text-anchor="middle">
+                      via Cloudflare · {e.paths.join(", ")}
+                    </text>
+                    <title>{`${e.from} calls ${e.to} via Cloudflare: ${e.paths.join(", ")}`}</title>
+                  </g>
+                );
+              })}
             </g>
             <g>
               {m.nodes.map((n) => (
@@ -438,6 +455,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
             env not set
           </span>
           <span>→ allowed to call</span>
+          <span>⇢ calls the site via Cloudflare</span>
           <span class="note">
             Short names drop .{account.email_domain} · drag to pan, scroll or pinch to zoom, drag a box to move it
           </span>
