@@ -51,7 +51,8 @@ async function route(req: Request, env: Env): Promise<Response> {
   const allowed = (input.action === "revoke" ? trusted.tombstones : trusted.deployments)
     .find((s) => s.service === input.service && s.generation === input.generation);
   if (!allowed) return reply(409);
-  return reply(await env.COORDINATORS.getByName(allowed.service).configure(input));
+  const code = await env.COORDINATORS.getByName(allowed.service).configure(input);
+  return code === "closing-out" ? reply(409, { ok: false, reason: code }) : reply(code);
 }
 
 // Reject obviously weak or header-unsafe values; independent random generation is a deploy requirement.
@@ -96,7 +97,8 @@ async function evaluate(env: Env, at: number): Promise<boolean> {
     return { stub, ...(await stub.collection()) };
   }));
   const inputs = settled.flatMap((r) => r.status === "fulfilled" ? [r.value] : []);
-  if (!inputs.some(({ generation }) => generation !== null)) return inputs.length === services.length;
+  // Before the first activation there is nothing to collect: every coordinator answering is the whole check.
+  if (!inputs.some(({ generation }) => generation !== null)) return inputs.length === services.length && pingHeartbeat(env);
   const targets = inputs.flatMap(({ target }) => target ? [target] : []);
   const cooldown = Math.max(0, ...inputs.map((i) => i.cooldown));
   let collection: EdgeCollection = { recent: [], baseline: [], issues: [] };

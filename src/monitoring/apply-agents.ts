@@ -2,9 +2,12 @@
 import { canonicalJson, configHash, type ConfigHashInput } from "./canonical.js";
 import { BATCH_MAX, HEARTBEAT_DEADLINE_MS, type Remote, type RemoteOperation, type RemotePayloads, type RemoteRelease, type RemoteStatus } from "./installer.js";
 import type { ApplyResult, Json, PlanOp, RunMode } from "../core/plan.js";
-import type { AgentAccess, AgentIdentity, AgentState, Enrollment, Heartbeat } from "./plan.js";
+import { RETAINED_DATA_NOTE, retainedOnly, type AgentAccess, type AgentIdentity, type AgentState, type CleanupStage, type Enrollment, type Heartbeat } from "./plan.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
 import type { DeployResult } from "./worker-deploy.js";
+// One allowance for a node clock ahead of the receiver's, shared with the Worker. Only the upper bound:
+// a time before dispatch or preparation is never accepted.
+import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
 
 interface AgentTransition {
   generation: number;
@@ -15,9 +18,10 @@ interface AgentTransition {
 export interface ApplyEnrollment extends Enrollment {
   /** "retained" is terminal: units and files are proven gone, credentials and the derived grant are revoked,
    * and only the node's recordings and state remain for a person to delete. No further SSH or cleanup. */
-  cleanup?: "quiescing" | "quiesced" | "removed" | "node-revoked" | "retained";
+  cleanup?: CleanupStage;
   /** Durable marker: the proven removal kept recordings and state under the agent's data directory. Never
-   * deleted by this tool; dropped only when a reinstall over it commits. */
+   * deleted by this tool; dropped when a reinstall over it commits, or forgotten once the trusted inventory
+   * proves the instance gone or replaced (a snapshot of it may still hold the recordings). */
   retained?: boolean;
   /** A prior disable-only rollback acknowledged by the transport. */
   disabled?: boolean;
@@ -39,6 +43,10 @@ export interface ApprovedAgentPlan {
   /** Independently resolved from the approved checkout and reviewed intent, never from report ops.
    * Removes require a reviewed opt-out or an existing tombstone. `held` records these without SSH. */
   changes: ReadonlyMap<string, ApprovedAgentChange>;
+  /** Finished retained-data markers whose instance the trusted inventory proves gone or replaced (a snapshot
+   * of it may still hold the recordings). Journal-only: no SSH, revocation or grant write. A replaced node
+   * may also have a deploy change, which then installs fresh. */
+  forget?: ReadonlySet<string>;
 }
 
 export interface FreshAgentAccess extends AgentAccess {
@@ -100,6 +108,9 @@ export interface AgentApplyDeps {
      * Worker generation and transaction before attempting to resume or compensate. */
     commitCohort(commit: CohortCommit): Promise<"committed" | "not-committed" | "unknown">;
     clear(node: string): Promise<void>;
+    /** Drop a finished retained-data marker (and its instance binding) whose instance the plan proved gone or
+     * replaced. Refuses any other record. */
+    forget?(node: string): Promise<void>;
   };
   cleanup: {
     /** Scoped, idempotent actions for this owned node. No service-wide retirement or retention writes. */
@@ -122,7 +133,11 @@ const PENDING = "pending: rollout stopped before this node";
 const ACTIVATION_PENDING = "Worker service activation is pending; reconcile before changing the cohort";
 const COMMIT_UNKNOWN = "cohort commit is unknown; reconcile the durable transaction before changing the service";
 const REMOTE_UNCHANGED = "transport reported unchanged; reconcile the service before changing the cohort";
-const RETAINED = "agent removed and node access revoked; its recordings and state were kept on the node: delete them by hand";
+const RETAINED = RETAINED_DATA_NOTE;
+/** The applier's note when a retained-data marker is forgotten. Shown in reports (src/output/common.ts). */
+export const RETAINED_MARKER_CLEARED =
+  "retained-data marker cleared: the node's instance is gone or replaced; a snapshot of it, or a droplet built from one, may still hold its recordings";
+const FORGOTTEN = RETAINED_MARKER_CLEARED;
 /** The transport's proof that units and files are gone and only recordings and state remain. */
 const retentionPending = (reply: RemoteStatus) => "retention" in reply && reply.retention === "pending-manual" &&
   !reply.ok && !reply.current && !reply.previous;
@@ -212,12 +227,14 @@ export function createAgentApplier(deps: AgentApplyDeps) {
     const cohorts = new Map<string, Cohort>();
     const inventory = new Map(approved.inventory);
     const removals = new Set<string>();
+    const forget = [...approved.forget ?? []], forgetting = new Set(forget);
     // Match the entire explicit plan before touching anything. Never authorize by a report's
     // heldAction, reason, target, config, ownership, or tombstone bit.
     try {
       for (const [node, change] of approved.changes) {
         requireCondition(HOSTNAME.test(node), REFUSED);
-        const old = inventory.get(node);
+        // A marker being forgotten is no prior installation: its replacement installs fresh, in any service.
+        const old = forgetting.has(node) ? undefined : inventory.get(node);
         if (change.kind === "remove") {
           requireCondition(!approved.wanted.has(node) && old?.managed && HOSTNAME.test(old.service), REFUSED);
           removals.add(node);
@@ -242,6 +259,10 @@ export function createAgentApplier(deps: AgentApplyDeps) {
         queue.push(work);
       }
       requireCondition(seen.size === expected.size, REFUSED);
+      for (const node of forget) {
+        requireCondition(HOSTNAME.test(node) && retainedOnly(inventory.get(node)) && !removals.has(node), REFUSED);
+        requireCondition(typeof deps.inventory.forget === "function", "retained-data marker cleanup is unavailable");
+      }
       for (const work of queue) {
         if (work.kind !== "deploy") continue;
         requireCondition(typeof deps.transportEvidence === "function", "trusted transport evidence is unavailable");
@@ -291,7 +312,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       const hb = await deps.heartbeat({ node, service, ready: readiness(state), after, deadline });
       const now = deps.now();
       requireCondition(hb && hb.authenticated === true && hb.node === node && hb.service === service &&
-        same(hb, state) && hb.bootId === state.bootId && Number.isSafeInteger(hb.at) && hb.at > after && hb.at <= now && now <= deadline,
+        same(hb, state) && hb.bootId === state.bootId && Number.isSafeInteger(hb.at) && hb.at > after && hb.at <= now + MAX_CLOCK_SKEW_MS && now <= deadline,
       "no fresh authenticated heartbeat for the ready pair and boot");
       return { ready: readiness(state), heartbeat: { ...identity(hb), bootId: hb.bootId, at: hb.at, authenticated: true } };
     };
@@ -336,7 +357,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       }
       requireCondition(reply.ok && active(reply.current, payload), `agent ${step} did not confirm readiness (${remoteCode(reply)})`);
       const switchedAt = evidence?.switchedAt;
-      requireCondition(typeof switchedAt === "number" && Number.isSafeInteger(switchedAt) && switchedAt >= dispatchedAt && switchedAt <= deps.now(),
+      requireCondition(typeof switchedAt === "number" && Number.isSafeInteger(switchedAt) && switchedAt >= dispatchedAt && switchedAt <= deps.now() + MAX_CLOCK_SKEW_MS,
         "trusted switch timestamp is unavailable or outside the operation window");
       attempt.proof = { ...await prove(node, service, reply.current, switchedAt), switchedAt };
       if (cohort.attempts.length !== cohort.nodes.length) return;
@@ -481,6 +502,14 @@ export function createAgentApplier(deps: AgentApplyDeps) {
     let canceling: string | undefined;
     try {
       await check([]);
+      // Journal-only: a gone or replaced instance needs no access, only the approval and freeze rechecks.
+      for (const node of forget) {
+        const snapshot = await check([node]);
+        requireCondition(!snapshot.frozen.has(node), "pending: node is frozen");
+        await deps.inventory.forget!(node);
+        inventory.delete(node);
+        result.skipped.push({ op: report(node), reason: FORGOTTEN });
+      }
       // Persist independent opt-outs before a denied re-enrollment can stop this reconciliation.
       for (const node of removals) {
         const e = inventory.get(node)!;

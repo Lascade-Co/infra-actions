@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { FetchFn } from "../../src/core/http.js";
-import { decodeWorkerBinding } from "../../src/monitoring/worker-bindings.js";
+import {
+  decodeWorkerBinding, encodeWorkerBindings, MAX_WORKER_BINDINGS, WORKER_PAGING_SECRETS, WORKER_RESERVED_BINDINGS,
+} from "../../src/monitoring/worker-bindings.js";
 import { createWorkerUploader, workerManifestCommitment, type WorkerUploaderDeps, type WorkerVersionManifest } from "../../src/monitoring/worker-uploader.js";
 
 const auth = (await import(fileURLToPath(new URL("../../monitoring-worker/src/auth.ts", import.meta.url)))) as {
@@ -320,5 +322,77 @@ describe("approved Worker version transport", () => {
     expect(h.requests.slice(post + 1)).toContain(`GET ${scripts}/deployments`);
     expect(h.writes()).toHaveLength(2);
     expect((await uploader.serving())?.versionId).toBe(outcome === "lost" ? next : old);
+  });
+});
+
+describe("binding budget shared with the deployer's preflight", () => {
+  const paging = WORKER_PAGING_SECRETS;
+  const fits = MAX_WORKER_BINDINGS - WORKER_RESERVED_BINDINGS;
+  const routing = Object.fromEntries((["critical", "major", "minor"] as const).map((level, i) => [level, {
+    severityId: `00000000-0000-4000-8000-00000000030${i}`, alertSeverityId: `alert-${level}`, policyId: `00000000-0000-4000-8000-00000000020${i}`,
+  }]));
+  /** A valid payload whose two fields encode to exactly `values` bindings (chunked config, one verifier field). */
+  function sized(values: number, mode: "live" | "shadow") {
+    const service = "synthetic.example.org", node = { node: service, version: "1.2.3", configHash: hash("config"), workloads: [],
+      settings: { checks: {}, diagnostics: {}, incident: { recovery_minutes: 30 } } };
+    const verifiers = [{ service, generation: 2, node: service, sha256: hash(service) }];
+    const agents = Array.from({ length: 8 }, (_, i) => `probe-${i}`.padEnd(200, "x"));
+    const paths = Array.from({ length: 4 }, (_, i) => `/path${i}`.padEnd(200, "y"));
+    for (let count = 1; count <= 128; count++) {
+      const hosts = Array.from({ length: count }, (_, i) => ({ name: `host-${String(i).padStart(3, "0")}.example.org`,
+        probeUserAgents: agents, failurePaths: paths, zoneTag: "0".repeat(32) }));
+      const config = JSON.stringify({ v: 1, services: [{ service, generation: 2, mode, ...(mode === "live" ? { routing } : {}), hosts,
+        nodes: [node] }], tombstones: [] });
+      const encoded = Object.keys(encodeWorkerBindings(config, JSON.stringify(verifiers), 0)).length;
+      if (encoded === values) return { source, config, verifiers };
+      if (encoded > values) break;
+    }
+    throw Error("no payload of that size");
+  }
+  function withPaging(h: ReturnType<typeof harness>) {
+    h.versions.get(old)!.resources.bindings.push(...paging.map((name) => ({ name, type: "secret_text" })));
+  }
+
+  // 64 bindings in all: the namespace, six fixed and six paging secrets are always reserved, so the
+  // preflight's layout is the uploaded layout whatever the slots' modes or the serving version's secrets.
+  it.each([
+    ["shadow", false], ["shadow", true], ["live", true],
+  ] as const)("fits exactly the shared budget of payload bindings for a %s deployment (paging secrets inherited: %s)", async (mode, inherited) => {
+    const h = harness();
+    if (inherited) withPaging(h);
+    const uploader = await ready(h);
+    expect(fits).toBe(51);
+    expect(await uploader.upload(sized(fits, mode))).toBe(next);
+    expect(h.state.upload!.bindings).toHaveLength(1 + 6 + (inherited ? 6 : 0) + fits);
+  });
+
+  // Reading is not uploading: a version already serving under the older, inherited-count rule stays readable.
+  it.each([fits + 1, MAX_WORKER_BINDINGS - 7])("still reads a serving shadow version of %i payload bindings that fit its own secrets", async (count) => {
+    const h = harness();
+    const payload = sized(count, "shadow");
+    const manifest = { ...bootstrap, config: payload.config, verifiers: payload.verifiers };
+    const values = encodeWorkerBindings(payload.config, JSON.stringify(payload.verifiers), 7);
+    h.records.set(old, manifest);
+    h.versions.set(old, version(old, [
+      { name: "COORDINATORS", type: "durable_object_namespace", class_name: "Coordinator" },
+      ...fixedSecrets.map((name) => ({ name, type: "secret_text" })),
+      ...Object.entries(values).map(([name, text]) => name.startsWith("MONITORING_VERIFIERS")
+        ? { name, type: "secret_text" } : { name, type: "plain_text", text }),
+    ], workerManifestCommitment(manifest)));
+    const uploader = createWorkerUploader(h.deps);
+    expect((await uploader.serving())?.versionId).toBe(old);
+    expect(await uploader.compatible(source, old)).toBe(true);
+    await expect(uploader.upload(payload)).rejects.toThrow(/^Monitoring Worker uploader: upload$/); // Re-uploading needs the shared budget.
+    expect(h.writes()).toEqual([]);
+  });
+
+  it.each([
+    ["shadow", false], ["shadow", true], ["live", true], ["live", false],
+  ] as const)("refuses one payload binding over the shared budget for a %s deployment (paging secrets inherited: %s) before any write", async (mode, inherited) => {
+    const h = harness();
+    if (inherited) withPaging(h);
+    const uploader = await ready(h);
+    await expect(uploader.upload(sized(fits + 1, mode))).rejects.toThrow(/^Monitoring Worker uploader: upload$/);
+    expect(h.writes()).toEqual([]);
   });
 });

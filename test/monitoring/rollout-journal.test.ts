@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentApplyDeps, ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import type { ActivationJournal, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 
 const service = "shop.example", sibling = "jobs.example", retired = "old.example";
 const approvedSha = "a".repeat(40), otherSha = "b".repeat(40);
@@ -208,6 +209,110 @@ describe("retained data after a proven removal", () => {
   ] as const)("refuses a retained-data checkpoint %s", async (_, entry) => {
     const storage = local(), writer = await removedWithRetention(storage);
     await expect(writer.inventory.save(service, entry as ApplyEnrollment)).rejects.toThrow();
+  });
+});
+
+describe("retained data whose instance is gone or replaced", () => {
+  const finished = { ...base, tombstone: true, cleanup: "retained", retained: true } as const;
+  async function retainedMarker(storage: RolloutStorage, node = service) {
+    const writer = await open(storage, approvedSha, boundIds);
+    await writer.inventory.save(node, attempt(node === service ? a : b));
+    await writer.inventory.save(node, base);
+    await writer.inventory.save(node, { ...base, tombstone: true });
+    for (const cleanup of ["quiescing", "quiesced"] as const) await writer.inventory.save(node, { ...base, tombstone: true, cleanup });
+    for (const cleanup of ["removed", "node-revoked", "retained"] as const) {
+      await writer.inventory.save(node, { ...base, tombstone: true, cleanup, retained: true });
+    }
+  }
+
+  it("forgets a linked node's marker when its replacement now serves as its own root, and installs it there", async () => {
+    const storage = local(), own = local();
+    await retainedMarker(storage, sibling);
+    const today = [{ service, storage, nodes: [service], instanceIds: new Map([[service, 101]]) },
+      { service: sibling, storage: own, nodes: [sibling], instanceIds: new Map([[sibling, 202]]) }];
+    const session = await openRolloutJournal(approvedSha, today);
+    expect(session.observed.get(sibling)).toEqual(finished);
+    await expect(session.inventory.save(sibling, { ...base, service: sibling })).rejects.toThrow();
+    await session.inventory.forget!(sibling);
+    const fresh = await openRolloutJournal(approvedSha, today);
+    expect(fresh.observed.has(sibling)).toBe(false);
+    const install = attempt(b);
+    await fresh.inventory.save(sibling, { ...install, service: sibling });
+    const reopened = await openRolloutJournal(approvedSha, today);
+    expect(reopened.observed.get(sibling)).toMatchObject({ service: sibling });
+    expect(reopened.instanceIds).toEqual(new Map([[sibling, 202]]));
+  });
+
+  it("opens over a replaced droplet, fences the old record, forgets it and lets the replacement install and commit", async () => {
+    const storage = local();
+    await retainedMarker(storage);
+    // Today's trusted roster binds the name to the replacement instance.
+    const session = await open(storage, approvedSha, replacementIds);
+    expect(session.observed.get(service)).toEqual(finished);
+    expect(session.instanceIds).toEqual(new Map([[service, 101]]));
+    await expect(session.inventory.save(service, attempt(a))).rejects.toThrow(); // Never adopted by the new instance.
+    await expect(session.inventory.clear(service)).rejects.toThrow();
+    await session.inventory.forget!(service);
+    const fresh = await open(storage, approvedSha, replacementIds);
+    expect(fresh.observed.has(service)).toBe(false);
+    expect(fresh.instanceIds).toEqual(new Map());
+    await fresh.inventory.save(service, attempt(a));
+    await fresh.inventory.save(sibling, attempt(b));
+    await fresh.journal.begin(activation);
+    expect(await fresh.inventory.commitCohort(cohort)).toBe("committed");
+    expect((await open(storage, approvedSha, replacementIds)).instanceIds).toEqual(new Map([[service, 103], [sibling, 102]]));
+    await expect(open(storage, approvedSha, boundIds)).rejects.toThrow(); // The old instance's binding is gone for good.
+  });
+
+  it("lets the roster omit a finished marker, which then never counts against serving plus retiring nodes", async () => {
+    const storage = local();
+    await retainedMarker(storage);
+    const others = Array.from({ length: 128 }, (_, i) => `node${i}.example`);
+    const ids = new Map(others.map((node, i) => [node, 1000 + i]));
+    const omitted = await openRolloutJournal(approvedSha, [{ service, storage, nodes: others, instanceIds: ids }]);
+    expect(omitted.observed.get(service)).toEqual(finished);
+    const listed = await openRolloutJournal(approvedSha, [{ service, storage, nodes: [...others, service], instanceIds: new Map([...ids, [service, 101]]) }]);
+    expect(listed.observed.get(service)).toEqual(finished);
+    await expect(openRolloutJournal(approvedSha, [{ service, storage, nodes: [...others, sibling], instanceIds: new Map([...ids, [sibling, 102]]) }]))
+      .rejects.toThrow(); // 129 nodes that can carry work.
+    await omitted.inventory.forget!(service);
+    expect((await openRolloutJournal(approvedSha, [{ service, storage, nodes: others, instanceIds: ids }])).observed.size).toBe(0);
+  });
+
+  it("forgets only a finished marker, never one with revocation still to do or during a pending activation", async () => {
+    const storage = local(), writer = await open(storage, approvedSha, boundIds);
+    await writer.inventory.save(service, attempt(a));
+    await writer.inventory.save(service, base);
+    await expect(writer.inventory.forget!(service)).rejects.toThrow();
+    await writer.inventory.save(service, { ...base, tombstone: true });
+    for (const cleanup of ["quiescing", "quiesced"] as const) await writer.inventory.save(service, { ...base, tombstone: true, cleanup });
+    for (const cleanup of ["removed", "node-revoked"] as const) {
+      await writer.inventory.save(service, { ...base, tombstone: true, cleanup, retained: true });
+      await expect(writer.inventory.forget!(service)).rejects.toThrow();
+    }
+    await writer.inventory.save(service, finished);
+    await writer.journal.begin(activation);
+    await expect(writer.inventory.forget!(service)).rejects.toThrow();
+    await expect(writer.inventory.forget!(sibling)).rejects.toThrow();
+  });
+
+  it.each([[128, true], [129, false]])("bounds finished markers separately (%i markers open: %s)", async (count, opens) => {
+    const storage = local();
+    const agents: Record<string, ApplyEnrollment> = {}, instanceIds: Record<string, number> = {};
+    for (let i = 0; i < count; i++) { agents[`kept${i}.example`] = { ...finished }; instanceIds[`kept${i}.example`] = 2000 + i; }
+    await storage.transaction(async (tx) => tx.put("rollout-v1", { v: 1, service, revision: 1, agents, instanceIds }));
+    if (opens) expect((await open(storage, approvedSha, boundIds)).observed.size).toBe(count);
+    else await expect(open(storage, approvedSha, boundIds)).rejects.toThrow();
+  });
+
+  it("refuses a re-opt-in over a listed marker that would leave more nodes carrying work than the journal reopens", async () => {
+    const storage = local();
+    await retainedMarker(storage);
+    const others = Array.from({ length: 128 }, (_, i) => `node${i}.example`);
+    const today = [{ service, storage, nodes: [...others, service], instanceIds: new Map([...others.map((n, i) => [n, 1000 + i] as const), [service, 101]]) }];
+    const session = await openRolloutJournal(approvedSha, today);
+    await expect(session.inventory.save(service, { ...base, retained: true })).rejects.toThrow();
+    expect((await openRolloutJournal(approvedSha, today)).observed.get(service)).toEqual(finished);
   });
 });
 
@@ -469,6 +574,17 @@ describe("service rollout journal", () => {
     expect(await result.journal.pending()).toEqual([]);
   });
 
+  it.each([[30_000, true], [MAX_CLOCK_SKEW_MS, true], [MAX_CLOCK_SKEW_MS + 1, false]])(
+    "settles a recovery whose node clock is %i ms ahead of the verifier only within the skew allowance (%s)", async (ahead, accepted) => {
+      const storage = local(), original = await committed(storage);
+      await original.inventory.save(service, { ...a.entry, transition: upgrade });
+      const fast = { ...proof, heartbeat: { ...heartbeat, at: proof.verifiedAt + ahead } };
+      const restart = await open(storage);
+      if (!accepted) return expect(restart.settleRecovery(fast)).rejects.toThrow();
+      await restart.settleRecovery(fast);
+      expect((await open(storage)).observed.get(service)).toMatchObject({ heartbeat: { at: proof.verifiedAt + ahead } });
+    });
+
   it("settles an independently verified prior pair after restore without inferring host identity from the caller", async () => {
     const storage = local(), original = await committed(storage, boundIds);
     await original.inventory.save(service, { ...a.entry, transition: upgrade });
@@ -574,7 +690,7 @@ describe("service rollout journal", () => {
       { ...proof, ready: { ...ready, active: false } }, { ...proof, ready: { ...ready, bootId: "unmatched" } },
       { ...proof, heartbeat: { ...heartbeat, service: retired } }, { ...proof, heartbeat: { ...heartbeat, node: sibling } },
       { ...proof, heartbeat: { ...heartbeat, authenticated: false } }, { ...proof, heartbeat: { ...heartbeat, at: 200 } },
-      { ...proof, after: 149 }, { ...proof, verifiedAt: 219 }, { ...proof, verifiedAt: 150_201 },
+      { ...proof, after: 149 }, { ...proof, heartbeat: { ...heartbeat, at: 230 + MAX_CLOCK_SKEW_MS + 1 } }, { ...proof, verifiedAt: 150_201 },
       ...[{ service: retired }, { generation: 6 }, { activeHash: next.hash }, { highWater: 9 }, { candidate: {} }, { installed: false }]
         .map(patch => ({ ...proof, worker: { ...worker, ...patch } })),
     ];
@@ -651,6 +767,22 @@ describe("service rollout journal", () => {
     storage.db.exec("UPDATE kv SET value='{}'");
     await expect(open(storage)).rejects.toThrow();
     await expect(session.journal.pending()).rejects.toThrow();
+  });
+
+  it("marks only the exact outstanding activation as a timed-out close-out, once, with checked proofs", async () => {
+    const storage = local(), session = await prepared(storage);
+    const proofs = [{ node: service, bootId: "boot-a", switchedAt: 150 }, { node: sibling, bootId: "boot-b", switchedAt: 151 }];
+    await expect(session.journal.markClosingOut({ ...activation, hash: next.hash }, proofs)).rejects.toThrow();
+    for (const bad of [[{ ...proofs[0]!, extra: 1 }], [proofs[0]!, proofs[0]!], [{ ...proofs[0]!, bootId: "" }], [{ ...proofs[0]!, switchedAt: -1 }]]) {
+      await expect(session.journal.markClosingOut(activation, bad as typeof proofs)).rejects.toThrow();
+    }
+    await session.journal.markClosingOut(activation, proofs);
+    const marked = { ...activation, closeOutProofs: proofs };
+    const restart = await open(storage);
+    expect(await restart.journal.pending()).toEqual([marked]);
+    await expect(restart.journal.markClosingOut(marked, proofs)).rejects.toThrow(); // Once only.
+    await restart.journal.clear(marked);
+    expect(await (await open(storage)).journal.pending()).toEqual([]);
   });
 
   it("bounds storage and persists only checked fields, never arbitrary payloads", async () => {

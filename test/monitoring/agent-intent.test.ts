@@ -446,6 +446,80 @@ describe("approved agent intent", () => {
       expect(result.heldServices).toEqual(new Set([shop]));
     });
 
+    // The instance is gone (a snapshot may still hold recordings): a gone or replaced instance clears the marker with no SSH.
+    function lapsed(f: Input, what: "gone" | "replaced") {
+      const instance = f.desired.droplets[0]!.observed!;
+      if (what === "gone") {
+        f.head.config.droplets = [];
+        f.desired = buildDesired(f.head.config, []);
+      } else {
+        f.desired = buildDesired(f.head.config, [{ ...instance, id: 9 }]);
+        f.allowlist.get(shop)!.set(shop, { ...target, instanceId: 9 });
+      }
+    }
+
+    it.each(["gone", "replaced"] as const)("clears the marker of a %s droplet without SSH, revocation or a hold", (what) => {
+      const f = fixture();
+      optOut(f, { ...marker });
+      lapsed(f, what);
+      if (what === "gone") f.allowlist.clear();
+      const result = ready(f);
+      expect(result.approvedPlan.forget).toEqual(new Set([shop]));
+      expect(result.approvedPlan.changes.size).toBe(0);
+      expect(result.ops).toEqual([]);
+      expect(result.holds).toEqual(new Map());
+      expect(result.retainedData).toEqual(new Set());
+    });
+
+    it("clears a replaced droplet's marker and installs the replacement fresh, bound to its own instance", () => {
+      const f = fixture();
+      delete f.base.droplets[0]!.file.monitoring;
+      record(f, shop, { ...marker });
+      lapsed(f, "replaced");
+      const result = ready(f);
+      expect(result.approvedPlan.forget).toEqual(new Set([shop]));
+      expect(result.ops).toMatchObject([{ key: shop, action: "create", before: null, after: { ...expected, service: shop, step: "install" } }]);
+      expect(result.heldServices).toEqual(new Set());
+    });
+
+    it("clears a replaced droplet's marker from another service and installs the replacement standalone", () => {
+      const f = fixture();
+      delete f.base.droplets[0]!.file.monitoring;
+      record(f, shop, { ...marker, service: "old-root.example.com" }); // Was a linked worker of a former root.
+      lapsed(f, "replaced");
+      const result = ready(f);
+      expect(result.approvedPlan.forget).toEqual(new Set([shop]));
+      expect(result.ops).toMatchObject([{ key: shop, action: "create", before: null, after: { ...expected, service: shop, step: "install" } }]);
+      expect(result.heldServices).toEqual(new Set());
+    });
+
+    it.each(["ambiguous", "renamed", "unbound", "pending", "frozen", "same instance"])(
+      "keeps the marker when the inventory does not prove the instance is gone (%s)", (why) => {
+        const f = fixture();
+        optOut(f, { ...marker });
+        const instance = f.desired.droplets[0]!.observed!;
+        f.head.config.droplets = [];
+        const observed = why === "ambiguous" ? [{ ...instance, id: 9 }, { ...instance, id: 10 }]
+          : why === "renamed" ? [{ ...instance, name: "renamed.example.com" }] : why === "same instance" ? [instance] : [];
+        f.desired = buildDesired(f.head.config, observed);
+        if (why === "unbound") f.inventory.instanceIds.delete(shop);
+        if (why === "pending") f.pendingServices.add(shop);
+        if (why === "frozen") f.frozen.add(shop);
+        const result = ready(f);
+        expect(result.approvedPlan.forget).toEqual(new Set());
+        expect(result.retainedData).toEqual(new Set([shop]));
+        expect(result.ops).toEqual([]);
+      });
+
+    it("keeps the marker while duplicate names hide instance IDs", () => {
+      const f = fixture();
+      optOut(f, { ...marker });
+      const instance = f.desired.droplets[0]!.observed!;
+      f.desired = buildDesired(f.head.config, [{ ...instance, id: 9 }, { ...instance, id: 10 }]);
+      const result = reconstructAgentIntent(f);
+      expect(result.status === "ready" ? result.approvedPlan.forget : new Set()).toEqual(new Set());
+    });
+
     it.each([
       ["a deployed pair", { ...marker, deployed: expected }],
       ["an unfinished quiesce", { ...marker, cleanup: "quiesced" }],

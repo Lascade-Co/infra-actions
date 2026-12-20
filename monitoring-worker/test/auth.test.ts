@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
-import { trust } from "../src/auth.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
+import { observation, trust } from "../src/auth.js";
 import { fixture, hash, heartbeat, host, key, min, node, read, root, runtime, stage, start, switches, target, write } from "./runtime.js";
 
 it("bounds and authenticates before routing; no arbitrary node/service, internal event or operator authority", async () => {
@@ -274,5 +275,29 @@ it("returns strict bounded receipts only after acceptance and never pages shadow
       configHash: beat.payload.configHash, version: "1.2.3", features: ["host_metrics", "local_recording"] } } });
     expect(shadow.outboundPages).toBe(0);
     expect(calls).toEqual([]);
+  });
+});
+
+it("accepts an agent clock up to one minute ahead of the receiver and rejects anything further", () => {
+  expect(MAX_CLOCK_SKEW_MS).toBe(60_000);
+  const now = start + 10 * min;
+  for (const at of [now + 60_000, now + 1, now, now - 5 * min]) {
+    expect(observation(host(at), now)).toBe(true);
+    expect(observation(heartbeat(root, 1, at), now)).toBe(true);
+  }
+  for (const at of [now + 60_001, now - 5 * min - 1]) {
+    expect(observation(host(at), now)).toBe(false);
+    expect(observation(heartbeat(root, 1, at), now)).toBe(false);
+  }
+});
+
+it("ingests, and activates on, a heartbeat from a node clock 30 s ahead", async () => {
+  await runtime({}, async ({ prepare, event, command, status }) => {
+    await prepare();
+    const ahead = start + 30_000;
+    expect((await event(heartbeat(root, 1, ahead))).status).toBe(200);
+    expect((await event(host(start + 61_000))).status).toBe(400);
+    expect((await command("activate", 1, root, switches(1, [root], ahead))).status).toBe(200);
+    expect(await status()).toMatchObject({ generation: 1, heartbeats: { [root]: { at: ahead } } });
   });
 });

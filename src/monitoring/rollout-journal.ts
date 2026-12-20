@@ -1,6 +1,7 @@
 // Internal storage only. Neither an enrollment nor a journal entry authorizes a rollout or SSH.
 import type { AgentApplyDeps, ApplyEnrollment } from "./apply-agents.js";
-import type { AgentIdentity, AgentState, Heartbeat } from "./plan.js";
+import { retainedOnly, type AgentIdentity, type AgentState, type Heartbeat } from "./plan.js";
+import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
 import type { ActivationJournal, PendingActivation } from "./worker-deploy.js";
 
 export interface RolloutStorage {
@@ -11,7 +12,8 @@ export interface RolloutStorage {
 }
 export interface RolloutService {
   service: string;
-  /** Trusted ownership, including retiring nodes, not the proposed checkout. */
+  /** Trusted ownership, including retiring nodes, not the proposed checkout. A finished retained-data
+   * marker may be left out: it carries no work, and leaving it out keeps it off the serving/retiring bound. */
   nodes: readonly string[];
   /** When supplied, covers the entire node roster. Omit only for legacy journal-only work. */
   instanceIds?: ReadonlyMap<string, number>;
@@ -40,7 +42,9 @@ export interface RecoveryProof {
 }
 
 const KEY = "rollout-v1";
-const MAX_SERVICES = 64, MAX_COHORT = 64, MAX_NODES = 2 * MAX_COHORT; // serving plus retiring
+// MAX_NODES bounds the roster nodes that can carry work (serving plus retiring). Finished retained-data
+// markers carry none and have their own bound, so they can never crowd out a cohort or a removal.
+const MAX_SERVICES = 64, MAX_COHORT = 64, MAX_NODES = 2 * MAX_COHORT, MAX_RETAINED = MAX_NODES;
 const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const BOOT = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -88,7 +92,16 @@ const sameSlot = (a: PendingActivation | undefined, b: PendingActivation) => a?.
   a.hash === b.hash && a.previous === b.previous && a.previousHash === b.previousHash && a.approvedSha === b.approvedSha;
 
 function activation(row: PendingActivation, service: string) {
-  fields(row, "service", "generation", "hash", "previous", "previousHash", "approvedSha");
+  fields(row, "service", "generation", "hash", "previous", "previousHash", "approvedSha", "closeOutProofs");
+  // The dispatched switch proofs of a timed-out close-out, so the same approval can resend that activation.
+  if (row.closeOutProofs !== undefined) {
+    const proofs = row.closeOutProofs;
+    check(Array.isArray(proofs) && proofs.length <= MAX_COHORT && new Set(proofs.map(p => p?.node)).size === proofs.length);
+    for (const p of proofs) {
+      fields(p, "node", "bootId", "switchedAt");
+      check(matches(p.node, HOST) && matches(p.bootId, BOOT) && number(p.switchedAt));
+    }
+  }
   check(row.service === service && number(row.generation, 1) && matches(row.hash, HASH) && matches(row.approvedSha, SHA));
   check(row.previous === null ? row.previousHash === null : number(row.previous, 1) && row.previous < row.generation &&
     row.previousHash !== null && matches(row.previousHash, HASH) && row.previousHash !== row.hash);
@@ -123,6 +136,15 @@ function enrollment(e: ApplyEnrollment, service: string) {
   }
 }
 
+/** A finished retained-data marker that today's roster no longer binds: the node is left out, or its name now
+ * names another instance. It only fences the name and can only be forgotten, never adopted or changed. */
+function detached(s: State, owner: Session, node: string) {
+  return retainedOnly(s.agents[node]) &&
+    (!owner.nodes.has(node) || (owner.instanceIds !== undefined && owner.instanceIds.get(node) !== s.instanceIds?.[node]));
+}
+/** Roster nodes that can carry work: everything except a finished retained-data marker. */
+const working = (s: State, owner: Session) => [...owner.nodes].filter((node) => !retainedOnly(s.agents[node])).length;
+
 // Validate both restored and newly written records. All persisted strings are bounded ASCII.
 function validate(s: State, owner: Session) {
   fields(s, "v", "service", "revision", "agents", "instanceIds", "transitionSha", "prior", "cleared", "pending", "committed");
@@ -135,7 +157,9 @@ function validate(s: State, owner: Session) {
     check(owner.instanceIds && Object.prototype.toString.call(s.instanceIds) === "[object Object]");
     const bindings = Object.entries(s.instanceIds);
     check(bindings.length === Object.keys(s.agents).length);
-    for (const [node, id] of bindings) check(Object.hasOwn(s.agents, node) && number(id, 1) && owner.instanceIds.get(node) === id);
+    for (const [node, id] of bindings) {
+      check(Object.hasOwn(s.agents, node) && number(id, 1) && (owner.instanceIds.get(node) === id || detached(s, owner, node)));
+    }
   }
   if (s.prior !== undefined) {
     check(Object.prototype.toString.call(s.prior) === "[object Object]");
@@ -154,10 +178,13 @@ function validate(s: State, owner: Session) {
     activation(s.pending, s.service);
     if (s.committed) check(s.pending.previous === s.committed.generation && s.pending.previousHash === s.committed.hash);
   }
-  let count = 0, generation = s.pending?.generation;
+  // Every write, not only open: a re-opt-in over a listed marker must not leave a journal that cannot reopen.
+  check(working(s, owner) <= MAX_NODES);
+  let count = 0, retained = 0, generation = s.pending?.generation;
   for (const [node, entry] of Object.entries(s.agents)) {
-    check(owner.nodes.has(node));
     enrollment(entry, s.service);
+    if (retainedOnly(entry)) check(++retained <= MAX_RETAINED);
+    check(owner.nodes.has(node) || detached(s, owner, node));
     if (!entry.transition) continue;
     generation ??= entry.transition.generation;
     check(++count <= MAX_COHORT && entry.transition.generation === generation && generation > (s.committed?.generation ?? 0) &&
@@ -207,6 +234,7 @@ function ownsCohort(s: State, owner: Session) {
 }
 
 function checkpoint(s: State, owner: Session, node: string, entry: ApplyEnrollment, sha: string) {
+  check(!detached(s, owner, node));
   const old = s.agents[node];
   check(!old?.unknown || entry.unknown);
   if (s.pending && old && entry.tombstone && !old.tombstone) {
@@ -219,7 +247,7 @@ function checkpoint(s: State, owner: Session, node: string, entry: ApplyEnrollme
     return;
   }
   check(!s.pending || (entry.unknown && old?.transition && entry.transition));
-  // The marker appears only with the proven removal and is dropped only by a committed reinstall.
+  // The marker appears only with the proven removal. A save never drops it: only a committed reinstall or forget().
   check(!old?.retained || entry.retained === true);
   if (entry.retained && !old?.retained) check(old?.cleanup === "quiesced" && entry.cleanup === "removed");
   if (old) {
@@ -278,7 +306,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
   const services = new Map<string, Session>(), nodes = new Map<string, Session>(), stores = new Set<RolloutStorage>();
   const seenIds = new Set<number>();
   for (const { service, storage, nodes: names, instanceIds } of roster) {
-    check(matches(service, HOST) && !services.has(service) && names.length <= MAX_NODES);
+    check(matches(service, HOST) && !services.has(service) && names.length <= MAX_NODES + MAX_RETAINED);
     check(typeof storage?.transaction === "function" && !stores.has(storage));
     const owner: Session = { service, storage, nodes: new Set(names), revision: 0, started: new Set() };
     if (instanceIds !== undefined) {
@@ -300,12 +328,20 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     }
   }
   const observed = new Map<string, ApplyEnrollment>(), committed = new Map<string, string>();
-  const recordedIds = new Map<string, number>();
+  const recordedIds = new Map<string, number>(), retainedOwners = new Map<string, Session[]>();
   for (const owner of services.values()) {
     const s = await read(owner);
+    check(working(s, owner) <= MAX_NODES); // Also for an empty journal, which validate() never sees.
     owner.revision = s.revision;
-    for (const [node, entry] of Object.entries(s.agents)) observed.set(node, entry);
-    for (const [node, id] of Object.entries(s.instanceIds ?? {})) recordedIds.set(node, id);
+    for (const [node, entry] of Object.entries(s.agents)) {
+      const fence = detached(s, owner, node);
+      if (fence) (retainedOwners.get(node) ?? retainedOwners.set(node, []).get(node)!).push(owner);
+      // A detached marker never hides a live enrollment of the same name in another service.
+      if (fence && observed.has(node)) continue;
+      observed.set(node, entry);
+      const id = s.instanceIds?.[node];
+      if (id !== undefined) recordedIds.set(node, id);
+    }
     if (s.committed) committed.set(s.service, s.committed.hash);
   }
 
@@ -344,6 +380,17 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     },
     // The deployer's settlement of a verified zero-cohort activation. Host cohorts commit through commitCohort.
     commitEdge: (verified) => commitEdge(verified),
+    async markClosingOut(input, proofs) {
+      const row = structuredClone(input), owner = services.get(row.service);
+      check(owner && row.closeOutProofs === undefined);
+      const marked = { ...row, closeOutProofs: structuredClone(proofs) };
+      activation(marked, owner.service);
+      await change(owner, s => {
+        check(sameSlot(s.pending, row) && s.pending!.closeOutProofs === undefined);
+        s.pending = marked;
+      });
+      owner.intent = marked;
+    },
   };
 
   const commitEdge = (verified: PendingActivation) => commit(verified, { ...verified, members: [] }, true);
@@ -395,6 +442,23 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
         if (s.instanceIds) delete s.instanceIds[node];
       });
     },
+    // The caller proves from a trusted inventory that the instance whose recordings were kept is gone or
+    // replaced. Only a finished marker is forgotten, with its instance binding; nothing else changes.
+    async forget(node) {
+      const owners = new Set(retainedOwners.get(node)), listed = nodes.get(node);
+      if (listed) owners.add(listed);
+      let forgotten = false;
+      for (const owner of owners) {
+        forgotten = await change(owner, s => {
+          if (!Object.hasOwn(s.agents, node)) return false;
+          const e = s.agents[node]!;
+          check(!s.pending && retainedOnly(e) && e.tombstone === true && !e.deployed && !e.transition && !e.unknown);
+          delete s.agents[node];
+          if (s.instanceIds) delete s.instanceIds[node];
+        }) || forgotten;
+      }
+      check(forgotten);
+    },
     commitCohort: c => commit(services.get(c.service)?.intent, c, false),
   };
   // Trusted reconciler only: return durable comparison fields, never an approval or proof.
@@ -419,7 +483,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     const { node, service, ...heartbeat } = p.heartbeat;
     check(node === p.node && service === p.service && p.ready?.active === true && heartbeat.authenticated === true);
     check(number(p.after) && number(p.verifiedAt) && p.after >= p.expected.startedAt &&
-      heartbeat.at > p.after && heartbeat.at <= p.verifiedAt && p.verifiedAt - p.after <= 150_000);
+      heartbeat.at > p.after && heartbeat.at <= p.verifiedAt + MAX_CLOCK_SKEW_MS && p.verifiedAt - p.after <= 150_000);
     await change(owner, s => {
       const old = s.agents[node], worker = p.worker;
       check(!s.pending && s.transitionSha === p.transitionSha && old?.transition && sameTransition(old.transition, p.expected));

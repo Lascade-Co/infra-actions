@@ -14,7 +14,6 @@ const knownHosts = [
   "beta.example.test ssh-ed25519 ZmljdGlvbmFsLWhvc3Qta2V5LTI=",
   "",
 ].join("\r\n");
-const shortPin = "a.b ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const env = {
   MONITORING_SSH_KEY: sshKey,
   MONITORING_ACCESS_ID: "synthetic-access-client-id",
@@ -49,36 +48,16 @@ describe("monitoring apply secrets", () => {
     }
   });
 
-  it("redacts individual key lines, host pin lines, hostnames and key blobs from diagnostics", () => {
+  it("redacts individual key lines, host pin lines and key blobs, but not bare hostnames", () => {
     const s = new Secrets(env);
     const fragments = [
       "c3ludGhldGljLW5vdC1hLXByaXZhdGUta2V5",
       "dGVzdC1maXh0dXJlLW9ubHk=",
       "alpha.example.test ssh-ed25519 ZmljdGlvbmFsLWhvc3Qta2V5LTE=",
-      "beta.example.test",
       "ZmljdGlvbmFsLWhvc3Qta2V5LTI=",
     ];
     for (const fragment of fragments) expect(s.redact(`failure [${fragment}]`)).toBe("failure [***]");
     expect(s.redact("host key algorithm ssh-ed25519 failed")).toBe("host key algorithm ssh-ed25519 failed");
-  });
-
-  it("redacts a short pinned hostname without matching inside other names", () => {
-    const s = new Secrets({ MONITORING_KNOWN_HOSTS: shortPin });
-    expect(s.redact("host key for a.b has changed")).toBe("host key for *** has changed");
-    expect(s.redact("host key changed for a.b.")).toBe("host key changed for ***.");
-    expect(s.redact("other names: data.bin, a.b.example, node.a.b and aXb")).toBe("other names: data.bin, a.b.example, node.a.b and aXb");
-  });
-
-  it.each(["\n", "\t", "\\\n"])("redacts a short pinned hostname after JSON-escaped %j", (delimiter) => {
-    const s = new Secrets({ MONITORING_KNOWN_HOSTS: shortPin });
-    const diagnostic = JSON.stringify({ error: `SSH failed:${delimiter}a.b has changed` });
-    expect(s.redact(diagnostic)).toBe(JSON.stringify({ error: `SSH failed:${delimiter}*** has changed` }));
-  });
-
-  it("does not mistake escaped backslashes for JSON separators or match part of a longer hostname", () => {
-    const s = new Secrets({ MONITORING_KNOWN_HOSTS: shortPin });
-    const diagnostic = JSON.stringify({ error: "literal \\na.b; other hosts:\na.b.example\tnode.a.b" });
-    expect(s.redact(diagnostic)).toBe(diagnostic);
   });
 
   it.each(["MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET"])("redacts malformed %s from JSON diagnostics", (name) => {

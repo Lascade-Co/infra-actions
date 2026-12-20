@@ -4,10 +4,10 @@ import releases from "../../schema/agent-release.schema.json" with { type: "json
 import events from "../../schema/monitoring-event.schema.json" with { type: "json" };
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import type { RunContext } from "../core/plan.js";
-import { HEARTBEAT_FRESH_MS, targetOf, type AgentObserved } from "./plan.js";
+import { HEARTBEAT_FRESH_MS, retainedOnly, targetOf, type AgentObserved } from "./plan.js";
 import { compare, driftSummary, type LegacyIncident, type ShadowCoverage, type ShadowRecord } from "./shadow-report.js";
 import type { DiagnosticsSettings } from "./types.js";
-import { readyFeatures, requestedFeatures } from "./worker-contract.js";
+import { MAX_CLOCK_SKEW_MS, readyFeatures, requestedFeatures } from "./worker-contract.js";
 
 const DNS = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const BEARER = /^[a-zA-Z0-9._~+/-]{32,256}={0,2}$/;
@@ -59,6 +59,11 @@ export interface MonitoringDrift {
   suspended: number;
   skippedReopens: number;
   deliveryHistory: number;
+  /** Removed agents whose recordings and state were kept for manual deletion. Informational only. */
+  retainedData?: number;
+  /** Services whose live writer is closing out open incidents before a switch to shadow, the longest such
+   * wait so far, and the effects still draining. A close-out that does not finish holds that switch. */
+  closingOut?: { services: number; longestMs: number; draining: number };
   shadow?: ShadowDrift;
 }
 
@@ -81,7 +86,8 @@ function cohorts(desired: DesiredState, observed: AgentObserved): Cohort[] {
     groups.set(service, group);
   }
   for (const item of observed.inventory?.values() ?? []) {
-    if (item.managed && !groups.has(item.service)) groups.set(item.service, { service: item.service, nodes: [] });
+    // A finished retained-data removal has no agent or Worker slot left to read.
+    if (item.managed && !retainedOnly(item) && !groups.has(item.service)) groups.set(item.service, { service: item.service, nodes: [] });
   }
   return [...groups.values()].sort((a, b) => a.service.localeCompare(b.service));
 }
@@ -158,6 +164,7 @@ interface Status {
   mode: "live" | "shadow" | null;
   pipeline: { at: number; healthy: boolean } | null;
   candidate: boolean;
+  closingOut: { since: number; draining: number } | null;
   heartbeats: Map<string, Beat>;
   lastProcessedMinute: number | null;
   queued: number;
@@ -174,7 +181,7 @@ function readBeats(value: unknown, now: number): Map<string, Beat> | undefined {
   const beats = new Map<string, Beat>();
   for (const [node, beat] of entries) {
     if (!DNS.test(node) || !object(beat) || typeof beat.version !== "string" || beat.version.length > 32 || !VERSION.test(beat.version) ||
-        !six(beat.configHash) || !timestamp(beat.at, now) || !count(beat.telemetryDrops) || !count(beat.recordingBytes) ||
+        !six(beat.configHash) || !timestamp(beat.at, now + MAX_CLOCK_SKEW_MS) || !count(beat.telemetryDrops) || !count(beat.recordingBytes) ||
         typeof beat.bootId !== "string" || beat.bootId.length > events.definitions.id.maxLength || !BOOT_ID.test(beat.bootId) ||
         !Array.isArray(beat.features) || beat.features.length > FEATURES.length || new Set(beat.features).size !== beat.features.length ||
         !beat.features.every((feature) => typeof feature === "string" && FEATURES.includes(feature))) return undefined;
@@ -191,17 +198,21 @@ function validDelivery(value: unknown, now: number): boolean {
 function statusOf(value: unknown, now: number): Status | undefined {
   if (!object(value)) return undefined;
   const { generation: gen, installed, activeHash, highWater, revision, mode, candidate, pipeline, heartbeats,
-    lastProcessedMinute, queued, skippedReopens, suspended, delivery } = value;
+    lastProcessedMinute, queued, skippedReopens, suspended, delivery, closingOut } = value;
   if (typeof installed !== "boolean" || !count(highWater) || !count(revision) || !count(queued) || !count(skippedReopens) || typeof suspended !== "boolean" ||
       !(gen === null ? mode === null && activeHash === null : generation(gen) && gen <= highWater && six(activeHash) && (mode === "live" || mode === "shadow")) ||
       !(candidate === null || (object(candidate) && generation(candidate.generation) && candidate.generation === highWater && candidate.generation !== gen &&
         six(candidate.hash) && timestamp(candidate.preparedAt, now) && readBeats(candidate.heartbeats, now) !== undefined)) ||
       !(pipeline === null || (object(pipeline) && timestamp(pipeline.at, now) && typeof pipeline.healthy === "boolean")) ||
-      !(lastProcessedMinute === null || timestamp(lastProcessedMinute, now)) || (delivery != null && !validDelivery(delivery, now))) return undefined;
+      !(lastProcessedMinute === null || timestamp(lastProcessedMinute, now)) || (delivery != null && !validDelivery(delivery, now)) ||
+      // Additive: an older Worker omits it. Present, it names the prepared generation being switched to.
+      !(closingOut == null || (object(closingOut) && closingOut.generation === highWater && timestamp(closingOut.since, now) &&
+        count(closingOut.draining)))) return undefined;
   const beats = readBeats(heartbeats, now);
   if (!beats || (gen === null && beats.size)) return undefined;
   return { installed, generation: gen as Status["generation"], mode: mode as Status["mode"], candidate: candidate !== null,
-    pipeline: pipeline as Status["pipeline"], heartbeats: beats, lastProcessedMinute, queued, skippedReopens, suspended, deliveryHistory: delivery != null };
+    pipeline: pipeline as Status["pipeline"], heartbeats: beats, lastProcessedMinute, queued, skippedReopens, suspended, deliveryHistory: delivery != null,
+    closingOut: closingOut == null ? null : { since: closingOut.since as number, draining: closingOut.draining as number } };
 }
 
 interface ShadowPage { records: ShadowRecord[]; coverage: ShadowCoverage; evictions: Evictions; revision: number; next: string | null }
@@ -284,10 +295,12 @@ export async function observeDrift(ctx: RunContext, desired: DesiredState, obser
   const groups = cohorts(desired, observed);
   if (groups.length === 0) return undefined;
   const shadowGroups = groups.filter((c) => c.root?.monitoring?.mode === "shadow");
+  const retained = [...observed.inventory?.values() ?? []].filter((e) => e.managed && retainedOnly(e)).length;
   const out: MonitoringDrift = { services: groups.length, statusAvailable: 0, uninstalledDeployments: 0, modeMismatches: 0, versionMismatches: 0,
     configMismatches: 0, unknownAgents: 0, missingHeartbeats: 0, staleHeartbeats: 0, missingHostMetrics: 0, unexpectedFeatureReports: 0,
     optionalInputsUnobserved: 0, pendingEnrollment: 0, prepared: 0, retained: 0, cronGaps: 0, pipelineGaps: 0,
     queued: 0, suspended: 0, skippedReopens: 0, deliveryHistory: 0,
+    ...(retained ? { retainedData: retained } : {}),
     ...(shadowGroups.length ? { shadow: { expected: shadowGroups.length, snapshots: 0 } } : {}) };
   const origin = ctx.secrets.has("MONITORING_DRIFT_ORIGIN")
     ? operatorOrigin(ctx.secrets.require("MONITORING_DRIFT_ORIGIN"), desired) : undefined;
@@ -339,6 +352,12 @@ async function measureDrift(ctx: RunContext, observed: AgentObserved, groups: Co
     out.skippedReopens = plus(out.skippedReopens, status.skippedReopens);
     if (status.suspended) out.suspended++;
     if (status.candidate) out.prepared++;
+    if (status.closingOut) {
+      const c = out.closingOut ??= { services: 0, longestMs: 0, draining: 0 };
+      c.services++;
+      c.longestMs = Math.max(c.longestMs, readAt - status.closingOut.since);
+      c.draining = plus(c.draining, status.closingOut.draining);
+    }
     const root = group.root;
     const mode = root?.monitoring?.mode;
     if (status.generation !== null) {
@@ -431,9 +450,12 @@ export function monitoringDriftLines(r: MonitoringDrift | undefined): string[] {
       `Prepared cohorts: ${r.prepared}; retained cohorts without config: ${r.retained}; cron gaps: ${r.cronGaps}; pipeline gaps: ${r.pipelineGaps}`,
       `Queued effects: ${r.queued}; suspended cohorts: ${r.suspended}; skipped reopens: ${r.skippedReopens}`,
     ] : []),
+    ...(r.closingOut ? [`Closing out live incidents before a switch to shadow: ${r.closingOut.services} service(s), the longest for ` +
+      `${Math.floor(r.closingOut.longestMs / 60_000)} min (${r.closingOut.draining} effect(s) still draining)`] : []),
     ...(r.uninstalledDeployments ? [`Uninstalled deployments: ${r.uninstalledDeployments}`] : []),
     ...(r.deliveryHistory ? [`Historical delivery diagnostics: ${r.deliveryHistory} (not proof of currently pending delivery)`] : []),
     `Agents with unverified runtime identity: ${r.unknownAgents}`,
+    ...(r.retainedData ? [`Removed agents whose recordings were kept for manual deletion: ${r.retainedData} (informational)`] : []),
     ...(r.shadow ? [ `Shadow snapshots: ${r.shadow.snapshots} of ${r.shadow.expected} available`,
       ...(!r.shadow.comparison && r.shadow.evictions ? [`Shadow store evictions: expired ${r.shadow.evictions.expired}, over cap ${r.shadow.evictions.overflow}, gaps over cap ${r.shadow.evictions.gapOverflow}, orphaned effects ${r.shadow.evictions.orphaned}`] : []),
       ...(r.shadow.comparison ?? ["Shadow comparison: unavailable"]),
@@ -445,5 +467,6 @@ export function monitoringDriftLines(r: MonitoringDrift | undefined): string[] {
 export function monitoringDriftNeedsAttention(r: MonitoringDrift): boolean {
   return r.statusAvailable < r.services || !!(r.modeMismatches || r.versionMismatches || r.configMismatches || r.missingHeartbeats ||
     r.staleHeartbeats || r.unknownAgents || r.pendingEnrollment || r.missingHostMetrics || r.unexpectedFeatureReports ||
-    r.prepared || r.retained || r.cronGaps || r.pipelineGaps || r.queued || r.suspended || r.skippedReopens || (r.shadow && shadowEvidenceIncomplete(r.shadow)));
+    r.prepared || r.retained || r.cronGaps || r.pipelineGaps || r.queued || r.suspended || r.skippedReopens || r.closingOut ||
+    (r.shadow && shadowEvidenceIncomplete(r.shadow)));
 }

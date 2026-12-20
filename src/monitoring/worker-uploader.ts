@@ -4,7 +4,9 @@
 import { createHash } from "node:crypto";
 import type { FetchFn } from "../core/http.js";
 import { canonicalJson } from "./canonical-json.js";
-import { encodeWorkerBindings, isWorkerBindingName } from "./worker-bindings.js";
+import {
+  encodeWorkerBindings, isWorkerBindingName, WORKER_FIXED_SECRETS, WORKER_PAGING_SECRETS, WORKER_RESERVED_BINDINGS,
+} from "./worker-bindings.js";
 import { trust, type WorkerConfigV1 } from "./worker-contract.js";
 import type { ServingWorker, WorkerUpload, WorkerUploader } from "./worker-deploy.js";
 
@@ -15,10 +17,8 @@ const ID = /^[a-f0-9]{32}$/;
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 // Secrets the deployment keeps across versions. Values are never read back.
-const FIXED = ["OPERATOR_READ_SHA256", "OPERATOR_WRITE_SHA256", "ANALYTICS_TOKEN", "WORKER_HEARTBEAT_URL",
-  "WORKER_HEARTBEAT_ORIGIN", "WORKER_HEARTBEAT_SECRET"];
-const PAGING = ["ONEUPTIME_ORIGIN", "ONEUPTIME_PROJECT_ID", "ONEUPTIME_VERSION", "ONEUPTIME_API_KEY",
-  "ONEUPTIME_ACCESS_CLIENT_ID", "ONEUPTIME_ACCESS_CLIENT_SECRET"];
+const FIXED: readonly string[] = WORKER_FIXED_SECRETS;
+const PAGING: readonly string[] = WORKER_PAGING_SECRETS;
 const MAX_RESPONSE = 2 * 1024 * 1024;
 const MAX_MODULE = 64 * 1024 * 1024;
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -144,9 +144,9 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
     check(object(latest));
     return allocation(latest.versions);
   }
-  function bindings(input: Omit<WorkerUpload, "source">, inherited: readonly string[]) {
-    // The fixed inherited secrets plus the Durable Object namespace count against the limit.
-    const values = encodeWorkerBindings(input.config, JSON.stringify(input.verifiers), inherited.length + 1);
+  function bindings(input: Omit<WorkerUpload, "source">, inherited: readonly string[], reserved: number) {
+    check(inherited.length + 1 <= reserved);
+    const values = encodeWorkerBindings(input.config, JSON.stringify(input.verifiers), reserved);
     const env = { ...values, OPERATOR_READ_SHA256: operators.read, OPERATOR_WRITE_SHA256: operators.write };
     const checked = trust(env);
     // Live delivery needs the private provider inputs carried by the serving version.
@@ -179,7 +179,8 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
     // Secret values are never returned. Check exact names and types against the private
     // manifest; the coordinator's protected slot hashes prove the loaded verifiers later.
     for (const name of inherited) check(seen.get(name)?.type === "secret_text");
-    const values = bindings(manifest, inherited);
+    // Reading a version counts only the secrets it carries, so one already serving stays readable.
+    const values = bindings(manifest, inherited, inherited.length + 1);
     check(seen.size === 1 + inherited.length + Object.keys(values).length);
     for (const [name, value] of Object.entries(values)) {
       const b = seen.get(name);
@@ -222,7 +223,9 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
       const draft = { source: bundle.source, moduleSha256: bundle.sha256, config: input.config, verifiers: structuredClone(input.verifiers) };
       await privateWorker();
       prior = await inspect(expected);
-      const values = bindings(draft, prior.inherited);
+      // The deployer's preflight rule: reserve the namespace and every fixed and paging secret, even when the
+      // serving version carries fewer, so both sides accept exactly the same new payloads.
+      const values = bindings(draft, prior.inherited, WORKER_RESERVED_BINDINGS);
       // An older bundle that cannot decode chunks must never receive them.
       check(bundle.bindingFormat === "chunks-v1" || Object.keys(values).length === 2);
       const meta = {

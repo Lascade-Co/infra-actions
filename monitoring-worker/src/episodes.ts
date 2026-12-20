@@ -1,18 +1,18 @@
 import type { MonitoringMode } from "../../src/monitoring/types.js";
-import { SETTLE_MINUTES } from "./edge.js";
+import { SETTLE_MINUTES, settledEnd } from "./edge.js";
 import type { EdgeCollection, ObservationV1, Settings, Severity } from "./types.js";
 import {
-  edgeSignals, emptySources, heartbeatSignals, hostEvidence, hostKey, hostSignal, MINUTE, ordered, rank, recordHeartbeat,
-  rememberAgent, type Sources, type Symptom,
+  edgeSignals, emptySources, heartbeatSignals, hostEvidence, heartbeatDeadline, hostKey, hostSignal, MINUTE, ordered, rank,
+  recordHeartbeat, rememberAgent, type Sources, type Symptom,
 } from "./signals.js";
 
-type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed";
+type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed" | "switched_to_shadow";
 type Operation =
   | { kind: "open"; severity: Severity; signals: Symptom[] }
   | { kind: "note"; reason: Reason; severity: Severity | null; peak: Severity; signals: Symptom[] }
   | { kind: "page"; severity: Severity; callAt: number | null }
   | { kind: "cancel"; notificationId: string }
-  | { kind: "resolve"; reason: "healthy" | "recovery_unconfirmed" };
+  | { kind: "resolve"; reason: "healthy" | "recovery_unconfirmed" | "switched_to_shadow" };
 export type Effect = Operation & { id: string; generation: number; service: string; mode: MonitoringMode; at: number };
 
 export interface ServiceState extends Sources {
@@ -238,6 +238,55 @@ function resolve(s: ServiceState, out: Effect[], reason: "healthy" | "recovery_u
   Object.assign(s, incident(), { closedAt: at });
 }
 
+/** The live writer is handing the service over to shadow: stop its ladder and close its open incident,
+ * with a note saying why. Evidence stays current: symptoms still failing continue in a fresh generation,
+ * whose announcements the coordinator holds until the switch completes (dropped) or is withdrawn (sent). */
+export function closeOut(state: ServiceState, at: number, settings: Settings): Transition {
+  if (!state.peak) return result(state);
+  const s = { ...state, now: Math.max(state.now, at) };
+  const out: Effect[] = [];
+  cancel(s, out);
+  note(s, out, "switched_to_shadow");
+  emit(s, out, { kind: "resolve", reason: "switched_to_shadow" });
+  // Nothing was seen in the sense of a person's closure: every reportable symptom continues.
+  const carried = dismiss(s, { generation: s.generation, at: s.now, confirmed: 0 }, settings);
+  const next = carried.state;
+  // Same rule as edge recovery: a wall-clock fence would drop settled minutes not yet collected.
+  if (next.hasWeb && next.closedAt === s.now) next.closedAt = Math.min(s.now, settledEnd(s.now), next.edge.lastAt ?? Infinity);
+  return result(next, [...out, ...carried.effects]);
+}
+
+/** A writer handed over to another keeps its evidence but announces nothing. Its incident was closed
+ * out and any later announcement was held back. A restore re-announces edge failures still in its evidence,
+ * and host failures only once they are reported again. Agent silence restarts its window at the restore. */
+export function retire(state: ServiceState): ServiceState {
+  if (!state.peak) return state;
+  const silence = (key: string) => key.startsWith("agent_silent:");
+  const active = Object.fromEntries(Object.entries(state.active).filter(([key]) => !silence(key)).map(([key, c]) => {
+    // The slot hears nothing after the switch and agents never resend a one-shot clear, so a host symptom
+    // kept here may be long over by a restore. Only fresh evidence for its key can page or clear it.
+    const copy: Symptom = c.source === "edge" ? { ...c } : { ...c, deferred: true };
+    delete copy.announced;
+    return [key, copy];
+  }));
+  // Silence is judged afresh after a restore (see rearm), so a mute from this slot must not hide it.
+  const dismissed = Object.fromEntries(Object.entries(state.dismissed).filter(([key]) => !silence(key)));
+  return { ...state, active, dismissed, peak: null, activeSeverity: null, episodePeak: null, ack: null, notifications: [],
+    pending: null, recoveredAt: null, recoverAfter: 0, idleSince: null, lastLateMinute: null };
+}
+
+/** A restored writer heard no beats while it was in the rollback slot. Each node without raised silence
+ * gets a full window from the restore: continued silence pages after it, as for a newly enrolled agent. */
+export function rearm(state: ServiceState, at: number, root: Settings, nodes: Record<string, Settings> = {}): Transition {
+  const heartbeats = { ...state.heartbeats };
+  for (const [node, beat] of Object.entries(state.heartbeats)) {
+    if (beat.passiveUntil !== undefined || state.active[`agent_silent:${node}`]) continue;
+    const deadline = heartbeatDeadline(at, nodes[node] ?? root);
+    if (deadline !== null) heartbeats[node] = { ...beat, deadline: Math.max(deadline, beat.deadline ?? -Infinity) };
+  }
+  return result({ ...state, heartbeats });
+}
+
 /** A stale mute still suppresses its own repeats, not another stream's flapping. */
 function hasFailingMute(s: ServiceState, settings: Settings, at: number): boolean {
   const cutoff = at - settings.incident.recovery_minutes * MINUTE;
@@ -341,7 +390,7 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
   }
   // Spec §8: delayed data is unknown, not healthy. Edge minutes trail the wall clock by the settling
   // margin, so a host or heartbeat transition is covered only by edge minutes judged later.
-  if (s.hasWeb) for (const c of changes) if (c.source !== "edge") s.settleAfter = Math.max(s.settleAfter ?? 0, c.at);
+  if (s.hasWeb) for (const c of changes) if (c.source !== "edge") s.settleAfter = Math.max(s.settleAfter ?? 0, Math.min(c.at, s.now));
   const remaining = Object.values(s.active);
   if (remaining.length > 1024) throw new Error("too many concurrent monitoring signals");
   const confirmed = remaining.filter(reportable);
@@ -393,7 +442,7 @@ function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], pre
     // necessary but cannot by itself prove site availability on a web service.
     if (s.hasWeb && signal.source === "host" && signal.check === "http_unavailable") {
       required.add(signal.check);
-      s.availabilityAfter = Math.max(signal.at, s.availabilityAfter ?? 0);
+      s.availabilityAfter = Math.max(Math.min(signal.at, s.now), s.availabilityAfter ?? 0);
       s.gap = "unknown";
     }
   }
@@ -426,8 +475,13 @@ function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], pre
   }
 }
 
-export function reduce(state: ServiceState, input: ObservationV1, settings: Settings, nodes: Record<string, Settings> = {}): Transition {
+/** `receivedAt` is the receiver's clock for an agent event. An agent may run up to the accepted skew ahead:
+ * its own stream keeps its raw times, but shared stamps (the service clock, recovery, closure and settling
+ * fences) never move past the receiver's time, so one fast clock cannot fence out another node's events. */
+export function reduce(state: ServiceState, input: ObservationV1, settings: Settings, nodes: Record<string, Settings> = {},
+    receivedAt = Infinity): Transition {
   if (input.service !== state.service) throw new Error("wrong service");
+  const stamp = Math.min(input.at, receivedAt);
   if (input.kind === "tick" && (input.payload.generation !== state.generation || input.payload.deadline !== wakeAt(state) ||
       input.at < input.payload.deadline)) return result(state);
   const s = { ...state, active: { ...state.active }, dismissed: { ...state.dismissed } };
@@ -488,11 +542,11 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   const due = s.recoveredAt === null ? Infinity : s.recoveredAt + s.recoverAfter;
   // A delayed alarm can span multiple deadlines. Only silence already due at the
   // recovery boundary vetoes it; a later loss belongs to a new generation.
-  if (!needsEdge(s) && input.at >= due && !heartbeats.some((c) => c.active && c.at <= due)) {
+  if (!needsEdge(s) && stamp >= due && !heartbeats.some((c) => c.active && c.at <= due)) {
     s.now = due;
     resolve(s, out, "healthy");
   }
-  s.now = Math.max(state.now, input.at);
+  s.now = Math.max(state.now, stamp);
   signals.push(...heartbeats);
   coverage(s, input, signals, state.edge.lastAt);
   // Edge minutes are judged after the settling margin, behind the wall clock that agent events advance.

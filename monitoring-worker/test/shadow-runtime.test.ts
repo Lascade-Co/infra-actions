@@ -96,6 +96,21 @@ it("records missed host-only heartbeats as gaps, including across eviction and a
   });
 });
 
+it("credits a heartbeat from a node clock ahead of the receiver to the minute it arrived, never a future one", async () => {
+  await runtime({}, async (c) => {
+    await c.activate();
+    await c.control("advance", at(1) + 20_000);
+    expect((await c.event(heartbeat(root, 1, at(2) + 10_000))).status).toBe(200);
+    await c.control("advance", at(2) + 20_000);
+    expect((await c.event(heartbeat(root, 1, at(3) + 10_000))).status).toBe(200);
+    await c.control("cron", at(3));
+    const { records, coverage } = await page(c);
+    // The node was alive in minutes 1 and 2 of the receiver's clock; minute 3 has not closed.
+    expect(records).toEqual([]);
+    expect(compare(records, [], { coverage: [coverage] })).toMatchObject({ coveredMinutes: 3, unknownMinutes: 0 });
+  });
+});
+
 function minute(m: number, quality: "unknown" | "idle" | "complete") {
   return { v: 1, id: `edge:${m}`, service: root, node: root, at: at(m + 1), kind: "edge",
     payload: { minute: at(m), quality, hosts: quality === "complete" ? [
@@ -363,7 +378,9 @@ it("expires paused history in storage even if the previous activation is never r
 });
 
 it("does not publish a live incident as shadow or replay a shadow page when enabling live", async () => {
-  await runtime({ bindings: fixture([target(), target("live", 2)]) }, async (c) => {
+  const live = target("live", 2);
+  live.nodes[0]!.settings.incident.recovery_minutes = 1;
+  await runtime({ bindings: fixture([target(), live]) }, async (c) => {
     const { activate, event, control, calls, send, command } = c;
     await activate();
     await event(host());
@@ -372,8 +389,15 @@ it("does not publish a live incident as shadow or replay a shadow page when enab
     await control("alarm"); await control("alarm");
     expect(calls.map((e) => [e.kind, e.mode])).toEqual([["open", "live"], ["page", "live"]]);
     expect((await send(path, "GET", read)).status).toBe(404);
-    await command("restore", 2);
-    expect((await page(c)).records).toMatchObject([{ pages: 1, generation: 1 }]);
+    // The live writer alone can cancel and resolve its incident: no rollback until it has.
+    expect((await command("restore", 2)).status).toBe(409);
+    await control("advance", at(1)); await event(host(at(1), false), key(root, 2));
+    for (let i = 0; i < 4; i++) await control("alarm", at(2));
+    expect(calls.map((e) => [e.kind, e.mode]).slice(2)).toEqual([["cancel", "live"], ["note", "live"], ["resolve", "live"]]);
+    expect((await command("restore", 2)).status).toBe(200);
+    // Its own page once, then the paused live interval as an unknown gap.
+    expect((await page(c)).records).toMatchObject([{ pages: 1, generation: 1, severity: "major" },
+      { evidenceQuality: "unknown", wouldPage: false }]);
   });
 });
 

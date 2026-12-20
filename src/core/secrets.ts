@@ -21,7 +21,7 @@ export const SECRET_NAMES = [
 
 export type SecretName = (typeof SECRET_NAMES)[number];
 
-function monitoringTextFragments(value: string, shortHosts?: Set<string>): string[] {
+function monitoringTextFragments(value: string, knownHosts: boolean): string[] {
   const lf = value.replace(/\r\n?/g, "\n");
   const crlf = lf.replace(/\n/g, "\r\n");
   const fragments = [value, value.trim(), lf, lf.trim(), crlf, crlf.trim()];
@@ -29,15 +29,11 @@ function monitoringTextFragments(value: string, shortHosts?: Set<string>): strin
     const line = raw.trim();
     if (!line) continue;
     fragments.push(line);
-    if (shortHosts && !line.startsWith("#")) {
-      // The pinned inventory format is `<node> <algorithm> <key>`. The node and the
-      // key can also appear on their own; the common algorithm name is not private.
-      const [node, , key] = line.split(/[ \t]+/);
-      if (node && key) {
-        fragments.push(node, key);
-        // A valid hostname can be just two single-character DNS labels.
-        if (/^[a-z0-9]\.[a-z]$/.test(node)) shortHosts.add(node);
-      }
+    if (knownHosts && !line.startsWith("#")) {
+      // The pinned inventory format is `<node> <algorithm> <key>`. Only the key material is
+      // secret here. Node names also appear in ordinary plan and notification text.
+      const key = line.split(/[ \t]+/)[2];
+      if (key) fragments.push(key);
     }
   }
   return fragments;
@@ -53,11 +49,9 @@ export class MissingSecretError extends Error {
 export class Secrets {
   readonly #values: Partial<Record<SecretName, string>> = {};
   readonly #redactions: readonly string[];
-  readonly #shortHost: RegExp | undefined;
 
   constructor(env: Record<string, string | undefined>) {
     const redactions = new Set<string>();
-    const shortHosts = new Set<string>();
     for (const name of SECRET_NAMES) {
       const raw = env[name];
       if (raw === undefined) continue;
@@ -66,7 +60,7 @@ export class Secrets {
       const multiline = name === "MONITORING_SSH_KEY" || name === "MONITORING_KNOWN_HOSTS";
       this.#values[name] = multiline ? raw : trimmed;
       const fragments = multiline
-        ? monitoringTextFragments(raw, name === "MONITORING_KNOWN_HOSTS" ? shortHosts : undefined)
+        ? monitoringTextFragments(raw, name === "MONITORING_KNOWN_HOSTS")
         : [trimmed];
       for (const fragment of fragments) {
         // Ignore tiny literals: they can match unrelated text.
@@ -77,15 +71,6 @@ export class Secrets {
     }
     // Remove complete values/lines before their components, including in serialized reports.
     this.#redactions = [...redactions].sort((a, b) => b.length - a.length);
-    // Match only standalone short pinned names, not parts of longer names. A terminal
-    // dot on its own (as in a sentence or an absolute hostname) is not another label.
-    const alternatives = [...shortHosts].map((host) => host.replace(".", "\\.")).join("|");
-    // In serialized diagnostics a control escape is also a boundary. The odd backslash
-    // count distinguishes a real separator from literal text such as "\\na.b".
-    const boundary = String.raw`(?:(?<![\w.-])|(?<=(?<!\\)(?:\\\\)*\\[bfnrt]))`;
-    this.#shortHost = alternatives
-      ? new RegExp(String.raw`${boundary}(?:${alternatives})(?![\w-]|\.[\w-])`, "g")
-      : undefined;
   }
 
   has(name: SecretName): boolean {
@@ -103,7 +88,7 @@ export class Secrets {
   redact(text: string): string {
     let out = text;
     for (const fragment of this.#redactions) out = out.split(fragment).join("***");
-    return this.#shortHost ? out.replace(this.#shortHost, "***") : out;
+    return out;
   }
 
   /** Never serialise values. */

@@ -5,8 +5,8 @@ import { domainToASCII } from "node:url";
 import type { DesiredState } from "../core/desired.js";
 import type { FetchFn } from "../core/http.js";
 import { canonicalJson } from "./canonical.js";
-import { encodeWorkerBindings } from "./worker-bindings.js";
-import { isCommand, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
+import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
+import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
 import {
   HISTORY_BUDGET, historyBytes, workerConfigJson,
@@ -51,6 +51,12 @@ export interface CredentialStore {
    * store is idempotent per issued token while it is live, not per key forever. */
   verifier(service: string, node: string, generation: number, configHash: string): Promise<string | undefined>;
 }
+/** A live-to-shadow activation over open live incidents is answered 409 "closing-out" while the still-serving
+ * live writer cancels and resolves them. Resend it this often, for at most this long, keeping the candidate. */
+export const CLOSE_OUT_RETRY_MS = 5_000;
+export const CLOSE_OUT_WAIT_MS = 120_000;
+const CLOSING_OUT = "closing-out";
+
 export type DeployEvent = "worker-deploy-refused" | "worker-deploy-unchanged" | "worker-deploy-failed" | "worker-uploaded"
   | "worker-rolled-back" | "worker-prepared" | "worker-activated" | "worker-restored" | "worker-revoked";
 /** Write-ahead record in the trusted apply journal. Hashes bind each slot to its exact verifiers.
@@ -62,6 +68,9 @@ export interface PendingActivation {
   previous: number | null;
   previousHash: string | null;
   approvedSha: string;
+  /** Set only by markClosingOut after a close-out timed out: the exact switch proofs dispatched, so the same
+   * approval can resend the same activation next run. A lost or in-flight PUT never carries them. */
+  closeOutProofs?: ActivationProof[];
 }
 export interface ActivationJournal {
   /** All outstanding records across runs, including services no longer requested by the checkout. */
@@ -73,6 +82,9 @@ export interface ActivationJournal {
   /** Settle a verified zero-cohort (edge-only) activation as committed. Never for a service with host members;
    * only "committed" settles it, anything else leaves the record outstanding. */
   commitEdge(record: PendingActivation): Promise<"committed" | "not-committed" | "unknown">;
+  /** Atomically record on this exact outstanding record that its activation timed out closing out, with the
+   * proofs dispatched. Only a verified closing-out readback (candidate kept, nothing activated) may call it. */
+  markClosingOut(record: PendingActivation, proofs: ActivationProof[]): Promise<void>;
 }
 export interface DeployDeps {
   mode: "apply";
@@ -90,6 +102,8 @@ export interface DeployDeps {
   /** Durable installer journal: only a committed active slot hash releases its rollback pair for replacement. */
   committed?: ReadonlyMap<string, string>;
   now(): number;
+  /** Waits between close-out retries. Defaults to a real timer. */
+  sleep?(ms: number): Promise<void>;
   log?: (event: DeployEvent, counts?: Record<string, number>) => void;
 }
 
@@ -231,7 +245,9 @@ function operatorClient(deps: DeployDeps, desired: WorkerConfigV1) {
       if (!isCommand(command)) fail("proof");
       const { code, data } = await request("/v1/config", JSON.stringify(command));
       // A transport/5xx failure or an unexpected body does not prove that the write stopped.
-      return object(data) && data.ok === (code === 200) ? code : 0;
+      if (!object(data) || data.ok !== (code === 200)) return 0;
+      // Only an activation can be told to wait while the live writer closes out its incidents.
+      return action === "activate" && code === 409 && data.reason === CLOSING_OUT ? CLOSING_OUT : code;
     },
   };
 }
@@ -253,7 +269,7 @@ function sameStatus(a: Status, b: Status) {
 }
 function fresh(node: WorkerNode, c: NonNullable<Status["candidate"]>, now: number, proof?: SwitchProof) {
   const b = c.heartbeats[node.node];
-  if (!b || b.at < c.preparedAt || b.at > now || now - b.at > ACTIVATION_WINDOW_MS || b.version !== node.version || b.configHash !== node.configHash) return false;
+  if (!b || b.at < c.preparedAt || b.at > now + MAX_CLOCK_SKEW_MS || now - b.at > ACTIVATION_WINDOW_MS || b.version !== node.version || b.configHash !== node.configHash) return false;
   if (proof && (proof.switchedAt < c.preparedAt || b.at <= proof.switchedAt || b.bootId !== proof.bootId)) return false;
   return readyFeatures(node.settings.diagnostics, b.features);
 }
@@ -271,6 +287,7 @@ class Deployment {
   private readonly client: ReturnType<typeof operatorClient>;
   private current!: ServingWorker;
   private statuses = new Map<string, Status>();
+  private resends: Change[] = [];
   private readonly changes = new Map<string, Change>();
   private readonly recovery = new Map<string, Change>();
   private readonly rollouts = new Map<string, ServiceRollout>();
@@ -299,10 +316,9 @@ class Deployment {
   private preflight(w: Bindings, allocating: boolean) {
     try {
       const { readToken, writeToken } = this.deps.operator;
-      // An installed version may predate the heartbeat origin and secret. New versions reserve
-      // both operators, analytics, three heartbeat inputs and the namespace, plus six OneUptime
-      // inputs if ANY slot is live, including a retained serving or rollback generation.
-      const fixed = allocating ? 7 + (w.config.services.some((s) => s.mode === "live") ? 6 : 0) : 5;
+      // An installed version may predate the heartbeat origin and secret. A new version uses the rule the
+      // uploader applies: every fixed and paging secret plus the namespace, whatever the slots' modes.
+      const fixed = allocating ? WORKER_RESERVED_BINDINGS : 5;
       const bindings = { ...encodeWorkerBindings(workerConfigJson(w.config), JSON.stringify(w.verifiers), fixed),
         OPERATOR_READ_SHA256: hash(readToken), OPERATOR_WRITE_SHA256: hash(writeToken) };
       trust(bindings);
@@ -396,8 +412,12 @@ class Deployment {
       if (!n.version) continue;
       // configHash includes credentialGeneration. Carry the exact installed key for an unchanged node, and
       // for a revert to the exact (node, version, configHash) still bound in the serving rollback slot: that
-      // is the same credential, and trust() accepts a reused digest only for such an identical node.
-      const slot = active?.nodes.some((p) => sameAgent(p, n)) ? active : rollback?.nodes.some((p) => sameAgent(p, n)) ? rollback : undefined;
+      // is the same credential, and trust() accepts a reused digest only for such an identical node. The rollback
+      // carry needs the node to still run an agent in the active slot: a removal (dropped, or kept without an
+      // agent) revoked that key, and a re-opt-in's transport sends a newly issued token.
+      const agent = active?.nodes.some((p) => p.node === n.node && p.version);
+      const slot = active?.nodes.some((p) => sameAgent(p, n)) ? active
+        : agent && rollback?.nodes.some((p) => sameAgent(p, n)) ? rollback : undefined;
       const sha256 = slot ? bound.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
         : await this.deps.credentials.verifier(entry.service, n.node, entry.generation, n.configHash).catch(() => undefined);
       if (!isDigest(sha256) || (!slot && bound.some((k) => k.sha256 === sha256))) return;
@@ -438,11 +458,22 @@ class Deployment {
         continue;
       }
       const rollout: ServiceRollout = { service, generation: target, state: active ? "activated" : "activation-pending", cohort: [], heldOut: [] };
-      this.recovery.set(service, { entry, previous, intent, rollout, proofs: new Map() });
+      const change: Change = { entry, previous, intent, rollout, proofs: new Map() };
+      this.recovery.set(service, change);
       this.rollouts.set(service, rollout);
+      // A close-out that timed out: the same approval may resend its own recorded activation to the same
+      // prepared candidate (verified above). A different approval or candidate, or a service or node held
+      // out since, stays a refusal to proceed.
+      const hold = this.deps.holdOut ?? new Set<string>();
+      if (!active && status.candidate?.hash === intent.hash && intent.approvedSha === this.deps.approval.sha &&
+          !hold.has(service) && !entry.nodes.some((n) => hold.has(n.node)) &&
+          Array.isArray(intent.closeOutProofs) &&
+          isCommand({ v: 1, service, generation: target, action: "activate", proofs: intent.closeOutProofs })) {
+        this.resends.push(change);
+      }
     }
     // A candidate GET is not a fence against a late activation. Leave every binding in place.
-    if ([...this.recovery.values()].some((c) => c.rollout.state === "activation-pending")) fail("activation-pending");
+    if ([...this.recovery.values()].some((c) => c.rollout.state === "activation-pending" && !this.resends.includes(c))) fail("activation-pending");
     return settled;
   }
 
@@ -589,6 +620,50 @@ class Deployment {
     change.proofs.set(node, { ...proof });
     if (change.rollout.cohort.every((name) => change.proofs.has(name))) await this.activateCohort(change);
   }
+  /** Send the activation. While the Worker is closing out the live writer's open incidents, keep the candidate
+   * and the pending intent and resend the same proofs until it activates or the bounded wait runs out. Bounded
+   * by both elapsed time (slow requests) and attempts (a clock that does not advance). */
+  private async dispatch(intent: PendingActivation, expected: ActivationProof[]) {
+    const { service, generation } = intent;
+    const deadline = this.deps.now() + CLOSE_OUT_WAIT_MS;
+    let code = await this.client.command(service, generation, "activate", expected);
+    let after = await this.read(service).catch(() => undefined);
+    const untouched = () => after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash;
+    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+    for (let waited = 0; code === CLOSING_OUT && untouched() && waited < CLOSE_OUT_WAIT_MS && this.deps.now() < deadline;
+      waited += CLOSE_OUT_RETRY_MS) {
+      await sleep(CLOSE_OUT_RETRY_MS);
+      await this.approve();
+      code = await this.client.command(service, generation, "activate", expected);
+      after = await this.read(service).catch(() => undefined);
+    }
+    return { code, after };
+  }
+
+  /** A pending activation that timed out closing out: resend the same proofs, for the same approval and the
+   * same prepared candidate only. Success leaves it as a verified activation for the usual settlement. */
+  private async resend(change: Change) {
+    const intent = change.intent!;
+    await this.approve();
+    const { code, after } = await this.dispatch(intent, intent.closeOutProofs!);
+    if (!after || after.generation !== intent.generation || after.candidate || after.activeHash !== intent.hash) {
+      // A definite refusal (say a node rebooted while waiting, so its proof no longer matches) with the Worker
+      // untouched: clear the row, as for a first refusal, so later runs are not held forever.
+      if (code === 409 && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
+        await this.deps.journal.clear(intent).catch(() => fail("activation-pending"));
+        delete change.intent;
+        this.recovery.delete(intent.service);
+        change.rollout.state = "prepared";
+        fail("activation-refused");
+      }
+      fail("activation-pending");
+    }
+    change.rollout.state = "activated";
+    this.statuses.set(intent.service, after);
+    this.changed = true;
+    this.deps.log?.("worker-activated", { services: 1 });
+  }
+
   private async activateCohort(change: Change) {
     const { entry, previous, rollout, proofs } = change;
     const { service, generation } = entry;
@@ -607,7 +682,8 @@ class Deployment {
         if (rollout.cohort.length) fail("heartbeat");
         return; // Unchanged agents can mirror fresh beats; retry on the next reconciliation.
       }
-      const intent: PendingActivation = { service, generation, hash: c.hash, previous, previousHash: before.activeHash, approvedSha: this.deps.approval.sha };
+      const intent: PendingActivation = { service, generation, hash: c.hash, previous, previousHash: before.activeHash,
+        approvedSha: this.deps.approval.sha };
       await this.approve();
       await this.deps.journal.begin(intent).catch(() => fail("journal"));
       try { await this.approve(); } catch (error) {
@@ -618,9 +694,17 @@ class Deployment {
       // installer before dispatch and keep both pairs until a trusted read proves the outcome.
       change.intent = intent;
       rollout.state = "activation-pending";
-      const code = await this.client.command(service, generation, "activate", expected);
-      const after = await this.read(service).catch(() => undefined);
+      const { code, after } = await this.dispatch(intent, expected);
       if (!after || after.generation !== generation || after.candidate) {
+        // Still closing out: fail closed. Never clear the intent or let a caller discard the candidate. Mark the
+        // row so the next run of this approval resends this same activation instead of freezing deploys.
+        if (code === CLOSING_OUT) {
+          if (after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
+            await this.deps.journal.markClosingOut(intent, expected).catch(() => fail("activation-pending"));
+            change.intent = { ...intent, closeOutProofs: expected };
+          }
+          fail("activation-pending");
+        }
         if (code === 409 && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
           await this.deps.journal.clear(intent).catch(() => fail("activation-pending"));
           delete change.intent;
@@ -692,6 +776,16 @@ class Deployment {
       this.preflight(this.current, false);
       this.statuses = await this.scan(this.current).catch(() => fail(pending.length ? "activation-pending" : "verification"));
       const settled = this.recoverActivations(pending);
+      for (const change of this.resends) {
+        await this.resend(change);
+        const { entry, previous, intent } = change;
+        if (cohortOf(entry, this.current.config.services.find((s) => s.service === entry.service && s.generation === previous)).length) continue;
+        // An edge-only activation has no installer commit: settle it in publish, as a verified edge.
+        this.edges.push(intent!);
+        this.committed.set(entry.service, intent!.hash);
+        this.recovery.delete(entry.service);
+        this.rollouts.delete(entry.service);
+      }
       const combined = await this.combine();
       // Only a freeze or an unavailable node is service-local. A bad proposal, approval failure,
       // unresolved transaction or ownership conflict must still stop the whole deployment.

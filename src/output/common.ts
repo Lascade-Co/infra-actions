@@ -6,6 +6,8 @@ import { KNOWN_AFTER_CREATE } from "../core/constants.js";
 import { formatDiagnostic, type Diagnostic } from "../core/diagnostics.js";
 import type { Json, PlanOp, ProviderName, ResourceKind } from "../core/plan.js";
 import { reportDiagnostics, type CredentialStatus, type RunReport, type StageResult } from "../core/report.js";
+import { RETAINED_MARKER_CLEARED } from "../monitoring/apply-agents.js";
+import { RETAINED_DATA_NOTE } from "../monitoring/plan.js";
 
 /** The drift report and Telegram warn when a credential expires within this many days. */
 export const EXPIRY_WARN_DAYS = 30;
@@ -277,3 +279,11 @@ export function checkCredential(c: CredentialStatus, now: Date, warnDays = EXPIR
 export const credentialChecks = (r: RunReport): CredentialCheck[] => r.credentials.map((c) => checkCredential(c, reportTime(r)));
 
 export { formatDiagnostic };
+
+/** Skipped entries shown in an apply report. Report-only skips are hidden because the plan's own
+ * report-only sections already list them. The monitoring applier also records two operator notes
+ * the same way (recordings kept on a node to delete by hand, retained marker cleared); those have
+ * no other home, so they are kept. Only these two exact notes pass; everything else stays hidden. */
+export const shownSkip = (s: { op: PlanOp; reason: string }): boolean =>
+  s.op.action !== "report" || (s.op.module === "monitoring" &&
+    (s.reason === RETAINED_DATA_NOTE || s.reason === RETAINED_MARKER_CLEARED));

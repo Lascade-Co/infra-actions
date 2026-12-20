@@ -6,6 +6,7 @@ import type { Action, Json, ModulePlan } from "../core/plan.js";
 import { configHash } from "./canonical.js";
 import type { MonitoringDelta } from "./preview.js";
 import type { EffectiveNode } from "./resolve.js";
+import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
 
 /** An agent release and its exact resolved configuration (configHash). */
 export interface AgentIdentity {
@@ -23,6 +24,8 @@ export interface Heartbeat extends AgentIdentity {
   at: number;
   authenticated: boolean;
 }
+/** Removal progress recorded by the applier. "retained" is terminal (see retainedOnly). */
+export type CleanupStage = "quiescing" | "quiesced" | "removed" | "node-revoked" | "retained";
 /** Controller inventory for one node (read-only; no secrets or credentials, only their generation). */
 export interface Enrollment {
   /** Installed by this tool (its owned units). Anything else is never changed or removed. */
@@ -37,7 +40,18 @@ export interface Enrollment {
   tombstone?: boolean;
   /** A rollback whose recovery was never verified: the deployed pair is unknown until checked by hand. */
   unknown?: boolean;
+  /** Removal progress, when a reviewed removal has started. */
+  cleanup?: CleanupStage;
+  /** Durable marker: a proven removal kept the agent's recordings and state on the node. */
+  retained?: boolean;
 }
+
+/** A finished "revoke, keep data" removal: units and files are gone, node credentials and the derived grant
+ * are revoked, and only recordings and state remain for a person to delete. Information, never pending work. */
+export const retainedOnly = (e: Pick<Enrollment, "cleanup" | "retained"> | undefined): boolean =>
+  e?.cleanup === "retained" && e.retained === true;
+/** Shown wherever a retained-data removal is reported. */
+export const RETAINED_DATA_NOTE = "agent removed and node access revoked; its recordings and state were kept on the node: delete them by hand";
 /**
  * Installer access on the node's SSH route, by grant source. Both sources can hold at once: the
  * derived grant (from monitoring intent) is the only one this tool may revoke, and never while an
@@ -77,7 +91,7 @@ const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
 export function healthy(e: Enrollment, target: AgentIdentity, at: number): boolean {
   const { ready, heartbeat: hb } = e;
   return !!ready?.active && same(ready, target) && !!hb?.authenticated && same(hb, target)
-    && hb.bootId === ready.bootId && hb.at <= at && at - hb.at <= HEARTBEAT_FRESH_MS;
+    && hb.bootId === ready.bootId && hb.at <= at + MAX_CLOCK_SKEW_MS && at - hb.at <= HEARTBEAT_FRESH_MS;
 }
 
 export function targetOf(node: EffectiveNode, e: Enrollment | undefined): AgentIdentity {
@@ -159,6 +173,11 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       continue;
     }
     if (!e) continue;
+    if (e.managed && retainedOnly(e)) {
+      // Nothing left for this tool to do: no op, no Worker retirement, just information.
+      plan.diagnostics.push({ level: "info", code: "monitoring-retained-data", droplet: name, message: RETAINED_DATA_NOTE });
+      continue;
+    }
     const would = `remove agent${e.deployed ? ` ${e.deployed.version}` : ""}`;
     const d0 = delta.get(name);
     // A reviewed removal is recorded as a cleanup tombstone when apply starts (also while frozen

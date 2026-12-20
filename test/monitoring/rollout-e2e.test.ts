@@ -102,7 +102,9 @@ function approvedCohort(releaseDigest?: string, { allowlistGenerations = new Map
   return { desired, names, manifest, service, openJournal, approve, ops: initial.ops, initial, credentialGenerations };
 }
 
-it.each([false, true])("commits one prepared cohort without duplicate work (lost activation reply: %s)", async (loseActivation) => {
+// A node clock ahead of the runner's and the Worker's (within the shared skew allowance) must not stop a rollout.
+it.each([[false, 0], [true, 0], [false, 30_000], [true, 30_000]])(
+    "commits one prepared cohort without duplicate work (lost activation reply: %s, node clock ahead: %i ms)", async (loseActivation, ahead) => {
   const { desired, names, manifest, service, openJournal, approve, ops } = approvedCohort();
   const verifiers = service.nodes.map(({ node }) => ({ node, service: shop, generation, sha256: hash(key(node, generation)) }));
   const staged: ServingWorker = { versionId: "example-staged", source, config: manifest, verifiers };
@@ -172,20 +174,20 @@ it.each([false, true])("commits one prepared cohort without duplicate work (lost
         await advance();
         const ready = { ...installed, bootId: `switched:${node}`, active: true };
         const reply = { ok: true, current: ready } as const;
-        hosts.set(node, { ready, switchedAt: now });
-        switched.set(reply, { switchedAt: now });
+        hosts.set(node, { ready, switchedAt: now + ahead });
+        switched.set(reply, { switchedAt: now + ahead });
         return reply;
       } };
       async function acceptedBeat(node: string) {
         const { ready } = hosts.get(node)!;
         await advance();
-        const response = await c.event({ v: 1, id: `ready:${now}`, service: shop, node, at: now, kind: "heartbeat",
+        const response = await c.event({ v: 1, id: `ready:${now}`, service: shop, node, at: now + ahead, kind: "heartbeat",
           payload: { ...identity(ready), bootId: ready.bootId, features: ["host_metrics"], telemetryDrops: 0, recordingBytes: 0 },
         }, key(node, generation));
         expect(response.status).toBe(200);
         const slot = await readSlot();
         const beat = (slot.candidate?.heartbeats ?? slot.heartbeats)[node]!;
-        expect(beat).toMatchObject({ ...identity(ready), bootId: ready.bootId, at: now });
+        expect(beat).toMatchObject({ ...identity(ready), bootId: ready.bootId, at: now + ahead });
         return { ...identity(beat), bootId: beat.bootId, at: beat.at, authenticated: true as const };
       }
       const apply = (session: Awaited<ReturnType<typeof open>>, worker: DeployResult) => {

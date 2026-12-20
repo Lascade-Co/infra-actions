@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { canonicalJson, configHash, type ConfigHashInput } from "../../src/monitoring/canonical.js";
 import { SSH_READY_MS, HEARTBEAT_DEADLINE_MS, type RemoteRelease } from "../../src/monitoring/installer.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { AGENT_REPOSITORY, createReleaseVerifier } from "../../src/monitoring/release.js";
 import {
   createSshRemote, helperSelected, parseKnownHosts, spawnRunner,
@@ -563,7 +564,7 @@ test.each([
   ["malformed", [switched(release, "1e12")]],
   ["duplicate", [switched(release, 1_800_000_000_000), switched(release, 1_800_000_000_000)]],
   ["pre-dispatch", [switched(release, 1_799_999_999_999)]],
-  ["future", [switched(release, 1_800_000_000_001)]],
+  ["beyond the clock-skew allowance", [switched(release, 1_800_000_000_000 + MAX_CLOCK_SKEW_MS + 1)]],
   ["wrong boot", [switched(release, 1_800_000_000_000, "different-boot")]],
 ] as const)("switch evidence rejects %s timing or binding", async (_name, proof) => {
   const { runner } = fakeRunner(script(out("IAR-RESULT absent"), out(state(release), ...proof, "IAR-RESULT ok")));
@@ -571,6 +572,14 @@ test.each([
   const result = await r.run(node, "install", release);
   expect(result).toEqual({ ok: false, code: "failed" });
   expect(r.transportEvidence(result)).toBeUndefined();
+});
+
+test.each([1, 30_000, MAX_CLOCK_SKEW_MS])("switch evidence accepts a node clock %i ms ahead of the runner", async (ahead) => {
+  const { runner } = fakeRunner(script(out("IAR-RESULT absent"), out(state(release), switched(release, 1_800_000_000_000 + ahead), "IAR-RESULT ok")));
+  const r = remote(runner);
+  const result = await r.run(node, "install", release);
+  expect(result.ok).toBe(true);
+  expect(r.transportEvidence(result)).toEqual({ switchedAt: 1_800_000_000_000 + ahead });
 });
 
 test("an explicitly unchanged, already-ready deployment does not claim a switch", async () => {

@@ -11,9 +11,10 @@ import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { decodeWorkerBinding, encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
 import { workerConfig, workerConfigJson, type ServiceConfig, type VerifierMaterial, type WorkerConfigV1 } from "../../src/monitoring/worker-config.js";
 import {
-  createWorkerDeployer, rolloutInputs, WorkerDeployError,
+  CLOSE_OUT_RETRY_MS, CLOSE_OUT_WAIT_MS, createWorkerDeployer, rolloutInputs, WorkerDeployError,
   type DeployDeps, type DeployEvent, type PendingActivation, type ServingWorker, type WorkerUpload,
 } from "../../src/monitoring/worker-deploy.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
 
@@ -101,6 +102,8 @@ class FakeWorker {
   statusFails = false;
   prepareStatus?: number;
   rejectActivation = false;
+  /** Activations answered 409 "closing-out" while the live writer drains its open incidents. */
+  closingOut = 0;
   delayActivation = false;
   finishActivation?: () => void;
   beforeActivation?: () => void;
@@ -115,6 +118,10 @@ class FakeWorker {
     clear: async (record) => {
       if (canonicalJson(record) !== canonicalJson(this.pending.get(record.service))) throw Error("journal changed");
       this.pending.delete(record.service);
+    },
+    markClosingOut: async (record, proofs) => {
+      if (canonicalJson(record) !== canonicalJson(this.pending.get(record.service))) throw Error("journal changed");
+      this.pending.set(record.service, { ...structuredClone(record), closeOutProofs: structuredClone(proofs) });
     },
     commitEdge: async (record) => {
       if (canonicalJson(record) !== canonicalJson(this.pending.get(record.service))) return "unknown";
@@ -238,6 +245,7 @@ class FakeWorker {
         if (!ready) return reply(409);
         this.beforeActivation?.();
         if (this.rejectActivation) return reply(409);
+        if (this.closingOut > 0) { this.closingOut--; return reply(409, { ok: false, reason: "closing-out" }); }
         const commit = () => { slot.previous = slot.active; slot.active = c.entry; delete slot.candidate; };
         if (this.delayActivation) { this.finishActivation = commit; throw Error("timeout while PUT in flight"); }
         commit();
@@ -373,11 +381,73 @@ describe("reverting an agent pair", () => {
     expect(fake.slot(shop).active?.nodes).toEqual(original.services.find((s) => s.service === shop)!.nodes);
   });
 
+  // After a committed removal the old slot is still the rollback, and its key for the removed node was revoked.
+  // A re-opt-in with the same configHash must get the fresh token the transport sends, never that revoked key.
+  it.each([
+    ["a linked node dropped from the cohort", worker],
+    ["the root kept without an agent", shop],
+  ])("looks up a fresh verifier when re-adding %s that only the rollback slot still binds", async (_, removed) => {
+    const original = old(), installed = original.services.find((s) => s.service === shop)!;
+    const removal: ServiceConfig = { ...structuredClone(installed), generation: 2,
+      nodes: installed.nodes.flatMap((n) => {
+        if (n.node !== removed) return [structuredClone(n)];
+        if (removed !== shop) return [];
+        const { version: _version, ...edgeOnly } = structuredClone(n);
+        return [edgeOnly];
+      }) };
+    fake.seed({ ...original, services: [...original.services, removal] });
+    expect(fake.slot(shop).active?.generation).toBe(2);
+    const committed = new Map([[shop, fake.installed.get(fake.slot(shop).active!)!]]);
+    const lookups: string[] = [];
+    const credentials = { verifier: async (service: string, node: string, generation: number) => {
+      lookups.push(`${node}@${generation}`);
+      return digestOf(service, node, generation); // A new token: the revoked one is never re-issued.
+    } };
+    const reinstall = await deploy(old(), { credentials, committed });
+    expect(reinstall.services.get(shop)).toMatchObject({ state: "prepared", generation: 3, cohort: [removed] });
+    expect(lookups).toEqual([`${removed}@3`]);
+    const keys = fake.served!.upload.verifiers.filter((k) => k.service === shop && k.generation === 3);
+    expect(keys.find((k) => k.node === removed)?.sha256).toBe(digestOf(shop, removed, 3));
+    const kept = [shop, worker].find((n) => n !== removed)!;
+    expect(keys.find((k) => k.node === kept)?.sha256).toBe(digestOf(shop, kept, 2)); // The unchanged node keeps its live key.
+    const switched = { ...proof, switchedAt: fake.slot(shop).candidate!.preparedAt };
+    fake.now++;
+    for (const n of fake.slot(shop).candidate!.entry.nodes) {
+      const token = n.node === removed ? digestOf(shop, n.node, 3) : digestOf(shop, n.node, 2);
+      expect(fake.beat(shop, n.node, 3, { version: n.version!, configHash: n.configHash }, fake.now, token)).toBe(true);
+    }
+    await reinstall.activate(removed, switched);
+    expect(reinstall.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+  });
+
   it("still refuses a changed node whose new verifier is bound to a different identity", async () => {
     fake.seed(old());
     const result = await deploy(next(), { credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
     expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
     expect(fake.uploads).toHaveLength(0);
+  });
+});
+
+describe("node clock skew", () => {
+  it.each([
+    [30_000, "activated"],
+    [MAX_CLOCK_SKEW_MS, "activated"],
+    [MAX_CLOCK_SKEW_MS + 1, "refused"],
+  ] as const)("accepts candidate heartbeats stamped by a node clock up to the skew allowance ahead (%i ms)", async (ahead, outcome) => {
+    fake.seed(old());
+    const upgrade = await deploy(next());
+    const entry = fake.slot(shop).candidate!.entry;
+    fake.now++;
+    for (const n of entry.nodes) fake.beat(shop, n.node, entry.generation, { version: n.version!, configHash: n.configHash }, fake.now + ahead);
+    const switched = { ...proof, switchedAt: fake.slot(shop).candidate!.preparedAt + ahead }; // Same fast node clock.
+    await upgrade.activate(shop, switched);
+    if (outcome === "refused") {
+      expect(await errorCode(upgrade.activate(worker, switched))).toBe("heartbeat");
+      expect(fake.slot(shop).active?.generation).toBe(1);
+      return;
+    }
+    await upgrade.activate(worker, switched);
+    expect(upgrade.services.get(shop)).toMatchObject({ state: "activated", generation: 2 });
   });
 });
 
@@ -798,7 +868,9 @@ describe("deployment recovery", () => {
   });
 
   it.each([
-    { active: "shadow", candidate: "shadow", count: 77, fixed: 7 },
+    // One shared rule with the uploader: the paging secrets are reserved even when no slot is live, since
+    // the serving version may already carry them and every upload inherits what it carries.
+    { active: "shadow", candidate: "shadow", count: 69, fixed: 13 },
     { active: "live", candidate: "shadow", count: 69, fixed: 13 },
     { active: "shadow", candidate: "live", count: 69, fixed: 13 },
   ] as const)("reserves all fixed bindings for $active → $candidate before any change", async ({ active, candidate, count, fixed }) => {
@@ -1024,6 +1096,164 @@ describe("deployment recovery", () => {
     const promote = fake.uploader.promote;
     fake.uploader.promote = async (id) => { await promote(id); fake.statusFails = true; };
     expect((await deploy(next())).reason).toBe("rollback-unverified");
+  });
+
+  describe("a live-to-shadow switch closing out open live incidents", () => {
+    it("retries exactly the closing-out reply at a fixed interval, keeping the candidate, until the Worker activates", async () => {
+      fake.seed(empty()); fake.closingOut = 3;
+      const slept: number[] = [];
+      const result = await deploy(edge(), { sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+      expect(result).toMatchObject({ outcome: "deployed" });
+      expect(result.services.get(blog)?.state).toBe("activated");
+      expect(slept).toEqual([CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS]);
+      expect(puts().map((p) => p.action)).toEqual(["prepare", "activate", "activate", "activate", "activate"]);
+      expect(fake.slot(blog).candidate).toBeUndefined();
+      expect(fake.slot(blog).active).toBeDefined();
+      expect(fake.pending.size).toBe(0);
+    });
+
+    it("fails closed after the bounded wait: the candidate and the pending activation stay, and nothing restores it", async () => {
+      fake.seed(empty()); fake.closingOut = Number.POSITIVE_INFINITY;
+      const slept: number[] = [];
+      const result = await deploy(edge(), { sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+      expect(result).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(result.services.get(blog)?.state).toBe("activation-pending");
+      expect(slept.reduce((a, b) => a + b, 0)).toBe(CLOSE_OUT_WAIT_MS);
+      expect(puts().map((p) => p.action)).toEqual(["prepare", ...Array(1 + CLOSE_OUT_WAIT_MS / CLOSE_OUT_RETRY_MS).fill("activate")]);
+      expect(fake.slot(blog).candidate).toBeDefined();
+      expect(fake.pending.size).toBe(1);
+      expect(await errorCode(result.restore(blog))).toBe("activation-pending");
+      expect(puts().map((p) => p.action)).not.toContain("restore");
+    });
+
+    it("bounds the wait by elapsed time when each attempt is slow", async () => {
+      fake.seed(empty()); fake.closingOut = Number.POSITIVE_INFINITY;
+      let started: number | undefined;
+      fake.beforeActivation = () => { started ??= fake.now; fake.now += 25_000; };
+      const result = await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } });
+      expect(result).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(5);
+      expect(fake.now - started!).toBeLessThanOrEqual(CLOSE_OUT_WAIT_MS + CLOSE_OUT_RETRY_MS + 25_000);
+    });
+
+    // The real switch: mode is in every node's config hash, so the installer's last cohort proof activates.
+    it("retries the installer's cohort activation of a live service switching to shadow", async () => {
+      fake.seed(next()); fake.closingOut = 3;
+      const slept: number[] = [];
+      const shadow = await deploy(build(desiredOf(infra("shadow")), 3), { sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+      expect(shadow.services.get(shop)).toMatchObject({ state: "prepared", generation: 3, cohort: [shop, worker] });
+      fresh();
+      await shadow.activate(shop, proof);
+      await shadow.activate(worker, proof);
+      expect(shadow.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+      expect(slept).toEqual([CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS]);
+      expect(fake.slot(shop).active?.generation).toBe(3);
+      expect(fake.pending.size).toBe(1); // Left for the installer's cohort commit.
+    });
+
+    it("holds the installer's cohort activation after the bounded wait, never restoring the candidate", async () => {
+      fake.seed(next()); fake.closingOut = Number.POSITIVE_INFINITY;
+      const shadow = await deploy(build(desiredOf(infra("shadow")), 3), { sleep: async (ms) => { fake.now += ms; } });
+      fresh();
+      await shadow.activate(shop, proof);
+      expect(await errorCode(shadow.activate(worker, proof))).toBe("activation-pending");
+      expect(shadow.services.get(shop)?.state).toBe("activation-pending");
+      expect(fake.slot(shop)).toMatchObject({ active: { generation: 2 }, candidate: { entry: { generation: 3 } } });
+      expect(fake.pending.size).toBe(1);
+      expect(await errorCode(shadow.restore(shop))).toBe("activation-pending");
+      expect(puts().map((p) => p.action)).not.toContain("restore");
+    });
+
+    // After a timed-out close-out, the next run resends the very same activation instead of freezing.
+    const timedOut = async (config: () => WorkerConfigV1, nodes: string[]) => {
+      fake.closingOut = Number.POSITIVE_INFINITY;
+      const first = await deploy(config(), { sleep: async (ms) => { fake.now += ms; } });
+      if (nodes.length) {
+        fresh();
+        for (const node of nodes.slice(0, -1)) await first.activate(node, proof);
+        expect(await errorCode(first.activate(nodes.at(-1)!, proof))).toBe("activation-pending");
+      } else expect(first).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(fake.pending.size).toBe(1);
+      return puts().filter((p) => p.action === "activate").length;
+    };
+
+    it("resends a timed-out edge activation on the next run of the same approval, and settles it", async () => {
+      fake.seed(empty());
+      const sent = await timedOut(edge, []);
+      fake.closingOut = 2;
+      const slept: number[] = [];
+      const next = await deploy(edge(), { sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+      expect(next).toMatchObject({ outcome: "deployed" });
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent + 3);
+      expect(slept).toEqual([CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS]);
+      expect(fake.slot(blog).candidate).toBeUndefined();
+      expect(fake.pending.size).toBe(0);
+      expect([...fake.committed.keys()]).toEqual([blog]);
+    });
+
+    it("stays activation-pending when the resent activation times out again, never discarding the candidate", async () => {
+      fake.seed(empty());
+      const sent = await timedOut(edge, []);
+      const next = await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } });
+      expect(next).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(puts().filter((p) => p.action === "activate").length).toBeGreaterThan(sent);
+      expect(fake.slot(blog).candidate).toBeDefined();
+      expect(fake.pending.size).toBe(1);
+      expect(puts().map((p) => p.action)).not.toContain("restore");
+    });
+
+    it("never resends under a different approval: the pending activation stays a refusal to proceed", async () => {
+      fake.seed(empty());
+      const sent = await timedOut(edge, []);
+      fake.closingOut = 0;
+      const moved = await deploy(edge(), { approval: { sha: "e".repeat(40), head: async () => "e".repeat(40) },
+        sleep: async (ms) => { fake.now += ms; } });
+      expect(moved).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent);
+      expect(fake.pending.size).toBe(1);
+    });
+
+    it("clears the row on a definite refusal of the resend (a node rebooted while waiting), so later runs proceed", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      fake.closingOut = 0; fake.rejectActivation = true; // The recorded boot no longer matches: a plain 409.
+      const refused = await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } });
+      expect(refused).toMatchObject({ outcome: "failed", reason: "activation-refused" });
+      expect(fake.pending.size).toBe(0);
+      expect(fake.slot(blog).candidate).toBeDefined(); // Refused, not withdrawn by the resend.
+      fake.rejectActivation = false;
+      expect(await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } })).toMatchObject({ outcome: "deployed" });
+      expect([...fake.committed.keys()]).toEqual([blog]);
+    });
+
+    it("never resends for a service held out after the timeout", async () => {
+      fake.seed(empty());
+      const sent = await timedOut(edge, []);
+      fake.closingOut = 0;
+      const held = await deploy(edge(), { holdOut: new Set([blog]), sleep: async (ms) => { fake.now += ms; } });
+      expect(held).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent);
+      expect(fake.pending.size).toBe(1);
+    });
+
+    it("resends a timed-out cohort activation on the next run, leaving the cohort commit to the installer", async () => {
+      fake.seed(next());
+      const sent = await timedOut(() => build(desiredOf(infra("shadow")), 3), [shop, worker]);
+      fake.closingOut = 1;
+      const again = await deploy(build(desiredOf(infra("shadow")), 3), { sleep: async (ms) => { fake.now += ms; } });
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent + 2);
+      expect(again.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+      expect(fake.slot(shop).active?.generation).toBe(3);
+      expect(fake.pending.size).toBe(1); // The installer's cohort commit settles the host members.
+    });
+
+    it("treats any other 409 as a refusal, without waiting", async () => {
+      fake.seed(empty()); fake.rejectActivation = true;
+      const slept: number[] = [];
+      const result = await deploy(edge(), { sleep: async (ms) => { slept.push(ms); } });
+      expect(result).toMatchObject({ outcome: "failed", reason: "activation-refused" });
+      expect(slept).toEqual([]);
+    });
   });
 
   it("never undoes an edge activation that succeeded with a lost response", async () => {

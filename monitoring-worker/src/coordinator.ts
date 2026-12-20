@@ -1,11 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentObservationV1, Receipt } from "../../src/monitoring/types.js";
 import { canonicalJson } from "../../src/monitoring/canonical-json.js";
-import { isCommand, readyFeatures, type ActivationProof } from "../../src/monitoring/worker-contract.js";
+import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, type ActivationProof } from "../../src/monitoring/worker-contract.js";
 import { observation, permits, sha256, trust } from "./auth.js";
 import { isDataQuality, SETTLE_MINUTES, settledEnd } from "./edge.js";
 import { createOneUptimeProvider, type DeliveryCode, type DeliveryEvent, type OneUptimeEnv, type ProviderFactory } from "./delivery.js";
-import { acknowledge, canCarry, dismiss, enroll, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, sequenceOf, type Effect } from "./episodes.js";
+import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, sequenceOf, type Effect } from "./episodes.js";
 import { observeQuality } from "./shadow.js";
 import { MINUTE, ordered, rank } from "./signals.js";
 import { AGENT_RESERVE, applyTransition, CapacityError, cohortBeat, counters, EDGE_RESERVE, HISTORY_BUDGET, historyBytes, OUTBOX_LIMIT,
@@ -44,6 +44,11 @@ function hasWeb(d: Deployment) {
   return d.hosts.length > 0 && !!(c.http_unavailable?.enabled || c.http_4xx_spike?.enabled || c.brand_unreachable?.enabled || c.http_5xx?.enabled);
 }
 const same = (a: Deployment, b: Deployment) => a.service === b.service && a.generation === b.generation && canonicalJson(a) === canonicalJson(b);
+/** A live writer with an open incident or queued work. Only the serving writer receives events, ticks
+ * and alarms, so a switch away would strand its queued cancel or resolve and every cancel or resolve it
+ * has yet to produce, leaving OneUptime calling. A ready live-to-shadow activation therefore first closes
+ * the incident out on the still-serving writer (cancel, note, resolve; 409 "closing-out" until drained).
+ * Every other switch, and any restore, is refused (409) until the incident resolves. Revoke still suspends. */
 const unresolved = (a?: Active) => a?.config.mode === "live" && (a.state.peak !== null || a.outbox.length > 0);
 /** Only the serving generation keeps a lookback. A restored one refills it; lastAt still fences replays. */
 function compact(a?: Active): Active | undefined {
@@ -64,7 +69,7 @@ function ready(d: NonNullable<Snapshot["candidate"]>, current: Active | undefine
   return d.config.nodes.every(({ node, version, configHash, settings }) => {
     if (!version) return true;
     const beat = d.heartbeats[node];
-    if (!beat || beat.at < Math.max(d.preparedAt, now - 2 * MINUTE) || beat.at > now || beat.version !== version ||
+    if (!beat || beat.at < Math.max(d.preparedAt, now - 2 * MINUTE) || beat.at > now + MAX_CLOCK_SKEW_MS || beat.version !== version ||
         beat.configHash !== configHash || !readyFeatures(settings.diagnostics, beat.features)) return false;
     if (shared(current?.config, d.config, node)) return true;
     const proof = proofs[node];
@@ -129,7 +134,15 @@ function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof 
   for (const n of c.nodes) {
     if (n.version) applyTransition(a, enroll(a.state, n.node, d.heartbeats[n.node]!.at, n.settings));
   }
-  if (s.active) handoff(s.active, a, now);
+  const old = s.active;
+  if (old?.closingOut) {
+    // The close-out drained; announcements held for later generations were never sent.
+    const { incident } = old.closingOut;
+    old.outbox = old.outbox.filter((i) => i.effect.generation <= incident);
+    old.state = retire(old.state);
+    delete old.closingOut;
+  }
+  if (old) handoff(old, a, now);
   suspend(s, s.previous);
   s.previous = compact(s.active);
   s.active = a;
@@ -169,7 +182,7 @@ function recordQuality(h: Recording, a: Active, at: number, recent?: EdgeCollect
     // A fast linked node must not mask another agent's silence. Wait for the current
     // minute to close before calling a missing beat; don't advance on an old replay.
     if (!a.config.nodes.some((n) => n.version)) return;
-    const proof = cohortBeat(a);
+    const proof = cohortBeat(a, at);
     if (proof !== undefined && proof >= h.nextAt) {
       missingUntil(minute(proof));
       sample(proof, "complete");
@@ -198,7 +211,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     return this.own(d.service) && deployments.some((a) => same(a, d));
   }
 
-  async configure(command: ConfigCommand): Promise<number> {
+  /** "closing-out": a live-to-shadow switch is first closing the live writer's open incident (409, retry later). */
+  async configure(command: ConfigCommand): Promise<number | "closing-out"> {
     if (!isCommand(command)) return 400;
     const { generation, service, action } = command;
     const trusted = trust(this.env);
@@ -207,7 +221,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     if (action === "revoke" && !trusted.tombstones.some((t) => t.service === service && t.generation === generation)) return 409;
     const available = config?.mode !== "live" || (config.routing && this.provider({ routing: config.routing, effect: null }));
     const now = Date.now();
-    return transact(this.ctx.storage, now, (s) => {
+    return transact(this.ctx.storage, now, (s): number | "closing-out" => {
       if (action === "prepare" && config && historyBytes(config) > HISTORY_BUDGET) return 409;
       if (action === "revoke") {
         if (s.highWater > generation || (s.highWater === generation && (s.active || s.candidate))) return 409;
@@ -229,14 +243,22 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       }
       if (generation !== s.highWater) return 409;
       if (action === "restore") {
-        if (s.candidate && same(s.candidate.config, config)) { delete s.candidate; return 200; }
+        if (s.candidate && same(s.candidate.config, config)) {
+          // A withdrawn switch also withdraws its close-out: the live writer evaluates evidence again.
+          delete s.candidate; if (s.active) delete s.active.closingOut;
+          return 200;
+        }
         if (!s.active || !same(s.active.config, config) || (s.previous && !this.installed(s.previous.config, trusted.deployments))) return 409;
+        if (unresolved(s.active)) return 409; // see unresolved(): only this writer can stop its ladder
         if (s.previous) handoff(s.active, s.previous, now);
         suspend(s, s.active);
         s.active = s.previous; delete s.previous; delete s.pipeline;
         if (s.active) {
+          delete s.active.closingOut;
           s.active.activatedAt = now;
           if (!s.active.state.peak) s.active.state.generation = s.incidentGeneration;
+          // Beats went to the other writer meanwhile: restart each silence window from now.
+          applyTransition(s.active, rearm(s.active.state, now, root(s.active.config).settings, nodeSettings(s.active.config)));
         }
         s.revision++;
         return 200;
@@ -250,7 +272,20 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       // not to the one the client read before journaling or awaiting approval.
       if (!s.candidate || !same(s.candidate.config, config) || !ready(s.candidate, s.active, proofs, Date.now())) return 409;
       if (!available) return 503;
-      if (config.mode === "live" && (s.suspended || unresolved(s.active) || unresolved(s.previous))) return 409;
+      const a = s.active;
+      if (a?.closingOut) {
+        // The same request completes the switch once the closed-out incident's work has drained.
+        const { incident } = a.closingOut;
+        if (a.closingOut.generation !== generation) return 409;
+        if (a.outbox.some((i) => i.effect.generation <= incident)) return "closing-out";
+      } else if (a && unresolved(a)) {
+        // Only a ready live-to-shadow switch closes out; any other switch over live work is refused.
+        if (config.mode !== "shadow") return 409;
+        a.closingOut = { generation, since: now, incident: a.state.generation };
+        applyTransition(a, closeOut(a.state, now, root(a.config).settings));
+        return "closing-out";
+      }
+      if (config.mode === "live" && (s.suspended || unresolved(s.previous))) return 409;
       activate(s, now, proofs);
       return 200;
     }, 0, this.stateLimit()).catch((e: unknown) => { if (e instanceof CapacityError || e instanceof SwitchConflict) return 409; throw e; });
@@ -285,7 +320,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       }
       const receipt: Receipt = { accepted: true };
       if (active) {
-        applyTransition(active, reduce(active.state, input, root(active.config).settings, nodeSettings(active.config)), AGENT_RESERVE.outbox, history);
+        applyTransition(active, reduce(active.state, input, root(active.config).settings, nodeSettings(active.config), now), AGENT_RESERVE.outbox, history);
         if (history) recordQuality(history, active, now);
         const onset = active.state.episodeOnset;
         if (input.kind === "heartbeat" && n.settings.diagnostics.local_recording?.enabled &&
@@ -318,6 +353,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       pendingSeverity: a?.state.pending?.severity ?? null, recoveredAt: a?.state.recoveredAt ?? null,
       lastProcessedMinute: a?.state.edge.lastAt == null ? null : a.state.edge.lastAt - MINUTE,
       shadow: a?.shadow ?? counters(), outboundPages: a?.outboundPages ?? 0, queued: a?.outbox.length ?? 0,
+      closingOut: a?.closingOut ? { generation: a.closingOut.generation, since: a.closingOut.since,
+        draining: a.outbox.filter((i) => i.effect.generation <= a.closingOut!.incident).length } : null,
       suspended: !!s.suspended || !!unresolved(s.previous), pipeline: s.pipeline ?? null, cooldown: s.cooldown,
       skippedReopens: a?.skippedReopens ?? 0, delivery: s.delivery ?? null };
   }
@@ -548,7 +585,9 @@ function settle(a: Active, item: Active["outbox"][number], result: ReceiptFromPr
     }
   }
   if (e.kind === "cancel") { delete a.links.notificationId; delete a.links.pageId; delete a.sync; }
-  if (!result.resolved && (e.kind === "open" || e.kind === "note") && e.generation === a.state.generation) {
+  // A confirmed page was shown too. It may have overtaken a held note (see upcoming()), and it
+  // shows the person every announcement before it: notes never overtake notes.
+  if (!result.resolved && (e.kind === "open" || e.kind === "note" || e.kind === "page") && e.generation === a.state.generation) {
     a.confirmed = { generation: e.generation, sequence: Math.max(shownThrough(a, e.generation), sequenceOf(e)) };
   }
   observeProvider(a, e.generation, result, now, atLimit, e);

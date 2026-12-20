@@ -588,3 +588,67 @@ describe("monitoring installer: realistic Access policy shapes", () => {
     expect(notes(p)).toMatch(/manual/);
   });
 });
+
+describe("monitoring installer: realistic Access application shapes", () => {
+  // Fields of a self-hosted app in Cloudflare's public API schema, each at a value with no effect.
+  const safe = { created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", aud: "synthetic-audience-tag",
+    allow_iframe: false, allowed_idps: [], auto_redirect_to_identity: false, cors_headers: {}, custom_deny_message: "",
+    custom_deny_url: "", custom_non_identity_deny_url: "", custom_pages: [], enable_binding_cookie: false,
+    http_only_cookie_attribute: false, logo_url: "", options_preflight_bypass: false, path_cookie_attribute: false,
+    read_service_tokens_from_header: "", same_site_cookie_attribute: "", scim_config: {}, service_auth_401_redirect: false,
+    skip_interstitial: false, tags: [] };
+  // The same fields at a value that adds a condition, a bypass, an alternate credential path or a redirect.
+  const widening: Array<[string, Record<string, unknown>]> = [
+    ["allow_iframe", { allow_iframe: true }],
+    ["allowed_idps", { allowed_idps: ["00000000-0000-4000-8000-0000000002aa"] }],
+    ["auto_redirect_to_identity", { auto_redirect_to_identity: true }],
+    ["cors_headers", { cors_headers: { allow_all_origins: true } }],
+    ["custom_deny_message", { custom_deny_message: "contact someone" }],
+    ["custom_deny_url", { custom_deny_url: "https://example.com/denied" }],
+    ["custom_non_identity_deny_url", { custom_non_identity_deny_url: "https://example.com/denied" }],
+    ["custom_pages", { custom_pages: ["00000000-0000-4000-8000-0000000002bb"] }],
+    ["enable_binding_cookie", { enable_binding_cookie: true }],
+    ["logo_url", { logo_url: "https://example.com/logo.png" }],
+    ["options_preflight_bypass", { options_preflight_bypass: true }],
+    ["path_cookie_attribute", { path_cookie_attribute: true }],
+    ["read_service_tokens_from_header", { read_service_tokens_from_header: "x-token" }],
+    ["same_site_cookie_attribute", { same_site_cookie_attribute: "strict" }],
+    ["scim_config", { scim_config: { enabled: true } }],
+    ["service_auth_401_redirect", { service_auth_401_redirect: true }],
+    ["skip_interstitial", { skip_interstitial: true }],
+    ["tags", { tags: ["team-a"] }],
+    ["undocumented key", { future_setting: { anything: true } }],
+  ];
+
+  it("verifies and attaches to an app that carries the documented read-only and no-op fields", async () => {
+    const { f, app, row } = await setup();
+    Object.assign(app, safe);
+    const p = await plan(f, inventory(row));
+    expect(notes(p)).not.toMatch(/manual|ambiguous/i);
+    expect((ssh(p.ops)[0]!.after as { policies: unknown[] }).policies[2]).toEqual({ id: POLICY, precedence: 3 });
+  });
+
+  it("accepts http_only_cookie_attribute at true, the safer setting", async () => {
+    const { f, app, row } = await setup();
+    Object.assign(app, safe, { http_only_cookie_attribute: true });
+    const p = await plan(f, inventory(row));
+    expect(notes(p)).not.toMatch(/manual|ambiguous/i);
+    expect((ssh(p.ops)[0]!.after as { policies: unknown[] }).policies[2]).toEqual({ id: POLICY, precedence: 3 });
+  });
+
+  it("also verifies an app that is already attached", async () => {
+    const { f, app, row } = await setup(true);
+    Object.assign(app, safe);
+    f.ssh[A] = ["admins", "devs"];
+    const p = await plan(f, inventory(row));
+    expect(notes(p)).not.toMatch(/manual|ambiguous/i);
+  });
+
+  it.each(widening)("refuses an app with %s", async (_, extra) => {
+    const { f, app, row } = await setup();
+    Object.assign(app, safe, extra);
+    const p = await plan(f, inventory(row));
+    noAppWrite(p);
+    expect(notes(p)).toMatch(/manual|ambiguous/i);
+  });
+});

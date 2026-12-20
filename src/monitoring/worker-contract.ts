@@ -71,8 +71,12 @@ const host = fields({ active: bool, signal: oneOf("memory_high", "request_stalle
 });
 const envelope = fields({ v: oneOf(1), service: domain, node: domain, at: integer(0, 8640000000000000), id,
   kind: oneOf("heartbeat", "host"), payload: object });
+/** How far a node's clock may run ahead of the receiver's. NTP keeps hosts well inside it; beyond it fails closed. */
+export const MAX_CLOCK_SKEW_MS = 60_000;
+/** Replay window: older events are refused, newer ones deduplicated by ID. */
+const FRESHNESS_MS = 300_000;
 export function observation(x: unknown, now: number): x is AgentObservationV1 {
-  return object(x) && envelope(x) && typeof x.at === "number" && x.at <= now && x.at >= now - 300_000 &&
+  return object(x) && envelope(x) && typeof x.at === "number" && x.at <= now + MAX_CLOCK_SKEW_MS && x.at >= now - FRESHNESS_MS &&
     (x.kind === "heartbeat" ? heartbeat(x.payload) : host(x.payload));
 }
 const commandBase = { v: oneOf(1), service: domain, generation };

@@ -111,14 +111,46 @@ export function provenSshGate(host: string, apps: readonly AccessApp[], expected
     (humanLink(p) && p.include.every((r) => value(r, "email", "email") || value(r, "email_domain", "domain"))));
 }
 
+/** Fields of a self-hosted Access app as Cloudflare's public OpenAPI schema (and cloudflare SDK
+ * 5.2.0) returns it. A PUT replaces the app, so a tolerated field is dropped by the write: it is
+ * accepted only at the value an absent field already means (absent, false, empty), which cannot
+ * widen access, relax a credential path or redirect a denied user. Read-only metadata never
+ * changes who matches. Every other documented or unknown key keeps the app in review. */
+const APP_CORE = ["id", "name", "type", "domain", "self_hosted_domains", "destinations", "policies", "app_launcher_visible",
+  "session_duration", "allow_authenticate_via_warp"];
+const APP_METADATA = ["aud", "created_at", "updated_at"];
+const off = (v: unknown) => v === undefined || v === false;
+const APP_NOOP: Record<string, (v: unknown) => boolean> = {
+  allow_iframe: off,
+  auto_redirect_to_identity: off,
+  enable_binding_cookie: off,
+  http_only_cookie_attribute: (v) => v === undefined || typeof v === "boolean",
+  options_preflight_bypass: off,
+  path_cookie_attribute: off,
+  service_auth_401_redirect: off,
+  skip_interstitial: off,
+  allowed_idps: unset,
+  cors_headers: unset,
+  custom_deny_message: unset,
+  custom_deny_url: unset,
+  custom_non_identity_deny_url: unset,
+  custom_pages: unset,
+  logo_url: unset,
+  read_service_tokens_from_header: unset,
+  same_site_cookie_attribute: unset,
+  scim_config: unset,
+  tags: unset,
+};
+const plainApp = (app: AccessApp) => !!app && typeof app === "object" && !Array.isArray(app) && Object.entries(app).every(([k, v]) =>
+  APP_CORE.includes(k) || APP_METADATA.includes(k) || (Object.hasOwn(APP_NOOP, k) && APP_NOOP[k]!(v)));
+
 function verified(auth: InstallerAuthority, node: string, host: string, app: AccessApp): boolean {
   if (auth.node !== node || auth.host !== host || !app.id || auth.appId !== app.id || !auth.principalId || !auth.policyId ||
     auth.policyId === auth.principalId || auth.approved !== true || auth.revoked !== false || typeof auth.frozen !== "boolean" ||
     typeof auth.attached !== "boolean" || !auth.policy || !exact(auth.policy, auth)) return false;
   // PUT replaces the app. Don't drop an IdP restriction or loosen session settings merely to
   // attach a policy. Unknown provider fields require review, not normalization.
-  if (!only(app, ["id", "name", "type", "domain", "self_hosted_domains", "destinations", "policies", "app_launcher_visible",
-    "session_duration", "allow_authenticate_via_warp", "aud", "created_at", "updated_at"]) ||
+  if (!plainApp(app) ||
     !isOwnedApp(app) || app.name !== `${NAME_PREFIX} ${host}` || app.domain !== host || appDestinations(app).join() !== host ||
     app.app_launcher_visible !== false || app.session_duration !== "24h" || app.allow_authenticate_via_warp !== true ||
     app.destinations?.some((d) => !only(d, ["type", "uri"]) || d.uri !== host || (d.type && d.type !== "public"))) return false;

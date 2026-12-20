@@ -23,6 +23,7 @@ import {
   isObserveHeld,
   isOtherReport,
   monitoringSummary,
+  shownSkip,
   ONEUPTIME_PEOPLE_CODES,
   PROVIDER_LABEL,
   PROVIDER_ORDER,
@@ -626,7 +627,7 @@ export function renderApplySummary(r: RunReport): string {
   const stop = applyStopped(r);
   const applied = r.applied.flatMap((a) => a.applied);
   const failed = r.applied.flatMap((a) => a.failed);
-  const skipped = r.applied.flatMap((a) => a.skipped).filter((s) => s.op.action !== "report");
+  const skipped = r.applied.flatMap((a) => a.skipped).filter(shownSkip);
   const doc = new Doc();
 
   let status: string;

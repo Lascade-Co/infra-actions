@@ -35,7 +35,7 @@ export interface ShadowEntry {
   late: number;
   quality: EvidenceQuality;
   checks: string[];
-  resolution: "healthy" | "recovery_unconfirmed" | null;
+  resolution: Extract<Effect, { kind: "resolve" }>["reason"] | null;
 }
 
 export interface ShadowStore {

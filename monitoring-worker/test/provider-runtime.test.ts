@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import providerFixture from "./fixtures/oneuptime.json" with { type: "json" };
-import { confirmed, fixture, heartbeat, host, min, root, runtime, start, switches, target } from "./runtime.js";
+import { confirmed, fixture, heartbeat, host, key, min, root, runtime, start, switches, target } from "./runtime.js";
 
 type Client = Parameters<Parameters<typeof runtime>[1]>[0];
 const live = () => fixture([target("live")]);
@@ -195,33 +195,22 @@ it("carries only unseen evidence into a new generation when a sync learns of hum
   });
 });
 
-it.each(["recovery", "generation", "replace"] as const)("fences a sync racing %s and releases its lease for explicit work", async (race) => {
+it.each(["recovery", "generation"] as const)("fences a sync racing %s and releases its lease for explicit work", async (race) => {
   const pause = barrier();
-  const bindings = race === "replace" ? fixture([target("live"), target("shadow", 2)]) : live();
-  await runtime({ bindings, provider: async ({ sync, effect }) => {
+  await runtime({ bindings: live(), provider: async ({ sync, effect }) => {
     if (sync) { await pause.wait(); return { ...confirmed, resolved: true, events: [held] }; }
     return { ...(effect?.kind === "page" ? linked : confirmed), incidentId: `incident-${effect?.generation}` };
   } }, async (r) => {
     await page(r);
     const at = start + min;
     await pause.during(r.control("alarm", at), async () => {
-      if (race === "replace") {
-        await r.activate(2, [root], at);
-        // Restore the exact same page, but under a new deployment revision.
-        expect((await r.command("restore", 2)).status).toBe(200);
-      } else {
-        expect((await r.event(host(at, false))).status).toBe(200);
-        if (race === "generation") {
-          await r.control("advance", at + 31 * min);
-          expect((await r.event(host(at + 31 * min))).status).toBe(200);
-        }
+      expect((await r.event(host(at, false))).status).toBe(200);
+      if (race === "generation") {
+        await r.control("advance", at + 31 * min);
+        expect((await r.event(host(at + 31 * min))).status).toBe(200);
       }
     });
     expect((await r.status()).delivery).toBeNull();
-    if (race === "replace") {
-      expect(await r.status()).toMatchObject({ revision: 3, pendingSeverity: "major", queued: 0 });
-      return;
-    }
     const now = race === "generation" ? at + 31 * min : at;
     await r.control("alarm", now);
     expect(r.calls[2]?.kind).toBe("cancel");
@@ -273,10 +262,9 @@ it("fences a page whose provider lookup overlapped recovery; the next episode ca
   });
 });
 
-it.each(["revoke", "shadow", "recovery", "expired"] as const)("blocks a sync mutation after %s during lookup", async (race) => {
+it.each(["revoke", "recovery", "expired"] as const)("blocks a sync mutation after %s during lookup", async (race) => {
   const pause = barrier(), writes: string[] = [];
-  const bindings = fixture([target("live"), target("shadow", 2)]);
-  await runtime({ bindings, provider: async ({ sync, effect, mutation, context }) => {
+  await runtime({ bindings: live(), provider: async ({ sync, effect, mutation, context }) => {
     if (mutation) writes.push(context.effect?.kind ?? "sync");
     if (sync) { await pause.wait(); return { ...confirmed, resolved: true, mutate: true }; }
     if (effect?.kind === "cancel") return { ...confirmed, mutate: true };
@@ -285,7 +273,6 @@ it.each(["revoke", "shadow", "recovery", "expired"] as const)("blocks a sync mut
     await page(r);
     const at = start + min;
     await pause.during(r.control("alarm", at), async () => {
-      if (race === "shadow") await r.activate(2, [root], at);
       if (race === "revoke") expect((await r.command("revoke", 9)).status).toBe(200);
       if (race === "expired") await r.control("advance", at + 30_000);
       if (race === "recovery") expect((await r.event(host(at, false))).status).toBe(200);
@@ -295,6 +282,50 @@ it.each(["revoke", "shadow", "recovery", "expired"] as const)("blocks a sync mut
       await r.control("alarm", at);
       expect(writes).toEqual(["cancel"]); // an explicit stop still owns a lease after recovery
     }
+  });
+});
+
+// A live-to-shadow switch over an open incident first closes it out on the still-serving live writer
+// (409 closing-out). The former "replace" and "shadow" races above can no longer happen; these pin what replaces them.
+async function closingOutSwitch(r: Client, at: number) {
+  await r.prepare(2, at);
+  expect((await r.event(heartbeat(root, 2, at), key(root, 2))).status).toBe(200);
+  const res = await r.command("activate", 2, root, switches(2, [root], at));
+  expect([res.status, await res.json()]).toEqual([409, { ok: false, reason: "closing-out" }]);
+}
+
+it("fences a sync that races a closing-out switch; the close-out drains and the switch then completes", async () => {
+  const pause = barrier();
+  await runtime({ bindings: fixture([target("live"), target("shadow", 2)]), provider: async ({ sync, effect }) => {
+    if (sync) { await pause.wait(); return { ...confirmed, resolved: true, events: [held] }; }
+    return { ...(effect?.kind === "page" ? linked : confirmed), incidentId: `incident-${effect?.generation}` };
+  } }, async (r) => {
+    await page(r);
+    const at = start + min;
+    await pause.during(r.control("alarm", at), () => closingOutSwitch(r, at));
+    // The close-out canceled the ladder the sync was polling: its late result is dropped.
+    // The held next-generation announcement (still failing) is not drained by the switch.
+    expect(await r.status()).toMatchObject({ generation: 1, mode: "live", revision: 1, queued: 5, delivery: null,
+      closingOut: { generation: 2, since: at, draining: 3 } });
+    for (let i = 0; i < 3; i++) await r.control("alarm", at);
+    expect(r.calls.slice(2).map((e) => e.kind)).toEqual(["cancel", "note", "resolve"]);
+    expect((await r.command("activate", 2, root, switches(2, [root], at))).status).toBe(200);
+    expect(await r.status()).toMatchObject({ generation: 2, mode: "shadow" });
+  });
+});
+
+it("blocks a sync mutation once a closing-out switch canceled its ladder during the lookup", async () => {
+  const pause = barrier(), writes: string[] = [];
+  await runtime({ bindings: fixture([target("live"), target("shadow", 2)]), provider: async ({ sync, effect, mutation, context }) => {
+    if (mutation) writes.push(context.effect?.kind ?? "sync");
+    if (sync) { await pause.wait(); return { ...confirmed, resolved: true, mutate: true }; }
+    return effect?.kind === "page" ? linked : confirmed;
+  } }, async (r) => {
+    await page(r);
+    const at = start + min;
+    await pause.during(r.control("alarm", at), () => closingOutSwitch(r, at));
+    expect(writes).toEqual([]);
+    expect(await r.status()).toMatchObject({ generation: 1, mode: "live", closingOut: { draining: 3 } });
   });
 });
 

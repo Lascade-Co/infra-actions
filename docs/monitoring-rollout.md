@@ -117,7 +117,8 @@ bootstrap must create the Worker with `workers.dev` and preview URLs off, the `C
 `WORKER_HEARTBEAT_URL`, `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET`. Record that first version in the
 private version journal. Later versions inherit these secrets by name; the uploader cannot set or read secret values,
 so it refuses a serving version that lacks any of them. Live paging also needs the six `ONEUPTIME_*` secrets on the
-serving version.
+serving version. An upload keeps 13 of the Worker's 64 binding slots for these twelve secrets and the namespace, so
+payload chunks may use at most 51.
 
 ## Heartbeat privacy and operator access
 
@@ -171,8 +172,11 @@ Before counting the installer as proven, exercise two recovery cases on separate
   before acting. A partial removal or unverified residue is not completion; record what remains and how it will be handled.
   Removal never deletes recordings or agent state under `/var/lib/infra-agent`. Once the node proves the agent's units
   and files are gone, apply revokes the node's credentials and the derived installer grant, marks the node as holding
-  retained data, and stops retrying. Delete those recordings by hand. Turning monitoring back on installs over them
-  with new credentials; a revoked credential is never issued again.
+  retained data, and stops retrying. The apply summary and Telegram say which node still holds recordings; delete them
+  by hand. Turning monitoring back on installs over them with new credentials; a revoked credential is never issued
+  again. When the droplet inventory shows the instance is gone or replaced, the marker clears by itself. That proves
+  only that the instance is gone: snapshots, or a replacement built from one, can still hold the recordings. At most 128 retained markers are kept; beyond that the node stays at `node-revoked`
+  and apply keeps retrying until markers clear.
 - **Upgrades and reloads:** every agent change needs fresh node credentials from the trusted credential store for that
   exact configuration. Without them the installer refuses before connecting, rather than keeping the old credentials.
 - **Cloud-init delay or failure:** show that install waits within a bounded time for first-boot setup and trusted access,
@@ -251,13 +255,20 @@ before the Worker accepts its previous credentials could leave it unable to repo
 For a **completed** cutover, undo the change in this order:
 
 1. Return the service to shadow first, by reverting its pull request (so root and linked nodes go back together), and
-   wait for the apply to finish. This stops the new system from paging.
+   wait for the apply to finish. This stops the new system from paging. If a live incident is open, the switch first
+   closes it out: the Worker sends the cancel, a "switched to shadow" note and the resolve to OneUptime, and only then
+   completes the switch. Apply waits up to two minutes for that, and the drift report shows a service still closing out.
+   If OneUptime cannot be reached in that time, apply stops with `activation-pending` and resends the same switch on the
+   next run. Acknowledge the incident in OneUptime meanwhile so the calls stop.
 2. Then restore or re-enable the service's old monitor and confirm it pages again. Do these two steps back to back, with
    someone watching the service by hand in between, because for a short time nothing is paging. Setting shadow first is
    deliberate: it guarantees the two systems never page for the same symptom.
 
 For an agent regression, revert the version pin so the previous reviewed release and its matching config return, and
 wait for a fresh heartbeat that reports the expected version and config hash. An old heartbeat proves nothing.
+
+Hosts and the Worker should keep their clocks in sync (NTP). Times up to 60 seconds ahead are accepted and capped at
+the receiving clock; anything further ahead is refused, as is a stale proof.
 
 Silence from the agent or the Worker is not evidence that a service is healthy. If reports stop, treat the service as
 unknown and keep or restore the old paging until reports come back.

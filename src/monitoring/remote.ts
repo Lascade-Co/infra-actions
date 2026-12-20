@@ -20,6 +20,7 @@ import {
 } from "./installer.js";
 import type { AgentIdentity, AgentState } from "./plan.js";
 import { isVerifiedBinary, type VerifiedBinary } from "./release.js";
+import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
 import {
   MAX_BINARY_BYTES, MAX_CONFIG_BYTES, MAX_CREDENTIALS_BYTES, MAX_HEADER_BYTES, MIN_BINARY_BYTES, REMOTE_SCRIPT, SSH_USER, remoteCommand,
 } from "./remote-script.js";
@@ -487,7 +488,7 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
       evidence.set(status, { node: s.node, proof: { ...status.current, unchanged: true } });
       return status;
     }
-    if (!proof || !("switchedAt" in proof) || proof.switchedAt < dispatchedAt || proof.switchedAt > now()) return failure("failed");
+    if (!proof || !("switchedAt" in proof) || proof.switchedAt < dispatchedAt || proof.switchedAt > now() + MAX_CLOCK_SKEW_MS) return failure("failed");
     evidence.set(status, { node: s.node, proof });
     return status;
   }

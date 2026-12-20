@@ -9,7 +9,7 @@ import { validate } from "../core/schema.js";
 import { parseWhoList } from "../core/values.js";
 import type { ApplyEnrollment, ApprovedAgentChange, ApprovedAgentPlan } from "./apply-agents.js";
 import { configHash, type ConfigHashInput } from "./canonical.js";
-import type { AgentAccess, AgentIdentity, AgentStep } from "./plan.js";
+import { retainedOnly, type AgentAccess, type AgentIdentity, type AgentStep } from "./plan.js";
 import { resolveMonitoring } from "./resolve.js";
 import type { AgentArch } from "./types.js";
 
@@ -71,8 +71,6 @@ const identity = ({ version, configHash }: AgentIdentity) => ({ version, configH
 const validIdentity = (p: AgentIdentity) => !!p && typeof p.version === "string" && p.version.length <= 32 && version.test(p.version) &&
   typeof p.configHash === "string" && digest.test(p.configHash);
 const cleanupComplete = (e: ApplyEnrollment) => e.cleanup === "removed" || e.cleanup === "node-revoked" || e.cleanup === "retained";
-/** Finished "revoke, keep data" removal: nothing left to do on the node or its access. */
-const retainedOnly = (e: ApplyEnrollment | undefined) => e?.cleanup === "retained" && e.retained === true;
 const optionalBool = (x: unknown) => x === undefined || typeof x === "boolean";
 const held = (reason: string): AgentIntentResult => ({ status: "held", reason, ops: [] });
 const opFor = (node: string, action: "create" | "update" | "delete", before: PlanOp["before"], after: PlanOp["after"]): PlanOp => ({
@@ -151,6 +149,7 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
   const holds = new Map<string, string>();
   const heldServices = new Set(pendingServices);
   const retainedData = new Set<string>();
+  const forget = new Set<string>();
   const hold = (node: string, reason: string, ...services: (string | undefined)[]) => {
     holds.set(node, reason);
     for (const s of services) if (s) heldServices.add(s);
@@ -163,9 +162,13 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     unmanaged.set(d.name, sameName);
   }
   const names = [...new Set([...before.nodes.keys(), ...after.nodes.keys(), ...inventory.keys()])].sort();
+  // Every instance ID the inventory shows. Duplicates of a managed name hide theirs, so then nothing is proven gone.
+  const visible = new Set([...desired.droplets.flatMap((d) => d.observed ? [d.observed.id] : []), ...desired.unmanaged.map((d) => d.id)]);
+  const hidden = desired.droplets.some((d) => d.status === "conflict");
 
   for (const node of names) {
-    const previous = before.nodes.get(node), next = after.nodes.get(node), enrolled = inventory.get(node);
+    const previous = before.nodes.get(node), next = after.nodes.get(node);
+    let enrolled = inventory.get(node);
     const service = next?.service ?? previous?.service ?? enrolled?.service;
     if (!service) continue;
     if (next?.needsAgent) wanted.add(node);
@@ -186,12 +189,21 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     const observedId = observed?.name === node && validInstanceId(observed.id) ? observed.id : undefined;
     const active = observedId !== undefined && observed?.status === "active";
     const allowed = input.allowlist.get(service)?.get(node);
-    // A finished retained-data removal needs no installer scope; only a re-opt-in rebinds the instance.
-    const finished = retainedOnly(enrolled) && !next?.needsAgent;
     // An updated roster can authorize a replacement, but cannot transfer the former instance's
     // deployment, cleanup checkpoint, or tombstone to it. Bind before any unchanged or write path.
     const originalId = instanceIds.get(node);
-    if (!finished && (enrolled ? (!validInstanceId(originalId) || originalId !== allowed?.instanceId) : instanceIds.has(node))) {
+    // A finished retained-data marker whose recorded instance the inventory no longer shows anywhere, while the
+    // name is absent or names another instance, is cleared: the instance is gone (a snapshot may still hold recordings). No SSH, no access.
+    // An ambiguous observation, a hidden ID, an unbound record or a pending, frozen service keeps the marker.
+    if (retainedOnly(enrolled) && validInstanceId(originalId) && !hidden && !visible.has(originalId) && (absent || observedId !== undefined) &&
+        !frozen(node) && !pendingServices.has(enrolled!.service)) {
+      forget.add(node);
+      if (!next?.needsAgent) continue;
+      enrolled = undefined; // The replacement installs fresh, bound to its own instance.
+    }
+    // A finished retained-data removal needs no installer scope; only a re-opt-in rebinds the instance.
+    const finished = retainedOnly(enrolled) && !next?.needsAgent;
+    if (!finished && (enrolled ? (!validInstanceId(originalId) || originalId !== allowed?.instanceId) : instanceIds.has(node) && !forget.has(node))) {
       hold(node, "durable agent enrollment does not match the trusted instance scope", previous?.service, next?.service, enrolled?.service);
       continue;
     }
@@ -270,7 +282,7 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
   // a plan if that would mutate a held/unverified re-opt-in; reconcile the owned record first.
   for (const node of wanted) {
     const e = inventory.get(node);
-    if (e?.tombstone && heldServices.has(after.nodes.get(node)!.service)) {
+    if (e?.tombstone && !forget.has(node) && heldServices.has(after.nodes.get(node)!.service)) {
       // Its re-opt-in simply waits: leave the finished marker untouched rather than hold every service.
       if (retainedOnly(e)) {
         wanted.delete(node);
@@ -288,6 +300,6 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     else changes.delete(op.key);
     return false;
   });
-  return { status: "ready", approvedPlan: { sha: approvedSha, oneUptimeObserve: false, inventory, wanted, changes }, ops: explicit, holds,
+  return { status: "ready", approvedPlan: { sha: approvedSha, oneUptimeObserve: false, inventory, wanted, changes, forget }, ops: explicit, holds,
     heldServices, retainedData };
 }

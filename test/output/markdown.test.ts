@@ -14,6 +14,7 @@ import {
   renderTelegram,
 } from "../../src/output/index.js";
 import { freezeOps } from "../../src/engine.js";
+import { RETAINED_DATA_NOTE } from "../../src/monitoring/plan.js";
 import { applyReport, checkReport, cleanReport, driftReport, op, OPS, stoppedReport } from "./fixtures.js";
 
 const count = (s: string, sub: string) => s.split(sub).length - 1;
@@ -318,6 +319,32 @@ describe("renderPrComment", () => {
     for (let i = 0; i < 40; i++) expect(md).toContain(`error number ${i} `);
     expect(md).toMatch(/> \*\*Detail truncated:\*\* \d+ more item\(s\) not shown/);
     balanced(md);
+  });
+});
+
+const retained = (node: string, reason: string) => ({ module: "monitoring" as const, applied: [], failed: [],
+  skipped: [{ op: { module: "monitoring", provider: "monitoring", kind: "agent-installation", key: node, action: "report", before: null, after: null, reason: "agent operation not performed" } as PlanOp, reason }] });
+const MARKER = "retained-data marker cleared: the node's instance is gone or replaced; a snapshot of it, or a droplet built from one, may still hold its recordings";
+
+describe("applier notes in the apply summary and Telegram", () => {
+  it("shows the retained-recordings and cleared-marker notes", () => {
+    const r = applyReport();
+    r.applied.push(retained("a.example.com", RETAINED_DATA_NOTE), retained("b.example.com", MARKER));
+    const md = renderApplySummary(r);
+    expect(md).toContain("delete them by hand");
+    expect(md).toContain("retained-data marker cleared");
+    expect(md).toContain("a.example.com");
+    const tg = renderTelegram(r).join("\n");
+    expect(tg).toContain("delete them by hand");
+    expect(tg).toContain("retained-data marker cleared");
+  });
+
+  it("keeps other report-only skips hidden and legacy output unchanged", () => {
+    const base = applyReport();
+    const r = applyReport();
+    r.applied.push(retained("a.example.com", "report only"));
+    expect(renderApplySummary(r)).toBe(renderApplySummary(base));
+    expect(renderTelegram(r)).toEqual(renderTelegram(base));
   });
 });
 

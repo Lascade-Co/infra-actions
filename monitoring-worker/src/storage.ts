@@ -52,6 +52,10 @@ export interface Active extends Prepared {
   resolvedThrough: number;
   shadow: Record<Effect["kind"], number>;
   outboundPages: number;
+  /** A switch to shadow (candidate `generation`, requested at `since`) is closing out this live writer's
+   * incident. Effects up to incident generation `incident` drain; later ones are held, never sent, unless
+   * the switch is withdrawn. Evidence is still reduced so state stays current. */
+  closingOut?: { generation: number; since: number; incident: number };
 }
 interface Pipeline { at: number; healthy: boolean; issues: EdgeIssue[] }
 export interface Snapshot {
@@ -85,6 +89,8 @@ export interface ServiceStatus {
   recoveredAt: number | null;
   shadow: Active["shadow"];
   queued: number;
+  /** A live-to-shadow switch closing out this writer's incident; `draining` effects are still to be sent. */
+  closingOut: { generation: number; since: number; draining: number } | null;
   suspended: boolean;
   outboundPages: number;
   lastProcessedMinute: number | null;
@@ -120,13 +126,26 @@ export function historyBytes(d: ServiceConfig): number {
   return (minutes + 10) * window;
 }
 
-/** One lease at a time; a confirmed page's cancel overtakes unrelated retries behind it. */
+/** While closing out, only the closed-out incident's work may be sent. */
+export const sendable = (a: Active, i: Intent) => !a.closingOut || i.effect.generation <= a.closingOut.incident;
+const paging = (i: Intent) => i.effect.kind === "page" || i.effect.kind === "cancel" || i.effect.kind === "resolve";
+
+/** One lease at a time, otherwise FIFO. Timeline notes are informational and never delay a page:
+ * the first paging action (page, cancel or resolve) behind the notes at the head may go first once
+ * the head note is held (attempted and awaiting a retry or lookup). A confirmed page's cancel need
+ * not wait for that first attempt. Paging actions never overtake each other or an open, and notes
+ * never overtake notes, so at most one announcement is ever uncertain. */
 export function upcoming(a: Active): Intent | undefined {
-  const leased = a.outbox.find((i) => i.claim && !i.closedIncidentId);
+  const leased = a.outbox.find((i) => i.claim && !i.closedIncidentId && sendable(a, i));
   if (leased) return leased;
-  const head = a.outbox.find((i) => !i.closedIncidentId);
-  const cancel = a.outbox.find(({ effect: e }) => e.kind === "cancel" && !a.outbox.some((p) => p.effect.id === e.notificationId));
-  return cancel && (!head || cancel.due <= head.due) ? cancel : head;
+  const queue = a.outbox.filter((i) => !i.closedIncidentId && sendable(a, i));
+  const head = queue[0];
+  if (head?.effect.kind !== "note") return head;
+  const next = queue.find((i) => i.effect.kind !== "note");
+  if (!next || !paging(next) || next.due > head.due) return head;
+  const e = next.effect;
+  const overtakes = e.kind === "cancel" ? !a.outbox.some((p) => p.effect.id === e.notificationId) || head.attempts > 0 : head.attempts > 0;
+  return overtakes ? next : head;
 }
 
 export function linkedPending(a: Active): boolean {
@@ -151,7 +170,7 @@ export function nextProviderWork(a: Active, now: number): { due: number; item?: 
   // current delivery or sync, and do not spin on a parked marker's retry deadline.
   let marker: Intent | undefined;
   for (const i of a.outbox) {
-    if (!i.closedIncidentId) continue;
+    if (!i.closedIncidentId || !sendable(a, i)) continue;
     if (i.claim) { marker = i; break; }
     if (!marker || i.due < marker.due) marker = i;
   }
@@ -174,9 +193,10 @@ export interface Recording {
 
 /** The persisted, authenticated beat per agent is proof only for that agent's UTC minute.
  * Mixed minutes cannot certify either one, even if all the agents passed readiness.
+ * A beat stamped ahead of the receiver's clock (within the allowed skew) proves no minute after `now`.
  */
-export function cohortBeat(a: Active): number | undefined {
-  const beats = a.config.nodes.filter((n) => n.version).map((n) => a.heartbeats[n.node]!.at);
+export function cohortBeat(a: Active, now = Infinity): number | undefined {
+  const beats = a.config.nodes.filter((n) => n.version).map((n) => Math.min(a.heartbeats[n.node]!.at, now));
   if (!beats.length) return undefined;
   const first = Math.min(...beats);
   return beats.every((at) => Math.floor(at / MINUTE) === Math.floor(first / MINUTE)) ? first : undefined;

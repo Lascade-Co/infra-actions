@@ -1,6 +1,19 @@
 // Shared by approved apply and the Worker isolate. Only these two wire fields may be chunked.
 export type WorkerBindingField = "MONITORING_CONFIG" | "MONITORING_VERIFIERS";
 export const MAX_WORKER_BINDINGS = 64;
+/** Secrets every deployed version keeps across uploads. Values are never read back. */
+export const WORKER_FIXED_SECRETS = ["OPERATOR_READ_SHA256", "OPERATOR_WRITE_SHA256", "ANALYTICS_TOKEN", "WORKER_HEARTBEAT_URL",
+  "WORKER_HEARTBEAT_ORIGIN", "WORKER_HEARTBEAT_SECRET"] as const;
+/** Private OneUptime inputs a privately bootstrapped version carries for live delivery. */
+export const WORKER_PAGING_SECRETS = ["ONEUPTIME_ORIGIN", "ONEUPTIME_PROJECT_ID", "ONEUPTIME_VERSION", "ONEUPTIME_API_KEY",
+  "ONEUPTIME_ACCESS_CLIENT_ID", "ONEUPTIME_ACCESS_CLIENT_SECRET"] as const;
+/**
+ * The one budget rule for a new version, shared by the deployer's preflight and the uploader: the Durable
+ * Object namespace plus every fixed and every paging secret, whatever the slots' modes and whether the
+ * serving version already carries paging inputs (an upload inherits whatever it carries). The bindings a
+ * version really inherits are never more, so a proposal that passes preflight also fits the upload.
+ */
+export const WORKER_RESERVED_BINDINGS = 1 + WORKER_FIXED_SECRETS.length + WORKER_PAGING_SECRETS.length;
 const PART_BYTES = 4800;
 const LIMITS = { MONITORING_CONFIG: 512 * 1024, MONITORING_VERIFIERS: 128 * 1024 } as const;
 const invalid = () => new Error("Invalid Worker bindings");

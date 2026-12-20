@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PlanOp } from "../../src/core/plan.js";
 import { planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, old, shop, tokenId, workerName } from "./fake-transport.js";
 
 const agentOps = (ops: PlanOp[]) => ops.filter((op) => op.kind === "agent-installation");
@@ -54,6 +55,15 @@ describe("planAgents", () => {
     // Absence of a heartbeat is not evidence of uninstall: no delete, no reinstall.
     expect(stale((e) => { delete e.heartbeat; }).reason).not.toMatch(/remove|install/);
   });
+
+  it.each([[30_000, 1], [MAX_CLOCK_SKEW_MS, 1], [MAX_CLOCK_SKEW_MS + 1, 0]])(
+    "accepts a heartbeat from a node clock %i ms ahead only within the skew allowance (unchanged: %i)", (ahead, unchanged) => {
+      const { desired, observed } = fixture(1, expected);
+      const e = enrolled();
+      e.heartbeat!.at = now + ahead;
+      observed.inventory.set(shop, e);
+      expect(planAgents(desired, observed)).toMatchObject({ unchanged, ops: unchanged ? [] : [expect.objectContaining({ reason: expect.stringMatching(/^stale: /) })] });
+    });
 
   it("plans an upgrade and a config-only reload from the deployed identity", () => {
     const upgrade = fixture(1, old);
@@ -116,6 +126,30 @@ describe("planAgents", () => {
     const unknownBase = previewMonitoring(undefined, config());
     expect(unknownBase[0]!.kind).toBe("unknown");
     expect(held(planAgents(desired, { ...observed, review: unknownBase }).ops[0])).toEqual(["report", undefined]);
+  });
+
+  it("reports a finished retained-data removal as information, never as pending removal or retirement", () => {
+    const { desired, observed } = fixture();
+    const gone = "gone.example.com";
+    const marker = { managed: true, service: gone, credentialGeneration: 0, tombstone: true, cleanup: "retained", retained: true } as const;
+    for (const [node, service] of [[gone, gone], [shop, shop]] as const) {
+      const f = fixture();
+      const inventory = new Map(node === shop ? [] : [...f.observed.inventory]);
+      inventory.set(node, { ...marker, service });
+      const head = node === shop ? config() : undefined;
+      if (head) for (const { file } of head.droplets) delete file.monitoring;
+      // Even without a reviewed base (review undefined) there is nothing to do for it.
+      const plan = planAgents(head ? desiredOf(head) : desired, { ...f.observed, ...(head ? { review: undefined } : {}), inventory,
+        access: new Map([[node, access.none]]) });
+      expect(plan.ops.filter((op) => op.key === node)).toEqual([]);
+      expect(plan.ops.some((op) => op.kind === "monitoring-worker" && (op.after as { steps?: string[] }).steps?.includes("retire"))).toBe(false);
+      expect(plan.diagnostics).toEqual([{ level: "info", code: "monitoring-retained-data", droplet: node,
+        message: expect.stringMatching(/recordings and state were kept on the node.*delete them by hand/) }]);
+    }
+    // An unfinished stage is still cleanup work.
+    const inventory = new Map([...observed.inventory, [gone, { ...marker, cleanup: "node-revoked" as const }]]);
+    expect(planAgents(desired, { ...observed, inventory, access: new Map([[gone, access.derived]]) }).ops.find((op) => op.key === gone))
+      .toMatchObject({ heldAction: "delete" });
   });
 
   it("removes only after a reviewed opt-out, never an ambiguous or unmanaged agent", () => {

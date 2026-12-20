@@ -5,6 +5,7 @@ import { newReport } from "../../src/core/report.js";
 import { Secrets } from "../../src/core/secrets.js";
 import { monitoringDriftLines, monitoringDriftNeedsAttention, observeDrift, type LegacyShadowRead } from "../../src/monitoring/drift.js";
 import { targetOf, type AgentObserved } from "../../src/monitoring/plan.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { renderDriftReport, renderTelegram } from "../../src/output/index.js";
 import { config, desiredOf, enrolled, now, shop, workerName } from "./fake-transport.js";
 
@@ -138,6 +139,41 @@ it.each([
   const { drift } = await run(fetch, { desired, inventory: new Map([[shop, known]]), legacyShadow: async () => [] });
   expect(drift).toMatchObject({ statusAvailable: 1, pendingEnrollment: 0, missingHostMetrics, optionalInputsUnobserved });
   expect(monitoringDriftNeedsAttention(drift!)).toBe(warns);
+});
+
+it.each([[30_000, 1], [MAX_CLOCK_SKEW_MS, 1], [MAX_CLOCK_SKEW_MS + 1, 0]])(
+  "reads a heartbeat from a node clock %i ms ahead only within the skew allowance (statusAvailable: %i)", async (ahead, statusAvailable) => {
+    const desired = desiredOf(config());
+    const known = enrolled();
+    const beat = { ...targetOf(desired.droplets[0]!.monitoring!, known), at: now + ahead, bootId: "fixture-boot", telemetryDrops: 0,
+      recordingBytes: 0, features: ["host_metrics"] };
+    const fetch: FetchFn = async (url, init) => endpoint(url, init).pathname === "/v1/status"
+      ? json({ ...status, heartbeats: { [shop]: beat } }) : json(page);
+    const { drift } = await run(fetch, { desired, inventory: new Map([[shop, known]]), legacyShadow: async () => [] });
+    expect(drift).toMatchObject({ statusAvailable });
+  });
+
+it("reports a service closing out live incidents before a switch to shadow, and for how long", async () => {
+  const closingOut = { generation: 8, since: now - 7 * 60_000, draining: 2 };
+  const fetch: FetchFn = async (url, init) => endpoint(url, init).pathname === "/v1/status"
+    ? json({ ...status, highWater: 8, closingOut }) : json(page);
+  const { drift } = await run(fetch, { legacyShadow: async () => [] });
+  expect(drift).toMatchObject({ statusAvailable: 1, closingOut: { services: 1, longestMs: 7 * 60_000, draining: 2 } });
+  expect(monitoringDriftNeedsAttention(drift!)).toBe(true);
+  expect(monitoringDriftLines(drift)).toContain(
+    "Closing out live incidents before a switch to shadow: 1 service(s), the longest for 7 min (2 effect(s) still draining)");
+});
+
+it.each([
+  ["absent (an older Worker)", undefined, true], ["null", null, true],
+  ["from the future", { generation: 8, since: now + 1, draining: 0 }, false], ["a negative draining count", { generation: 8, since: now, draining: -1 }, false],
+  ["not the prepared generation", { generation: 7, since: now, draining: 0 }, false],
+])("reads a status whose close-out is %s only when well formed", async (_, closingOut, readable) => {
+  const fetch: FetchFn = async (url, init) => endpoint(url, init).pathname === "/v1/status"
+    ? json({ ...status, highWater: 8, ...(closingOut === undefined ? {} : { closingOut }) }) : json(page);
+  const { drift } = await run(fetch, { legacyShadow: async () => [] });
+  expect(drift).toMatchObject({ statusAvailable: readable ? 1 : 0 });
+  expect(drift).not.toHaveProperty("closingOut");
 });
 
 it.each([["host_metrics", "host_metrics"], ["fixture-not-a-feature"]])("rejects malformed heartbeat features: %j", async (...features) => {
@@ -317,3 +353,22 @@ it.each(["malformed cursor", "mixed snapshot", "different environment", "zero in
     expect(legacyShadow).not.toHaveBeenCalled();
   },
 );
+
+it("reports retained recordings as information, not as a service to read or pending work", async () => {
+  const desired = desiredOf(config());
+  const known = { ...enrolled(), credentialGeneration: 0 };
+  const pair = targetOf(desired.droplets[0]!.monitoring!, known);
+  const heartbeat = { ...pair, at: now, bootId: "synthetic-boot", telemetryDrops: 0, recordingBytes: 0, features: ["host_metrics"] };
+  const fetch = vi.fn<FetchFn>(async (url, init) => endpoint(url, init).pathname === "/v1/status"
+    ? json({ ...status, heartbeats: { [shop]: heartbeat } }) : json(page));
+  const retired = "retired.example.com";
+  const marker = { managed: true, service: retired, credentialGeneration: 0, tombstone: true, cleanup: "retained", retained: true } as const;
+  const baseline = (await run(fetch, { desired, inventory: new Map([[shop, known]]) })).drift!;
+  fetch.mockClear();
+  const { drift } = await run(fetch, { desired, inventory: new Map([[shop, known], [retired, marker], ["kept.example.com", { ...marker, service: shop }]]) });
+  expect(fetch.mock.calls.every(([url]) => new URL(url).searchParams.get("service") === shop)).toBe(true);
+  expect(drift).toEqual({ ...baseline, retainedData: 2 });
+  expect(monitoringDriftNeedsAttention(drift!)).toBe(monitoringDriftNeedsAttention(baseline));
+  expect(monitoringDriftLines(drift)).toContain("Removed agents whose recordings were kept for manual deletion: 2 (informational)");
+  expect(monitoringDriftLines(baseline).join("\n")).not.toContain("recordings");
+});

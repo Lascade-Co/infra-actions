@@ -1,8 +1,10 @@
 import { Response, type Request } from "miniflare";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { SETTLE_MINUTES } from "../src/edge.js";
-import { wakeTime, type Active } from "../src/storage.js";
+import { upcoming, wakeTime, type Active, type Intent } from "../src/storage.js";
 import { blue, confirmed, fixture, hash, heartbeat, host, key, min, node, red, root, runtime, start, switches, target, web } from "./runtime.js";
+
+type Client = Parameters<Parameters<typeof runtime>[1]>[0];
 
 function sharedPair(mode: "live" | "shadow", mixed = false) {
   const first = target(mode);
@@ -787,5 +789,424 @@ it.each([false, true])("waits for settled edge minutes covering a host outage be
     expect(c.calls.some((e) => e.kind === "page" && e.severity === "critical")).toBe(false);
     expect(await c.status()).toMatchObject({ activeSeverity: null });
     expect((await c.status()).recoveredAt).toBeGreaterThan(hostOff);
+  });
+});
+
+describe("paging order behind a held timeline note", () => {
+  const effect = (kind: string, id: string, extra: object = {}) =>
+    ({ kind, id, generation: 1, service: root, mode: "live", at: start, ...extra }) as unknown as Intent["effect"];
+  const intent = (e: Intent["effect"], attempts = 0, due = 0): Intent => ({ effect: e, attempts, reconcile: attempts > 0, due });
+  const next = (...outbox: Intent[]) => upcoming({ outbox } as unknown as Active)?.effect.id;
+  const held = intent(effect("note", "note", { reason: "promotion" }), 1, start + 3 * min);
+  const fresh = intent(effect("note", "fresh", { reason: "symptoms" }));
+  const page = intent(effect("page", "critical", { severity: "critical", callAt: start }));
+  const cancel = intent(effect("cancel", "cancel", { notificationId: "major" }));
+  const resolve = intent(effect("resolve", "resolve", { reason: "healthy" }));
+  const open = intent(effect("open", "open", { severity: "major", signals: [] }));
+
+  it("lets a page, cancel or resolve overtake a held note, keeping FIFO among paging actions", () => {
+    expect(next(held, page)).toBe("critical");
+    expect(next(held, resolve)).toBe("resolve");
+    expect(next(held, cancel, page)).toBe("cancel");
+    expect(next(held, fresh, page)).toBe("critical");
+    // A confirmed page's cancel still goes ahead of an unattempted note, as before.
+    expect(next(fresh, cancel)).toBe("cancel");
+  });
+
+  it("never lets a paging action overtake another, an open, or a note before its first attempt", () => {
+    expect(next(fresh, page)).toBe("fresh");
+    expect(next(held, open, page)).toBe("note");
+    const retrying = intent(effect("page", "minor", { severity: "minor", callAt: null }), 2, start + min);
+    expect(next(retrying, cancel)).toBe("minor");
+    expect(next(held, retrying, cancel)).toBe("minor");
+    // A retry due before the paging action keeps its turn; the leased item always comes first.
+    expect(next({ ...held, due: start }, { ...page, due: start + min })).toBe("note");
+    expect(next(page, { ...held, claim: "lease" })).toBe("note");
+  });
+});
+
+it("pages a Critical promotion while its promotion note is held", async () => {
+  const t = target("live");
+  t.nodes[0]!.settings.checks.container_restart = { enabled: true, severity: "critical" };
+  const holdFor = 3 * 60 * min;
+  await runtime({ bindings: fixture([t]), provider: async ({ effect }) => {
+    if (!effect) return null;
+    if (effect.kind === "note") return { disposition: "uncertain", retryAfterMs: holdFor,
+      events: [{ code: "hold_ambiguous", kind: "note" }] };
+    return { ...confirmed, pageId: effect.kind === "page" ? effect.id : undefined };
+  } }, async ({ activate, event, control, calls, status }) => {
+    await activate(); await event(host()); await control("alarm"); await control("alarm");
+    const at = start + min;
+    await control("advance", at);
+    await event({ ...pulse(at), payload: { ...pulse(at).payload, active: true } });
+    for (let i = 0; i < 4; i++) await control("alarm", at);
+    expect(calls.map((e) => [e.kind, e.kind === "note" ? e.reason : "severity" in e ? e.severity : null])).toEqual([
+      ["open", "major"], ["page", "major"], ["cancel", null], ["note", "promotion"], ["page", "critical"]]);
+    expect(await status()).toMatchObject({ delivery: { code: "hold_ambiguous", kind: "note" }, pendingSeverity: "critical", queued: 1 });
+  });
+});
+
+it("resolves past a held note and drops the note with its closed incident", async () => {
+  const t = target("live");
+  t.nodes[0]!.settings.incident.recovery_minutes = 2;
+  await runtime({ bindings: fixture([t]), provider: async ({ effect }) => {
+    if (!effect) return null;
+    if (effect.kind === "note") return { disposition: "uncertain", retryAfterMs: 3 * 60 * min };
+    return { ...confirmed, pageId: effect.kind === "page" ? effect.id : undefined };
+  } }, async ({ activate, event, control, calls, status, lookups }) => {
+    await activate(); await event(host()); await control("alarm"); await control("alarm");
+    await control("advance", start + min);
+    await event(workload(start + min, true)); await control("alarm", start + min);
+    await control("advance", start + 2 * min);
+    await event(workload(start + 2 * min, false)); await event(host(start + 2 * min, false));
+    for (let i = 0; i < 2; i++) await control("alarm", start + 2 * min);
+    expect(calls.map((e) => e.kind)).toEqual(["open", "page", "note", "cancel"]);
+    for (let i = 0; i < 3; i++) await control("alarm", start + 5 * min);
+    expect(calls.map((e) => e.kind)).toEqual(["open", "page", "note", "cancel", "resolve"]);
+    expect(await status()).toMatchObject({ queued: 0, activeSeverity: null });
+    expect(await control("wake", start + 5 * min)).toBeNull();
+    expect(lookups).toEqual([]);
+  });
+});
+
+describe("switching away from a live writer with unresolved work", () => {
+  // Different verifiers per generation: no shared node, so no handoff refuses the switch on its own.
+  const quick = (t: ReturnType<typeof target>) => { t.nodes[0]!.settings.incident.recovery_minutes = 2; return t; };
+  const prepared = async ({ prepare, event }: Client, at: number) => {
+    await prepare(2, at);
+    expect((await event(heartbeat(root, 2, at), key(root, 2))).status).toBe(200);
+  };
+  const switchTo = async ({ command }: Client, at: number) => {
+    const res = await command("activate", 2, root, switches(2, [root], at));
+    return { status: res.status, body: await res.json() };
+  };
+  const critical = () => {
+    const t = target("live");
+    t.nodes[0]!.settings.checks.container_restart = { enabled: true, severity: "critical" };
+    return t;
+  };
+  const restart = (at: number) => ({ ...pulse(at), payload: { ...pulse(at).payload, active: true } });
+
+  it("closes out an open Critical incident on the live writer before switching to shadow", async () => {
+    await runtime({ bindings: fixture([critical(), target("shadow", 2)]) }, async (c) => {
+      const { activate, event, control, calls, status } = c;
+      await activate(); await event(restart(start)); await control("alarm"); await control("alarm");
+      expect(calls.map((e) => [e.kind, "severity" in e ? e.severity : null])).toEqual([["open", "critical"], ["page", "critical"]]);
+      const at = start + min;
+      await prepared(c, at);
+      expect(await switchTo(c, at)).toEqual({ status: 409, body: { ok: false, reason: "closing-out" } });
+      // Still serving and still draining, but no longer opening or paging anything new.
+      // Its state stays current (still failing); the next generation's announcements are held, never sent.
+      expect(await status()).toMatchObject({ generation: 1, mode: "live", activeSeverity: "critical", queued: 5,
+        closingOut: { generation: 2, since: at, draining: 3 } });
+      expect((await event(host(at))).status).toBe(200);
+      expect(await switchTo(c, at)).toEqual({ status: 409, body: { ok: false, reason: "closing-out" } });
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      expect(calls.slice(2).map((e) => [e.kind, "reason" in e ? e.reason : null])).toEqual([
+        ["cancel", null], ["note", "switched_to_shadow"], ["resolve", "switched_to_shadow"]]);
+      expect(await switchTo(c, at)).toEqual({ status: 200, body: { ok: true } });
+      expect(await status()).toMatchObject({ generation: 2, mode: "shadow", suspended: false, queued: 0 });
+      expect((await event(restart(at + min), key(root, 2))).status).toBe(200);
+      for (let i = 0; i < 3; i++) await control("alarm", at + 2 * min);
+      expect(calls).toHaveLength(5);
+    });
+  });
+
+  it("still refuses a live-to-live switch over an open incident without closing it", async () => {
+    await runtime({ bindings: fixture([target("live"), target("live", 2)]) }, async (c) => {
+      const { activate, event, control, calls, status } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      await prepared(c, start + min);
+      expect(await switchTo(c, start + min)).toEqual({ status: 409, body: { ok: false } });
+      for (let i = 0; i < 2; i++) await control("alarm", start + min);
+      expect(calls.map((e) => e.kind)).toEqual(["open", "page"]);
+      expect(await status()).toMatchObject({ generation: 1, activeSeverity: "major", pendingSeverity: "major", queued: 0 });
+    });
+  });
+
+  it("refuses a restore over an unresolved live writer until its incident resolves", async () => {
+    await runtime({ bindings: fixture([target(), quick(target("live", 2))]) }, async (c) => {
+      const { activate, event, control, calls, status, command } = c;
+      await activate();
+      await activate(2);
+      expect((await event(host(), key(root, 2))).status).toBe(200);
+      expect((await command("restore", 2)).status).toBe(409);
+      expect(await status()).toMatchObject({ generation: 2, mode: "live", suspended: false, queued: 2 });
+      await control("alarm"); await control("alarm");
+      expect((await command("restore", 2)).status).toBe(409);
+      await control("advance", start + min);
+      expect((await event(host(start + min, false), key(root, 2))).status).toBe(200);
+      await control("alarm", start + min);
+      for (let i = 0; i < 3; i++) await control("alarm", start + 3 * min);
+      expect(calls.map((e) => [e.generation, e.kind])).toEqual([[1, "open"], [1, "page"], [1, "cancel"], [1, "note"], [1, "resolve"]]);
+      expect((await command("restore", 2)).status).toBe(200);
+      expect(await status()).toMatchObject({ generation: 1, mode: "shadow", suspended: false });
+    });
+  });
+
+  it("resumes live monitoring when a closing-out switch is withdrawn by discarding the candidate", async () => {
+    await runtime({ bindings: fixture([target("live"), target("shadow", 2)]) }, async (c) => {
+      const { activate, event, control, calls, status, command } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      await prepared(c, start + min);
+      expect((await switchTo(c, start + min)).body).toEqual({ ok: false, reason: "closing-out" });
+      expect((await command("restore", 2)).status).toBe(200);
+      expect(await status()).toMatchObject({ generation: 1, mode: "live", candidate: null, highWater: 2 });
+      for (let i = 0; i < 6; i++) await control("alarm", start + min);
+      // The held announcement of the still-failing service is released: it opens a new incident.
+      expect(calls.map((e) => [e.generation, e.kind])).toEqual([[1, "open"], [1, "page"], [1, "cancel"], [1, "note"], [1, "resolve"],
+        [2, "open"], [2, "page"]]);
+      expect(await status()).toMatchObject({ closingOut: null, queued: 0, activeSeverity: "major" });
+    });
+  });
+});
+
+describe("state during a close-out", () => {
+  const closing = { status: 409, body: { ok: false, reason: "closing-out" } };
+  const switchTo = async ({ command }: Client, at: number, proofs = switches(2, [root], at)) => {
+    const res = await command("activate", 2, root, proofs);
+    return { status: res.status, body: await res.json() };
+  };
+  const ready = async ({ prepare, event }: Client, at: number) => {
+    await prepare(2, at);
+    expect((await event(heartbeat(root, 2, at), key(root, 2))).status).toBe(200);
+  };
+
+  it("keeps reducing events while closing out and announces them only when the switch is withdrawn", async () => {
+    await runtime({ bindings: fixture([target("live"), target("shadow", 2)]) }, async (c) => {
+      const { activate, event, control, calls, status, command } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      const at = start + min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      expect((await event(workload(at, true))).status).toBe(200);
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      expect(calls.map((e) => e.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
+      // Still failing in state, nothing new sent while closing out.
+      expect(await status()).toMatchObject({ activeSeverity: "major", closingOut: { generation: 2, since: at, draining: 0 } });
+      expect((await command("restore", 2)).status).toBe(200);
+      expect((await status()).closingOut).toBeNull();
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      const reopened = calls.slice(5);
+      expect(reopened.map((e) => [e.generation, e.kind])).toEqual([[2, "open"], [2, "page"], [2, "note"]]);
+      expect(JSON.stringify(reopened)).toContain("app/web");
+    });
+  });
+
+  it("shows a close-out that cannot drain in status and keeps refusing the switch", async () => {
+    await runtime({ bindings: fixture([target("live"), target("shadow", 2)]), provider: async ({ effect }) =>
+      effect?.kind === "resolve" || !effect ? null : { ...confirmed, pageId: "page-1" } }, async (c) => {
+      const { activate, event, control, status } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      const at = start + min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      for (let i = 0; i < 4; i++) await control("alarm", at + 10 * min);
+      expect(await status()).toMatchObject({ generation: 1, mode: "live", closingOut: { generation: 2, since: at, draining: 1 } });
+      expect((await c.event(heartbeat(root, 2, at + 10 * min), key(root, 2))).status).toBe(200);
+      expect(await switchTo(c, at + 10 * min)).toEqual(closing);
+    });
+  });
+
+  // A mode change always needs fresh agent credentials (trust() binds the mode), so live-to-shadow never
+  // hands state over. The closed-out writer keeps it as the rollback slot instead.
+  it("keeps events received while closing out in the rollback slot, and announces them on fresh evidence after a restore", async () => {
+    const t = target("live");
+    t.nodes[0]!.settings.checks.container_restart = { enabled: true, severity: "critical" };
+    await runtime({ bindings: fixture([t, target("shadow", 2)]) }, async (c) => {
+      const { activate, event, control, calls, status, command } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      const at = start + min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      expect((await event({ ...pulse(at), payload: { ...pulse(at).payload, active: true } })).status).toBe(200);
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      expect(await switchTo(c, at)).toEqual({ status: 200, body: { ok: true } });
+      expect(await status()).toMatchObject({ generation: 2, mode: "shadow", closingOut: null, suspended: false });
+      expect(calls.map((e) => e.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
+      // Roll back to live. The restored writer kept the Critical restart but does not page on its stale copy:
+      // the slot heard nothing after the switch, so only a fresh report re-announces it.
+      await control("advance", at + min);
+      expect((await command("restore", 2)).status).toBe(200);
+      expect((await event(heartbeat(root, 1, at + min))).status).toBe(200);
+      for (let i = 0; i < 2; i++) await control("alarm", at + min);
+      expect(calls).toHaveLength(5);
+      expect((await event({ ...pulse(at + min), payload: { ...pulse(at + min).payload, active: true } })).status).toBe(200);
+      for (let i = 0; i < 2; i++) await control("alarm", at + min);
+      expect(calls.slice(5).map((e) => [e.kind, "severity" in e ? e.severity : null])).toEqual([["open", "critical"], ["page", "critical"]]);
+    });
+  });
+
+  it.each([
+    ["stays silent", false, [["open", "critical"], ["page", "critical"]]],
+    ["beats again", true, []],
+  ])("re-arms agent silence from the restore when a node silent at the switch %s", async (_, beats, expected) => {
+    const t = target("live");
+    t.nodes[0]!.settings.checks.agent_silent = { enabled: true, severity: "critical", minutes: 2 };
+    await runtime({ bindings: fixture([t, target("shadow", 2)]) }, async (c) => {
+      const { activate, event, control, calls, command } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      const at = start + min, silent = at + 3 * min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      // The host beats only generation 2, so the closing-out live writer raises (and holds) its silence.
+      await control("advance", silent);
+      expect((await event(heartbeat(root, 2, silent), key(root, 2))).status).toBe(200);
+      for (let i = 0; i < 3; i++) await control("alarm", silent);
+      expect(await switchTo(c, silent)).toEqual({ status: 200, body: { ok: true } });
+      expect(calls.map((e) => e.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
+      const restored = silent + min;
+      await control("advance", restored);
+      expect((await command("restore", 2)).status).toBe(200);
+      if (beats) {
+        await control("advance", restored + min);
+        expect((await event(heartbeat(root, 1, restored + min))).status).toBe(200);
+      }
+      // Within the window from the restore, nothing pages.
+      for (let i = 0; i < 3; i++) await control("alarm", restored + 2 * min - 1);
+      expect(calls).toHaveLength(5);
+      for (let now = restored + 2 * min; now <= restored + 2.5 * min; now += 30_000) {
+        await control("advance", now);
+        for (let i = 0; i < 3; i++) await control("alarm", now);
+      }
+      expect(calls.slice(5).map((e) => [e.kind, "severity" in e ? e.severity : null])).toEqual(expected);
+    });
+  });
+
+  it("never sends agent silence for hosts that beat only the candidate while the deployer retries the switch", async () => {
+    const t = target("live");
+    t.nodes[0]!.settings.checks.agent_silent = { enabled: true, severity: "critical", minutes: 2 };
+    let drained = false; // the provider holds the resolve until the end
+    await runtime({ bindings: fixture([t, target("shadow", 2)]), provider: async ({ effect, key: lookup }) =>
+      (effect?.kind === "resolve" || lookup) && !drained ? null : { ...confirmed, pageId: "page-1" } }, async (c) => {
+      const { activate, event, control, calls, status } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      const at = start + min, end = at + 5 * min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      // The switched host now beats only generation 2; the closing-out live writer hears nothing from it.
+      for (let now = at; now <= end; now += 30_000) {
+        if (now === end) drained = true;
+        await control("advance", now);
+        expect((await event(heartbeat(root, 2, now), key(root, 2))).status).toBe(200);
+        for (let i = 0; i < 3; i++) await control("alarm", now);
+        if (now < end) {
+          expect(await switchTo(c, now)).toEqual(closing);
+          // The candidate always holds a beat fresh enough for the final activation (< 2 min old).
+          expect((await status()).candidate?.heartbeats[root]?.at).toBe(now);
+        }
+      }
+      // Silence was detected in state but held: only the close-out was ever sent.
+      expect(await status()).toMatchObject({ activeSeverity: "critical", closingOut: { generation: 2 } });
+      expect(calls.map((e) => e.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
+      for (let i = 0; i < 3; i++) await control("alarm", end + 2 * min);
+      await control("advance", end + 2 * min);
+      expect((await event(heartbeat(root, 2, end + 2 * min), key(root, 2))).status).toBe(200);
+      expect(await status()).toMatchObject({ closingOut: { draining: 0 } });
+      expect(await switchTo(c, end + 2 * min)).toEqual({ status: 200, body: { ok: true } });
+      for (let i = 0; i < 3; i++) await control("alarm", end + 2 * min);
+      expect(calls.filter((e) => e.kind !== "resolve")).toHaveLength(4); // no open or page after the close-out
+      expect(await status()).toMatchObject({ generation: 2, mode: "shadow", closingOut: null });
+    });
+  });
+
+  it("does not re-page a stale host symptom when a closed-out writer is restored; fresh evidence still pages", async () => {
+    await runtime({ bindings: fixture([target("live"), target("shadow", 2)]) }, async (c) => {
+      const { activate, event, control, calls, status, command } = c;
+      await activate(); await event(host()); await control("alarm"); await control("alarm");
+      const at = start + min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      expect(await switchTo(c, at)).toEqual({ status: 200, body: { ok: true } });
+      // The one-shot clear reaches only the shadow writer; the retired live slot never hears it.
+      await control("advance", at + min);
+      expect((await event(host(at + min, false), key(root, 2))).status).toBe(200);
+      await control("advance", at + 2 * min);
+      expect((await command("restore", 2)).status).toBe(200);
+      expect((await event(heartbeat(root, 1, at + 2 * min))).status).toBe(200);
+      for (let i = 0; i < 3; i++) await control("alarm", at + 2 * min);
+      expect(calls.map((e) => e.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
+      expect(await status()).toMatchObject({ generation: 1, mode: "live", activeSeverity: null });
+      // A fresh report of the same symptom is new evidence and pages.
+      await control("advance", at + 3 * min);
+      expect((await event(host(at + 3 * min))).status).toBe(200);
+      for (let i = 0; i < 2; i++) await control("alarm", at + 3 * min);
+      expect(calls.slice(5).map((e) => [e.kind, "severity" in e ? e.severity : null])).toEqual([["open", "major"], ["page", "major"]]);
+    });
+  });
+
+  it("does not fence out settled edge minutes collected after the close-out", async () => {
+    await runtime({ bindings: fixture([web(target("live")), web(target("shadow", 2))]) }, async (c) => {
+      const { activate, event, control, status, command, calls } = c;
+      await activate();
+      const t0 = start + min;
+      await control("advance", t0); await event(host(t0));
+      for (let i = 0; i < 2; i++) await control("alarm", t0);
+      await event(host(t0 + 1000, false)); await control("alarm", t0 + 1000);
+      const ok = [2, 3, 4, 5, 6].map((m) => edge(start + m * min, 10));
+      expect(await control("edge", settle(start + 6 * min), batch(...ok))).toBe(true);
+      // Recovered: nothing is failing, but the incident stays open for the recovery period.
+      expect(await status()).toMatchObject({ activeSeverity: null, incidentGeneration: 1 });
+      expect((await status()).recoveredAt).not.toBeNull();
+      const at = start + 9 * min;
+      await ready(c, at);
+      expect(await switchTo(c, at)).toEqual(closing);
+      for (let i = 0; i < 4; i++) await control("alarm", at);
+      // A lagging collector delivers a settled failing minute that closed before the close-out.
+      expect(await control("edge", at + 30_000, batch(edge(start + 7 * min, 0, 20)))).toBe(true);
+      expect((await status()).activeSeverity).toBe("critical");
+      expect((await command("restore", 2)).status).toBe(200);
+      for (let i = 0; i < 6; i++) await control("alarm", at + 30_000);
+      expect(calls.filter((e) => e.generation > 1 && e.kind !== "note").map((e) => [e.kind, "severity" in e ? e.severity : null]))
+        .toEqual([["open", "critical"], ["page", "critical"]]);
+    });
+  });
+});
+
+it.each(["uncertain", "rejected"] as const)("does not page Critical again after a person closes an incident whose promotion note was held (%s)", async (hold) => {
+  const t = target("live");
+  t.nodes[0]!.settings.checks.container_restart = { enabled: true, severity: "critical" };
+  await runtime({ bindings: fixture([t]), provider: async ({ effect, sync, key }) => {
+    if (sync) return { ...confirmed, resolved: true };
+    if (key) return { disposition: "rejected" }; // the held note was never shown
+    if (!effect) return null;
+    if (effect.kind === "note") return { disposition: hold, retryAfterMs: 3 * 60 * min };
+    return { ...confirmed, pageId: effect.kind === "page" ? effect.id : undefined };
+  } }, async ({ activate, event, control, calls, status }) => {
+    await activate(); await event(host()); await control("alarm"); await control("alarm");
+    const at = start + min;
+    await control("advance", at);
+    await event({ ...pulse(at), payload: { ...pulse(at).payload, active: true } });
+    for (let i = 0; i < 4; i++) await control("alarm", at);
+    expect(calls.at(-1)).toMatchObject({ kind: "page", severity: "critical" });
+    // The person saw the Critical page and closed the incident; the sync learns it.
+    for (let i = 0; i < 6; i++) await control("alarm", at + 2 * min);
+    for (let i = 0; i < 6; i++) await control("alarm", at + 4 * 60 * min);
+    expect(calls.filter((e) => e.kind === "page" && e.severity === "critical")).toHaveLength(1);
+    expect(calls.filter((e) => e.kind === "open")).toHaveLength(1);
+    expect(await status()).toMatchObject({ incidentGeneration: 1 });
+  });
+});
+
+it("pages a correct-clock node's new failure inside a fast node's clock lead after its recovery", async () => {
+  const t = target("live");
+  t.nodes.push(target("live", 1, node).nodes[0]!);
+  await runtime({ bindings: fixture([t]) }, async ({ activate, event, control, calls, status }) => {
+    await activate(1, [root, node]);
+    const lead = 50_000; // the root agent's clock runs 50 s ahead
+    expect((await event(host(start + lead))).status).toBe(200);
+    await control("alarm"); await control("alarm");
+    await control("advance", start + min);
+    expect((await event(host(start + min + lead, false))).status).toBe(200);
+    await control("alarm", start + min);
+    expect(await status()).toMatchObject({ activeSeverity: null, recoveredAt: start + min });
+    // Real time 20 s after the root's clear, which its clock stamped 50 s ahead.
+    await control("advance", start + min + 20_000);
+    expect((await event(host(start + min + 20_000, true, node), key(node))).status).toBe(200);
+    for (let i = 0; i < 3; i++) await control("alarm", start + min + 20_000);
+    expect(calls.filter((e) => e.kind === "page").map((e) => [e.kind, e.severity])).toEqual([["page", "major"], ["page", "major"]]);
+    expect(await status()).toMatchObject({ activeSeverity: "major", pendingSeverity: "major" });
   });
 });

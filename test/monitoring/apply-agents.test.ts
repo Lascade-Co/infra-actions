@@ -3,8 +3,10 @@ import type { PlanOp } from "../../src/core/plan.js";
 import { createAgentApplier, type AgentApplyDeps, type ApprovedAgentChange, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { canonicalJson, configHash, type ConfigHashInput } from "../../src/monitoring/canonical.js";
 import type { Remote, RemoteOperation, RemoteStatus } from "../../src/monitoring/installer.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import type { AgentIdentity, AgentState } from "../../src/monitoring/plan.js";
-import type { ServiceRollout } from "../../src/monitoring/worker-deploy.js";
+import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
+import { CLOSE_OUT_WAIT_MS, type ServiceRollout } from "../../src/monitoring/worker-deploy.js";
 
 const sha = "a".repeat(40), digest = "b".repeat(64);
 const before = { version: "1.0.0", configHash: "c".repeat(64) };
@@ -17,7 +19,7 @@ function fixture() {
   const calls: string[] = [];
   const writes: Array<{ node: string; operation: RemoteOperation; body: unknown }> = [];
   const trusted = { sha, oneUptimeObserve: false, inventory: new Map<string, ApplyEnrollment>(), wanted: new Set<string>(),
-    changes: new Map<string, ApprovedAgentChange>() };
+    changes: new Map<string, ApprovedAgentChange>(), forget: new Set<string>() };
   const stored = new Map<string, ApplyEnrollment>();
   const access = new Map<string, { derived: boolean; independent: boolean; revision: string; block?: "denied" | "revoked" }>();
   const frozen = new Set<string>();
@@ -55,6 +57,7 @@ function fixture() {
         return "committed";
       },
       clear: async (node) => { calls.push(`clear:${node}`); stored.delete(node); },
+      forget: async (node) => { calls.push(`forget:${node}`); stored.delete(node); },
     },
     cleanup: {
       quiesce: async (node) => { calls.push(`quiesce:${node}`); },
@@ -177,13 +180,42 @@ describe("approved agent apply", () => {
     expect(proofs).toEqual([originalTime + 155_000]);
   });
 
-  it.each([undefined, -1, 1])("never substitutes dispatch time for missing or implausible switch evidence (%s)", async (offset) => {
+  it.each([undefined, -1, MAX_CLOCK_SKEW_MS + 1])("never substitutes dispatch time for missing or implausible switch evidence (%s)", async (offset) => {
     const f = fixture(); f.deploy();
     const dispatch = f.deps.now();
     f.deps.transportEvidence = () => ({ switchedAt: offset === undefined ? undefined : dispatch + offset });
     expect(notes(await f.apply())).toContain("trusted switch timestamp");
     expect(f.calls).not.toContain(`activate:${name}`);
     expect(mutations(f).map((w) => w.operation)).toEqual(["install", "rollback"]);
+  });
+
+  it.each([1, 30_000, MAX_CLOCK_SKEW_MS])("tolerates a node clock %i ms ahead of the runner through heartbeat proof and commit", async (ahead) => {
+    const f = fixture(); f.deploy();
+    const proofs: number[] = [];
+    f.deps.transportEvidence = (reply) => {
+      const evidence = (reply as RemoteStatus & { evidence?: { switchedAt?: number } }).evidence;
+      return evidence?.switchedAt === undefined ? evidence : { switchedAt: evidence.switchedAt + ahead };
+    };
+    // The node stamps its heartbeat on the same fast clock as its switch, 1 ms after it.
+    f.deps.heartbeat = async ({ node, service, ready: state, after }) => {
+      f.advance(1);
+      return { node, service, ...state, at: after + 1, authenticated: true };
+    };
+    const activate = f.deps.worker.activate;
+    f.deps.worker.activate = async (node, proof) => { proofs.push(proof.switchedAt); await activate(node, proof); };
+    const dispatch = f.deps.now();
+    const result = await f.apply();
+    expect(result.failed).toEqual([]);
+    expect(result.applied).toHaveLength(1);
+    expect(proofs).toEqual([dispatch + ahead]); // Forwarded as the node reported it, never clamped.
+    expect(f.stored.get(name)).toMatchObject({ deployed: { version: "1.2.0" } });
+  });
+
+  it("refuses a heartbeat stamped beyond the clock-skew allowance", async () => {
+    const f = fixture(); f.deploy();
+    f.deps.heartbeat = async ({ node, service, ready: state }) => ({ node, service, ...state, at: f.deps.now() + MAX_CLOCK_SKEW_MS + 1, authenticated: true });
+    expect(notes(await f.apply())).toContain("no fresh authenticated heartbeat");
+    expect(f.calls).not.toContain(`activate:${name}`);
   });
 
   it.each(["first install", "mixed service cohort"] as const)("holds an authenticated no-op race during %s", async (scenario) => {
@@ -405,6 +437,32 @@ describe("approved agent apply", () => {
     for (const node of [name, other]) expect(!!f.stored.get(node)?.transition).toBe(variant === "unknown-before-commit");
   });
 
+  // A live-to-shadow switch: the Worker closes out the live writer's incidents while the deployer waits.
+  it("commits a cohort whose Worker activation waited out a live close-out", async () => {
+    const f = fixture(); const { op } = f.deploy();
+    const activate = f.deps.worker.activate;
+    f.deps.worker.activate = async (node, proof) => { f.advance(CLOSE_OUT_WAIT_MS); await activate(node, proof); };
+    const result = await f.apply();
+    expect(result.failed).toEqual([]);
+    expect(result.applied).toEqual([op]);
+    expect(f.calls.filter((c) => c.startsWith("restore:"))).toEqual([]);
+  });
+
+  it("holds the cohort, restoring nothing, when the close-out wait runs out", async () => {
+    const f = fixture(); f.deploy();
+    f.deps.worker.activate = async () => {
+      f.advance(CLOSE_OUT_WAIT_MS);
+      f.rollouts.get(name)!.state = "activation-pending";
+      throw Object.assign(new Error("still closing out"), { code: "activation-pending" });
+    };
+    const result = await f.apply();
+    expect(result.applied).toEqual([]);
+    expect(notes(result)).toContain("activation is pending");
+    expect(f.calls.filter((c) => c.startsWith("restore:"))).toEqual([]);
+    expect(mutations(f).map((w) => w.operation)).toEqual(["install"]); // No host rollback or removal either.
+    expect(f.stored.get(name)).toMatchObject({ transition: { generation: 2 } });
+  });
+
   it.each(["state", "error"] as const)("keeps the whole cohort journal on a lost activation reply reported by %s", async (channel) => {
     const f = fixture(), sibling = "sibling.example.test", later = "later.example.test";
     f.deploy(name, before); f.deploy(sibling, before, name); f.deploy(later);
@@ -606,6 +664,94 @@ describe("approved agent cleanup", () => {
       expect(f.calls.filter((c) => c.startsWith("install:"))).toEqual([`install:${name}`]);
       expect(f.stored.get(name)).toMatchObject({ managed: true, deployed: { version: "1.2.0" } });
       for (const field of ["retained", "tombstone", "cleanup"]) expect(f.stored.get(name)).not.toHaveProperty(field);
+    });
+
+    it("forgets a gone droplet's marker with no SSH, revocation or installer access", async () => {
+      const f = fixture();
+      f.trusted.inventory.set(name, { ...marker }); f.stored.set(name, { ...marker });
+      f.trusted.forget.add(name);
+      const result = await f.apply();
+      expect(result.failed).toEqual([]);
+      expect(notes(result)).toMatch(/instance is gone or replaced; a snapshot/);
+      expect(f.calls).toEqual([`forget:${name}`]);
+      expect(f.writes).toEqual([]);
+      expect(f.stored.has(name)).toBe(false);
+    });
+
+    it("forgets a replaced droplet's marker before installing the replacement fresh", async () => {
+      const f = fixture();
+      f.trusted.inventory.set(name, { ...marker }); f.stored.set(name, { ...marker });
+      f.trusted.forget.add(name);
+      const { op } = f.deploy();
+      const result = await f.apply();
+      expect(result.failed).toEqual([]);
+      expect(result.applied).toEqual([op]);
+      expect(f.calls.slice(0, 2)).toEqual([`forget:${name}`, `status:${name}`]);
+      expect(f.stored.get(name)).toMatchObject({ managed: true, deployed: { version: "1.2.0" } });
+      for (const field of ["retained", "tombstone", "cleanup"]) expect(f.stored.get(name)).not.toHaveProperty(field);
+    });
+
+    it("forgets a replaced droplet's marker before installing the replacement fresh in another service", async () => {
+      const f = fixture();
+      const other = { ...marker, service: "old-root.example.test" };
+      f.trusted.inventory.set(name, other); f.stored.set(name, other);
+      f.trusted.forget.add(name);
+      const { op } = f.deploy();
+      const result = await f.apply();
+      expect(result.failed).toEqual([]);
+      expect(result.applied).toEqual([op]);
+      expect(f.calls.slice(0, 2)).toEqual([`forget:${name}`, `status:${name}`]);
+      expect(f.stored.get(name)).toMatchObject({ managed: true, service: name, deployed: { version: "1.2.0" } });
+    });
+
+    it("through the real journal: a replaced droplet's marker is forgotten and the replacement commits bound to its own ID", async () => {
+      let data = new Map<string, unknown>();
+      const storage: RolloutStorage = { async transaction(body) {
+        const working = new Map(data);
+        const result = await body({ get: async (k) => structuredClone(working.get(k)), put: async (k, v) => { working.set(k, structuredClone(v)); } });
+        data = working;
+        return result;
+      } };
+      const roster = (id: number) => [{ service: name, storage, nodes: [name], instanceIds: new Map([[name, id]]) }];
+      const original = await openRolloutJournal(sha, roster(101));
+      const entry = { managed: true, service: name, credentialGeneration: 2 };
+      await original.inventory.save(name, { ...entry, transition: { generation: 1, candidate: before, startedAt: 1 } });
+      await original.inventory.save(name, entry);
+      for (const cleanup of [undefined, "quiescing", "quiesced"] as const) await original.inventory.save(name, { ...entry, tombstone: true, ...(cleanup ? { cleanup } : {}) });
+      for (const cleanup of ["removed", "node-revoked", "retained"] as const) await original.inventory.save(name, { ...entry, tombstone: true, cleanup, retained: true });
+
+      const session = await openRolloutJournal(sha, roster(103)); // Today's roster: the replacement instance.
+      const f = fixture();
+      f.trusted.inventory.set(name, session.observed.get(name)!);
+      f.trusted.forget.add(name);
+      const { op } = f.deploy();
+      f.deps.inventory = session.inventory;
+      const activate = f.deps.worker.activate;
+      f.deps.worker.activate = async (node, proof) => {
+        await session.journal.begin({ service: name, generation: 2, hash: "e".repeat(64), previous: null, previousHash: null, approvedSha: sha });
+        await activate(node, proof);
+      };
+      const result = await f.apply();
+      expect(result.failed).toEqual([]);
+      expect(result.applied).toEqual([op]);
+      const reopened = await openRolloutJournal(sha, roster(103));
+      expect(reopened.instanceIds).toEqual(new Map([[name, 103]]));
+      expect(reopened.observed.get(name)).toMatchObject({ deployed: { version: "1.2.0" } });
+      expect(reopened.observed.get(name)).not.toHaveProperty("retained");
+    });
+
+    it.each(["unfinished", "removal", "frozen", "unsupported"] as const)("refuses to forget a marker that is %s", async (why) => {
+      const f = fixture();
+      const entry = why === "unfinished" ? { ...marker, cleanup: "node-revoked" as const } : { ...marker };
+      f.trusted.inventory.set(name, entry); f.stored.set(name, entry);
+      f.trusted.forget.add(name);
+      if (why === "removal") f.trusted.changes.set(name, { kind: "remove", held: true });
+      if (why === "frozen") f.frozen.add(name);
+      if (why === "unsupported") delete f.deps.inventory.forget;
+      const result = await f.apply();
+      expect(result.failed).not.toEqual([]);
+      expect(f.calls).toEqual([]);
+      expect(f.stored.get(name)).toEqual(entry);
     });
 
     it("keeps the marker when an install over retained data fails before any switch", async () => {

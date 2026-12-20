@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fixture, hash, heartbeatOrigin, heartbeatPathToken, heartbeatSecret, heartbeatUrl, min, read, runtime, start, write } from "./runtime.js";
+import { fixture, hash, heartbeatOrigin, heartbeatPathToken, heartbeatSecret, heartbeatUrl, min, read, runtime, start, target, write } from "./runtime.js";
 
 const tick = start + min;
 
@@ -96,6 +96,34 @@ describe("scheduled pipeline heartbeat", () => {
       await c.control("cron", tick);
       expect(c.heartbeatResponses).toEqual([307]); // Every other outbound attempt fails the runtime harness.
       expect(c.calls).toEqual([]);
+    });
+  });
+});
+
+describe("Worker heartbeat before the first activation", () => {
+  it("pings once every coordinator answered, even with nothing active yet", async () => {
+    await runtime({}, async (c) => {
+      await c.control("cron", tick);
+      await c.prepare(1, tick);
+      await c.control("cron", tick + min);
+      expect(c.heartbeatResponses).toEqual([204, 204]);
+      expect(c.calls).toEqual([]);
+    });
+  });
+
+  it("still withholds it when a coordinator is unavailable", async () => {
+    const other = "other.example.test";
+    await runtime({ bindings: fixture([target(), target("shadow", 1, other)]), broken: other }, async (c) => {
+      await c.control("cron", tick);
+      expect(c.heartbeatResponses).toEqual([]);
+      expect(c.calls).toEqual([]);
+    });
+  });
+
+  it("still sends nothing when no service is configured", async () => {
+    await runtime({ bindings: fixture([]) }, async (c) => {
+      await c.control("cron", tick);
+      expect(c.heartbeatResponses).toEqual([]);
     });
   });
 });
