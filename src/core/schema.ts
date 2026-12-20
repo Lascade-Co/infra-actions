@@ -1,4 +1,4 @@
-// JSON Schema validation (ajv, draft-07) of the three file kinds, with error messages a
+// JSON Schema validation (ajv, draft-07) of the file kinds and the monitoring contracts, with error messages a
 // person can act on: dotted path, what was wrong, and the allowed values.
 //
 // Schemas are read from schema/ at run time, relative to this file, so the same code works
@@ -7,7 +7,8 @@
 import { readFileSync } from "node:fs";
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
 
-export type SchemaKind = "droplet" | "profile" | "account";
+export type SchemaKind = "droplet" | "profile" | "account" | "monitoring" | "agent-release" | "monitoring-event";
+const SCHEMA_KINDS: readonly SchemaKind[] = ["droplet", "profile", "account", "monitoring", "agent-release", "monitoring-event"];
 
 const SCHEMA_DIR = new URL("../../schema/", import.meta.url);
 
@@ -15,21 +16,31 @@ export function readSchema(kind: SchemaKind): Record<string, unknown> {
   return JSON.parse(readFileSync(new URL(`${kind}.schema.json`, SCHEMA_DIR), "utf8")) as Record<string, unknown>;
 }
 
-let validators: Record<SchemaKind, ValidateFunction> | undefined;
+let registry: { ajv: Ajv; ids: Map<SchemaKind, string> } | undefined;
 
-function getValidators(): Record<SchemaKind, ValidateFunction> {
-  if (validators) return validators;
+function getRegistry() {
+  if (registry) return registry;
   const ajv = new Ajv({ allErrors: true, verbose: true, strict: true, strictTypes: false, strictRequired: false, useDefaults: false });
   // Annotation: a human message for a schema whose own errors would be unhelpful (oneOf, if/then, not).
   ajv.addKeyword({ keyword: "x-error", schemaType: "string" });
   // Annotation: what each value of a multi-value enum means (shown as help by the staff UI).
   ajv.addKeyword({ keyword: "x-enum-descriptions", schemaType: "object" });
-  validators = {
-    droplet: ajv.compile(readSchema("droplet")),
-    profile: ajv.compile(readSchema("profile")),
-    account: ajv.compile(readSchema("account")),
-  };
-  return validators;
+  // Preload all trusted reference targets. Ajv only resolves these local copies.
+  const ids = new Map<SchemaKind, string>();
+  for (const kind of SCHEMA_KINDS) {
+    const schema = readSchema(kind);
+    if (typeof schema.$id !== "string") throw new Error(`schema ${kind} is missing $id`);
+    ids.set(kind, schema.$id);
+    ajv.addSchema(schema);
+  }
+  return registry = { ajv, ids };
+}
+
+function validatorFor(kind: SchemaKind, fragment = ""): ValidateFunction {
+  const { ajv, ids } = getRegistry();
+  const validator = ajv.getSchema(`${ids.get(kind)}${fragment}`);
+  if (!validator) throw new Error(`missing schema: ${kind}${fragment}`);
+  return validator;
 }
 
 export interface SchemaIssue {
@@ -108,7 +119,54 @@ function messageOf(e: ErrorObject): string {
  * "must match then schema" of if/then is dropped (its then-errors carry the message).
  */
 export function validate(kind: SchemaKind, data: unknown): SchemaIssue[] {
-  const v = getValidators()[kind];
+  const issues = issuesOf(validatorFor(kind), data);
+  if (issues.length || kind === "profile") return issues;
+  if (kind === "account" || kind === "droplet") {
+    const monitoring = (data as Record<string, unknown>).monitoring;
+    return monitoring === undefined ? [] : plainDataIssues(monitoring, ["monitoring"]);
+  }
+  return plainDataIssues(data);
+}
+
+/** Validate complete settings after profile resolution, not a partial override. */
+export function validateMonitoringSettings(data: unknown): SchemaIssue[] {
+  const issues = issuesOf(validatorFor("monitoring", "#/definitions/settings"), data);
+  return issues.length ? issues : plainDataIssues(data);
+}
+
+/**
+ * Check the already shape-validated, depth-bounded subtree. JSON Schema assumes JSON:
+ * an empty-looking JS Set, Map or Date can satisfy one of our closed object schemas.
+ */
+function plainDataIssues(data: unknown, path: Array<string | number> = []): SchemaIssue[] {
+  function firstNonPlain(value: unknown, at: Array<string | number>): SchemaIssue | undefined {
+    if (value === null || typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return undefined;
+    if (typeof value === "object") {
+      const proto: unknown = Object.getPrototypeOf(value);
+      const array = Array.isArray(value);
+      if (array ? proto === Array.prototype : proto === Object.prototype || proto === null) {
+        for (const [key, item] of Object.entries(value)) {
+          const bad = firstNonPlain(item, [...at, array ? Number(key) : key]);
+          if (bad) return bad;
+        }
+        return undefined;
+      }
+    }
+    return { segments: at, path: dottedPath(at), message: "must be plain JSON data" };
+  }
+  const issue = firstNonPlain(data, path);
+  return issue ? [issue] : [];
+}
+
+/** Public-agent shape only; endpoint authentication, timestamps and replay checks are separate. */
+export function validateAgentObservation(data: unknown): SchemaIssue[] {
+  const issues = validate("monitoring-event", data);
+  if (issues.length) return issues;
+  const { kind } = data as { kind: string };
+  return kind === "heartbeat" || kind === "host" ? [] : [{ segments: ["kind"], path: "kind", message: "only heartbeat and host are accepted from agents" }];
+}
+
+function issuesOf(v: ValidateFunction, data: unknown): SchemaIssue[] {
   if (v(data)) return [];
   const errs = v.errors ?? [];
   const out: SchemaIssue[] = [];

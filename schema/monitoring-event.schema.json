@@ -1,0 +1,221 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring-event.schema.json",
+  "title": "Monitoring observation v1",
+  "description": "Closed coordinator observation; agents may submit only heartbeat and host events.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "id", "service", "node", "at", "kind", "payload"],
+  "properties": {
+    "v": {"description": "Contract version, always 1.", "const": 1},
+    "id": {"$ref": "#/definitions/id", "description": "Stable observation ID for deduplication."},
+    "service": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain", "description": "Canonical logical service name."},
+    "node": {
+      "$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain",
+      "description": "Canonical node name, or the service root on internal events."
+    },
+    "at": {"$ref": "#/definitions/time", "description": "UTC observation time in epoch milliseconds."},
+    "kind": {
+      "description": "Observation kind.",
+      "enum": ["heartbeat", "host", "edge", "tick"],
+      "x-enum-descriptions": {
+        "heartbeat": "Agent heartbeat.",
+        "host": "Agent host evidence.",
+        "edge": "Internal edge summary.",
+        "tick": "Internal deadline."
+      }
+    },
+    "payload": {"description": "Payload shape selected by kind.", "type": "object"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "heartbeat"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/definitions/heartbeat"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "host"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/definitions/host"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "edge"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/definitions/edge"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "tick"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/definitions/tick"}}}
+    }
+  ],
+  "definitions": {
+    "id": {
+      "description": "Bounded opaque identifier without spaces, slashes or URLs.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+      "maxLength": 128
+    },
+    "time": {"description": "UTC epoch milliseconds.", "type": "integer", "minimum": 0, "maximum": 8640000000000000},
+    "count": {
+      "description": "Nonnegative count, at most the maximum safe integer.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "route": {
+      "description": "Redacted route template (e.g. /orders/{order_id}/), unknown or overflow; never raw paths or query strings.",
+      "type": "string",
+      "pattern": "^(?:unknown|overflow|/(?:[A-Za-z_][A-Za-z0-9_-]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})(?:/(?:[A-Za-z_][A-Za-z0-9_-]*|\\{[A-Za-z_][A-Za-z0-9_]*\\}))*/?|/)$",
+      "maxLength": 200
+    },
+    "traceId": {
+      "description": "Nonzero W3C trace identifier in 32 lowercase hex digits.",
+      "type": "string",
+      "pattern": "^(?!0{32}$)[0-9a-f]{32}$"
+    },
+    "heartbeat": {
+      "description": "Agent heartbeat and readiness data.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "configHash", "bootId", "features", "telemetryDrops", "recordingBytes"],
+      "properties": {
+        "version": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/agent-release.schema.json#/definitions/version", "description": "Running agent release version."},
+        "configHash": {
+          "$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/agent-release.schema.json#/definitions/digest",
+          "description": "Digest of the canonical non-secret configuration."
+        },
+        "bootId": {"$ref": "#/definitions/id", "description": "Opaque ID of the running agent boot."},
+        "features": {
+          "description": "Diagnostic features actually active on the node.",
+          "type": "array",
+          "items": {
+            "description": "One active feature.",
+            "enum": ["host_metrics", "docker_events", "container_logs", "gunicorn_logs", "traces", "local_recording"],
+            "x-enum-descriptions": {
+              "host_metrics": "Host metrics.",
+              "docker_events": "Docker lifecycle events.",
+              "container_logs": "Container logs.",
+              "gunicorn_logs": "Gunicorn logs.",
+              "traces": "Traces and request statistics.",
+              "local_recording": "Local recording."
+            }
+          },
+          "maxItems": 6,
+          "uniqueItems": true
+        },
+        "telemetryDrops": {"$ref": "#/definitions/count", "description": "Count of telemetry records dropped since startup."},
+        "recordingBytes": {"$ref": "#/definitions/count", "description": "Bytes currently occupied by local recording."}
+      }
+    },
+    "host": {
+      "description": "Bounded sanitized evidence from the node.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal", "active", "workload"],
+      "properties": {
+        "signal": {
+          "description": "Reported host evidence.",
+          "enum": ["container_restart", "memory_high", "request_stalled"],
+          "x-enum-descriptions": {
+            "container_restart": "Unexpected task failure or restart.",
+            "memory_high": "High memory usage.",
+            "request_stalled": "A redacted request start without a completion while the completion stream is healthy."
+          }
+        },
+        "active": {"description": "Whether the symptom is active.", "type": "boolean"},
+        "workload": {
+          "description": "Exact approved stack/service, or host for node-wide evidence.",
+          "anyOf": [{"const": "host"}, {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/workload"}]
+        },
+        "taskId": {"$ref": "#/definitions/id", "description": "Opaque task ID, not a container name."},
+        "exitCode": {"description": "Known exit status.", "type": "integer", "minimum": 0, "maximum": 255},
+        "oom": {"description": "Whether an out-of-memory condition was observed; omit when unknown.", "type": "boolean"},
+        "cpuPct": {
+          "description": "CPU percentage; can exceed 100 when more than one core is in use.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "memoryPct": {"description": "Percentage of the applicable memory budget.", "type": "number", "minimum": 0, "maximum": 100},
+        "traceIds": {
+          "description": "Bounded trace correlation IDs.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/traceId", "description": "One trace identifier."},
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "route": {"$ref": "#/definitions/route", "description": "Redacted route template associated with this evidence."},
+        "release": {"$ref": "#/definitions/id", "description": "Opaque workload release identifier, never a URL."}
+      }
+    },
+    "edgeHost": {
+      "description": "One hostname summary in a minute.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "ok", "app4xx", "blocked", "rateLimited", "aborted", "failed", "topRoutes"],
+      "properties": {
+        "name": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain", "description": "One approved hostname."},
+        "ok": {"$ref": "#/definitions/count", "description": "Successful and redirected requests."},
+        "app4xx": {"$ref": "#/definitions/count", "description": "Application 4xx responses excluding rate limits."},
+        "blocked": {"$ref": "#/definitions/count", "description": "Requests blocked at the edge."},
+        "rateLimited": {"$ref": "#/definitions/count", "description": "Rate-limited requests."},
+        "aborted": {"$ref": "#/definitions/count", "description": "Aborted requests."},
+        "failed": {"$ref": "#/definitions/count", "description": "Failed requests including edge timeouts."},
+        "topRoutes": {
+          "description": "Bounded redacted routes with failed requests.",
+          "type": "array",
+          "items": {
+            "description": "Failure count for one route template.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["route", "failed"],
+            "properties": {
+              "route": {"$ref": "#/definitions/route", "description": "An approved redacted route template."},
+              "failed": {"$ref": "#/definitions/count", "description": "Failed responses for this template."}
+            }
+          },
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      }
+    },
+    "edge": {
+      "description": "Internal edge evaluator observation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minute", "quality", "hosts"],
+      "properties": {
+        "minute": {
+          "description": "Start of a closed UTC minute in epoch milliseconds.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8640000000000000,
+          "multipleOf": 60000
+        },
+        "quality": {
+          "description": "Confidence in the sample.",
+          "enum": ["complete", "idle", "unknown"],
+          "x-enum-descriptions": {
+            "complete": "A complete sample for the minute.",
+            "idle": "No qualifying traffic in a complete sample.",
+            "unknown": "Incomplete sample; not evidence of health."
+          }
+        },
+        "hosts": {
+          "description": "Bounded summaries of approved hostnames.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/edgeHost", "description": "One hostname summary."},
+          "maxItems": 128,
+          "uniqueItems": true
+        }
+      }
+    },
+    "tick": {
+      "description": "Internal coordinator deadline.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "deadline"],
+      "properties": {
+        "generation": {"$ref": "#/definitions/count", "description": "Alarm generation."},
+        "deadline": {"$ref": "#/definitions/time", "description": "Deadline carried by the alarm."}
+      }
+    }
+  }
+}

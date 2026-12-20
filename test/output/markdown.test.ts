@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { PlanOp } from "../../src/core/plan.js";
+import { loadInfraFiles } from "../../src/core/loader.js";
+import { exampleFiles } from "../helpers.js";
 import {
   EXPIRY_WARN_DAYS,
   PR_COMMENT_MARKER,
+  PR_COMMENT_MAX,
+  renderLogLine,
   renderApplySummary,
   renderDetail,
   renderDriftReport,
   renderPrComment,
+  renderTelegram,
 } from "../../src/output/index.js";
 import { freezeOps } from "../../src/engine.js";
 import { applyReport, checkReport, cleanReport, driftReport, op, OPS, stoppedReport } from "./fixtures.js";
@@ -178,6 +183,95 @@ describe("renderPrComment", () => {
     expect(md).toContain("- `droplets/bad.example.com.yaml:3` `web.origin`: must be a URL");
     expect(md).toContain("- observe oneuptime: **failed**: ApiError: oneuptime GET /monitor: HTTP 503");
     expect(md).toContain("- plan firewall: **not-implemented**");
+  });
+
+  it("does not suggest a phone escalation for a single-level nonrepeating policy, including observe mode", () => {
+    const r = cleanReport("check");
+    r.plans.push({ module: "oneuptime", unchanged: 0, diagnostics: [], ops: [op({
+      provider: "oneuptime", module: "oneuptime", kind: "on-call-policy", key: "0123456789ab-minor",
+      action: "report", heldAction: "create", reason: "observe mode: nothing will be written, would create: missing policy",
+      after: { repeat: false, repeatTimes: 0, rules: [{ name: "Minor Telegram", order: 1, escalateAfterInMinutes: 15, users: ["dev@example.com"] }] },
+    })] });
+    const md = renderPrComment(r);
+    expect(md).toContain("Minor Telegram: dev@example.com; no escalation or repeats");
+    expect(md).not.toMatch(/next level|after 15 min|phone/i);
+  });
+
+  it("distinguishes a nonrepeating second level from a repeated chain", () => {
+    const r = cleanReport("check");
+    r.plans.push({ module: "oneuptime", unchanged: 0, diagnostics: [], ops: [op({
+      provider: "oneuptime", module: "oneuptime", kind: "on-call-policy", key: "0123456789ab-major",
+      after: { repeat: false, repeatTimes: 0, rules: [
+        { name: "Telegram", order: 1, escalateAfterInMinutes: 15, users: ["dev@example.com"] },
+        { name: "Phone", order: 2, escalateAfterInMinutes: 30, users: ["dev@example.com"] },
+      ] },
+    })] });
+    const md = renderPrComment(r);
+    expect(md).toContain("next level after 15 min, no repeats");
+    expect(md).not.toContain("or repeat after");
+  });
+
+  it.each(["installer token", "unresolved alias"])('does not reproduce pasted values from the loader: %s', async (problem) => {
+    const files = await exampleFiles();
+    const raw = "client-secret-do-not-repeat";
+    const account = files["account.yaml"]!;
+    files["account.yaml"] = problem === "installer token"
+      ? account.replace("  service_tokens:", `  service_tokens:\n    infra-monitoring: ${raw}`)
+      : `${account}\nmonitoring: *${raw}\n`;
+    const { diagnostics, config } = loadInfraFiles(files);
+    expect(config).toBeUndefined();
+    expect(diagnostics.some((d) => d.message.includes(raw))).toBe(true);
+    const r = { ...cleanReport("check"), diagnostics };
+    for (const text of [renderPrComment(r), renderDetail({ ...r, mode: "validate" }), renderApplySummary(r), renderDriftReport(r), ...renderTelegram(r)]) {
+      expect(text).toContain("account.yaml");
+      expect(text).not.toContain(raw);
+      if (problem === "installer token") expect(text).toContain("cloudflare.service_tokens.infra-monitoring");
+      else expect(text).toContain("YAML");
+    }
+    expect(renderLogLine(r)).not.toMatch(/account\.yaml|client-secret/);
+  });
+
+  it("bounds even an oversized error and required-warning section, with honest omissions and counts", () => {
+    const r = cleanReport("check");
+    r.diagnostics = Array.from({ length: 400 }, (_, i) => ({
+      code: i % 2 ? "schema" : "cloudflare-awaiting-cutover", level: i % 2 ? "error" : "warning", message: `issue ${i} ${"x".repeat(800)}`,
+    }));
+    const md = renderPrComment(r);
+    expect(md.length).toBeLessThanOrEqual(PR_COMMENT_MAX);
+    expect(md.startsWith(PR_COMMENT_MARKER)).toBe(true);
+    expect(md).toContain("Errors: 200 · Warnings: 200");
+    expect(md).toMatch(/Detail truncated:.*(omitted|not shown)/i);
+    expect(md).not.toContain("errors above are complete");
+    balanced(md);
+  });
+
+  it("keeps locations but not raw monitoring diagnostic payloads or untrusted schema values in summaries", () => {
+    const r = cleanReport("check");
+    r.diagnostics.push(
+      { level: "error", code: "schema", file: "monitoring/web.yaml", line: 4, path: "diagnostics[\"secret-raw-key\"]", message: 'unknown key "secret-raw-key"' },
+      { level: "error", code: "schema", file: "account.yaml", path: "monitoring.agent.version", message: '"secret-raw-pin" is not valid' },
+      { level: "warning", code: "monitoring-status", file: "droplets/a.example.com.yaml", message: "Authorization: Bearer secret-raw-payload" },
+      { level: "warning", code: "monitoring-workloads", file: "droplets/b.example.com.yaml", message: "token=secret-raw-evidence" },
+    );
+    for (const text of [renderPrComment(r), renderApplySummary(r), renderDriftReport(r), renderDetail({ ...r, mode: "validate" }), renderTelegram(r).join("\n")]) {
+      expect(text).toContain("monitoring/web.yaml:4");
+      expect(text).toContain("monitoring.agent.version");
+      expect(text).not.toMatch(/secret-raw|Bearer/);
+    }
+  });
+
+  it("keeps safe field paths and explains inactive inputs without echoing arbitrary text", () => {
+    const r = cleanReport("check");
+    r.diagnostics.push(
+      { level: "error", code: "monitoring-settings", path: "monitoring.checks.memory_high", message: 'missing required key "severity"' },
+      { level: "warning", code: "monitoring-dependency", path: "monitoring.checks.restart_loop", message: "raw payload" },
+      { level: "warning", code: "monitoring-workloads", path: "monitoring.workloads", message: "Inactive without exact stack/service selectors: docker_events, traces" },
+    );
+    const text = renderPrComment(r);
+    expect(text).toContain('`monitoring.checks.memory_high`: missing required key "severity"');
+    expect(text).toContain("restart_loop is inactive");
+    expect(text).toContain("Inactive without exact stack/service selectors: docker_events, traces");
+    expect(text).not.toContain("raw payload");
   });
 
   it("says when merging changes nothing", () => {

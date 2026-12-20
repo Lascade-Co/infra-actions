@@ -36,6 +36,7 @@ import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
 import { newReport, PublicCodeError, reportPassed, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
+import { previewMonitoring } from "./monitoring/preview.js";
 import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { buildSnapshot } from "./snapshot/index.js";
@@ -300,6 +301,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   // (below); apply and drift run on main and trust main's account.yaml.
   let ouTrusted: string | undefined = mode === "check" ? undefined : originOf(config.account.oneuptime?.url);
   let ouUntrusted: string | undefined;
+  // Declared before ctx: monitoringReview reads it, and a module may call that while it is created.
+  let base: InfraConfig | undefined;
   const ctx: RunContext = {
     mode,
     account: config.account,
@@ -311,13 +314,14 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     allowWrites: mode === "apply",
     now,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
+    // Reviewed intent only exists against a loaded base whose preview ran (step 2 below).
+    monitoringReview: () => (base && report.monitoring) || undefined,
   };
   const modules = (opts.modules ?? createModules)(ctx);
 
   // 2. Offline checks.
   const checked = await stages.run("checks", () => modules.checks.checkConfig(config));
   if (checked.ok) report.diagnostics.push(...checked.value);
-  let base: InfraConfig | undefined;
   if (opts.baseDir) {
     const b = await stages.run("load base", () => loadInfraDir(opts.baseDir!));
     if (b.ok && b.value.config) base = b.value.config;
@@ -326,6 +330,13 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   if (mode === "check") {
     ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);
     if (!ouUntrusted) ouTrusted = originOf(config.account.oneuptime?.url);
+  }
+
+  // Compare the complete checkouts once, even if observation fails or apply re-plans.
+  const optedIn = (c: InfraConfig) => c.droplets.some(({ file }) => file.monitoring !== undefined);
+  if (optedIn(config) || (base && optedIn(base))) {
+    const preview = await stages.run("preview monitoring", () => previewMonitoring(base, config));
+    if (preview.ok) report.monitoring = preview.value;
   }
 
   // 3. Observe the droplets and build the desired state.
@@ -368,6 +379,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   const record = (desired: DesiredState, all: Planned[]) => {
     report.unmanaged = desired.unmanaged.map((d: ObservedDroplet) => ({ id: d.id, name: d.name, region: d.region }));
     report.plans = all.filter((p) => p.plan).map((p) => p.plan!);
+    // A measured drift report carries counts, not the check/apply node-by-node intent.
+    if (mode === "drift" && report.plans.some((p) => p.monitoringDrift)) delete report.monitoring;
     report.credentials = all.flatMap((p) => (p.provider.credentials && p.observed !== undefined ? p.provider.credentials(p.observed) : []));
   };
 
@@ -416,6 +429,12 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       if (oneuptime && config.account.oneuptime && !ouWritable) {
         // observe mode: its changes are report ops already (observeModeOps); never call its apply.
         stages.skip(`apply ${p.provider.module}`, `${OBSERVE_MODE_REASON} to OneUptime (account.yaml oneuptime.mode is not apply)`);
+        return true;
+      }
+      if (p.provider.module === "monitoring" && !ready.length && !notReady.length) {
+        // Agent changes are held report ops in this build. A legacy run (no op at all) records
+        // nothing; any change op would still reach the module's apply, which refuses it.
+        if (p.plan.ops.length) stages.skip("apply monitoring", "monitoring agent changes are held: this build has no agent transport");
         return true;
       }
       if (oneuptime) ouWindow = "write";

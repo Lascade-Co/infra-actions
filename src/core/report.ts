@@ -1,6 +1,7 @@
 // The run report: everything one run of check / apply / drift found and did. The engine
 // fills it; src/output renders it (PR comment, log line, Telegram, drift report).
 
+import type { MonitoringDelta } from "../monitoring/preview.js";
 import type { Diagnostic } from "./diagnostics.js";
 import type { OneUptimeMode } from "./model.js";
 import type { ApplyResult, ModuleName, ModulePlan, OpCounts, RunMode } from "./plan.js";
@@ -60,6 +61,8 @@ export interface RunReport {
   /** Droplets with no file (reported, left alone). */
   unmanaged: UnmanagedDroplet[];
   credentials: CredentialStatus[];
+  /** Offline intent only, not provider ops, applied grants or measured drift. */
+  monitoring?: MonitoringDelta[];
   /** Set when account.yaml has a oneuptime section. */
   oneuptime?: OneUptimeRunInfo;
 }
@@ -98,9 +101,37 @@ export function newReport(mode: RunReport["mode"], now: Date, infraCommit?: stri
   };
 }
 
+/** Share the review boundary with the PR renderer. Reserve 6k for the verdict,
+ * counts, fixed action/freeze group labels and omission notice, even on failure. */
+export const PR_COMMENT_MAX = 60_000;
+export function installerReview(r: RunReport) {
+  const changes = (r.monitoring ?? []).filter((d) => d.installer === "add" || d.installer === "replace" || d.installer === "remove");
+  let budget = r.mode === "check" ? PR_COMMENT_MAX - 6_000 : Infinity;
+  let count = 0;
+  for (const d of changes) {
+    budget -= d.node.length + 4; // two code-span backticks and a comma + space
+    if (budget < 0) break;
+    count++;
+  }
+  return { listed: changes.slice(0, count), omitted: changes.length - count };
+}
+
+/** Fail closed before invitations or CLI exit, even if no comment was requested. */
+export function reportDiagnostics(r: RunReport): Diagnostic[] {
+  const all = [...r.diagnostics, ...r.plans.flatMap((p) => p.diagnostics)];
+  if (r.mode === "check") {
+    const { omitted } = installerReview(r);
+    if (omitted) all.unshift({
+      level: "error", code: "installer-review-incomplete",
+      message: `${omitted} installer SSH change(s) not listed due to the comment limit. Split this pull request so every changed grant can be reviewed.`,
+    });
+  }
+  return all;
+}
+
 export function reportCounts(r: RunReport): ReportCounts {
   const ops = countOps(r.plans.flatMap((p) => p.ops));
-  const all = [...r.diagnostics, ...r.plans.flatMap((p) => p.diagnostics)];
+  const all = reportDiagnostics(r);
   return {
     ...ops,
     errors: all.filter((d) => d.level === "error").length + r.stages.filter((s) => s.status === "failed" || s.status === "not-implemented").length,
