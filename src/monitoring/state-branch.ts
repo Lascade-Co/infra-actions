@@ -273,6 +273,65 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
   };
 }
 
+/** The only file of the branch's first commit. Apply never reads it: state files all end in .json. */
+export const STATE_README = `# ${MONITORING_STATE_BRANCH}
+
+Monitoring state: what apply remembers between runs about the monitoring agents it installed and the
+monitoring Worker versions it trusts. This branch is written only by apply, one compare-and-swap
+commit per change. The one exception is its start: the one-time monitoring-bootstrap command made
+this first commit and recorded the Worker's first version. Never edit, merge into or push to this
+branch by hand. It never holds a secret.
+`;
+
+/**
+ * Creates the branch as an orphan commit holding only README.md, for the one-time bootstrap.
+ * "exists" when the branch is already there (also when another run created it first); nothing is
+ * written then. Every other failure throws unknown, without GitHub's error text.
+ */
+export async function createStateBranch(o: { repo: string; token: string; fetch: FetchFn }): Promise<"created" | "exists"> {
+  if (!REPO_RE.test(o.repo)) throw new StateBranchError("malformed", "the state repo must be owner/name");
+  const gh = new ApiClient({
+    baseUrl: `${GITHUB_API}/repos/${o.repo}`,
+    headers: githubHeaders(o.token),
+    fetch: (url, init) => o.fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_MS) }),
+    allowWrites: true,
+    name: "github",
+  });
+  const branch = encodePath(MONITORING_STATE_BRANCH);
+  const exists = async () => {
+    try {
+      await gh.get(`/git/ref/heads/${branch}`);
+      return true;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return false;
+      throw unknownError(e, "reading the branch ref");
+    }
+  };
+  if (await exists()) return "exists";
+  let commit: string;
+  try {
+    const blob = await gh.request<{ sha: string }>("POST", "/git/blobs", { body: { content: STATE_README, encoding: "utf-8" } });
+    const tree = await gh.request<{ sha: string }>("POST", "/git/trees", {
+      body: { tree: [{ path: "README.md", mode: "100644", type: "blob", sha: blob.sha }] },
+    });
+    const c = await gh.request<{ sha: string }>("POST", "/git/commits", {
+      body: { message: `${MONITORING_STATE_BRANCH}: start the branch`, tree: tree.sha, parents: [] },
+    });
+    commit = c.sha;
+  } catch (e) {
+    throw unknownError(e, "writing the first state commit");
+  }
+  try {
+    await gh.request("POST", "/git/refs", { body: { ref: `refs/heads/${MONITORING_STATE_BRANCH}`, sha: commit } });
+    return "created";
+  } catch (e) {
+    // 422: the ref exists, made by another run between the read and this create. Any other answer,
+    // or none, is settled by reading the ref again: only its presence counts.
+    if (await exists()) return e instanceof ApiError && e.status === 422 ? "exists" : "created";
+    throw unknownError(e, "creating the branch ref");
+  }
+}
+
 /** The rollout journal's storage for one service: file rollout/<service>.json holds its state. A fresh object per call. */
 export function rolloutStorage(state: StateBranch, service: string): RolloutStorage {
   if (typeof service !== "string" || !SERVICE_RE.test(service) || service.includes("..")) throw new StateBranchError("malformed", "unsafe service name");

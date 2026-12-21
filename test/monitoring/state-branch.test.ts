@@ -4,7 +4,7 @@ import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
 import { canonicalJson } from "../../src/monitoring/canonical-json.js";
 import { openRolloutJournal } from "../../src/monitoring/rollout-journal.js";
 import {
-  MONITORING_STATE_BRANCH, openStateBranch, rolloutStorage, StateBranchError, versionJournal,
+  createStateBranch, MONITORING_STATE_BRANCH, openStateBranch, rolloutStorage, STATE_README, StateBranchError, versionJournal,
 } from "../../src/monitoring/state-branch.js";
 import type { WorkerVersionManifest } from "../../src/monitoring/worker-uploader.js";
 
@@ -30,6 +30,8 @@ class FakeGitHub {
   patchFaults: Array<PatchFault | undefined> = [];
   /** When a late update lands: just after the client's re-read of the ref, or just before the next PATCH. */
   lateAt: "after-reread" | "next-patch" = "after-reread";
+  /** exists: another run created the ref first. throw-after-create: created, but no answer. */
+  refCreateFault?: "exists" | "throw-after-create";
   private late?: { sha: string; reread: boolean };
   private n = 0;
 
@@ -116,7 +118,8 @@ class FakeGitHub {
       return json(201, { sha });
     }
     if (method === "POST" && path === "/git/trees") {
-      const base = this.trees.get(String(body?.["base_tree"]));
+      // No base_tree: a tree of only the listed entries (an orphan commit's first tree).
+      const base = body?.["base_tree"] === undefined ? new Map<string, string>() : this.trees.get(String(body["base_tree"]));
       if (!base) return json(422, { message: "base_tree not found" });
       const tree = new Map(base);
       for (const e of body?.["tree"] as Array<{ path: string; mode: string; type: string; sha: string }>) {
@@ -134,6 +137,16 @@ class FakeGitHub {
       const sha = this.sha("commit");
       this.commits.set(sha, { tree: String(body?.["tree"]), parents: body?.["parents"] as string[], message: String(body?.["message"]) });
       return json(201, { sha });
+    }
+    if (method === "POST" && path === "/git/refs") {
+      if (this.refCreateFault === "throw-after-create") {
+        this.ref = String(body?.["sha"]);
+        throw new TypeError("fetch failed");
+      }
+      if (this.ref || this.refCreateFault === "exists") return json(422, { message: "Reference already exists" });
+      expect(body?.["ref"]).toBe(REF);
+      this.ref = String(body?.["sha"]);
+      return json(201, { ref: REF, object: { sha: this.ref, type: "commit" } });
     }
     if (method === "PATCH" && path === `/git/refs/heads/${MONITORING_STATE_BRANCH}`) {
       expect(body?.["force"]).toBe(false);
@@ -498,5 +511,54 @@ describe("versionJournal", () => {
     expect(await code(journal.read(other))).toBe("malformed");
     expect(await code(journal.read("../x"))).toBe("malformed");
     expect(await code(journal.record({ ...manifest, versionId: "../x" }))).toBe("malformed");
+  });
+});
+
+describe("createStateBranch", () => {
+  it("starts the branch as an orphan commit holding only the README, then serves transactions", async () => {
+    const gh = new FakeGitHub();
+    expect(await createStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch })).toBe("created");
+    expect(gh.writes()).toEqual(["POST /git/blobs", "POST /git/trees", "POST /git/commits", "POST /git/refs"]);
+    expect(gh.commits.get(gh.ref!)!.parents).toEqual([]);
+    expect(gh.files()).toEqual({ "README.md": STATE_README });
+    expect(STATE_README).toMatch(/written only by apply/);
+    const state = await openStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch, writable: true });
+    await state.transaction((tx) => tx.put("worker/bootstrap.json", { v: 1, versionId: "x" }));
+    expect(Object.keys(gh.files()).sort()).toEqual(["README.md", "worker/bootstrap.json"]);
+  });
+
+  it("writes nothing when the branch exists", async () => {
+    const gh = new FakeGitHub();
+    gh.commitFiles({ "a.json": file({ v: 1 }) });
+    const head = gh.ref;
+    expect(await createStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch })).toBe("exists");
+    expect(gh.writes()).toEqual([]);
+    expect(gh.ref).toBe(head);
+  });
+
+  it("answers exists when another run creates the ref first, and settles a lost answer by reading the ref", async () => {
+    let gh = new FakeGitHub();
+    gh.refCreateFault = "exists";
+    gh.fetch = ((inner) => async (url: string, init?: RequestInit) => {
+      const response = await inner(url, init);
+      // Another run's ref appears just as this one tries to create it.
+      if (String(url).endsWith("/git/refs") && response.status === 422) gh.ref = gh.commitFiles({}, "other run");
+      return response;
+    })(gh.fetch);
+    expect(await createStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch })).toBe("exists");
+    gh = new FakeGitHub();
+    gh.refCreateFault = "throw-after-create";
+    expect(await createStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch })).toBe("created");
+  });
+
+  it("throws unknown, without GitHub's text or the token, when a write fails", async () => {
+    const gh = new FakeGitHub();
+    const fetch = async (url: string, init?: RequestInit) =>
+      String(url).endsWith("/git/commits") ? new Response(JSON.stringify({ message: `nope ${TOKEN}` }), { status: 500 }) : gh.fetch(url, init);
+    const e = await createStateBranch({ repo: REPO, token: TOKEN, fetch }).catch((err: unknown) => err);
+    expect(e).toBeInstanceOf(StateBranchError);
+    expect((e as StateBranchError).code).toBe("unknown");
+    expect((e as Error).message).not.toContain(TOKEN);
+    expect(gh.ref).toBeUndefined();
   });
 });

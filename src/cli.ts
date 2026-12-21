@@ -10,6 +10,9 @@
 //                                           account.yaml + droplet files (src/export/run.ts)
 //   infra owners   <infra-dir> [--group <name>] [--out <notes.md>]   F1.2e, one-off: owners: [admins]
 //                                           and monitors: [] where needed (src/export/owners.ts)
+//   infra monitoring-bootstrap <infra-dir> [--dry-run]   one-time, by a person on an operator machine,
+//                                           never CI: creates the monitoring Worker, its secrets and
+//                                           the start of Monitoring state (src/monitoring/bootstrap.ts)
 //
 // Options:
 //   --out <file>   the detail report (markdown): the PR comment for check, the apply summary,
@@ -45,6 +48,7 @@ import { renderDetail, renderLogLine } from "./output/index.js";
 import { reportPassed } from "./core/report.js";
 import { runOwners } from "./export/owners.js";
 import { runExport } from "./export/run.js";
+import { runBootstrapCli } from "./monitoring/bootstrap.js";
 
 export const USAGE =
   "usage: infra <validate|check|apply|drift> <infra-dir> [--out <file>] [--json <file>] [--commit <sha>] [--base <dir>] [--notify <apply|drift>]";
@@ -111,6 +115,7 @@ export interface CliIO {
 export async function main(argv: readonly string[], io: CliIO): Promise<number> {
   if (argv[0] === "export") return runExport(argv.slice(1), io);
   if (argv[0] === "owners") return runOwners(argv.slice(1), io);
+  if (argv[0] === "monitoring-bootstrap") return runBootstrapCli(argv.slice(1), io);
   const args = parseArgs(argv);
   if ("error" in args) {
     io.stderr(args.error);
