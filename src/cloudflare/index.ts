@@ -163,11 +163,27 @@ export async function applyCloudflare(ctx: RunContext, ops: PlanOp[], _observed:
   return applyOps(cloudflareClient(ctx), ops);
 }
 
+/**
+ * The `cloudflare` provider. After an apply with no failed op it publishes the zones it observed (id
+ * and name only) to the run's results for the monitoring Worker config; any new observe, plan or apply
+ * withdraws them first, so a failed or later step never leaves an earlier answer behind.
+ */
 export function createCloudflareProvider(ctx: RunContext): Provider<CloudflareObserved> {
   return {
     module: "cloudflare",
-    observe: () => observeCloudflare(ctx),
-    diff: (desired, observed) => planCloudflare(desired, observed),
-    apply: (ops, observed) => applyCloudflare(ctx, ops, observed),
+    observe: () => {
+      ctx.results?.publishCloudflare(undefined);
+      return observeCloudflare(ctx);
+    },
+    diff: (desired, observed) => {
+      ctx.results?.publishCloudflare(undefined);
+      return planCloudflare(desired, observed);
+    },
+    apply: async (ops, observed) => {
+      ctx.results?.publishCloudflare(undefined);
+      const result = await applyCloudflare(ctx, ops, observed);
+      if (!result.failed.length) ctx.results?.publishCloudflare(observed.zones);
+      return result;
+    },
   };
 }

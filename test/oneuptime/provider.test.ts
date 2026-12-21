@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { buildDesired, type DesiredState } from "../../src/core/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
-import type { PlanOp, RunContext } from "../../src/core/plan.js";
+import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import { createOneUptimeProvider, INVITE_IN_CHECK_ONLY, MEMBERS_UNREADABLE_HOLD, monitoringPolicySet } from "../../src/oneuptime/index.js";
 import { policyName } from "../../src/oneuptime/policies.js";
@@ -46,6 +46,60 @@ function serviceSetup() {
   ou.monitors.severities.push(major);
   return ou;
 }
+
+describe("run results (read only by monitoring)", () => {
+  it("publishes the verified routes only after an apply with no failed op, and withdraws them on the next observe, diff or apply", async () => {
+    const d = await desiredService("live");
+    const ou = serviceSetup();
+    const results = new RunResults();
+    const p = createOneUptimeProvider({ ...ctxFor(d, ou.fetch), results });
+    const setId = d.droplets[0]!.monitoring!.ownerSetId;
+    const observed = await p.observe(d);
+    const plan = p.diff(d, observed);
+    expect(results.oneuptimeRefs()).toBeUndefined();
+    expect((await p.apply(changes(plan.ops), observed)).failed).toEqual([]);
+    const routes = p.monitoringIds(setId)!;
+    expect(routes).toBeDefined();
+    const refs = results.oneuptimeRefs()!;
+    expect(refs.monitoringIds(setId)).toEqual(routes);
+    expect(refs.monitoringIds("aaaaaaaaaaaa")).toBeUndefined();
+    refs.monitoringIds(setId)!.critical.policyId = "tampered";
+    expect(results.oneuptimeRefs()!.monitoringIds(setId)).toEqual(routes);
+
+    // A converged re-plan has routes at plan time; the results have none until its own apply.
+    const next = await p.observe(d);
+    expect(results.oneuptimeRefs()).toBeUndefined();
+    const again = p.diff(d, next);
+    expect(p.monitoringIds(setId)).toEqual(routes);
+    expect(results.oneuptimeRefs()).toBeUndefined();
+    expect((await p.apply(changes(again.ops), next)).failed).toEqual([]);
+    expect(results.oneuptimeRefs()!.monitoringIds(setId)).toEqual(routes);
+
+    // An apply that throws (no fresh plan) leaves nothing behind.
+    await expect(p.apply(changes(again.ops), next)).rejects.toThrow(/fresh matching plan/);
+    expect(results.oneuptimeRefs()).toBeUndefined();
+  });
+
+  it("stays unavailable after a failed policy write and when OneUptime writes are disabled", async () => {
+    const d = await desiredService("live");
+    const failing = serviceSetup();
+    failing.people.failures.set("POST /on-call-duty-policy", 500);
+    const results = new RunResults();
+    const p = createOneUptimeProvider({ ...ctxFor(d, failing.fetch), results });
+    const observed = await p.observe(d);
+    const res = await p.apply(changes(p.diff(d, observed).ops), observed);
+    expect(res.failed.length).toBeGreaterThan(0);
+    expect(results.oneuptimeRefs()).toBeUndefined();
+
+    const ou = serviceSetup();
+    const disabled = createOneUptimeProvider({ ...ctxFor(d, ou.fetch), account: { ...d.account, oneuptime: { ...d.account.oneuptime!, mode: "observe" } }, results });
+    const seen = await disabled.observe(d);
+    const skipped = await disabled.apply(changes(disabled.diff(d, seen).ops), seen);
+    expect(skipped.applied).toEqual([]);
+    expect(results.oneuptimeRefs()).toBeUndefined();
+    expect(ou.writes()).toEqual([]);
+  });
+});
 
 describe("coordinator routing", () => {
   it("exposes only the complete re-observed IDs in the same apply, matching severity names rather than sort order", async () => {

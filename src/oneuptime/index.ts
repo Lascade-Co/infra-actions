@@ -184,11 +184,13 @@ export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
     observe: (desired) => {
       pending = undefined;
       routes.clear();
+      ctx.results?.publishOneUptime(undefined);
       return observeOneUptime(ctx, desired);
     },
     diff: (desired, observed) => {
       pending = undefined;
       routes.clear();
+      ctx.results?.publishOneUptime(undefined);
       const refs = buildRefs(observed.members, observed.policies, observed.monitors.routingSeverities ?? [], observed.alertSeverities);
       const { plan, routing } = planWithRoutes(desired, observed, refs);
       if (!plan.diagnostics.some((d) => d.level === "error")) {
@@ -203,6 +205,8 @@ export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
       pending = undefined;
       let verified = routes;
       routes = new Map();
+      // The run's results carry only routes this apply verified, never the plan's.
+      ctx.results?.publishOneUptime(undefined);
       if (ctx.mode !== "apply" || !ctx.allowWrites || ctx.account.oneuptime?.mode !== "apply") {
         result.skipped = ops.map((op) => ({ op, reason: "OneUptime writes disabled for this run" }));
         return result;
@@ -265,7 +269,10 @@ export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
         throw new Error("Live monitoring routing could not be verified after OneUptime policy reconciliation");
       }
       merge(result, await applyMonitors(ctx, ready, refs));
-      if (!result.failed.length) routes = verified;
+      if (!result.failed.length) {
+        routes = verified;
+        ctx.results?.publishOneUptime(verified);
+      }
       return result;
     },
   };
