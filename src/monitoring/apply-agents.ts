@@ -295,14 +295,23 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       }
       return snapshot;
     };
-    function accessFor(snapshot: Awaited<ReturnType<typeof check>>, node: string, needsRoute: boolean) {
+    /** needsRoute "cut-off": a removal's counter bump and Worker cut-off, which need known access but no SSH route
+     * and go ahead after an emergency revocation (its removal then stops before the SSH remove). */
+    function accessFor(snapshot: Awaited<ReturnType<typeof check>>, node: string, needsRoute: boolean | "cut-off", cutOffDone = false) {
       const a = snapshot.access.get(node);
       requireCondition(!snapshot.frozen.has(node), "pending: node is frozen");
-      requireCondition(a?.block !== "revoked", "cleanup manual: installer access was explicitly revoked; a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access");
+      if (needsRoute === "cut-off") {
+        requireCondition(a && a.revision && (!a.block || a.block === "revoked"), "pending: fresh installer access unavailable");
+        return a;
+      }
+      requireCondition(a?.block !== "revoked", `cleanup manual: installer access was explicitly revoked; ${cutOffDone ? "its token is revoked and the Worker no longer accepts it; " : ""}a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access`);
+      requireCondition(!(cutOffDone && needsRoute && a?.revision && !a.block && !a.derived && !a.independent),
+        "cleanup pending: no SSH route to the node; its token is revoked and the Worker no longer accepts it; a person must restore its SSH access or delete the droplet");
       requireCondition(a && a.revision && !a.block && (!needsRoute || a.derived || a.independent), "pending: fresh installer access unavailable");
       return a;
     }
-    const fresh = async (node: string, needsRoute = true, forward = true) => accessFor(await check([node], forward), node, needsRoute);
+    const fresh = async (node: string, needsRoute: boolean | "cut-off" = true, forward = true, cutOffDone = false) =>
+      accessFor(await check([node], forward), node, needsRoute, cutOffDone);
     const invoke = async <O extends RemoteOperation>(node: string, op: O, payload: RemotePayloads[O]): Promise<RemoteStatus> => {
       try { return await remote.run(node, op, payload); } catch { return { ok: false, code: "failed" }; }
     };
@@ -455,18 +464,18 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       const { node } = work;
       let entry = inventory.get(node)!;
       if (!entry.cleanup) {
-        await fresh(node);
+        await fresh(node, "cut-off");
         entry = { ...entry, cleanup: "quiescing" };
         await save(node, entry);
       }
       if (entry.cleanup === "quiescing") {
-        await fresh(node);
+        await fresh(node, "cut-off");
         await deps.cleanup.quiesce(node, entry);
         entry = { ...entry, cleanup: "quiesced" };
         await save(node, entry);
       }
       if (entry.cleanup === "quiesced") {
-        await fresh(node);
+        await fresh(node, true, true, true);
         const reply = await invoke(node, "remove", {});
         // Revoke, keep data: retention-pending proves the units and files are gone. Continue the cleanup,
         // but record that recordings remain; this tool never deletes them.
@@ -477,12 +486,12 @@ export function createAgentApplier(deps: AgentApplyDeps) {
         await save(node, entry);
       }
       if (entry.cleanup === "removed") {
-        await fresh(node, false);
+        await fresh(node, false, true, true);
         await deps.cleanup.revokeNode(node, entry);
         entry = { ...entry, cleanup: "node-revoked" };
         await save(node, entry);
       }
-      const access = await fresh(node, false);
+      const access = await fresh(node, false, true, true);
       if (access.derived) await deps.cleanup.reconcileDerived(node, access, access.independent ? "detach" : "revoke");
       if (entry.retained) {
         // Keep the marker instead of clearing: later applies skip the node, and a person is told once here.
@@ -546,8 +555,10 @@ export function createAgentApplier(deps: AgentApplyDeps) {
         const snapshot = await check(batch.map((w) => w.node));
         for (const work of batch) {
           try {
-            const needsRoute = work.kind === "deploy" || !["removed", "node-revoked", "retained"].includes(inventory.get(work.node)?.cleanup ?? "");
-            accessFor(snapshot, work.node, needsRoute);
+            const stage = inventory.get(work.node)?.cleanup;
+            const needsRoute = work.kind === "deploy" ? true : stage === undefined || stage === "quiescing" ? "cut-off" as const
+              : !["removed", "node-revoked", "retained"].includes(stage);
+            accessFor(snapshot, work.node, needsRoute, work.kind === "remove" && needsRoute !== "cut-off");
             if (work.kind === "deploy") await deploy(work); else await remove(work);
             open.delete(work);
           } catch (error) {

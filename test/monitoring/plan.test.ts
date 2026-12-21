@@ -165,8 +165,24 @@ describe("planAgents", () => {
     f.observed.inventory.get(shop)!.managed = false;
     expect(planAgents(f.desired, f.observed).ops[0]!.reason).toMatch(/did not install/);
     f.observed.inventory.get(shop)!.managed = true;
+    // An emergency revocation or no SSH route: the cut-off still goes ahead (no route needed), saying what follows.
+    for (const a of [access.revoked, access.none]) {
+      f.observed.access.set(shop, a);
+      expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ heldAction: "delete", before: { tombstone: true },
+        reason: expect.stringMatching("block" in a ? /removal pending: cutting the node off at the Worker; then a person must uninstall the agent by hand/
+          : /removal pending: cutting the node off at the Worker; then a person must restore its SSH access or delete the droplet/) });
+      expect(planAgents(f.desired, f.observed).ops[0]!.reason).not.toMatch(/token is revoked/);
+    }
+    // Once cut off, the removal waits for a person, and now says the token is revoked.
+    f.observed.inventory.get(shop)!.cleanup = "quiesced";
+    f.observed.inventory.get(shop)!.tombstone = true;
     f.observed.access.set(shop, access.revoked);
-    expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ reason: expect.stringMatching(/emergency revocation.*uninstall the agent by hand/), before: { tombstone: true } });
+    const manual = planAgents(f.desired, f.observed).ops[0]!;
+    expect(manual.heldAction).toBeUndefined();
+    expect(manual.reason).toMatch(/emergency revocation.*its token is revoked and the Worker no longer accepts it.*uninstall the agent by hand/);
+    f.observed.access.set(shop, access.none);
+    expect(planAgents(f.desired, f.observed).ops[0]!.reason).toMatch(/^cleanup pending: no SSH route to the node; its token is revoked and the Worker no longer accepts it; a person must restore its SSH access or delete the droplet/);
+    delete f.observed.inventory.get(shop)!.cleanup;
     f.observed.access.set(shop, access.both);
     expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ heldAction: "delete", before: { access: "derived+independent" } });
   });

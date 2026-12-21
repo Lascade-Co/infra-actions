@@ -16,7 +16,7 @@ import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from
 import { installerFile, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import { bumpBeforeRetire, committedReceipts, freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import type { StateBranch, StateTx } from "../../src/monitoring/state-branch.js";
-import { planAgents, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
+import { planAgents, type AgentAccess, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
 import { AGENT_REPOSITORY, createReleaseVerifier } from "../../src/monitoring/release.js";
 import { createSshRemote, type ProcessRunner } from "../../src/monitoring/remote.js";
 import { REMOTE_SCRIPT } from "../../src/monitoring/remote-script.js";
@@ -862,6 +862,8 @@ async function removalRun(c: Client, world: ReturnType<typeof removalWorld>, h: 
   remote: Remote; holdOut?: ReadonlySet<string>; rolloutAllowed?: boolean; beating?: () => readonly string[];
   /** Replaces the quiesce wait (default: every agent still running beats once). */
   sleep?: (ms: number) => Promise<void>;
+  /** The trusted roster's access for the removed nodes (default: derived). */
+  access?: AgentAccess;
 }) {
   // The agents still beating: every node whose counter has not been bumped (a bumped node's agent is leaving).
   const beating = o.beating ?? (() => world.names.filter((n) => !h.events.includes(`bump ${n}`)));
@@ -871,7 +873,9 @@ async function removalRun(c: Client, world: ReturnType<typeof removalWorld>, h: 
   const session = await h.open(sha2);
   const pending = await session.journal.pending();
   const intent = reconstructAgentIntent({ approvedSha: sha2, base: world.infra1, head: { sha: sha2, config: infra2 }, desired: desired2,
-    inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist: world.allowlist, frozen: new Set(),
+    inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist: o.access
+      ? new Map([...world.allowlist].map(([svc, m]) => [svc, new Map([...m].map(([n, t]) => [n, removed.includes(n) ? { ...t, access: o.access! } : t]))]))
+      : world.allowlist, frozen: new Set(),
     pendingServices: new Set(pending.map((row) => row.service)), credentialGenerations: rolloutInputs(desired2, { inventory: session.observed }).credentialGenerations });
   if (intent.status !== "ready") throw new Error(`removal intent held: ${intent.reason}`);
   const store = await openCredentialStore({ state: h.state, key: credentialKey, otlpToken: `otlp-${"o".repeat(40)}`, coordinatorOrigin: origin,
@@ -1119,6 +1123,63 @@ it("a quiesce that times out leaves the node quiescing with no SSH remove; the n
     ]);
     expect(await c.status(shop)).toMatchObject({ generation: 3, candidate: null });
     expect(await h.state.read(`credentials/${W1}.json`)).toMatchObject({ issue: 2 });
+    expect(h.unexpected).toEqual([]);
+  });
+});
+
+it("cuts off a node with no SSH route before the route is needed; restoring the route later finishes it without a second bump or generation", async () => {
+  const world = removalWorld();
+  await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+    const h = await removalHarness(c, world);
+    // No SSH route: W1's app and grant are gone (an orphan whose app was deleted).
+    const app = h.cfApps.splice(h.cfApps.findIndex((a) => a.id === `app-${label(W1)}`), 1)[0]!;
+    const record = await h.state.read(installerFile(W1));
+    await h.state.transaction(async (tx) => tx.delete(installerFile(W1)));
+    h.events.length = 0;
+    let remote = 0;
+    const counting: Remote = { async run(node, operation, payload) { remote++; return removalRemote(world, h).run(node, operation, payload); } };
+    const first = await removalRun(c, world, h, [W1], { remote: counting, access: access.none });
+    expect(first.result.failed).toEqual([{ op: expect.objectContaining({ key: W1 }),
+      error: expect.stringContaining("cleanup pending: no SSH route to the node; its token is revoked and the Worker no longer accepts it; a person must restore its SSH access or delete the droplet") }]);
+    expect(h.events).toEqual([`commit credentials/${W1}.json`, `bump ${W1}`, "worker upload", "worker promote", "worker prepare", "worker activate"]);
+    expect(remote).toBe(0);
+    expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ tombstone: true, cleanup: "quiesced" });
+    expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
+    expect((await h.beat(W1, world.tokenOf(W1, 0))).status).toBe(409);
+
+    // A person restores the route (and the grant as apply recorded it): the removal resumes at the SSH remove.
+    h.cfApps.push(app);
+    await h.state.transaction(async (tx) => tx.put(installerFile(W1), record));
+    const mark = h.events.length;
+    const second = await removalRun(c, world, h, [W1], { remote: removalRemote(world, h) });
+    expect(second.result.failed).toEqual([]);
+    expect(h.events.slice(mark)).toEqual([
+      "worker upload", "worker promote", // the run's own pass releases the rollback slot
+      `ssh remove ${W1}`, `verified ${W1}`, `commit ${installerFile(W1)}`, `access detach app-${label(W1)}`,
+      `commit ${installerFile(W1)} + rollout/${shop}.json`,
+    ]);
+    expect(await h.state.read(`credentials/${W1}.json`)).toMatchObject({ issue: 1 });
+    expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
+    expect(h.unexpected).toEqual([]);
+  });
+});
+
+it("cuts off an emergency-revoked node, then stops for a person before the SSH remove", async () => {
+  const world = removalWorld();
+  await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+    const h = await removalHarness(c, world);
+    // The grant was revoked in an emergency: the link is gone and the record says so.
+    const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+    app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+    await h.state.transaction(async (tx) => tx.put(installerFile(W1), { ...(await tx.get(installerFile(W1)) as InstallerRecord), revoked: true }));
+    h.events.length = 0;
+    const result = (await removalRun(c, world, h, [W1], { remote: removalRemote(world, h), access: { ...access.none, block: "revoked" } })).result;
+    expect(result.failed).toEqual([{ op: expect.objectContaining({ key: W1 }), error: expect.stringContaining(
+      "cleanup manual: installer access was explicitly revoked; its token is revoked and the Worker no longer accepts it; a person must uninstall the agent by hand") }]);
+    expect(h.events).toEqual([`commit credentials/${W1}.json`, `bump ${W1}`, "worker upload", "worker promote", "worker prepare", "worker activate"]);
+    expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ tombstone: true, cleanup: "quiesced" });
+    expect((await h.beat(W1, world.tokenOf(W1, 0))).status).toBe(409);
+    expect(await h.state.read(installerFile(W1))).toMatchObject({ attached: true, revoked: true });
     expect(h.unexpected).toEqual([]);
   });
 });

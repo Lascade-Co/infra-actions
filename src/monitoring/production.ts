@@ -281,7 +281,10 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     for (const node of [...new Set([...asked, ...records.keys()])].sort()) {
       const a = installerAccess(view, { apps, principalId, zoneNames, droplets: desired.droplets }, node);
       if (a.access) access.set(node, a.access);
-      if (a.hold) hold(node, a.hold);
+      // An emergency revocation on an opted-out node is not a hold: its removal is cut off at the Worker (no route
+      // needed), then stops for a person (its access block says so). On an opted-in node it holds as before.
+      const optedOut = !desired.droplets.find((d) => d.name === node)?.monitoring?.needsAgent;
+      if (a.hold && !(a.access?.block === "revoked" && optedOut)) hold(node, a.hold);
     }
     return access;
   }

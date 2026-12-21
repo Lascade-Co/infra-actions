@@ -380,7 +380,7 @@ describe("approved agent intent", () => {
     expect(ops).toEqual([]);
   });
 
-  it.each(["base-frozen", "frozen", "denied", "revoked", "transition"])("retains verified cleanup intent held by %s", (why) => {
+  it.each(["base-frozen", "frozen", "denied", "revoked after the cut-off", "transition"])("retains verified cleanup intent held by %s", (why) => {
     const f = fixture();
     optOut(f);
     if (why === "base-frozen") {
@@ -389,11 +389,28 @@ describe("approved agent intent", () => {
       f.desired = desiredOf(f.head.config);
     }
     if (why === "frozen") f.frozen.add(shop);
-    if (why === "denied" || why === "revoked") f.allowlist.get(shop)!.set(shop, { ...target, access: access[why] });
+    if (why === "denied") f.allowlist.get(shop)!.set(shop, { ...target, access: access.denied });
+    if (why === "revoked after the cut-off") {
+      f.allowlist.get(shop)!.set(shop, { ...target, access: access.revoked });
+      f.inventory.entries.get(shop)!.tombstone = true;
+      f.inventory.entries.get(shop)!.cleanup = "quiesced";
+    }
     if (why === "transition") f.inventory.entries.get(shop)!.transition = { generation: 2, candidate: expected, startedAt: now };
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove", held: true });
     expect(ops).toEqual([]);
+  });
+
+  it.each([undefined, "quiescing"] as const)("admits the cut-off of a removal (stage %s) with no SSH route or after an emergency revocation", (stage) => {
+    for (const a of [access.revoked, access.none]) {
+      const f = fixture();
+      optOut(f);
+      f.allowlist.get(shop)!.set(shop, { ...target, access: a });
+      if (stage) Object.assign(f.inventory.entries.get(shop)!, { tombstone: true, cleanup: stage });
+      const { approvedPlan, ops } = ready(f);
+      expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove" });
+      expect(ops.map((op) => [op.key, op.action])).toEqual([[shop, "delete"]]);
+    }
   });
 
   it.each(["out of scope", "unowned", "wrong service"])("does not seed a new tombstone for %s", (why) => {

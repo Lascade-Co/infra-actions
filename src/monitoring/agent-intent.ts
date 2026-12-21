@@ -103,10 +103,16 @@ export function buildAgentAllowlist(
   return allowlist;
 }
 
-function isBlocked(access: AgentAccess | undefined, needsRoute: boolean): boolean {
-  return !access || access.block !== undefined || typeof access.derived !== "boolean" || typeof access.independent !== "boolean" ||
-    (needsRoute && !access.derived && !access.independent);
+/** `cutOff`: a removal that has not yet been cut off at the Worker (no cleanup stage, or quiescing). Its counter bump
+ * and the generation without it need no SSH route and go ahead after an emergency revocation too; only known
+ * (fresh, unblocked or revoked) access is required. The SSH remove and later need the route. */
+function isBlocked(access: AgentAccess | undefined, needsRoute: boolean, cutOff = false): boolean {
+  return !access || (access.block !== undefined && !(cutOff && access.block === "revoked")) ||
+    typeof access.derived !== "boolean" || typeof access.independent !== "boolean" ||
+    (needsRoute && !cutOff && !access.derived && !access.independent);
 }
+/** Not yet cut off at the Worker: the removal's next step is the counter bump and the generation without the node. */
+export const beforeCutOff = (e: Pick<ApplyEnrollment, "cleanup">) => e.cleanup === undefined || e.cleanup === "quiescing";
 
 /** Pure by construction. Only independent input can reconstruct a candidate for apply. The
  * caller still needs approval/rollout rechecks, scoped grants, exact Worker cohort preparation,
@@ -305,7 +311,7 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     // same-name replacement or ambiguous observation is not proof of absence and still holds.
     const verified = needsRoute ? active && instanceMatches : absent || instanceMatches;
     const blocked = pendingServices.has(service) || frozen(node) || !verified ||
-      enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute);
+      enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute, beforeCutOff(enrolled));
     if (blocked) hold(node, "reviewed cleanup awaits independent reconciliation or access", service);
     changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove" });
     if (!blocked) ops.push(opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null));
