@@ -1,4 +1,4 @@
-import { bearer, isCommand, matches, observation, permits, readBody, sha256, trust } from "./auth.js";
+import { bearer, heartbeatTarget, isCommand, matches, observation, permits, readBody, sha256, trust } from "./auth.js";
 import type { OneUptimeEnv } from "./delivery.js";
 import { collectEdge, isDataQuality } from "./edge.js";
 import { SHADOW_PAGE_SIZE } from "./storage.js";
@@ -55,25 +55,12 @@ async function route(req: Request, env: Env): Promise<Response> {
   return code === "closing-out" ? reply(409, { ok: false, reason: code }) : reply(code);
 }
 
-// Reject obviously weak or header-unsafe values; independent random generation is a deploy requirement.
-function heartbeatCredential(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{32,256}$/.test(value) && new Set(value.toLowerCase()).size >= 8;
-}
-
 async function pingHeartbeat(env: Env & OneUptimeEnv): Promise<boolean> {
   const { WORKER_HEARTBEAT_URL: raw, WORKER_HEARTBEAT_ORIGIN: origin, WORKER_HEARTBEAT_SECRET: secret } = env;
-  if (!heartbeatCredential(secret) || typeof raw !== "string" || raw.length > 2048 ||
-      !raw.startsWith("https://") || /[^\x21-\x7e]|[%@?#\\]/.test(raw)) return false;
-  const url = URL.parse(raw);
-  if (!url || url.port || url.origin !== origin) return false;
-  // Compare the bare canonical origin above and reject path aliases before the fetch can normalize them.
-  const startOfPath = raw.indexOf("/", "https://".length);
-  if (startOfPath <= "https://".length) return false;
-  const path = raw.slice(startOfPath);
-  if (url.pathname !== path || !/^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+$/.test(path)) return false;
-  const pathSecret = path.slice(path.lastIndexOf("/") + 1);
-  if (!heartbeatCredential(pathSecret) || url.href.toLowerCase().includes(secret.toLowerCase()) ||
-      secret.toLowerCase().includes(pathSecret.toLowerCase())) return false;
+  // The shared rule set (src/monitoring/worker-contract.ts), also applied by the bootstrap before it stores values.
+  const target = heartbeatTarget(raw, origin, secret);
+  if ("problem" in target || typeof secret !== "string") return false;
+  const { url, pathSecret } = target;
   // Both heartbeat credentials must be generated independently, not copied from another binding.
   const operatorProofs = [env.OPERATOR_READ_SHA256, env.OPERATOR_WRITE_SHA256];
   if ([env.ANALYTICS_TOKEN, env.ONEUPTIME_API_KEY, env.ONEUPTIME_ACCESS_CLIENT_ID, env.ONEUPTIME_ACCESS_CLIENT_SECRET,

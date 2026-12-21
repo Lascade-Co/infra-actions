@@ -14,10 +14,12 @@ import {
 } from "../../src/monitoring/bootstrap.js";
 import { versionJournal, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
 import { WORKER_FIXED_SECRETS } from "../../src/monitoring/worker-bindings.js";
+import { heartbeatTarget } from "../../src/monitoring/worker-contract.js";
 import { exampleFiles } from "../helpers.js";
 
 const auth = (await import(fileURLToPath(new URL("../../monitoring-worker/src/auth.ts", import.meta.url)))) as {
   trust(env: object): unknown;
+  heartbeatTarget: unknown;
 };
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -661,6 +663,37 @@ describe("monitoring-bootstrap", () => {
     expect(wrangler.preview_urls).toBe(false);
     expect(wrangler.durable_objects.bindings).toEqual([{ name: "COORDINATORS", class_name: "Coordinator" }]);
     expect([...wrangler.secrets.required].sort()).toEqual([...WORKER_FIXED_SECRETS, "MONITORING_VERIFIERS"].sort());
+  });
+
+  it("checks heartbeat values with the one rule set the Worker uses", () => {
+    // The Worker's auth module re-exports the contract's function: one implementation, not a copy.
+    expect(auth.heartbeatTarget).toBe(heartbeatTarget);
+    const worker = readFileSync(fileURLToPath(new URL("../../monitoring-worker/src/index.ts", import.meta.url)), "utf8");
+    expect(worker).toContain("heartbeatTarget(raw, origin, secret)");
+    expect(worker).not.toMatch(/function heartbeatCredential|URL\.parse\(raw\)/);
+    // The bootstrap refuses exactly what the shared rules refuse (other-binding checks aside).
+    const secret = "Q".repeat(4) + "abcdefghijklmnopqrstuvwxyz0123456789";
+    const url = `${OU_URL}/heartbeat/${HEARTBEAT_KEY}`;
+    const cases: Array<[string, string, string]> = [
+      [url, OU_URL, secret],
+      [`${OU_URL}:8443/heartbeat/${HEARTBEAT_KEY}`, `${OU_URL}:8443`, secret],
+      [`${OU_URL}/heartbeat/short`, OU_URL, secret],
+      [`${url}?x=1`, OU_URL, secret],
+      [`${url}#`, OU_URL, secret],
+      [url.replace("https://", "https://user@"), OU_URL, secret],
+      [`${OU_URL}/a/../heartbeat/${HEARTBEAT_KEY}`, OU_URL, secret],
+      [`${OU_URL}/heartbeat/%2e/${HEARTBEAT_KEY}`, OU_URL, secret],
+      [url.replace("https:", "http:"), OU_URL, secret],
+      [url, "https://other.example.com", secret],
+      [OU_URL, OU_URL, secret],
+      [url, OU_URL, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      [`${OU_URL}/heartbeat/${secret}-x`, OU_URL, secret],
+    ];
+    for (const [u, o, s] of cases) {
+      const shared = heartbeatTarget(u, o, s);
+      expect(heartbeatProblem(u, o, s, [])).toBe("problem" in shared ? shared.problem : undefined);
+    }
+    expect(cases.filter(([u, o, s]) => "problem" in heartbeatTarget(u, o, s))).toHaveLength(cases.length - 1);
   });
 
   it("checks heartbeat values by the Worker's own rules", () => {

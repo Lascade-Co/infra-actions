@@ -48,7 +48,7 @@ import { monitoringWorkerOrigin } from "./resolve.js";
 import { createStateBranch, openStateBranch, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
 import { encodeWorkerBindings, isWorkerBindingName, WORKER_FIXED_SECRETS, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { workerConfigJson } from "./worker-config.js";
-import { trust } from "./worker-contract.js";
+import { heartbeatCredential, heartbeatTarget, trust } from "./worker-contract.js";
 import { createWorkerUploader, workerManifestCommitment, type WorkerUploaderDeps, type WorkerVersionManifest } from "./worker-uploader.js";
 
 export const WORKER_SCRIPT = "monitoring-worker";
@@ -328,29 +328,15 @@ async function readBack(client: ApiClient, list: string, id: string, field: stri
 
 // ---------- heartbeat values: the Worker's own rules (monitoring-worker/src/index.ts pingHeartbeat) ----------
 
-const CREDENTIAL = /^[A-Za-z0-9_-]{32,256}$/;
-const credential = (v: string) => CREDENTIAL.test(v) && new Set(v.toLowerCase()).size >= 8;
-
-/** Why the Worker would refuse to ping with these values, or undefined when it would ping. */
+/**
+ * Why the Worker would refuse to ping with these values, or undefined when it would ping. The rule set is
+ * the Worker's own (heartbeatTarget in worker-contract.ts); `others` are the values of the Worker's other
+ * bindings, compared as values and as sha256 digests the way the Worker compares them.
+ */
 export function heartbeatProblem(url: string, origin: string, secret: string, others: readonly string[]): string | undefined {
-  if (!credential(secret)) return "the heartbeat secret is not a strong header value";
-  if (!url.startsWith("https://") || url.length > 2048 || /[^\x21-\x7e]|[%@?#\\]/.test(url)) return "the heartbeat URL is not a plain HTTPS URL";
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return "the heartbeat URL does not parse";
-  }
-  if (parsed.port || parsed.origin !== origin) return "the heartbeat URL has a port or another origin";
-  const start = url.indexOf("/", "https://".length);
-  if (start <= "https://".length) return "the heartbeat URL has no path";
-  const path = url.slice(start);
-  if (parsed.pathname !== path || !/^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+$/.test(path)) return "the heartbeat URL path is not plain";
-  const pathSecret = path.slice(path.lastIndexOf("/") + 1);
-  if (!credential(pathSecret)) return "the heartbeat URL does not end in a strong key";
-  if (parsed.href.toLowerCase().includes(secret.toLowerCase()) || secret.toLowerCase().includes(pathSecret.toLowerCase())) {
-    return "the heartbeat secret and URL key overlap";
-  }
+  const target = heartbeatTarget(url, origin, secret);
+  if ("problem" in target) return target.problem;
+  const { pathSecret } = target;
   for (const other of others) {
     if (other === secret || other === pathSecret || other === sha256(secret) || other === sha256(pathSecret)) return "a heartbeat credential repeats another binding";
   }
@@ -434,7 +420,7 @@ export async function runBootstrap(o: BootstrapDeps): Promise<BootstrapResult | 
   const credentialKey = values["MONITORING_CREDENTIAL_KEY"]!, writeToken = values["MONITORING_OPERATOR_TOKEN"]!;
   const readToken = values["MONITORING_OPERATOR_READ_TOKEN"]!, heartbeatSecret = values["WORKER_HEARTBEAT_SECRET"]!;
   if (new Set([credentialKey, writeToken, readToken, heartbeatSecret, analyticsToken]).size !== 5) throw new BootstrapError("generated values repeat");
-  if (!credential(heartbeatSecret)) throw new BootstrapError("the generated heartbeat secret is too uniform; run again");
+  if (!heartbeatCredential(heartbeatSecret)) throw new BootstrapError("the generated heartbeat secret is too uniform; run again");
   const operatorDigests = { read: sha256(readToken), write: sha256(writeToken) };
   const others = [analyticsToken, operatorDigests.read, operatorDigests.write];
   // The URL's shape depends only on oneuptime.url; check it now with a stand-in key, and the real one once it is known.
