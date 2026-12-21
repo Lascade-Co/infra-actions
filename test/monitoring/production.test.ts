@@ -13,9 +13,10 @@ import type { InfraConfig } from "../../src/core/model.js";
 import type { PlanOp, RunContext, RunMode } from "../../src/core/plan.js";
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
+import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AgentTransportDisabledError, createMonitoringProvider, STATE_UNREADABLE } from "../../src/monitoring/index.js";
 import {
-  BOOTSTRAP_FILE, bumpBeforeRetire, bumpFirstRevokeNode, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  bumpBeforeRetire, bumpFirstRevokeNode, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, TRACES_HELD, transportEnrollment, workerBundle,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";

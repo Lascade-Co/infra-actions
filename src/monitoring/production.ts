@@ -18,6 +18,7 @@ import type { RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
 import type { AgentApplyDeps, ApplyEnrollment, FreshAgentAccess } from "./apply-agents.js";
+import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import type { CoordinatorCredentialStore } from "./credentials.js";
 import type { MonitoringDeps, MonitoringInventory } from "./index.js";
 import { retainedOnly } from "./plan.js";
@@ -37,8 +38,6 @@ export const MONITORING_ENV = [
 ] as const;
 export type MonitoringEnvName = (typeof MONITORING_ENV)[number];
 
-/** Written once by monitoring-bootstrap; its absence means the Worker was never bootstrapped. */
-export const BOOTSTRAP_FILE = "worker/bootstrap.json";
 /** The account file entry naming the Worker's Custom Domain. */
 export const WORKER_ACCOUNT_ENTRY = "account.monitoring.worker";
 /** The operator status is polled this often while waiting for a heartbeat. */
@@ -82,16 +81,7 @@ export function decodeCredentialKey(text: string | undefined): Uint8Array | unde
   return key.length === 32 && key.toString("base64url") === text ? new Uint8Array(key) : undefined;
 }
 
-/** worker/bootstrap.json as monitoring-bootstrap writes it. No secret: IDs and digests only. */
-export interface BootstrapRecord {
-  v: 1;
-  scriptName: string;
-  namespaceId: string;
-  operatorDigests: { read: string; write: string };
-  versionId: string;
-}
-
-/** The bootstrap record, undefined when absent. Any other shape is malformed state. */
+/** The bootstrap record (written once by monitoring-bootstrap), undefined when absent. Exactly its fields and formats, or malformed state. */
 export async function readBootstrap(state: Pick<StateBranch, "read">): Promise<BootstrapRecord | undefined> {
   const raw = await state.read(BOOTSTRAP_FILE);
   if (raw === undefined) return undefined;
