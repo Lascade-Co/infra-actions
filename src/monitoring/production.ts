@@ -68,7 +68,8 @@ const exactKeys = (x: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(x).length === keys.length && keys.every((k) => Object.hasOwn(x, k));
 
 export type ProductionMonitoringDeps = MonitoringDeps & {
-  /** The agent applier's dependencies. Never set in this build: the gate is opened by a later reviewed change. */
+  /** The agent applier's dependencies. Not built yet: its run inputs (approved plan, desired state, Worker
+   * deployment, installer access, Remote) do not reach this factory. Until it is, no agent op can run. */
   applier?: () => Promise<AgentApplyDeps>;
   /** Absent apply inputs, by name. Empty in check and drift. */
   missing: readonly string[];
@@ -168,6 +169,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     return opening;
   };
 
+  // Reads the rollout journals of the head's and the reviewed base's services. The state branch cannot list
+  // files, so a tombstone in a service named by neither checkout is not found here.
   async function inventory(_nodes: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
     const found = new Map<string, ApplyEnrollment>();
     const holds = new Map<string, string>();

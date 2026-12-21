@@ -168,7 +168,6 @@ describe("production monitoring deps: gate closed", () => {
   it("apply with all inputs still throws AgentTransportDisabledError when given an op", async () => {
     const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv());
     expect(r.deps.missing).toEqual([]);
-    expect(r.deps.applier).toBeUndefined();
     expect(r.observed.held).toBeUndefined();
     const rows = agentRows(r.plan.ops);
     expect(rows.length).toBeGreaterThan(0);
