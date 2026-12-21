@@ -105,7 +105,27 @@ describe("test.yml", () => {
   });
 });
 
+// Task 5 owns MONITORING_ENV; the names are repeated here so the workflow can't drift from them.
+const monitoringSecrets = [
+  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS",
+  "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_WORKER_TOKEN",
+  "MONITORING_OPERATOR_TOKEN", "MONITORING_OPERATOR_READ_TOKEN",
+];
+
 describe("apply.yml", () => {
+  it("passes every monitoring secret and the agents switch to the Apply step only, and bundles the Worker in Build", async () => {
+    const wf = await workflow("apply.yml");
+    const all = wf.jobs.apply!.steps;
+    const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
+    for (const n of monitoringSecrets) expect(apply.env?.[n]).toBe(`\${{ secrets.${n} }}`);
+    expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+    for (const s of all.filter((x) => x !== apply)) {
+      expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+    }
+    const build = all.find((s) => s.name === "Build")!;
+    expect(build.run).toContain("npm --prefix monitoring-worker ci --no-audit --no-fund && npm --prefix monitoring-worker run bundle");
+  });
+
   it("first (after the seal step) refuses unless INFRA_APPLY_ENABLED is true, before any checkout or secret", async () => {
     const all = await steps("apply.yml");
     // The seal step uses only the job token: no with, no env, so no secret before the switch.
@@ -182,6 +202,15 @@ describe("drift.yml", () => {
 });
 
 describe("check.yml", () => {
+  it("fails a PR into an apply-owned branch before the infra checkouts, with the base read through the API", async () => {
+    const all = await steps("check.yml");
+    const i = all.findIndex((s) => s.run?.includes("apply-owned-branch.sh"));
+    expect(i).toBeGreaterThan(all.findIndex((s) => s.id === "in"));
+    expect(i).toBeLessThan(all.findIndex((s) => s.id === "head"));
+    expect(all[i]!.env).toEqual({ GH_TOKEN: "\${{ secrets.INFRA_GH_TOKEN }}", PR: "\${{ steps.in.outputs.pr }}" });
+    expect(all[i]!.run).toContain('"$PR"');
+  });
+
   it("runs the tool's check (never apply) and names the one OneUptime write in its header", async () => {
     const all = await steps("check.yml");
     const runs = all.map((s) => s.run ?? "").join("\n");

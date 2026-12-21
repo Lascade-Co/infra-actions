@@ -71,6 +71,14 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Checking infra pull request #$PR at $HEAD_SHA against $BASE_SHA."
 
+      # infra has no branch protection: a pull request into a branch only apply writes
+      # (ssh-config, snapshot, monitoring-state) fails here. The base is read from the API.
+      - name: The base branch must not be apply-owned
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          PR: ${{ steps.in.outputs.pr }}
+        run: .github/scripts/apply-owned-branch.sh "$PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
