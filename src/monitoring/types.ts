@@ -57,6 +57,8 @@ export interface AgentPin {
 }
 export interface AccountMonitoring {
   agent: AgentPin;
+  /** The monitoring Worker's Custom Domain. Absent until monitoring-bootstrap has created it. */
+  worker?: { hostname: string };
 }
 export type AgentArch = "linux-amd64" | "linux-arm64";
 export interface ReleaseManifest {

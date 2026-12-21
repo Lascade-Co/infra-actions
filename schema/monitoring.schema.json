@@ -339,7 +339,21 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["agent"],
-      "properties": {"agent": {"$ref": "#/definitions/agent", "description": "Fleet-wide exact release pin."}}
+      "properties": {
+        "agent": {"$ref": "#/definitions/agent", "description": "Fleet-wide exact release pin."},
+        "worker": {
+          "description": "The monitoring Worker's public endpoint.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hostname"],
+          "properties": {
+            "hostname": {
+              "$ref": "#/definitions/domain",
+              "description": "Hostname of the monitoring Worker's Custom Domain. Created once by monitoring-bootstrap; apply never creates or moves it."
+            }
+          }
+        }
+      }
     },
     "dropletBlock": {
       "description": "Opt in using a profile name or a map with partial overrides.",
