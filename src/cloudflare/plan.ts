@@ -607,19 +607,13 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     if (f.ok) evidenceHosts.add(f.sshHostname);
   }
   const installerId = lc(cfg.serviceTokens[INSTALLER_TOKEN]) || undefined;
-  // Hosts whose installer evidence comes only from the unread inventory: their error names that cause and its fix.
-  const unreadHosts = new Set<string>();
-  const unreadEvidence = (apps: readonly AccessApp[], hosts: readonly string[]) => {
-    if (!cfg.installerUnread || !apps.some((a) => couldBeInstaller(a, installerId))) return false;
-    for (const h of hosts) unreadHosts.add(h);
-    return true;
-  };
+  const unreadEvidence = (apps: readonly AccessApp[]) => !!cfg.installerUnread && apps.some((a) => couldBeInstaller(a, installerId));
   const known = (c: (typeof unique)[number] | undefined) => !!c && (!!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
     !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name) || !!cfg.installerUnrecorded?.has(c.name) ||
     !!cfg.installerHeldRecords?.has(c.name));
-  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (known(c) || unreadEvidence(ownedAppByHost.get(c.sshHostname) ?? [], [c.sshHostname]));
+  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (known(c) || unreadEvidence(ownedAppByHost.get(c.sshHostname) ?? []));
   for (const a of snap.apps) {
-    const evidence = appDomains(a).some((h) => evidenceHosts.has(h) || known(candidates.get(h))) || unreadEvidence([a], appDomains(a));
+    const evidence = appDomains(a).some((h) => evidenceHosts.has(h) || known(candidates.get(h))) || unreadEvidence([a]);
     if (!suspectInstaller(a, evidence)) continue;
     const domains = appDomains(a);
     if (!isOwnedApp(a) && !domains.some((h) => h.startsWith("ssh-"))) continue;
@@ -916,8 +910,8 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     if (provenSshGate(host, snap.apps, expectedGates.get(host))) continue;
     const routed = Object.values(snap.tunnels).some((tc) => !isErr(tc) && sshIngressIn(tc).includes(host));
     if (!routed && !dnsByName.has(host)) continue;
-    // Held only because the installer inventory is unread: say so, and how to clear it.
-    const unread = cfg.installerUnread && unreadHosts.has(host)
+    // While the inventory is unread no host has a trusted gate row: name that cause and how to clear it.
+    const unread = cfg.installerUnread && !expectedGates.has(host)
       ? ` Cause: the installer inventory could not be read (${cfg.installerUnread}); its links are kept, not dropped. Fix: restore the read (INFRA_GH_TOKEN, the monitoring-state branch, or the Cloudflare token's Access policy read) and re-run.`
       : "";
     diag("error", "cloudflare-installer-unprotected", `${host}: missing or unverifiable Access gate; treat the SSH route as unprotected and potentially reachable. Immediate manual remediation required. Blocking the run does not protect the host.${unread}`, candidates.get(host)?.name);

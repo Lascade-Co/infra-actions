@@ -524,6 +524,39 @@ describe("installer grants: review fixes", () => {
     expect(err?.message).not.toContain(INSTALLER);
   });
 
+  it("the unread-inventory error names its cause and fix for an opted-in node with a recorded grant", async () => {
+    const { f, state } = await attached();
+    const r = await run(f, state, { missing: "INFRA_GH_TOKEN" });
+    const [err, ...more] = errors(r.plan);
+    expect(more).toEqual([]);
+    expect(err?.message).toMatch(/^ssh-a\.example\.com: missing or unverifiable Access gate;.* Cause: the installer inventory could not be read \(Monitoring state could not be read \(INFRA_GH_TOKEN is not set\)\); its links are kept, not dropped\. Fix: restore the read/);
+    expect(err?.message).not.toContain(POLICY);
+    expect(err?.message).not.toContain(INSTALLER);
+    // A readable run has no error at all.
+    expect(errors((await run(f, state)).plan)).toEqual([]);
+  });
+
+  it("checks the record against the discovered policy and app before revocation: a mismatched record is held, never marked revoked", async () => {
+    const { f, state } = await routed(B);
+    expect((await (await run(f, state, { want: [A] })).apply()).failed).toEqual([]);
+    const good = state.record(A)!;
+    expect(good.attached).toBe(true);
+    expect(linked(f, SSH_B)).toBe(false);
+    // A forged attached record naming another existing app (B's, which has no installer link).
+    const forged = { ...good, appId: live(f, SSH_B).id };
+    state.files.set(installerFile(A), forged);
+    const r = await run(f, state, { want: [A] });
+    expect(r.observed.installer?.view?.revoked.has(A)).toBe(false);
+    expect(r.observed.installer?.view?.newlyRevoked.size).toBe(0);
+    expect(notes(r.plan)).toContain(RECORD_HOLDS.mismatch);
+    expect(errors(r.plan)).toEqual([]);
+    expect(installerAccess(r.observed.installer!.view!, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A))
+      .toEqual({ hold: INSTALLER_HOLDS.mismatch });
+    expect((await r.apply()).failed).toEqual([]);
+    expect(state.record(A)).toEqual(forged);
+    expect(linked(f)).toBe(true);
+  });
+
   it.each([
     ["the switch off", { rollout: false }],
     ["no approved run", { run: false }],

@@ -5,13 +5,13 @@
 //
 // - A record is the only evidence that apply owns an attachment. A live link without a record is never
 //   adopted, whatever its name or shape: it is "unrecorded" and held until a person removes it.
-// - An emergency revocation needs affirmative evidence: exactly one app with the recorded id, every policy on
-//   it identified and expanded, and none of them the recorded policy. A missing app, a duplicate id or an
-//   unexpanded link is ambiguous: the row stays in the inventory and the plan's own verification holds it.
+// - An emergency revocation needs a matching record (below) and affirmative evidence: exactly one app with the
+//   recorded id, every policy on it identified and expanded, and none of them the recorded policy. A duplicate id
+//   or an unexpanded link is ambiguous: the row stays in the inventory and the plan's own verification holds it.
 // - The policy a new grant attaches is the one account policy that admits exactly the installer principal and
 //   nothing else (installerPolicyShape). None or more than one: no new grant.
-// - A record is trusted only when it names that one policy and the node's one owned SSH app. Any other record is
-//   held, never attached from or adopted. A detaching record (attached:false, the removal's write-ahead mark) only
+// - A record is trusted only when it names that one policy and the node's one owned SSH app, checked before
+//   revocation. Any other record is held, never attached from, adopted or marked revoked. A detaching record (attached:false, the removal's write-ahead mark) only
 //   ever moves toward detach and completion: it is held too, never attached from.
 import type { DesiredDroplet } from "../core/desired.js";
 import { flattenName } from "../core/naming.js";
@@ -108,12 +108,6 @@ export function installerView(i: InstallerInputs): InstallerView {
       view.revoked.add(node);
       continue;
     }
-    // Only an attachment apply believes it holds can be revoked; a detaching record's gap is apply's own work.
-    if (r.attached && attachmentGone(r, i.apps)) {
-      view.revoked.add(node);
-      view.newlyRevoked.set(node, r);
-      continue;
-    }
     const host = sshHost(node, i.zoneNames);
     if (!host) {
       view.unmapped.add(node);
@@ -123,14 +117,22 @@ export function installerView(i: InstallerInputs): InstallerView {
     const frozen = !!byName.get(node)?.frozen;
     const why = !r.attached ? "detaching" as const
       : r.policyId !== view.policyId || apps.length !== 1 || apps[0]!.id !== r.appId ? "mismatch" as const : undefined;
+    // Checked before revocation: a record that does not match is held as it is, never marked revoked.
     if (why) {
-      // The remaining gate is still provable when the live link is exactly the installer policy alone on the one app.
+      // The remaining gate is still provable when the node's one app carries the record's policy, exactly the
+      // installer policy alone. The row only proves that gate: it never authorizes a write.
       const link = apps.length === 1 && principal ? (apps[0]!.policies ?? []).filter((p) => p?.id === r.policyId) : [];
-      const gate = link.length === 1 && installerPolicyShape(link[0]!, principal!) && apps[0]!.id === r.appId ? {
-        node, host, appId: r.appId, policyId: r.policyId, principalId: principal!, attached: true,
+      const gate = link.length === 1 && installerPolicyShape(link[0]!, principal!) ? {
+        node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal!, attached: true,
         approved: true, revoked: false, frozen, policy: core(link[0]!),
       } : undefined;
       view.heldRecords.set(node, { why, ...(gate ? { gate } : {}) });
+      continue;
+    }
+    // Only an attachment that matches, as apply recorded it, can be revoked; a detaching record's gap is apply's own work.
+    if (attachmentGone(r, i.apps)) {
+      view.revoked.add(node);
+      view.newlyRevoked.set(node, r);
       continue;
     }
     view.inventory.set(node, {
