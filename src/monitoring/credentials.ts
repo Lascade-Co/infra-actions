@@ -83,6 +83,9 @@ function parseFile(raw: unknown, node: string): CredentialFile | undefined {
   return f as unknown as CredentialFile;
 }
 
+/** The store's own check of credentials/<node>.json, for readers that hold a node on a malformed record. */
+export { parseFile as parseCredentialFile };
+
 export interface CoordinatorCredentialStore extends CredentialStore {
   /** Material for one node's credentials.env, or undefined when an input is missing or the node is refused.
    * credentialGeneration must equal the node's entry in credentialGenerations, so this is the same token

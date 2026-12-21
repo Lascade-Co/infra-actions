@@ -4,6 +4,7 @@
 import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { planAgents, type AgentAccess, type AgentObserved, type Enrollment } from "./plan.js";
+import { StateBranchError } from "./state-branch.js";
 
 /** What one inventory read returns. Only `inventory` and `access` feed the plan; the rest hold rows. */
 export interface MonitoringInventory {
@@ -28,12 +29,11 @@ export interface MonitoringDeps {
   missing?: readonly string[];
 }
 
-/** Observed agent state plus the reasons this run holds rows. */
+/** Observed agent state plus the reason this run holds every row. Per-node holds are AgentObserved.holds:
+ * planAgents keeps those nodes out of every Worker cohort and retirement. */
 export interface MonitoringObserved extends AgentObserved {
   /** Every monitoring row is held with this reason. */
   held?: string;
-  /** Agent rows held with their own reason, by node. */
-  holds?: ReadonlyMap<string, string>;
 }
 
 export class AgentTransportDisabledError extends Error {
@@ -45,15 +45,19 @@ export class AgentTransportDisabledError extends Error {
 
 /** The reason on every monitoring row while an apply input is missing. Names only, never values. */
 export const notConfigured = (names: readonly string[]): string => `monitoring is not configured: ${[...new Set(names)].join(", ")}`;
-/** Every monitoring row while Monitoring state cannot be read or fails validation. Names no file or value. */
-export const STATE_UNREADABLE = "held: Monitoring state could not be read or is malformed";
+/**
+ * Every monitoring row while Monitoring state cannot be read or fails validation. Carries only a value-free
+ * class: the state error's code (missing, malformed, conflict, readonly, unknown), or "unexpected error" for
+ * anything else. Never a message, path or value.
+ */
+export const stateUnreadable = (cause: unknown): string =>
+  `held: Monitoring state could not be read (${cause instanceof StateBranchError ? cause.code : "unexpected error"})`;
 
 /** A held row is never a change: it keeps its before/after and says why it is held. */
 function holdRows(plan: ModulePlan, observed: MonitoringObserved): ModulePlan {
-  if (!observed.held && !observed.holds?.size) return plan;
+  const why = observed.held;
+  if (!why) return plan;
   const ops = plan.ops.map((op): PlanOp => {
-    const why = observed.held ?? (op.kind === "agent-installation" ? observed.holds?.get(op.key) : undefined);
-    if (!why) return op;
     const { heldAction: _held, ...rest } = op;
     return { ...rest, action: "report", reason: why };
   });
@@ -77,9 +81,10 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
       let read: MonitoringInventory;
       try {
         read = await deps.inventory([...nodes].sort(), desired);
-      } catch {
+      } catch (cause) {
         // Never fail the observe stage (which would stop every other module's apply) over monitoring state.
-        return { ...base, access: new Map(), held: missing.length ? notConfigured(missing) : STATE_UNREADABLE };
+        const unreadable = stateUnreadable(cause);
+        return { ...base, access: new Map(), held: missing.length ? `${notConfigured(missing)}; ${unreadable}` : unreadable };
       }
       missing.push(...read.missing ?? []);
       return { ...base, inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}), ...unconfigured() };

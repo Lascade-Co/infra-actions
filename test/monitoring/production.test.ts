@@ -14,13 +14,15 @@ import type { PlanOp, RunContext, RunMode } from "../../src/core/plan.js";
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
-import { AgentTransportDisabledError, createMonitoringProvider, STATE_UNREADABLE } from "../../src/monitoring/index.js";
+import { AgentTransportDisabledError, createMonitoringProvider, stateUnreadable } from "../../src/monitoring/index.js";
+import { planAgents } from "../../src/monitoring/plan.js";
+import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import {
   bumpBeforeRetire, bumpFirstRevokeNode, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, TRACES_HELD, transportEnrollment, workerBundle,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
-import { config, desiredOf, enrolled, expected, fixture, now, shop } from "./fake-transport.js";
+import { access, config, desiredOf, enrolled, expected, fixture, now, shop, workerName } from "./fake-transport.js";
 
 const run = promisify(execFile);
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -177,14 +179,40 @@ describe("production monitoring deps: gate closed", () => {
     await expect(r.provider.apply([{ ...rows[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
   });
 
-  it("holds every row, without failing observe, when state cannot be read or a file is malformed", async () => {
-    const unreadable = await plan("check", {}, allEnv(), pilot(), { fail: true });
-    const malformed = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: { v: 1, service: shop, revision: 1, agents: { [shop]: { managed: "yes" } } } }, allEnv());
-    const badBootstrap = await plan("apply", { [BOOTSTRAP_FILE]: { ...bootstrap, extra: 1 } }, allEnv());
-    const wrongVersion = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: { v: 2 } }, allEnv());
-    for (const r of [unreadable, malformed, badBootstrap, wrongVersion]) {
-      expect(r.observed.held).toBe(STATE_UNREADABLE);
-      for (const op of agentRows(r.plan.ops)) expect(op).toMatchObject({ action: "report", reason: STATE_UNREADABLE });
+  it("holds every row, without failing observe, when state cannot be read or a file is malformed, naming only the error class", async () => {
+    const cases = [
+      ["unknown", await plan("check", {}, allEnv(), pilot(), { fail: true })],
+      ["malformed", await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: { v: 1, service: shop, revision: 1, agents: { [shop]: { managed: "yes" } } } }, allEnv())],
+      ["malformed", await plan("apply", { [BOOTSTRAP_FILE]: { ...bootstrap, extra: 1 } }, allEnv())],
+      ["malformed", await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: { v: 2 } }, allEnv())],
+    ] as const;
+    for (const [code, r] of cases) {
+      const reason = `held: Monitoring state could not be read (${code})`;
+      expect(r.observed.held).toBe(reason);
+      expect(agentRows(r.plan.ops).length).toBeGreaterThan(0);
+      for (const op of agentRows(r.plan.ops)) expect(op).toMatchObject({ action: "report", reason });
+    }
+  });
+
+  it("names each error class, never its message, and keeps a missing input next to a failed read", async () => {
+    const f = pilot();
+    const observe = async (error: unknown, missing: string[] = []) => {
+      const ctx = ctxOf("apply", f.head, fakeGitHub({}).fetch, f.observed.review);
+      const provider = createMonitoringProvider(ctx, { missing, inventory: async () => { throw error; } });
+      return provider.diff(f.desired, await provider.observe(f.desired));
+    };
+    for (const code of ["missing", "malformed", "conflict", "readonly", "unknown"] as const) {
+      const p = await observe(new StateBranchError(code, "synthetic-detail-text"));
+      for (const op of agentRows(p.ops)) expect(op.reason).toBe(`held: Monitoring state could not be read (${code})`);
+      expect(JSON.stringify(p)).not.toContain("synthetic-detail-text");
+    }
+    const bug = await observe(new TypeError("synthetic-detail-text"));
+    for (const op of agentRows(bug.ops)) expect(op.reason).toBe("held: Monitoring state could not be read (unexpected error)");
+    expect(JSON.stringify(bug)).not.toContain("synthetic-detail-text");
+    expect(stateUnreadable("a thrown string")).toBe("held: Monitoring state could not be read (unexpected error)");
+    const both = await observe(new StateBranchError("unknown", "x"), ["MONITORING_SSH_KEY"]);
+    for (const op of agentRows(both.ops)) {
+      expect(op.reason).toBe("monitoring is not configured: MONITORING_SSH_KEY; held: Monitoring state could not be read (unknown)");
     }
   });
 
@@ -192,16 +220,66 @@ describe("production monitoring deps: gate closed", () => {
     const f = pilot();
     const enrollment = { managed: true, service: shop, credentialGeneration: 0, tombstone: true } satisfies ApplyEnrollment;
     const files = { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({ [shop]: enrollment }) };
-    const held = await plan("apply", files, allEnv(), f);
-    expect(held.observed.holds?.get(shop)).toBe(MALFORMED_CREDENTIALS);
-    expect(agentRows(held.plan.ops).find((op) => op.key === shop && op.kind === "agent-installation")).toMatchObject({ action: "report", reason: MALFORMED_CREDENTIALS });
-    const ok = await plan("apply", { ...files, [`credentials/${shop}.json`]: credentials(shop) }, allEnv(), pilot());
+    const record = `credentials/${shop}.json`;
+    for (const bad of [{}, { [record]: { ...credentials(shop), v: 2 } }, { [record]: { ...credentials(shop), extra: 1 } },
+      { [record]: credentials("other.example.com") }, { [record]: { ...credentials(shop), issue: -1 } }]) {
+      const held = await plan("apply", { ...files, ...bad }, allEnv(), pilot());
+      expect(held.observed.holds?.get(shop)).toBe(MALFORMED_CREDENTIALS);
+      expect(held.observed.held).toBeUndefined();
+      const row = agentRows(held.plan.ops).find((op) => op.key === shop && op.kind === "agent-installation")!;
+      expect(row.action).toBe("report");
+      expect(row.heldAction).toBeUndefined();
+      expect(row.reason.startsWith(MALFORMED_CREDENTIALS)).toBe(true);
+    }
+    const ok = await plan("apply", { ...files, [record]: credentials(shop) }, allEnv(), f);
     expect(ok.observed.holds).toBeUndefined();
   });
 
   it("holds a node whose configuration enables traces: there is no receiver token yet", async () => {
     const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv(), fixture());
-    expect(agentRows(r.plan.ops).find((op) => op.kind === "agent-installation")).toMatchObject({ key: shop, action: "report", reason: TRACES_HELD });
+    const row = agentRows(r.plan.ops).find((op) => op.kind === "agent-installation")!;
+    expect(row).toMatchObject({ key: shop, action: "report" });
+    expect(row.reason.startsWith(TRACES_HELD)).toBe(true);
+  });
+
+  it("keeps a held node out of its service's Worker cohort and retirement, even with access, and says why", () => {
+    // Two nodes of one service, both installable (no access needed to install).
+    const f = fixture(2);
+    const free = planAgents(f.desired, f.observed);
+    const worker = (p: ReturnType<typeof planAgents>) => p.ops.find((op) => op.kind === "monitoring-worker")!;
+    expect(worker(free).after).toEqual({ nodes: [shop, workerName(1)], steps: ["prepare", "activate"] });
+
+    const held = planAgents(f.desired, { ...f.observed, holds: new Map([[workerName(1), MALFORMED_CREDENTIALS]]) });
+    expect(worker(held).after).toEqual({ nodes: [shop], held: [workerName(1)], steps: ["prepare", "activate"] });
+    expect(worker(held).reason).toMatch(/held nodes are left out of the service's Worker generation/);
+    const row = held.ops.find((op) => op.key === workerName(1) && op.kind === "agent-installation")!;
+    expect(row.heldAction).toBeUndefined();
+    expect(row.reason.startsWith(MALFORMED_CREDENTIALS)).toBe(true);
+
+    // Every node held: no Worker change at all, only the reason.
+    const all = planAgents(f.desired, { ...f.observed, holds: new Map([[shop, TRACES_HELD], [workerName(1), MALFORMED_CREDENTIALS]]) });
+    expect(worker(all)).toMatchObject({ action: "report", after: { nodes: [], held: [shop, workerName(1)], steps: [] } });
+    expect(worker(all).heldAction).toBeUndefined();
+    expect(worker(all).reason).toMatch(/^held: /);
+
+    // A reviewed removal with access: retired, unless one of its nodes is held.
+    const r = fixture(2, expected, { remove: true });
+    const removing = planAgents(r.desired, r.observed);
+    expect(worker(removing).after).toEqual({ nodes: [], removed: [shop, workerName(1)], steps: ["retire"] });
+    const heldRemoval = planAgents(r.desired, { ...r.observed, holds: new Map([[workerName(1), MALFORMED_CREDENTIALS]]) });
+    expect(worker(heldRemoval)).toMatchObject({ action: "report", after: { nodes: [], held: [workerName(1)], steps: [] } });
+    expect(worker(heldRemoval).heldAction).toBeUndefined();
+    expect(worker(heldRemoval).reason).toBe("held: the service is not retired while a node of it is held (see each node's row)");
+  });
+
+  it("shows a hold on a healthy, unchanged node instead of counting it unchanged", () => {
+    const f = fixture(1, expected);
+    f.observed.access.set(shop, access.derived);
+    expect(planAgents(f.desired, f.observed)).toMatchObject({ ops: [], unchanged: 1 });
+    const held = planAgents(f.desired, { ...f.observed, holds: new Map([[shop, MALFORMED_CREDENTIALS]]) });
+    expect(held.unchanged).toBe(0);
+    expect(held.ops.find((op) => op.kind === "agent-installation")).toMatchObject({ key: shop, action: "report", before: expected, after: expected });
+    expect(held.ops.find((op) => op.kind === "monitoring-worker")).toMatchObject({ after: { nodes: [], held: [shop], steps: [] } });
   });
 });
 
@@ -346,7 +424,9 @@ describe("production monitoring deps: wiring", () => {
 
   it("the bundle script produces one ESM file", async () => {
     const pkg = JSON.parse(await readFile(join(ROOT, "monitoring-worker/package.json"), "utf8")) as { scripts: Record<string, string> };
-    const [bin, ...args] = pkg.scripts["bundle"]!.split(" ");
+    // The script runs through sh: unquote single-quoted words the way it does.
+    const [bin, ...args] = pkg.scripts["bundle"]!.split(" ").map((w) => w.replace(/^'(.*)'$/, "$1"));
+    expect(args).toContain("--external:cloudflare:*");
     expect(bin).toBe("esbuild");
     expect(args).toContain("--outfile=dist/worker.js");
     const dir = await mkdtemp(join(tmpdir(), "infra-t5-esbuild-"));

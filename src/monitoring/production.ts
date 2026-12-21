@@ -19,7 +19,7 @@ import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
 import type { AgentApplyDeps, ApplyEnrollment, FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
-import type { CoordinatorCredentialStore } from "./credentials.js";
+import { parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
 import type { MonitoringDeps, MonitoringInventory } from "./index.js";
 import { retainedOnly } from "./plan.js";
 import type { SshRemoteOptions } from "./remote.js";
@@ -42,7 +42,7 @@ export type MonitoringEnvName = (typeof MONITORING_ENV)[number];
 export const WORKER_ACCOUNT_ENTRY = "account.monitoring.worker";
 /** The operator status is polled this often while waiting for a heartbeat. */
 export const HEARTBEAT_POLL_MS = 5_000;
-export const MALFORMED_CREDENTIALS = "held: Monitoring state is malformed: the node is enrolled but has no credential record";
+export const MALFORMED_CREDENTIALS = "held: Monitoring state is malformed: the node is enrolled but has no valid credential record";
 export const TRACES_HELD = "held: traces are not supported yet (no receiver token): turn diagnostics.traces off for this node";
 export const MULTIPLE_SERVICES = "held: Monitoring state is malformed: the node is enrolled in more than one service";
 
@@ -113,11 +113,15 @@ async function readRollout(state: StateBranch, service: string): Promise<Readonl
   return journal.observed;
 }
 
-/** True when credentials/<node>.json exists and names this node with a valid counter. */
+/** True when credentials/<node>.json exists and passes the credential store's own check. A malformed record
+ * (wrong version, extra key, another node) is false here, as it is refused there. Other read failures propagate. */
 async function hasCredentialRecord(state: StateBranch, node: string): Promise<boolean> {
-  const raw = await state.read(`credentials/${node}.json`);
-  const f = raw as Record<string, unknown> | undefined;
-  return plain(f) && f["node"] === node && typeof f["issue"] === "number" && Number.isSafeInteger(f["issue"]) && f["issue"] >= 0;
+  try {
+    return parseCredentialFile(await state.read(`credentials/${node}.json`), node) !== undefined;
+  } catch (e) {
+    if (e instanceof StateBranchError && e.code === "malformed") return false;
+    throw e;
+  }
 }
 
 /** Every service whose rollout journal this run may hold: the head's, and the reviewed base's. */

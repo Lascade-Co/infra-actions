@@ -75,6 +75,9 @@ export interface AgentObserved {
   /** Keyed by node. Undefined when no inventory is configured or it could not be read. */
   inventory?: ReadonlyMap<string, Enrollment>;
   access: ReadonlyMap<string, AgentAccess>;
+  /** Nodes held by the inventory reader (malformed state for the node, an unsupported setting), with the reason.
+   * A held node is never a change: it stays out of its service's Worker cohort and retirement. */
+  holds?: ReadonlyMap<string, string>;
 }
 
 export type AgentStep = "install" | "upgrade" | "config";
@@ -107,6 +110,9 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
   const byName = new Map(desired.droplets.map((d) => [d.name, d]));
   const wanted = (d: DesiredDroplet | undefined) => (d?.monitoring?.needsAgent && d.monitoring.version ? d.monitoring : undefined);
   const { inventory, access, review } = observed;
+  const holds = observed.holds ?? new Map<string, string>();
+  // Per service: held member nodes, left out of the Worker generation until their holds clear.
+  const heldBy = new Map<string, string[]>();
   const names = new Set(desired.droplets.filter((d) => wanted(d)).map((d) => d.name));
   for (const name of inventory?.keys() ?? []) names.add(name);
   const observe = desired.account.oneuptime?.mode === "observe";
@@ -144,6 +150,11 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     }
     const e = inventory.get(name);
     const a = access.get(name);
+    const held = holds.get(name);
+    if (held) {
+      const service = node?.service ?? e?.service;
+      if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
+    }
     if (node) {
       const target = targetOf(node, e);
       if (e && !e.managed) {
@@ -155,14 +166,15 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
         continue;
       }
       if (same(e?.deployed, target)) {
-        if (healthy(e!, target, observed.at)) plan.unchanged++;
+        if (held) push(name, { ...target }, { ...target }, "keep the deployed agent as it is", undefined, held);
+        else if (healthy(e!, target, observed.at)) plan.unchanged++;
         else push(name, { ...target }, { ...target }, "keep the deployed agent as it is", undefined,
           "stale: the deployed agent has no fresh matching heartbeat and active readiness (drift reports it)");
         continue;
       }
       const step: AgentStep = !e?.deployed ? "install" : e.deployed.version !== target.version ? "upgrade" : "config";
       const unknown = !review || delta.get(name)?.kind === "unknown";
-      const blocked = unknown ? "base unknown: no reviewed base to compare" : accessBlock(a, false);
+      const blocked = held ?? (unknown ? "base unknown: no reviewed base to compare" : accessBlock(a, false));
       const executable = push(name, e?.deployed ? { ...e.deployed } : null,
         { service: node.service, version: target.version, configHash: target.configHash, step, grant: !!a && !a.derived && !a.independent },
         `${verb[step]} agent ${target.version}`, step === "install" ? "create" : "update", blocked);
@@ -188,19 +200,30 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       push(name, before, null, would, undefined, "an agent this tool did not install: left alone");
       continue;
     }
-    if (push(name, before, null, would, "delete", reviewed ? accessBlock(a, true) : "ownership ambiguous: no reviewed removal, nothing deleted")) retire(e.service, name);
+    if (push(name, before, null, would, "delete", held ?? (reviewed ? accessBlock(a, true) : "ownership ambiguous: no reviewed removal, nothing deleted"))) retire(e.service, name);
   }
 
-  for (const service of [...new Set([...cohorts.keys(), ...retired.keys()])].sort()) {
-    const nodes = cohorts.get(service) ?? [], removed = retired.get(service) ?? [];
+  const leftOut = "held nodes are left out of the service's Worker generation until their holds clear (see each node's row)";
+  for (const service of [...new Set([...cohorts.keys(), ...retired.keys(), ...heldBy.keys()])].sort()) {
+    const nodes = cohorts.get(service) ?? [], removed = retired.get(service) ?? [], held = heldBy.get(service) ?? [];
     const keep = members.has(service);
-    plan.ops.push({
-      provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "report", heldAction: "update",
-      before: null, after: { nodes, ...(removed.length ? { removed } : {}), steps: keep ? ["prepare", "activate"] : ["retire"] },
-      reason: keep
-        ? `${guard}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
-        : `${guard}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`,
-    });
+    const after = { nodes, ...(removed.length ? { removed } : {}), ...(held.length ? { held } : {}) };
+    const base = { provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "report", before: null } as const;
+    if (!nodes.length && !removed.length) {
+      // Only held nodes: no Worker change, just why.
+      plan.ops.push({ ...base, after: { ...after, steps: [] }, reason: `held: ${leftOut}` });
+      continue;
+    }
+    if (!keep && held.length) {
+      // Retirement revokes every key of the service, the held node's too: never while a node of it is held.
+      plan.ops.push({ ...base, after: { nodes: [], held, steps: [] }, reason: `held: the service is not retired while a node of it is held (see each node's row)` });
+      continue;
+    }
+    const reason = keep
+      ? `${guard}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
+      : `${guard}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`;
+    plan.ops.push({ ...base, heldAction: "update", after: { ...after, steps: keep ? ["prepare", "activate"] : ["retire"] },
+      reason: held.length ? `${reason}; ${leftOut}` : reason });
   }
   return plan;
 }
