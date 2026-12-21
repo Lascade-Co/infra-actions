@@ -206,6 +206,8 @@ describe("check.yml", () => {
     const all = await steps("check.yml");
     const i = all.findIndex((s) => s.run?.includes("apply-owned-branch.sh"));
     expect(i).toBeGreaterThan(all.findIndex((s) => s.id === "in"));
+    // The script lives in this repo's checkout, so the step must run after it.
+    expect(i).toBeGreaterThan(all.findIndex((s) => s.uses?.startsWith("actions/checkout@")));
     expect(i).toBeLessThan(all.findIndex((s) => s.id === "head"));
     expect(all[i]!.env).toEqual({ GH_TOKEN: "\${{ secrets.INFRA_GH_TOKEN }}", PR: "\${{ steps.in.outputs.pr }}" });
     expect(all[i]!.run).toContain('"$PR"');
