@@ -5,9 +5,13 @@
 // was put, writes blobs -> tree (base = head tree) -> commit (parent = head) -> ref PATCH with
 // force: false. That PATCH is the compare-and-swap: when another run moved the branch first,
 // GitHub refuses it and the body re-runs on the new head. A PATCH with no clear answer (network
-// error, timeout, 5xx) is settled by re-reading the ref: our commit at the head means committed,
-// the old head means not applied (retry), anything else is reported as unknown and never re-run,
-// because our commit may lie under the other one.
+// error, timeout, 5xx) is settled by re-reading the ref: our commit at the head means committed;
+// anything but the old head is reported as unknown and never re-run, because our commit may lie
+// under the other one. The old head does not prove the update failed: GitHub may still apply it
+// later. So such a commit stays a candidate for the rest of the transaction: a later attempt that
+// finds it at the head returns its result without re-running the body, and once there is a
+// candidate, a moved branch, a refused update or the last attempt all end in unknown, never in a
+// second write on top of the first or in conflict (which callers read as "not committed").
 //
 // Every file is canonical JSON with v: 1. The state never holds a secret: a put whose value has
 // an object key ending in Token, Secret or Key (case-sensitive, any depth) is refused.
@@ -45,7 +49,6 @@ export interface StateBranch {
 
 const REQUEST_MS = 20_000;
 const MAX_ATTEMPTS = 3;
-const AUTHOR_EMAIL = "infra-actions@noreply.invalid";
 const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 /** Slash-separated segments of letters, digits, . _ -, none starting with a dot, ending in .json. */
 const PATH_RE = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.json$/;
@@ -111,7 +114,7 @@ interface Head {
 }
 
 /** Opens the branch; throws missing when it does not exist. Read-only unless writable. */
-export async function openStateBranch(o: { repo: string; token: string; fetch: FetchFn; writable: boolean; author?: string }): Promise<StateBranch> {
+export async function openStateBranch(o: { repo: string; token: string; fetch: FetchFn; writable: boolean }): Promise<StateBranch> {
   if (!REPO_RE.test(o.repo)) throw new StateBranchError("malformed", "the state repo must be owner/name");
   const gh = new ApiClient({
     baseUrl: `${GITHUB_API}/repos/${o.repo}`,
@@ -120,7 +123,6 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
     allowWrites: o.writable,
     name: "github",
   });
-  const author = { name: o.author ?? "infra-actions", email: AUTHOR_EMAIL };
   const branch = encodePath(MONITORING_STATE_BRANCH);
   const blobs = new Map<string, string>(); // blob sha -> text; blobs never change
 
@@ -179,7 +181,7 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
       const paths = [...staged.keys()];
       const message = `monitoring state: ${paths[0]}${paths.length > 1 ? ` +${paths.length - 1}` : ""}`;
       const commit = await gh.request<{ sha: string }>("POST", "/git/commits", {
-        body: { message, tree: tree.sha, parents: [head.commit], author },
+        body: { message, tree: tree.sha, parents: [head.commit] },
       });
       return commit.sha;
     } catch (e) {
@@ -187,29 +189,37 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
     }
   }
 
-  /** Moves the branch from base to commit. "stale" means it was not moved and the body may re-run. */
-  async function advance(base: string, commit: string): Promise<"committed" | "stale"> {
+  /**
+   * Moves the branch to commit with force: false. "committed" and "rejected" (422, not a fast-forward)
+   * are GitHub's answers; with no clear answer, the ref as re-read now.
+   */
+  async function advance(commit: string): Promise<"committed" | "rejected" | { now: string }> {
     try {
       await gh.request("PATCH", `/git/refs/heads/${branch}`, { body: { sha: commit, force: false } });
       return "committed";
     } catch (e) {
-      // Not a fast-forward: another run moved the branch first.
-      if (e instanceof ApiError && e.status === 422) return "stale";
+      if (e instanceof ApiError && e.status === 422) return "rejected";
       // Any other answer GitHub gave definitively refuses the update.
       if (e instanceof ApiError && e.status >= 400 && e.status < 500) throw unknownError(e, "updating the branch ref");
     }
-    // No clear answer: the update may or may not have been applied.
-    const now = await refSha().catch((e: unknown) => {
+    try {
+      return { now: await refSha() };
+    } catch (e) {
       throw new StateBranchError("unknown", `the branch update had no answer and the ref could not be re-read (${unknownError(e, "re-read").message})`);
-    });
-    if (now === commit) return "committed";
-    if (now === base) return "stale";
-    throw new StateBranchError("unknown", "the branch update had no answer and the branch has moved on; this transaction may or may not be committed");
+    }
   }
 
   async function transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T> {
+    // Commits whose update had no answer and that were not at the head when re-read: GitHub may
+    // still apply any of them. All share one base, the head they were built on.
+    const candidates = new Map<string, T>();
+    let candidateBase: string | undefined;
+    const uncertain = (why: string) =>
+      new StateBranchError("unknown", `a branch update had no answer and ${why}; this transaction may or may not be committed`);
     for (let attempt = 1; ; attempt++) {
       const head = await readHead();
+      if (candidates.has(head.commit)) return candidates.get(head.commit) as T;
+      if (candidateBase !== undefined && head.commit !== candidateBase) throw uncertain("the branch has moved on");
       const staged = new Map<string, string>();
       let open = true;
       const tx: StateTx = {
@@ -225,8 +235,7 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
           if (!open) throw new StateBranchError("unknown", "the transaction is over");
           checkPath(path);
           if (!o.writable) throw new StateBranchError("readonly", "the state branch was opened read-only");
-          const text = encode(value);
-          staged.set(path, text); // a re-put keeps the path's first-put position
+          staged.set(path, encode(value)); // a re-put keeps the path's first-put position
         },
       };
       let result: T;
@@ -235,10 +244,24 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
       } finally {
         open = false;
       }
-      if (staged.size === 0) return result;
+      if (staged.size === 0) {
+        if (candidates.size) throw uncertain("the body now writes nothing");
+        return result;
+      }
       const commit = await writeCommit(head, staged);
-      if ((await advance(head.commit, commit)) === "committed") return result;
-      if (attempt >= MAX_ATTEMPTS) throw new StateBranchError("conflict", `the branch kept moving; gave up after ${MAX_ATTEMPTS} attempts`);
+      const outcome = await advance(commit);
+      if (outcome === "committed") return result;
+      if (outcome === "rejected") {
+        if (candidates.size) throw uncertain("a later update was refused");
+        if (attempt >= MAX_ATTEMPTS) throw new StateBranchError("conflict", `the branch kept moving; gave up after ${MAX_ATTEMPTS} attempts`);
+        continue;
+      }
+      if (outcome.now === commit) return result;
+      if (candidates.has(outcome.now)) return candidates.get(outcome.now) as T;
+      if (outcome.now !== head.commit) throw uncertain("the branch has moved on");
+      candidates.set(commit, result);
+      candidateBase = head.commit;
+      if (attempt >= MAX_ATTEMPTS) throw uncertain(`no attempt is known to have landed after ${MAX_ATTEMPTS} attempts`);
     }
   }
 

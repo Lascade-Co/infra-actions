@@ -13,8 +13,9 @@ const TOKEN = "test-token-value";
 const API = `https://api.github.com/repos/${REPO}`;
 const REF = `refs/heads/${MONITORING_STATE_BRANCH}`;
 
-interface Commit { tree: string; parents: string[]; message: string; author?: { name: string; email: string } }
-type PatchFault = "apply-then-throw" | "throw" | "throw-and-advance" | "server-error";
+interface Commit { tree: string; parents: string[]; message: string }
+/** apply-later*: no answer (network error or 502), and GitHub applies the update only after the client re-read the ref. */
+type PatchFault = "apply-then-throw" | "throw" | "throw-and-advance" | "server-error" | "apply-later" | "apply-later-502";
 
 /** In-memory GitHub git-data API for one repo. The ref only moves by fast-forward (force: false). */
 class FakeGitHub {
@@ -26,7 +27,10 @@ class FakeGitHub {
   /** Runs before each ref PATCH is handled; may move the ref (another writer). */
   beforePatch?: () => void;
   /** Faults for the next PATCHes, in order. */
-  patchFaults: PatchFault[] = [];
+  patchFaults: Array<PatchFault | undefined> = [];
+  /** When a late update lands: just after the client's re-read of the ref, or just before the next PATCH. */
+  lateAt: "after-reread" | "next-patch" = "after-reread";
+  private late?: { sha: string; reread: boolean };
   private n = 0;
 
   private sha(kind: string): string {
@@ -67,6 +71,14 @@ class FakeGitHub {
     expect(u.origin + u.pathname.slice(0, `/repos/${REPO}`.length)).toBe(API);
     const path = u.pathname.slice(`/repos/${REPO}`.length);
     this.calls.push({ method, path });
+    if (this.late) {
+      const isRef = method === "GET" && path === `/git/ref/heads/${MONITORING_STATE_BRANCH}`;
+      if (this.lateAt === "next-patch" ? method === "PATCH" : this.late.reread) {
+        // GitHub finishes the earlier update now, if it is still a fast-forward.
+        if (this.commits.get(this.late.sha)?.parents[0] === this.ref) this.ref = this.late.sha;
+        this.late = undefined;
+      } else if (isRef) this.late.reread = true;
+    }
     const headers = init.headers as Record<string, string>;
     expect(headers["Authorization"]).toBe(`Bearer ${TOKEN}`);
     expect(init.signal).toBeInstanceOf(AbortSignal);
@@ -117,11 +129,10 @@ class FakeGitHub {
       return json(201, { sha });
     }
     if (method === "POST" && path === "/git/commits") {
+      // No author or committer: GitHub attributes the commit to the token's identity.
+      expect(Object.keys(body ?? {}).sort()).toEqual(["message", "parents", "tree"]);
       const sha = this.sha("commit");
-      this.commits.set(sha, {
-        tree: String(body?.["tree"]), parents: body?.["parents"] as string[], message: String(body?.["message"]),
-        author: body?.["author"] as Commit["author"],
-      });
+      this.commits.set(sha, { tree: String(body?.["tree"]), parents: body?.["parents"] as string[], message: String(body?.["message"]) });
       return json(201, { sha });
     }
     if (method === "PATCH" && path === `/git/refs/heads/${MONITORING_STATE_BRANCH}`) {
@@ -131,6 +142,11 @@ class FakeGitHub {
       if (fault === "throw") throw new TypeError("fetch failed");
       if (fault === "server-error") return json(502, { message: "Bad Gateway" });
       const sha = String(body?.["sha"]);
+      if (fault === "apply-later" || fault === "apply-later-502") {
+        this.late = { sha, reread: false };
+        if (fault === "apply-later") throw new TypeError("fetch failed");
+        return json(502, { message: "Bad Gateway" });
+      }
       if (this.commits.get(sha)?.parents[0] !== this.ref) return json(422, { message: "Update is not a fast forward" });
       this.ref = sha;
       if (fault === "apply-then-throw") throw new TypeError("fetch failed");
@@ -178,7 +194,6 @@ describe("monitoring state branch", () => {
     const commit = gh.commits.get(gh.ref!)!;
     expect(commit.parents).toEqual([head]);
     expect(commit.message).toBe("monitoring state: a/one.json +1");
-    expect(commit.author?.name).toBe("infra-actions");
     // Canonical JSON (sorted keys at every depth), one file per path, other files kept.
     expect(gh.files()).toEqual({
       "README.md": "state\n",
@@ -254,6 +269,65 @@ describe("monitoring state branch", () => {
     expect(await code(state.transaction(async (tx) => { runs++; await tx.put("mine.json", { v: 1 }); }))).toBe("unknown");
     // Our commit may lie under the other one: never re-run the body.
     expect(runs).toBe(1);
+  });
+
+  it.each(["apply-later", "apply-later-502"] as const)(
+    "does not re-run the body when an ambiguous update (%s) lands after the re-read", async (fault) => {
+      const { gh, state } = await setup();
+      const seed = gh.ref!;
+      let runs = 0;
+      gh.patchFaults = [fault];
+      const result = await state.transaction(async (tx) => { runs++; await tx.put("mine.json", { v: 1, run: runs }); return runs; });
+      expect(result).toBe(1);
+      expect(runs).toBe(1);
+      expect(gh.writes().filter((w) => w === "POST /git/commits")).toHaveLength(1);
+      expect(gh.commits.get(gh.ref!)!.parents).toEqual([seed]);
+      expect(gh.files()["mine.json"]).toBe('{"run":1,"v":1}\n');
+    },
+  );
+
+  it("throws unknown when an ambiguous update lands while a later attempt is in flight", async () => {
+    const { gh, state } = await setup();
+    const seed = gh.ref!;
+    let runs = 0;
+    gh.patchFaults = ["apply-later"];
+    gh.lateAt = "next-patch";
+    expect(await code(state.transaction(async (tx) => { runs++; await tx.put("mine.json", { v: 1, run: runs }); }))).toBe("unknown");
+    expect(runs).toBe(2);
+    // The first attempt landed; the second was refused, not stacked on top of it.
+    expect(gh.commits.get(gh.ref!)!.parents).toEqual([seed]);
+    expect(gh.files()["mine.json"]).toBe('{"run":1,"v":1}\n');
+  });
+
+  it("throws unknown, not conflict, when the last attempt has no answer", async () => {
+    const { gh, state } = await setup();
+    let runs = 0, other = 0;
+    gh.beforePatch = () => { if (other < 2) gh.commitFiles({ "other.json": file({ v: 1, n: ++other }) }, "another run"); };
+    gh.patchFaults = [undefined, undefined, "throw"];
+    expect(await code(state.transaction(async (tx) => { runs++; await tx.put("mine.json", { v: 1 }); }))).toBe("unknown");
+    expect(runs).toBe(3);
+  });
+
+  it("throws unknown when the branch moves on after an ambiguous update", async () => {
+    const { gh } = await setup();
+    let refReads = 0, runs = 0;
+    const moving = async (url: string, init?: RequestInit) => {
+      // Reads: open, attempt 1, the re-read after the PATCH, then attempt 2 (after another run committed).
+      if (url.endsWith(`/git/ref/heads/${MONITORING_STATE_BRANCH}`) && ++refReads === 4) gh.commitFiles({ "other.json": file({ v: 1 }) }, "another run");
+      return gh.fetch(url, init);
+    };
+    const s = await openStateBranch({ repo: REPO, token: TOKEN, fetch: moving, writable: true });
+    gh.patchFaults = ["throw"];
+    expect(await code(s.transaction(async (tx) => { runs++; await tx.put("mine.json", { v: 1 }); }))).toBe("unknown");
+    expect(runs).toBe(1);
+  });
+
+  it("throws unknown when the body writes nothing after an ambiguous update", async () => {
+    const { gh, state } = await setup();
+    let runs = 0;
+    gh.patchFaults = ["throw"];
+    expect(await code(state.transaction(async (tx) => { if (++runs === 1) await tx.put("mine.json", { v: 1 }); }))).toBe("unknown");
+    expect(runs).toBe(2);
   });
 
   it("does not retry a ref update GitHub refused outright", async () => {
