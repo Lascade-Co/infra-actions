@@ -478,6 +478,8 @@ describe("production monitoring deps: gate closed", () => {
     // itself still needs a route to the node (or the instance gone, which the journal forgets).
     expect(row).toMatchObject({ action: "report", before: { access: "none", tombstone: true },
       reason: "cleanup pending: installer access unavailable; would remove agent" });
+    // Not retired around it either: with the removal pending, its service gets no Worker row at all.
+    expect(agentRows(r.plan.ops).some((op) => op.kind === "monitoring-worker" && op.key === gone)).toBe(false);
     expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
   });
 

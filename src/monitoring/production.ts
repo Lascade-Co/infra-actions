@@ -12,11 +12,11 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { appDomains, isOwnedApp, lc } from "../cloudflare/bodies.js";
+import { isOwnedApp, lc } from "../cloudflare/bodies.js";
 import type { CfClient } from "../cloudflare/client.js";
 import { cloudflareClient, type CloudflareInstallerDeps } from "../cloudflare/index.js";
 import { detachedAppBody, installerPolicyShape } from "../cloudflare/installer-access.js";
-import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, sshHost } from "../cloudflare/installer-inventory.js";
+import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost } from "../cloudflare/installer-inventory.js";
 import type { AccessApp } from "../cloudflare/types.js";
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
@@ -36,7 +36,7 @@ import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
 import { openRolloutJournal, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, type StateBranch } from "./state-branch.js";
 import type { ServiceConfig, WorkerConfigV1 } from "./worker-config.js";
-import type { DeployResult, PendingActivation, ServingWorker } from "./worker-deploy.js";
+import { ACTIVATION_WINDOW_MS, type DeployResult, type PendingActivation, type ServingWorker } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
 import type { WorkerUploaderDeps } from "./worker-uploader.js";
 
@@ -534,7 +534,9 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       const c = slotStatus(await status(service))?.candidate;
       if (!c || proposal.nodes.every((n) => {
         const b = c.heartbeats[n.node];
-        return !n.version || (plain(b) && typeof b["at"] === "number" && b["at"] >= c.preparedAt && b["version"] === n.version && b["configHash"] === n.configHash);
+        // What the deployer's activation needs: a matching beat since the prepare and within its window.
+        return !n.version || (plain(b) && typeof b["at"] === "number" && b["at"] >= c.preparedAt && o.now() - b["at"] <= ACTIVATION_WINDOW_MS &&
+          b["version"] === n.version && b["configHash"] === n.configHash);
       })) return;
       const left = deadline - o.now();
       if (left <= 0) return;
@@ -555,6 +557,7 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
     // even if this run dies here. A retry bumps again (the counter only ever grows).
     await o.credentials.revokeFirst(node);
     const deadline = o.now() + QUIESCE_WAIT_MS;
+    let stalled = false;
     for (let pass = 0; ; pass++) {
       const { serving, active, candidate } = await slots(service);
       if (!holdsNode(serving, active, node) && !holdsNode(serving, candidate, node)) return;
@@ -572,7 +575,12 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       }
       // A prepared generation with no switched node activates once every remaining agent has beaten into it: wait,
       // then pass again (the deployer replays the same candidate and activates it).
-      if (r.state === "prepared") await waitForBeats(service, proposal, deadline);
+      if (r.state === "prepared") {
+        // A pass that stayed prepared although the beats looked ready waits one poll, never spinning through passes.
+        if (stalled) await o.sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - o.now())));
+        await waitForBeats(service, proposal, deadline);
+        stalled = true;
+      }
     }
   }
 
@@ -632,10 +640,6 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
 
   return { quiesce, revokeNode, reconcileDerived };
 }
-
-/** The app names the hostname anywhere: its domains, or a destination by hostname. */
-const namesHost = (a: AccessApp, host: string) => appDomains(a).includes(host) ||
-  (a.destinations ?? []).some((d) => typeof d?.hostname === "string" && lc(d.hostname) === host);
 
 /** The app with this id as read, reduced to what a write would replace (for a compare right before it). */
 const appView = (apps: readonly AccessApp[], id: string) =>

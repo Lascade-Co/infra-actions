@@ -703,6 +703,11 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     const { cleanup, access } = grantStep(f, state);
     await cleanup.reconcileDerived(A, (await access())!, "revoke");
     expect(state.record(A)).toMatchObject({ attached: false, revoked: false });
+    // Marked, app gone: no run-wide error while the completion is pending, and no access left to revoke. A re-opt-in
+    // in the meantime is still held.
+    expect(errors((await run(f, state, { want: [] })).plan)).toEqual([]);
+    expect(await access()).toEqual({ derived: false, independent: false, revision: expect.any(String) });
+    expect(await access([A])).toBeUndefined();
     await complete(state, undefined);
     expect(state.record(A)).toBeUndefined();
   });

@@ -70,6 +70,12 @@ export const sshHost = (node: string, zones: readonly string[]) => {
   const f = flattenName(lc(node), zones);
   return f.ok ? f.sshHostname : undefined;
 };
+/** The app names the hostname anywhere: its domains, or a destination by hostname. */
+export const namesHost = (a: AccessApp, host: string) => appDomains(a).includes(host) ||
+  (a.destinations ?? []).some((d) => typeof d?.hostname === "string" && lc(d.hostname) === host);
+/** No app of any kind names the hostname, and none has the recorded app id, in a complete read. */
+const bareHost = (apps: readonly AccessApp[], host: string, appId?: string) =>
+  !apps.some((a) => namesHost(a, host) || (appId !== undefined && a.id === appId));
 const hostApps = (apps: readonly AccessApp[], host: string) => apps.filter((a) => isOwnedApp(a) && appDomains(a).includes(host));
 /** A reusable or unexpanded link: how an installer grant attaches. */
 const isLink = (p: AccessPolicy) => !!p && typeof p === "object" && (p.reusable === true || !p.decision);
@@ -118,6 +124,11 @@ export function installerView(i: InstallerInputs): InstallerView {
     }
     const apps = hostApps(i.apps, host);
     const frozen = !!byName.get(node)?.frozen;
+    const d = byName.get(node);
+    // The removal's own detach on an opted-out node whose app is gone altogether: no attachment can remain and
+    // nothing gates or quarantines the hostname, so the record is not held (its completion deletes it). A re-opt-in
+    // still holds it until then.
+    if (!r.attached && !(d?.monitoring || d?.derivedInstaller) && bareHost(i.apps, host, r.appId)) continue;
     const why = !r.attached ? "detaching" as const
       : r.policyId !== view.policyId || apps.length !== 1 || apps[0]!.id !== r.appId ? "mismatch" as const : undefined;
     // Checked before revocation: a record that does not match is held as it is, never marked revoked.
@@ -209,8 +220,7 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   const d = i.droplets?.find((x) => x.name === node);
   const wanted = !i.droplets || !!(d?.monitoring || d?.derivedInstaller);
   // No app of any kind on the hostname, in a complete read: nothing can grant access there.
-  const bare = !!host && !i.apps.some((a) => appDomains(a).includes(host) ||
-    (a.destinations ?? []).some((d) => typeof d?.hostname === "string" && lc(d.hostname) === host));
+  const bare = !!host && bareHost(i.apps, host);
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
   if (view.unmapped.has(node)) return { hold: INSTALLER_HOLDS.unmapped };
   if (view.unrecorded.has(node)) return { hold: INSTALLER_HOLDS.unrecorded };
