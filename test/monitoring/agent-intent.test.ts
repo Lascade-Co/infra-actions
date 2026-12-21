@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildDesired } from "../../src/core/desired.js";
-import { reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { planAgents } from "../../src/monitoring/plan.js";
@@ -628,6 +628,55 @@ describe("approved agent intent", () => {
     expect(approvedPlan.wanted.has(shop)).toBe(true);
     expect(approvedPlan.changes.has(shop)).toBe(false);
     expect(ops).toEqual([]);
+  });
+});
+
+describe("buildAgentAllowlist", () => {
+  const live = (...droplets: [string, number][]) => droplets.map(([name, id]) => ({ id, name, region: "nyc1", tags: [], status: "active" }));
+  const seen = (...droplets: [string, number][]) => new Map(droplets.map(([name, id]) => [name, { id, status: "active" }]));
+  const worker = workerName(1);
+
+  it("binds an opted-in node to its single live instance", () => {
+    const head = config(2);
+    const allowlist = buildAgentAllowlist(buildDesired(head, live([shop, 101], [worker, 102])), seen([shop, 101], [worker, 102]));
+    expect(allowlist).toEqual(new Map([[shop, new Map([[shop, { instanceId: 101 }], [worker, { instanceId: 102 }]])]]));
+  });
+
+  it("omits a name that two live droplets share", () => {
+    const head = config(2);
+    // A name-keyed observation can carry only one of them; the desired state still knows there are two.
+    const desired = buildDesired(head, live([shop, 101], [shop, 103], [worker, 102]));
+    expect(buildAgentAllowlist(desired, seen([shop, 103], [worker, 102]))).toEqual(new Map([[shop, new Map([[worker, { instanceId: 102 }]])]]));
+  });
+
+  it("omits a node absent from inventory", () => {
+    const head = config(2);
+    const desired = buildDesired(head, live([worker, 102]));
+    expect(buildAgentAllowlist(desired, seen([worker, 102]))).toEqual(new Map([[shop, new Map([[worker, { instanceId: 102 }]])]]));
+    // Present in the desired state but not in the live observation: nothing to bind either.
+    expect(buildAgentAllowlist(buildDesired(head, live([shop, 101], [worker, 102])), seen([worker, 102])).get(shop)?.has(shop)).toBe(false);
+  });
+
+  it("omits a node whose live ID disagrees with the desired state or is not a positive ID", () => {
+    const head = config(1), desired = buildDesired(head, live([shop, 101]));
+    for (const id of [202, 0, -1, 1.5]) expect(buildAgentAllowlist(desired, seen([shop, id]))).toEqual(new Map());
+  });
+
+  it("omits a droplet with no monitoring opt-in", () => {
+    const head = config(1);
+    delete head.droplets[0]!.file.monitoring;
+    expect(buildAgentAllowlist(buildDesired(head, live([shop, 101])), seen([shop, 101]))).toEqual(new Map());
+  });
+
+  it("scopes a first install once the other trusted inputs are added", () => {
+    const f = fixture();
+    f.desired = buildDesired(f.head.config, live([shop, 101]));
+    const built = buildAgentAllowlist(f.desired, seen([shop, 101]));
+    f.allowlist = new Map([...built].map(([service, nodes]) => [service, new Map([...nodes].map(([node, scope]) =>
+      [node, { ...target, ...scope }]))]));
+    const result = ready(f);
+    expect(result.ops).toMatchObject([{ key: shop, action: "create" }]);
+    expect(result.holds).toEqual(new Map());
   });
 });
 

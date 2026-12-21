@@ -16,7 +16,10 @@ import type { AgentArch } from "./types.js";
 /** Out-of-band data keyed by exact service AND node, not checkout data or TypeScript defaults.
  * Only a deployment needs a candidate architecture and credential generation. */
 export interface TrustedAgentTarget {
-  /** Positive provider instance ID for the reviewed node, never inferred from its current name. */
+  /** Positive provider instance ID that the node's name points at today (buildAgentAllowlist). The name is not
+   * proof of identity: the trust anchor is the host key a person pinned in MONITORING_KNOWN_HOSTS, which SSH
+   * checks before any remote step. The durable binding (AgentIntentInput.inventory.instanceIds) records the
+   * instance apply actually installed on, and this value must match it. */
   instanceId: number;
   arch?: AgentArch;
   /** Must equal the single trusted value in AgentIntentInput.credentialGenerations; never a second source. */
@@ -36,7 +39,8 @@ export interface AgentIntentInput {
   inventory?: {
     complete: true;
     entries: ReadonlyMap<string, ApplyEnrollment>;
-    /** Original provider IDs from the durable enrollment journal, not today's inventory or roster. */
+    /** The instance each enrollment was actually installed on, from the durable enrollment journal, not today's
+     * inventory or roster. */
     instanceIds: ReadonlyMap<string, number>;
   };
   allowlist: ReadonlyMap<string, ReadonlyMap<string, TrustedAgentTarget>>;
@@ -77,6 +81,25 @@ const opFor = (node: string, action: "create" | "update" | "delete", before: Pla
   module: "monitoring", provider: "monitoring", kind: "agent-installation", key: node, droplet: node, action, before, after,
   reason: "approved agent change",
 });
+
+/** The instance scope for every monitored droplet whose name exactly one live droplet holds: keyed by service,
+ * then node, with instanceId set to that droplet's live ID. The opt-in carries no instance ID, so the name is the
+ * only link; the host key in MONITORING_KNOWN_HOSTS is the identity check. A duplicate name (status "conflict"),
+ * a droplet not in `observed`, or a live ID that disagrees with the desired state's gets no entry and is held.
+ * Only instanceId is set: architecture, credential generation and installer access come from their own sources. */
+export function buildAgentAllowlist(
+  desired: DesiredState,
+  observed: ReadonlyMap<string, { id: number; status: string }>,
+): ReadonlyMap<string, ReadonlyMap<string, TrustedAgentTarget>> {
+  const allowlist = new Map<string, Map<string, TrustedAgentTarget>>();
+  for (const d of desired.droplets) {
+    const service = d.monitoring?.service, live = observed.get(d.name);
+    if (!service || d.status !== "exists" || !live || !validInstanceId(live.id) || d.observed?.id !== live.id) continue;
+    const scope = allowlist.get(service) ?? allowlist.set(service, new Map()).get(service)!;
+    scope.set(d.name, { instanceId: live.id });
+  }
+  return allowlist;
+}
 
 function isBlocked(access: AgentAccess | undefined, needsRoute: boolean): boolean {
   return !access || access.block !== undefined || typeof access.derived !== "boolean" || typeof access.independent !== "boolean" ||
