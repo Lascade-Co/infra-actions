@@ -717,20 +717,26 @@ describe("end to end: run results reach monitoring in the real registry order", 
     // The ids are the ones OneUptime holds: each level pages a policy that exists.
     const policies = new Set(w.ou.people.policies.map((p) => p["_id"]));
     for (const level of ["critical", "major", "minor"]) expect(policies.has(routes![level]!.policyId)).toBe(true);
-    // With monitoring on, the Cloudflare provider read the installer inventory (the account's Access policies).
-    expect(w.cf.calls.some((c) => c.method === "GET" && c.path.endsWith("/access/policies"))).toBe(true);
   });
 
-  it("a legacy apply reads no Monitoring state and lists no Access policy", async () => {
+  it("a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", async () => {
     const w = await world();
     const urls: string[] = [];
     const fetch = (input: string, init?: RequestInit) => {
       urls.push(`${init?.method ?? "GET"} ${new URL(input).pathname}`);
       return w.fetch(input, init);
     };
-    const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, infraCommit: "a".repeat(40), env: { ...ENV, MONITORING_AGENTS_ENABLED: "true" }, fetch,
-      now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
-    expect(reportPassed(report)).toBe(true);
+    // The production installer and monitoring deps read the process environment.
+    vi.stubEnv("MONITORING_AGENTS_ENABLED", "true");
+    vi.stubEnv("INFRA_GH_TOKEN", "synthetic-infra-gh-token-value");
+    try {
+      const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, infraCommit: "a".repeat(40), env: ENV, fetch,
+        now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+      expect(reportPassed(report)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // Opening the state branch starts with its ref: never read here.
     expect(urls.filter((u) => u.includes("monitoring-state") || u.endsWith("/access/policies"))).toEqual([]);
   });
 });

@@ -129,6 +129,12 @@ export interface Cfg {
   installerUnrecorded?: ReadonlyMap<string, InstallerAuthority | undefined>;
   /** Why no new derived grant may be attached this run (an apply input is missing). Names only, never values. */
   installerHold?: string;
+  /**
+   * Monitoring is on but the installer inventory could not be read (records, the account's policies or the state
+   * itself). Every SSH app then counts as having installer evidence: a link is never dropped by a legacy
+   * replacement (which a later readable run would mistake for an emergency revocation) or adopted.
+   */
+  installerUnread?: boolean;
 }
 
 /** A droplet as the planner sees it (the Worker's Droplet, built from a droplet file). */
@@ -592,10 +598,10 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     const f = flattenName(lc(name), zoneNames);
     if (f.ok) evidenceHosts.add(f.sshHostname);
   }
-  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (!!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
+  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (!!cfg.installerUnread || !!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
     !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name) || !!cfg.installerUnrecorded?.has(c.name));
   for (const a of snap.apps) {
-    if (!suspectInstaller(a, appDomains(a).some((h) => evidenceHosts.has(h) || nodeEvidence(candidates.get(h))))) continue;
+    if (!suspectInstaller(a, !!cfg.installerUnread || appDomains(a).some((h) => evidenceHosts.has(h) || nodeEvidence(candidates.get(h))))) continue;
     const domains = appDomains(a);
     if (!isOwnedApp(a) && !domains.some((h) => h.startsWith("ssh-"))) continue;
     if (isOwnedApp(a) && domains.length === 1 && candidates.has(domains[0]!)) continue;

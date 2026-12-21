@@ -147,6 +147,8 @@ export const INSTALLER_HOLDS = {
   unverified: "held: the recorded installer grant could not be verified against Cloudflare Access",
   unmapped: "held: an installer grant record names a node with no SSH hostname under the account's zones",
   unreadable: "held: installer access could not be read",
+  noPrincipal: "held: installer access unknown: infra-monitoring is not in account.yaml cloudflare.service_tokens",
+  noApp: "held: installer access unknown: the node does not have exactly one SSH Access app",
 } as const;
 
 /**
@@ -161,7 +163,8 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
   if (view.unmapped.has(node)) return { hold: INSTALLER_HOLDS.unmapped };
   if (view.unrecorded.has(node)) return { hold: INSTALLER_HOLDS.unrecorded };
-  if (!principal) return {};
+  // Unknown access is a hold, so the node's Worker entry is kept as is in every service (never retired around it).
+  if (!principal) return { hold: INSTALLER_HOLDS.noPrincipal };
   const row = view.inventory.get(node);
   if (row) {
     const app = i.apps.filter((a) => a.id === row.appId);
@@ -175,5 +178,5 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
     return { access: { derived, independent } };
   }
   // No record: no derived grant. Known only for a node with exactly one SSH app.
-  return apps.length === 1 ? { access: { derived: false, independent } } : {};
+  return apps.length === 1 ? { access: { derived: false, independent } } : { hold: INSTALLER_HOLDS.noApp };
 }

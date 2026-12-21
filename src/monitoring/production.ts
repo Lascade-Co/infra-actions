@@ -172,7 +172,8 @@ function stateOpener(ctx: RunContext, token: string | undefined, writable: boole
 export function createProductionInstallerDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): CloudflareInstallerDeps {
   const secrets = new Secrets(env);
   const token = secrets.has("INFRA_GH_TOKEN") ? secrets.require("INFRA_GH_TOKEN") : undefined;
-  return { rolloutEnabled: env["MONITORING_AGENTS_ENABLED"] === "true", state: stateOpener(ctx, token, ctx.mode === "apply") };
+  return { rolloutEnabled: env["MONITORING_AGENTS_ENABLED"] === "true", state: stateOpener(ctx, token, ctx.mode === "apply"),
+    ...(token ? {} : { missing: "INFRA_GH_TOKEN" }) };
 }
 
 export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): ProductionMonitoringDeps {

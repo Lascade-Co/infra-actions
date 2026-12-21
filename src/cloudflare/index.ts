@@ -82,11 +82,13 @@ export async function observeCloudflare(ctx: RunContext, opts: { desired?: Desir
 
 /** What the provider needs for installer grants (production: registry.ts). */
 export interface CloudflareInstallerDeps {
-  /** Monitoring state, opened on first use: writable in apply, read-only otherwise. Undefined: no branch, or no
-   * token to read it. Rejects when it cannot be opened. */
+  /** Monitoring state, opened on first use: writable in apply, read-only otherwise. Undefined only when the
+   * branch does not exist yet (nothing was ever recorded). Rejects when it cannot be opened. */
   state: () => Promise<StateBranch | undefined>;
   /** Exactly MONITORING_AGENTS_ENABLED === "true", read once per run. */
   rolloutEnabled: boolean;
+  /** An input the state needs is absent (its name, e.g. INFRA_GH_TOKEN): the inventory is unread, never empty. */
+  missing?: string;
 }
 
 const stateCode = (e: unknown) => (e instanceof StateBranchError ? e.code : "unexpected error");
@@ -103,13 +105,15 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   const rollout = deps.rolloutEnabled;
   const held = (why: string) => ({ rollout, hold: [...holds, why].join("; ") });
   if (ctx.mode === "apply" && !ctx.run) holds.push("no approved run (apply was not given the dispatched infra commit)");
+  // Without the token the records are unknown, not absent: reading them as none could drop a recorded link.
+  if (deps.missing) return held(`Monitoring state could not be read (${deps.missing} is not set)`);
   let state: StateBranch | undefined;
   try {
     state = await deps.state();
   } catch (e) {
     return held(`Monitoring state could not be read (${stateCode(e)})`);
   }
-  if (!state) holds.push("Monitoring state is unavailable (no monitoring-state branch, or no INFRA_GH_TOKEN)");
+  if (!state) holds.push("Monitoring state is unavailable (no monitoring-state branch yet)");
   else if (ctx.mode === "apply" && !state.writable) holds.push("Monitoring state is read-only");
   let records: ReadonlyMap<string, InstallerRecord> = new Map();
   if (state) {
@@ -135,7 +139,8 @@ function installerCfg(inst: InstallerObserved | undefined): Partial<Cfg> {
   return {
     ...(inst.rollout ? { installerRollout: "approved" as const } : {}),
     ...(inst.hold ? { installerHold: inst.hold } : {}),
-    ...(inst.view ? { installerInventory: inst.view.inventory, installerRevoked: inst.view.revoked, installerUnrecorded: inst.view.unrecorded } : {}),
+    ...(inst.view ? { installerInventory: inst.view.inventory, installerRevoked: inst.view.revoked, installerUnrecorded: inst.view.unrecorded }
+      : { installerUnread: true }),
   };
 }
 

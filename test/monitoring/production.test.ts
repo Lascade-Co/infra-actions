@@ -18,7 +18,7 @@ import { AgentTransportDisabledError, createMonitoringProvider, stateUnreadable 
 import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import {
-  bumpBeforeRetire, bumpFirstRevokeNode, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  bumpBeforeRetire, bumpFirstRevokeNode, createProductionInstallerDeps, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, rolloutServices, TRACES_HELD, transportEnrollment, workerBundle,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
@@ -47,9 +47,16 @@ const KEPT_AS_IS = /held nodes keep their existing Worker entry as is until thei
 const NOT_RETIRED = "held: the service is not retired while a node of it is held (see each node's row)";
 const credentials = (node: string) => ({ v: 1, node, issue: 0 });
 
+/** One people-only SSH app per pilot node (shop and the workers): installer access known, no grant. */
+const peopleApps = () => [shop, ...Array.from({ length: 21 }, (_, i) => workerName(i))].map((node, i) => ({
+  id: `app-${i}`, name: `infra-sync: ssh-${node}`, type: "self_hosted", domain: `ssh-${node}`,
+  policies: [{ id: "pol-people", name: "infra-sync: ssh-admins", decision: "allow", include: [{ email: { email: "admin@example.com" } }], precedence: 1 }],
+}));
+
 /** Read-only in-memory git-data API for the state branch. undefined files: no branch. fail: every call answers 500.
- * Cloudflare reads (the installer access read) answer from `access` (default: no app, no policy), logged in cfCalls. */
-function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false, access = { apps: [] as unknown[], policies: [] as unknown[] } } = {}) {
+ * Cloudflare reads (the installer access read) answer from `access` (default: a people-only SSH app per pilot node,
+ * no account policy), logged in cfCalls. */
+function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false, access = { apps: peopleApps() as unknown[], policies: [] as unknown[] } } = {}) {
   const calls: string[] = [];
   const cfCalls: string[] = [];
   const blobs = new Map<string, string>();
@@ -162,7 +169,8 @@ describe("production monitoring deps: gate closed", () => {
     expect(r.deps.missing).toEqual(["MONITORING_OPERATOR_TOKEN"]);
     expect(r.deps.applier).toBeUndefined();
     const rows = agentRows(r.plan.ops);
-    expect(rows.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
+    // Installer access is known (a people-only SSH app), so the would-be Worker step shows too, held the same way.
+    expect(rows.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop], ["monitoring-worker", shop]]);
     for (const op of rows) {
       expect(op).toMatchObject({ action: "report", reason: "monitoring is not configured: MONITORING_OPERATOR_TOKEN" });
       expect(op.heldAction).toBeUndefined();
@@ -351,9 +359,15 @@ describe("production monitoring deps: gate closed", () => {
     expect(observed.holds?.get(shop)).toBe("held: Monitoring state is malformed: the node is enrolled in more than one service");
     expect(observed.enrolledIn).toEqual(new Map([[shop, [b, shop]]]));
     const p = provider.diff(f.desired, observed);
+    // Held in both services: kept as is in each (never added to a cohort, dropped or retired), while the other
+    // node of b (installer access known) still progresses.
     for (const service of [shop, b]) {
-      expect(p.ops.find((op) => op.kind === "monitoring-worker" && op.key === service)).toMatchObject({ after: { held: [shop], steps: [] } });
+      const row = p.ops.find((op) => op.kind === "monitoring-worker" && op.key === service);
+      expect(row).toMatchObject({ after: { held: [shop] } });
+      expect((row!.after as { nodes: string[] }).nodes).not.toContain(shop);
     }
+    expect(p.ops.find((op) => op.kind === "monitoring-worker" && op.key === shop)).toMatchObject({ after: { nodes: [], steps: [] } });
+    expect(p.ops.find((op) => op.kind === "monitoring-worker" && op.key === b)).toMatchObject({ after: { nodes: [workerName(1)], steps: ["prepare", "activate"] } });
   });
 
   describe("installer access (installer grant records plus a fresh Access read)", () => {
@@ -430,7 +444,8 @@ describe("production monitoring deps: gate closed", () => {
       expect(r.observed.review?.some((d) => d.service === gone || d.oldService === gone || d.node === node)).toBe(false);
       expect(pilot().desired.droplets.some((d) => d.name === node || d.monitoring?.service === gone)).toBe(false);
       expect(r.observed.held).toBeUndefined();
-      expect(r.observed.holds).toBeUndefined();
+      // Its installer access is unknown (no SSH app for it): a named hold, so its service is never retired around it.
+      expect(r.observed.holds).toEqual(new Map([[node, INSTALLER_HOLDS.noApp]]));
       expect(r.observed.inventory?.get(node)).toEqual(tombstone);
       expect([...r.observed.inventory!.keys()].sort()).toEqual([node, shop]);
       expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
@@ -438,7 +453,9 @@ describe("production monitoring deps: gate closed", () => {
       expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
       expect(agentRows(r.plan.ops).every((op) => op.action === "report")).toBe(true);
       // Its cleanup is now visible: a held removal row (installer access is still unknown).
-      expect(agentRows(r.plan.ops).find((op) => op.key === node)).toMatchObject({ kind: "agent-installation", action: "report", reason: expect.stringMatching(/would remove agent/) });
+      expect(agentRows(r.plan.ops).find((op) => op.key === node)).toMatchObject({ kind: "agent-installation", action: "report",
+        reason: `${INSTALLER_HOLDS.noApp}; would remove agent` });
+      expect(agentRows(r.plan.ops).find((op) => op.kind === "monitoring-worker" && op.key === gone)).toMatchObject({ after: { nodes: [], held: [node], steps: [] } });
     }
   });
 
@@ -645,4 +662,30 @@ describe("production monitoring deps: wiring", () => {
       await rm(dir, { recursive: true, force: true });
     }
   }, 60_000);
+});
+
+describe("production installer deps (the Cloudflare provider's grant inputs)", () => {
+  const head = config();
+  const ctx = (mode: RunMode, fetch: RunContext["fetch"]) => ctxOf(mode, head, fetch);
+
+  it("approves the rollout only for exactly MONITORING_AGENTS_ENABLED=true", () => {
+    const gh = fakeGitHub({});
+    for (const [value, on] of [["true", true], ["TRUE", false], ["1", false], ["true ", false], ["", false], [undefined, false]] as const) {
+      const env: Record<string, string> = { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", ...(value === undefined ? {} : { MONITORING_AGENTS_ENABLED: value }) };
+      expect([value, createProductionInstallerDeps(ctx("apply", gh.fetch), env).rolloutEnabled]).toEqual([value, on]);
+    }
+  });
+
+  it("opens Monitoring state writable in apply only; without its token the inventory is unread, never empty", async () => {
+    for (const [mode, writable] of [["apply", true], ["check", false], ["drift", false]] as const) {
+      const gh = fakeGitHub({ "README.md": "state\n" });
+      const deps = createProductionInstallerDeps(ctx(mode, gh.fetch), { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value" });
+      expect(deps.missing).toBeUndefined();
+      expect([mode, (await deps.state())?.writable]).toEqual([mode, writable]);
+    }
+    const gh = fakeGitHub({ "README.md": "state\n" });
+    const none = createProductionInstallerDeps(ctx("apply", gh.fetch), {});
+    expect(none.missing).toBe("INFRA_GH_TOKEN");
+    expect(gh.calls).toEqual([]);
+  });
 });

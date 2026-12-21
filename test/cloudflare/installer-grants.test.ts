@@ -30,12 +30,14 @@ class MemState implements StateBranch {
   commits = 0;
   reads = 0;
   failPut?: (path: string) => boolean;
+  failList = false;
   async read(path: string) {
     this.reads++;
     return structuredClone(this.files.get(path));
   }
   async list(prefix: string) {
     this.reads++;
+    if (this.failList) throw new StateBranchError("unknown", "synthetic read failure");
     return [...this.files.keys()].filter((p) => p.startsWith(prefix) && p.endsWith(".json")).sort();
   }
   async transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T> {
@@ -94,6 +96,8 @@ interface Opts {
   /** Whether the provider is given installer deps at all. */
   deps?: boolean;
   fetch?: RunContext["fetch"];
+  /** An input the state needs is absent (CloudflareInstallerDeps.missing). */
+  missing?: string;
 }
 
 /** Observe, plan (frozen as the engine does) and, on request, apply through the production provider. */
@@ -107,7 +111,8 @@ async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {})
   }
   const ctx: RunContext = { ...testContext(f, acct), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.run ?? true ? { run: approvedRun } : {}) };
   let stateCalls = 0;
-  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; } };
+  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; },
+    ...(o.missing ? { missing: o.missing } : {}) };
   const provider = createCloudflareProvider(ctx, o.deps === false ? {} : { installer: deps });
   const observed: CloudflareObserved = await provider.observe(desired);
   const plan = freezeOps(provider.diff(desired, observed), new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name)));
@@ -330,6 +335,37 @@ describe("installer grants: emergency revocation", () => {
     expect(failed.observed.installer?.view).toBeUndefined();
     expect(notes(failed.plan)).toMatch(/Access policies could not be read/);
     expect(state.record(A)).toMatchObject({ revoked: false });
+  });
+
+  it("an unread inventory never drops a recorded link (which a later readable run would take for a revocation)", async () => {
+    const cases: Array<[string, (f: FakeCloudflare, s: MemState) => Opts]> = [
+      ["records unreadable", (_, s) => { s.failList = true; return {}; }],
+      ["token missing", () => ({ missing: "INFRA_GH_TOKEN" })],
+      ["policies unreadable", (f) => {
+        f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined));
+        return {};
+      }],
+    ];
+    for (const [label, unread] of cases) {
+      const { f, state } = await attached();
+      // A opts out (the account keeps monitoring on) and its people change: the legacy SSH replacement would drop the link.
+      f.ssh[A] = ["admins", "dev@example.com"];
+      const r = await run(f, state, { want: [], ...unread(f, state) });
+      expect([label, r.observed.installer?.view]).toEqual([label, undefined]);
+      await r.apply();
+      expect([label, linked(f)]).toEqual([label, true]);
+      state.failList = false;
+      f.failers.length = 0;
+      const next = await run(f, state, { want: [] });
+      expect([label, next.observed.installer?.view?.newlyRevoked.size, next.observed.installer?.view?.revoked.size]).toEqual([label, 0, 0]);
+      expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+    }
+  });
+
+  it("names a hold for unknown installer access, so a node is never retired around", async () => {
+    const view = installerView({ records: new Map(), apps: [], policies: [reusable()], principalId: INSTALLER, zoneNames: ["example.com"], droplets: [] });
+    expect(installerAccess(view, { apps: [], principalId: INSTALLER, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.noApp });
+    expect(installerAccess(view, { apps: [], principalId: undefined, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.noPrincipal });
   });
 
   it("marks only what a fresh, complete read right before the write still shows gone, and applies nothing when it cannot record the revocation", async () => {
