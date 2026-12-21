@@ -353,6 +353,20 @@ describe("monitoring-bootstrap", () => {
     t.noWrites();
   });
 
+  it("refuses, before any write, values that would only fail after the upload", async () => {
+    let t = await setup();
+    t.deps.cloudflare.apiToken = "short";
+    expect(await refusal(runBootstrap(t.deps))).toMatch(/CLOUDFLARE_API_TOKEN is not a Cloudflare API token/);
+    t.noWrites();
+    t = await setup({ infisical: { MONITORING_WORKER_TOKEN: WORKER_TOKEN, ANALYTICS_TOKEN: "some table\nof output" } });
+    expect(await refusal(runBootstrap(t.deps))).toBe("monitoring-bootstrap: not a Cloudflare API token in Infisical /monitoring: ANALYTICS_TOKEN");
+    t.noWrites();
+    t = await setup();
+    t.deps.account = { ...t.deps.account, oneuptime: { ...t.deps.account.oneuptime!, url: "https://status.example.com:8443" } };
+    expect(await refusal(runBootstrap(t.deps))).toMatch(/oneuptime.url cannot carry the heartbeat: .*port/);
+    t.noWrites();
+  });
+
   it("heartbeat monitor is created with no on-call policy", async () => {
     const t = await setup();
     await runBootstrap(t.deps);

@@ -5,7 +5,9 @@
 // its Custom Domain), the OneUptime heartbeat monitor and agent ingestion key, and the start of
 // Monitoring state. Apply afterwards only uploads new versions (worker-uploader.ts).
 //
-// Every check that can refuse runs before the first write, and --dry-run stops there. The command
+// Every check that does not need the created objects runs before the first write, and --dry-run
+// stops there. What can only be checked afterwards (the monitor's real URL key, the uploader's
+// inspection of the deployed version) refuses before any secret is stored or state is recorded. The command
 // refuses instead of guessing: an existing Worker, Custom Domain, heartbeat monitor, ingestion key or
 // worker/bootstrap.json stops it, and it never deletes or overwrites anything.
 //
@@ -72,6 +74,10 @@ export const WORKER_SETTINGS = {
   },
 } as const;
 
+/** The uploader's own rule for a Cloudflare API token (worker-uploader.ts). */
+const CLOUDFLARE_TOKEN = /^[A-Za-z0-9._~-]{16,512}$/;
+/** Stands in for OneUptime's monitor key when the heartbeat URL's shape is checked before anything exists. */
+const PLACEHOLDER_KEY = "abcdefgh-ijkl-4mno-8pqr-stuvwxyz0123";
 const ID = /^[a-f0-9]{32}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -346,6 +352,7 @@ export async function runBootstrap(o: BootstrapDeps): Promise<BootstrapResult | 
   if (!ID.test(accountId)) throw new BootstrapError("cloudflare.account_id is not a Cloudflare account ID");
   const oneUptimeUrl = account.oneuptime?.url.replace(/\/+$/, "");
   if (!oneUptimeUrl) throw new BootstrapError("account.yaml has no oneuptime section");
+  if (!CLOUDFLARE_TOKEN.test(o.cloudflare.apiToken)) throw new BootstrapError("CLOUDFLARE_API_TOKEN is not a Cloudflare API token");
   if (!SHA.test(bundle.source) || typeof bundle.module !== "string" || !bundle.module || sha256(bundle.module) !== bundle.sha256) {
     throw new BootstrapError("the Worker bundle does not match its source commit and digest");
   }
@@ -374,6 +381,9 @@ export async function runBootstrap(o: BootstrapDeps): Promise<BootstrapResult | 
   }
   const missing = REQUIRED_IN_INFISICAL.filter((name) => !provided[name]);
   if (missing.length) throw new BootstrapError(`missing in Infisical ${INFISICAL_FOLDER}: ${missing.join(", ")}`);
+  // Both are used as Cloudflare bearer tokens (MONITORING_WORKER_TOKEN by apply's uploader); stray CLI output is not one.
+  const malformed = REQUIRED_IN_INFISICAL.filter((name) => !CLOUDFLARE_TOKEN.test(provided[name]!));
+  if (malformed.length) throw new BootstrapError(`not a Cloudflare API token in Infisical ${INFISICAL_FOLDER}: ${malformed.join(", ")}`);
   const analyticsToken = provided["ANALYTICS_TOKEN"]!;
 
   if (await step("listing OneUptime monitors", () => namedRows(o.oneuptime, PATHS.monitorList, HEARTBEAT_MONITOR))) {
@@ -391,6 +401,9 @@ export async function runBootstrap(o: BootstrapDeps): Promise<BootstrapResult | 
   const heartbeatSecret = generated(o.random);
   if (new Set([credentialKey, writeToken, readToken, heartbeatSecret, analyticsToken]).size !== 5) throw new BootstrapError("generated values repeat");
   if (!credential(heartbeatSecret)) throw new BootstrapError("the generated heartbeat secret is too uniform; run again");
+  // The URL's shape depends only on oneuptime.url; check it now with a stand-in key, and the real one once it exists.
+  const urlShape = heartbeatProblem(`${oneUptimeUrl}${ONEUPTIME.heartbeatPath}${PLACEHOLDER_KEY}`, new URL(oneUptimeUrl).origin, heartbeatSecret, []);
+  if (urlShape) throw new BootstrapError(`oneuptime.url cannot carry the heartbeat: ${urlShape}`);
   const operatorDigests = { read: sha256(readToken), write: sha256(writeToken) };
   const draft: Omit<WorkerVersionManifest, "versionId"> = {
     source: bundle.source, moduleSha256: bundle.sha256, config: workerConfigJson({ v: 1, services: [], tombstones: [] }), verifiers: [],
