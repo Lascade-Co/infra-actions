@@ -79,7 +79,7 @@ function parseFile(raw: unknown, node: string): CredentialFile | undefined {
     && f["v"] === 1 && f["node"] === node && counter(f["issue"])
     && (f["service"] === undefined || validName(f["service"]))
     && (f["verifier"] === undefined || (typeof f["verifier"] === "string" && HEX64.test(f["verifier"])));
-  if (!ok) throw new StateBranchError("malformed", `the credential file for ${node} is not a valid v1 credential file`);
+  if (!ok) throw new StateBranchError("malformed", "a node's credential file is not a valid v1 credential file");
   return f as unknown as CredentialFile;
 }
 
@@ -128,7 +128,7 @@ export async function openCredentialStore(o: CredentialStoreOptions): Promise<Co
 
   function checkNode(node: string) {
     if (!validName(node)) throw new StateBranchError("malformed", "unsafe node name");
-    if (refused.has(node)) throw new StateBranchError("unknown", `the credential counter of ${node} may or may not have moved this run`);
+    if (refused.has(node)) throw new StateBranchError("unknown", "this node's credential counter may or may not have moved this run");
   }
 
   function issueOf(node: string): Promise<number> {
@@ -155,7 +155,7 @@ export async function openCredentialStore(o: CredentialStoreOptions): Promise<Co
       const verifier = coordinatorVerifier(tokenFor(service, node, configHash, issue)!);
       await state.transaction(async (tx) => {
         const file = parseFile(await tx.get(pathOf(node)), node);
-        if ((file?.issue ?? 0) !== issue) throw new StateBranchError("conflict", `the credential counter of ${node} changed during this run`);
+        if ((file?.issue ?? 0) !== issue) throw new StateBranchError("conflict", "this node's credential counter changed during this run");
         if (file?.service === service && file.verifier === verifier) return;
         await tx.put(pathOf(node), { v: 1, node, issue, service, verifier });
       });
