@@ -192,6 +192,7 @@ class MemoryState implements StateBranch {
     const tx: StateTx = {
       get: async (p) => structuredClone(staged.has(p) ? staged.get(p) : this.files.get(p)),
       put: async (p, v) => void staged.set(p, structuredClone(v)),
+      delete: async () => { throw new Error("this fake does not delete"); },
     };
     const result = await body(tx);
     for (const [p, v] of staged) {

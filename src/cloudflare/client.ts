@@ -2,7 +2,7 @@
 // shared ApiClient: a client built for a read-only run refuses every write before any request.
 
 import { ApiClient, ApiError, type FetchFn } from "../core/http.js";
-import type { AccessApp, DnsRecord, GatewayRule, InfraTarget, TunnelConfigDoc, TunnelConfiguration, WafRule, WafRuleset, Zone } from "./types.js";
+import type { AccessApp, AccessPolicy, DnsRecord, GatewayRule, InfraTarget, TunnelConfigDoc, TunnelConfiguration, WafRule, WafRuleset, Zone } from "./types.js";
 
 export const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 /** The phase of a zone's WAF custom rules (decision 21). */
@@ -69,6 +69,10 @@ export class CfClient {
   }
   listAccessApps(): Promise<AccessApp[]> {
     return this.listAll<AccessApp>(`${this.acct}/access/apps`, {}, 1000);
+  }
+  /** The account's reusable Access policies (the installer grant's policy is one), all pages or an error. */
+  listAccessPolicies(): Promise<AccessPolicy[]> {
+    return this.listAll<AccessPolicy>(`${this.acct}/access/policies`, {}, 50);
   }
   getTunnelConfig(tunnelId: string): Promise<TunnelConfiguration> {
     return this.result<TunnelConfiguration>("GET", `${this.acct}/cfd_tunnel/${tunnelId}/configurations`);

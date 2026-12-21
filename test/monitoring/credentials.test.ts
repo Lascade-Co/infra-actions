@@ -55,6 +55,7 @@ class MemoryState implements StateBranch {
         return text === undefined ? undefined : JSON.parse(text);
       },
       put: async (path, value) => void staged.set(path, JSON.stringify(value)),
+      delete: async () => { throw new Error("this fake does not delete"); },
     };
     const result = await body(tx);
     if (staged.size === 0) return result;

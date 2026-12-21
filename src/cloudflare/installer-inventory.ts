@@ -1,0 +1,179 @@
+// The trusted installer inventory (InstallerAuthority rows) from the installer grant records in Monitoring
+// state plus a fresh, complete read of the account's Access apps and reusable policies. Pure: the reads
+// happen in the Cloudflare provider's observe (and again right before a protected write), and in the
+// monitoring inventory for its access map. Both use this one classification.
+//
+// - A record is the only evidence that apply owns an attachment. A live link without a record is never
+//   adopted, whatever its name or shape: it is "unrecorded" and held until a person removes it.
+// - An emergency revocation needs affirmative evidence: exactly one app with the recorded id, every policy on
+//   it identified and expanded, and none of them the recorded policy. A missing app, a duplicate id or an
+//   unexpanded link is ambiguous: the row stays in the inventory and the plan's own verification holds it.
+// - The policy a new grant attaches is the one account policy that admits exactly the installer principal and
+//   nothing else (installerPolicyShape). None or more than one: no new grant.
+import type { DesiredDroplet } from "../core/desired.js";
+import { flattenName } from "../core/naming.js";
+import type { InstallerRecord } from "../monitoring/installer-records.js";
+import type { AgentAccess } from "../monitoring/plan.js";
+import { appDomains, isOwnedApp, lc } from "./bodies.js";
+import { installerPolicyShape, ruleToken, type InstallerAuthority } from "./installer-access.js";
+import type { AccessApp, AccessPolicy } from "./types.js";
+
+export interface InstallerInputs {
+  records: ReadonlyMap<string, InstallerRecord>;
+  /** Every Access app of the account (a complete read). */
+  apps: readonly AccessApp[];
+  /** Every reusable Access policy of the account (a complete read). */
+  policies: readonly AccessPolicy[];
+  /** account.yaml cloudflare.service_tokens[infra-monitoring], lowercase; undefined when absent. */
+  principalId: string | undefined;
+  zoneNames: readonly string[];
+  /** The desired droplets (the approved head). */
+  droplets: readonly DesiredDroplet[];
+}
+
+export interface InstallerView {
+  /** Trusted rows: every record that is not revoked, and an unattached row for each node that wants a derived grant. */
+  inventory: Map<string, InstallerAuthority>;
+  /** Recorded revocations and attachments affirmatively found gone. */
+  revoked: Set<string>;
+  /** Records whose attachment was found gone this read, as read: apply marks each revoked. */
+  newlyRevoked: Map<string, InstallerRecord>;
+  /** Nodes whose SSH app carries an installer link with no record. The row, when the link is verifiably the
+   * installer policy alone on the node's one app, lets the plan prove the remaining gate (never inventory). */
+  unrecorded: Map<string, InstallerAuthority | undefined>;
+  /** Records of a node whose name maps to no SSH hostname under the account's zones. */
+  unmapped: Set<string>;
+  /** The one account policy a new derived grant attaches, when exactly one exists. */
+  policyId?: string;
+}
+
+/** Only the fields that decide who matches: read-only metadata (app_count, timestamps) never enters a row, so
+ * the proof a protected write re-checks stays the same across this run's own attachments. */
+function core(p: AccessPolicy): AccessPolicy {
+  const { id, name, decision, include, reusable } = p;
+  return structuredClone({ id, name, decision, include, reusable, ...(p.require ? { require: p.require } : {}), ...(p.exclude ? { exclude: p.exclude } : {}) });
+}
+/** A policy that can never verify: its record's account policy is missing or not installer-only. */
+const unverifiable = (policyId: string): AccessPolicy => ({ id: policyId, name: "", decision: "non_identity", include: [], reusable: true });
+
+const sshHost = (node: string, zones: readonly string[]) => {
+  const f = flattenName(lc(node), zones);
+  return f.ok ? f.sshHostname : undefined;
+};
+const hostApps = (apps: readonly AccessApp[], host: string) => apps.filter((a) => isOwnedApp(a) && appDomains(a).includes(host));
+/** A reusable or unexpanded link: how an installer grant attaches. */
+const isLink = (p: AccessPolicy) => !!p && typeof p === "object" && (p.reusable === true || !p.decision);
+const lists = (p: AccessPolicy, principal: string) => Array.isArray(p?.include) && p.include.some((r) => lc(ruleToken(r)) === principal);
+
+/** Affirmative evidence only: exactly one app with the recorded id, every policy identified and expanded, none the recorded one. */
+export function attachmentGone(r: InstallerRecord, apps: readonly AccessApp[]): boolean {
+  const matches = apps.filter((a) => a.id === r.appId);
+  if (matches.length !== 1) return false;
+  const ps = matches[0]!.policies;
+  if (!Array.isArray(ps)) return false;
+  if (ps.some((p) => !p || typeof p !== "object" || typeof p.id !== "string" || !p.id || !p.decision)) return false;
+  return !ps.some((p) => p.id === r.policyId);
+}
+
+/** Human-listed access: a non-reusable, expanded policy on the node's app naming the principal (its ssh list). */
+const independentOn = (apps: readonly AccessApp[], principal: string) =>
+  apps.some((a) => (a.policies ?? []).some((p) => !!p && !isLink(p) && lists(p, principal)));
+
+export function installerView(i: InstallerInputs): InstallerView {
+  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set() };
+  const principal = i.principalId ? lc(i.principalId) : undefined;
+  const byName = new Map(i.droplets.map((d) => [d.name, d]));
+  const candidates = principal ? i.policies.filter((p) => installerPolicyShape(p, principal)) : [];
+  if (candidates.length === 1) view.policyId = candidates[0]!.id!;
+  const accountPolicy = (id: string, principalId: string) => {
+    const found = i.policies.filter((p) => p?.id === id);
+    return found.length === 1 && installerPolicyShape(found[0]!, principalId) ? core(found[0]!) : unverifiable(id);
+  };
+
+  for (const [node, r] of i.records) {
+    if (r.revoked) {
+      view.revoked.add(node);
+      continue;
+    }
+    // Only an attachment apply believes it holds can be revoked; a detaching record's gap is apply's own work.
+    if (r.attached && attachmentGone(r, i.apps)) {
+      view.revoked.add(node);
+      view.newlyRevoked.set(node, r);
+      continue;
+    }
+    const host = sshHost(node, i.zoneNames);
+    if (!host) {
+      view.unmapped.add(node);
+      continue;
+    }
+    view.inventory.set(node, {
+      node, host, appId: r.appId, policyId: r.policyId, principalId: r.principalId, attached: r.attached,
+      approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: accountPolicy(r.policyId, r.principalId),
+    });
+  }
+
+  if (!principal) return view;
+  for (const d of i.droplets) {
+    if (i.records.has(d.name) || !(d.monitoring || d.derivedInstaller)) continue;
+    const host = sshHost(d.name, i.zoneNames);
+    if (!host) continue;
+    const apps = hostApps(i.apps, host);
+    const links = apps.flatMap((a) => (a.policies ?? []).filter((p) => isLink(p) && (p.id === view.policyId || lists(p, principal))).map((p) => ({ a, p })));
+    if (links.length) {
+      // Never adopted: held until a person removes it. When it is verifiably the installer policy alone on the
+      // node's one app, the rest of that app is still a provable gate.
+      const only = apps.length === 1 && links.length === 1 && view.policyId && links[0]!.p.id === view.policyId &&
+        installerPolicyShape(links[0]!.p, principal) ? links[0]! : undefined;
+      view.unrecorded.set(d.name, only && {
+        node: d.name, host, appId: only.a.id, policyId: view.policyId!, principalId: principal, attached: true,
+        approved: true, revoked: false, frozen: d.frozen, policy: core(only.p),
+      });
+      continue;
+    }
+    if (!d.derivedInstaller || !view.policyId || apps.length !== 1) continue;
+    view.inventory.set(d.name, {
+      node: d.name, host, appId: apps[0]!.id, policyId: view.policyId, principalId: principal, attached: false,
+      approved: true, revoked: false, frozen: d.frozen, policy: accountPolicy(view.policyId, principal),
+    });
+  }
+  return view;
+}
+
+/** Hold reasons the monitoring module shows for a node (names only, never ids or values). */
+export const INSTALLER_HOLDS = {
+  revoked: "emergency revocation: installer access is not recreated and cleanup is manual",
+  unrecorded: "held: an installer grant is present without its record in Monitoring state (a record write failed, or it was attached by hand); remove it in Cloudflare Access so apply can attach and record it",
+  overlap: "held: an independent grant overlaps the installer attachment; pending manual cleanup",
+  unverified: "held: the recorded installer grant could not be verified against Cloudflare Access",
+  unmapped: "held: an installer grant record names a node with no SSH hostname under the account's zones",
+  unreadable: "held: installer access could not be read",
+} as const;
+
+/**
+ * The monitoring module's view of one node's installer access, from the same classification: the access entry
+ * (undefined: unknown) and a hold. A held node keeps its existing Worker entry as is (planAgents).
+ */
+export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "apps" | "principalId" | "zoneNames">, node: string): { access?: AgentAccess; hold?: string } {
+  const principal = i.principalId ? lc(i.principalId) : undefined;
+  const host = sshHost(node, i.zoneNames);
+  const apps = host ? hostApps(i.apps, host) : [];
+  const independent = !!principal && independentOn(apps, principal);
+  if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
+  if (view.unmapped.has(node)) return { hold: INSTALLER_HOLDS.unmapped };
+  if (view.unrecorded.has(node)) return { hold: INSTALLER_HOLDS.unrecorded };
+  if (!principal) return {};
+  const row = view.inventory.get(node);
+  if (row) {
+    const app = i.apps.filter((a) => a.id === row.appId);
+    const ps = app.length === 1 && Array.isArray(app[0]!.policies) ? app[0]!.policies : undefined;
+    const link = ps?.filter((p) => p?.id === row.policyId) ?? [];
+    const derived = link.length === 1 && installerPolicyShape(link[0]!, principal) && installerPolicyShape(row.policy, principal);
+    // A rotated principal, an unreadable app, a link that is not exactly the installer policy, or a recorded
+    // attachment that is neither present nor affirmatively gone: unknown, held.
+    if (row.principalId !== principal || !ps || (link.length && !derived) || (row.attached && !derived)) return { hold: INSTALLER_HOLDS.unverified };
+    if (derived && independent) return { hold: INSTALLER_HOLDS.overlap };
+    return { access: { derived, independent } };
+  }
+  // No record: no derived grant. Known only for a node with exactly one SSH app.
+  return apps.length === 1 ? { access: { derived: false, independent } } : {};
+}

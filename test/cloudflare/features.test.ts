@@ -434,7 +434,7 @@ describe("apply from ops alone", () => {
   it("the provider publishes its observed zones to the run's results only after an apply with no failed op", async () => {
     const f = exampleFixture();
     const results = new RunResults();
-    const p = createCloudflareProvider({ ...testContext(f), results });
+    const p = createCloudflareProvider(testContext(f), { results });
     const desired = desiredFor(f);
     const obs = await p.observe(desired);
     const plan = p.diff(desired, obs);
@@ -458,7 +458,7 @@ describe("apply from ops alone", () => {
     expect(results.cloudflareZones()).toEqual(zones);
     // Fresh changes whose writes all fail (a client that refuses writes): never published.
     const g = exampleFixture();
-    const refusing = createCloudflareProvider({ ...testContext(g, testAccount(), false), mode: "apply", results });
+    const refusing = createCloudflareProvider({ ...testContext(g, testAccount(), false), mode: "apply" }, { results });
     const o2 = await refusing.observe(desiredFor(g));
     const p2 = refusing.diff(desiredFor(g), o2);
     expect(changes(p2).length).toBeGreaterThan(0);

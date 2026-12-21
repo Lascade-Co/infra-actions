@@ -46,9 +46,11 @@ const KEPT_AS_IS = /held nodes keep their existing Worker entry as is until thei
 const NOT_RETIRED = "held: the service is not retired while a node of it is held (see each node's row)";
 const credentials = (node: string) => ({ v: 1, node, issue: 0 });
 
-/** Read-only in-memory git-data API for the state branch. undefined files: no branch. fail: every call answers 500. */
-function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false } = {}) {
+/** Read-only in-memory git-data API for the state branch. undefined files: no branch. fail: every call answers 500.
+ * Cloudflare reads (the installer access read) answer from `access` (default: no app, no policy), logged in cfCalls. */
+function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false, access = { apps: [] as unknown[], policies: [] as unknown[] } } = {}) {
   const calls: string[] = [];
+  const cfCalls: string[] = [];
   const blobs = new Map<string, string>();
   const tree = Object.entries(files ?? {}).map(([path, value]) => {
     const text = typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
@@ -59,6 +61,13 @@ function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false }
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
     const method = (init.method ?? "GET").toUpperCase();
+    if (url.startsWith("https://api.cloudflare.com/")) {
+      const p = new URL(url).pathname;
+      cfCalls.push(`${method} ${p}`);
+      if (method !== "GET") throw new Error("the fake refuses writes");
+      const list = p.endsWith("/access/apps") ? access.apps : p.endsWith("/access/policies") ? access.policies : undefined;
+      return list ? json(200, { success: true, result: list, result_info: { total_pages: 1 } }) : json(404, {});
+    }
     const path = url.startsWith(API) ? new URL(url).pathname.slice(`/repos/${REPO}`.length) : url;
     calls.push(`${method} ${path}`);
     if (method !== "GET") throw new Error("the fake refuses writes");
@@ -72,14 +81,16 @@ function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false }
     }
     return json(404, {});
   };
-  return { calls, fetch };
+  return { calls, cfCalls, fetch };
 }
 
 function ctxOf(mode: RunMode, head: InfraConfig, fetch: RunContext["fetch"], review?: ReturnType<typeof fixture>["observed"]["review"], worker = true): RunContext {
   const account = structuredClone(head.account);
   if (worker) account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.net" } };
-  return { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep: async () => {},
-    ...(review ? { monitoringReview: () => review } : {}) };
+  // An apply has its approved run (the engine sets it from the dispatched commit); the Cloudflare token reads installer access.
+  return { mode, account, secrets: new Secrets({ CF_API_TOKEN: "synthetic-cf-token-value" }), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep: async () => {},
+    ...(review ? { monitoringReview: () => review } : {}),
+    ...(mode === "apply" ? { run: { approvedSha: "a".repeat(40), head, base: head } } : {}) };
 }
 
 /** The fixture with traces off (the pilot's setting), so nothing but the case under test holds a row. */

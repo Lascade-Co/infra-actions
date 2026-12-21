@@ -52,7 +52,7 @@ describe("run results (read only by monitoring)", () => {
     const d = await desiredService("live");
     const ou = serviceSetup();
     const results = new RunResults();
-    const p = createOneUptimeProvider({ ...ctxFor(d, ou.fetch), results });
+    const p = createOneUptimeProvider(ctxFor(d, ou.fetch), results);
     const setId = d.droplets[0]!.monitoring!.ownerSetId;
     const observed = await p.observe(d);
     const plan = p.diff(d, observed);
@@ -85,14 +85,14 @@ describe("run results (read only by monitoring)", () => {
     const failing = serviceSetup();
     failing.people.failures.set("POST /on-call-duty-policy", 500);
     const results = new RunResults();
-    const p = createOneUptimeProvider({ ...ctxFor(d, failing.fetch), results });
+    const p = createOneUptimeProvider(ctxFor(d, failing.fetch), results);
     const observed = await p.observe(d);
     const res = await p.apply(changes(p.diff(d, observed).ops), observed);
     expect(res.failed.length).toBeGreaterThan(0);
     expect(results.oneuptimeRefs()).toBeUndefined();
 
     const ou = serviceSetup();
-    const disabled = createOneUptimeProvider({ ...ctxFor(d, ou.fetch), account: { ...d.account, oneuptime: { ...d.account.oneuptime!, mode: "observe" } }, results });
+    const disabled = createOneUptimeProvider({ ...ctxFor(d, ou.fetch), account: { ...d.account, oneuptime: { ...d.account.oneuptime!, mode: "observe" } } }, results);
     const seen = await disabled.observe(d);
     const skipped = await disabled.apply(changes(disabled.diff(d, seen).ops), seen);
     expect(skipped.applied).toEqual([]);

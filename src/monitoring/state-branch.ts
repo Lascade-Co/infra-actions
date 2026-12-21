@@ -2,7 +2,7 @@
 // infra repo, written with the GitHub git-data API.
 //
 // Each transaction reads the branch head once, runs its body against that tree and, if anything
-// was put, writes blobs -> tree (base = head tree) -> commit (parent = head) -> ref PATCH with
+// was put or deleted, writes blobs -> tree (base = head tree) -> commit (parent = head) -> ref PATCH with
 // force: false. That PATCH is the compare-and-swap: when another run moved the branch first,
 // GitHub refuses it and the body re-runs on the new head. A PATCH with no clear answer (network
 // error, timeout, 5xx) is settled by re-reading the ref: our commit at the head means committed;
@@ -40,6 +40,9 @@ export class StateBranchError extends Error {
 export interface StateTx {
   get(path: string): Promise<unknown | undefined>;
   put(path: string, value: unknown): Promise<void>;
+  /** Removes the file in the same commit as the transaction's puts. Nothing is written for a path the head
+   * does not hold (and that this transaction has not put); a later get returns undefined. */
+  delete(path: string): Promise<void>;
 }
 
 export interface StateBranch {
@@ -179,11 +182,15 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
     return text;
   }
 
-  /** Blobs, tree and commit on top of head; returns the commit sha. */
-  async function writeCommit(head: Head, staged: Map<string, string>): Promise<string> {
+  /** Blobs, tree and commit on top of head; returns the commit sha. A null content deletes the path (tree entry sha: null). */
+  async function writeCommit(head: Head, staged: Map<string, string | null>): Promise<string> {
     try {
       const entries = [];
       for (const [path, content] of staged) {
+        if (content === null) {
+          entries.push({ path, mode: "100644", type: "blob", sha: null });
+          continue;
+        }
         const blob = await gh.request<{ sha: string }>("POST", "/git/blobs", { body: { content, encoding: "utf-8" } });
         entries.push({ path, mode: "100644", type: "blob", sha: blob.sha });
       }
@@ -230,13 +237,15 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
       const head = await readHead();
       if (candidates.has(head.commit)) return candidates.get(head.commit) as T;
       if (candidateBase !== undefined && head.commit !== candidateBase) throw uncertain("the branch has moved on");
-      const staged = new Map<string, string>();
+      // path -> file text, or null for a delete of a path the head holds.
+      const staged = new Map<string, string | null>();
       let open = true;
       const tx: StateTx = {
         async get(path) {
           if (!open) throw new StateBranchError("unknown", "the transaction is over");
           checkPath(path);
           const own = staged.get(path);
+          if (own === null) return undefined;
           if (own !== undefined) return decode(own);
           const sha = head.files.get(path);
           return sha === undefined ? undefined : decode(await blobText(sha));
@@ -246,6 +255,15 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
           checkPath(path);
           if (!o.writable) throw new StateBranchError("readonly", "the state branch was opened read-only");
           staged.set(path, encode(value)); // a re-put keeps the path's first-put position
+        },
+        async delete(path) {
+          if (!open) throw new StateBranchError("unknown", "the transaction is over");
+          checkPath(path);
+          if (!o.writable) throw new StateBranchError("readonly", "the state branch was opened read-only");
+          // GitHub refuses a tree that deletes a path its base does not hold: a file this transaction only
+          // put is simply dropped, and an absent one is left alone.
+          if (head.files.has(path)) staged.set(path, null);
+          else staged.delete(path);
         },
       };
       let result: T;

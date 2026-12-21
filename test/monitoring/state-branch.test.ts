@@ -122,8 +122,14 @@ class FakeGitHub {
       const base = body?.["base_tree"] === undefined ? new Map<string, string>() : this.trees.get(String(body["base_tree"]));
       if (!base) return json(422, { message: "base_tree not found" });
       const tree = new Map(base);
-      for (const e of body?.["tree"] as Array<{ path: string; mode: string; type: string; sha: string }>) {
+      for (const e of body?.["tree"] as Array<{ path: string; mode: string; type: string; sha: string | null }>) {
         expect(e).toMatchObject({ mode: "100644", type: "blob" });
+        if (e.sha === null) {
+          // As GitHub: deleting a path the base tree does not hold is refused.
+          if (!tree.has(e.path)) return json(422, { message: "path not in base tree" });
+          tree.delete(e.path);
+          continue;
+        }
         if (!this.blobs.has(e.sha)) return json(422, { message: "blob not found" });
         tree.set(e.path, e.sha);
       }
@@ -215,6 +221,34 @@ describe("monitoring state branch", () => {
     });
     expect(await state.read("b/two.json")).toEqual({ v: 1, n: 2, z: { a: 2, b: 1 } });
     expect(await state.read("c/none.json")).toBeUndefined();
+  });
+
+  it("deletes a file in the same commit as the transaction's puts; an absent path writes nothing", async () => {
+    const { gh, state } = await setup({ files: { "README.md": "state\n", "a/one.json": file({ v: 1, n: 1 }), "a/two.json": file({ v: 1, n: 2 }) } });
+    await state.transaction(async (tx) => {
+      await tx.delete("a/one.json");
+      expect(await tx.get("a/one.json")).toBeUndefined();
+      await tx.put("a/three.json", { v: 1, n: 3 });
+    });
+    expect(gh.writes()).toEqual(["POST /git/blobs", "POST /git/trees", "POST /git/commits", `PATCH /git/refs/heads/${MONITORING_STATE_BRANCH}`]);
+    expect(gh.files()).toEqual({ "README.md": "state\n", "a/two.json": file({ v: 1, n: 2 }), "a/three.json": file({ v: 1, n: 3 }) });
+    gh.calls = [];
+    // Deleting a path the head lacks, or one only this transaction put, commits nothing.
+    await state.transaction(async (tx) => {
+      await tx.delete("a/none.json");
+      await tx.put("a/four.json", { v: 1, n: 4 });
+      await tx.delete("a/four.json");
+      expect(await tx.get("a/four.json")).toBeUndefined();
+    });
+    expect(gh.writes()).toEqual([]);
+    // A delete then a put of the same path writes the new content.
+    await state.transaction(async (tx) => {
+      await tx.delete("a/two.json");
+      await tx.put("a/two.json", { v: 1, n: 22 });
+    });
+    expect(gh.files()["a/two.json"]).toBe(file({ v: 1, n: 22 }));
+    const ro = await openStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch, writable: false });
+    expect(await code(ro.transaction((tx) => tx.delete("a/two.json")))).toBe("readonly");
   });
 
   it("names a single path in the commit message without a count", async () => {

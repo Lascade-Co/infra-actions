@@ -460,7 +460,9 @@ describe("engine: monitoring agents (offline, report-only)", () => {
     try {
       const f = fakeModules({ droplets: [observedDroplet(shop)] });
       const reads: string[] = [];
-      const report = await runEngine({ mode, infraDir: "head", ...(baseDir ? { baseDir } : {}), env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+      // An apply is dispatched for a commit: without it every row is held for the missing approved run.
+      const report = await runEngine({ mode, infraDir: "head", ...(baseDir ? { baseDir } : {}), ...(mode === "apply" ? { infraCommit: "a".repeat(40) } : {}),
+        env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
       const plan = report.plans.find((p) => p.module === "monitoring")!;
       expect([plan.ops[0]!.key, plan.ops[0]!.action, plan.ops[0]!.heldAction]).toEqual([shop, "report", heldAction]);
       if (!heldAction) expect(plan.ops[0]!.reason).toMatch(/base unknown/);

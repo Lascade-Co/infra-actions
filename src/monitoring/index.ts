@@ -4,6 +4,7 @@
 import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { planAgents, type AgentAccess, type AgentObserved, type Enrollment } from "./plan.js";
+import type { MonitoringDelta } from "./preview.js";
 import { StateBranchError } from "./state-branch.js";
 
 /** What one inventory read returns. Only `inventory` and `access` feed the plan; the rest hold rows. */
@@ -38,6 +39,14 @@ export interface MonitoringObserved extends AgentObserved {
   held?: string;
 }
 
+/**
+ * Whether monitoring is on in this run, on either side: a droplet opted in, a reviewed base-side agent node,
+ * or the fleet pin (so earlier cleanup and installer records keep being read). A legacy run reads nothing.
+ */
+export function monitoringRelevant(desired: DesiredState, review: readonly MonitoringDelta[] | undefined): boolean {
+  return desired.droplets.some((d) => d.monitoring) || !!desired.account.monitoring || !!review?.some((d) => d.oldPin !== undefined);
+}
+
 export class AgentTransportDisabledError extends Error {
   constructor() {
     super("monitoring agent changes are disabled in this build: no agent transport exists, nothing was installed");
@@ -55,6 +64,14 @@ export const notConfigured = (names: readonly string[]): string => `monitoring i
 export const stateUnreadable = (cause: unknown): string =>
   `held: Monitoring state could not be read (${cause instanceof StateBranchError ? cause.code : "unexpected error"})`;
 
+/** Every monitoring row of an apply that was not given the dispatched infra commit (ctx.run absent). */
+export const NO_APPROVED_RUN = "held: no approved run: apply was not given the dispatched infra commit";
+/** The "base unknown" reason, by why an apply's approved run has no base. */
+export const BASE_UNKNOWN = {
+  none: "base unknown: the run was given no base checkout",
+  unloadable: "base unknown: the base checkout failed to load",
+} as const;
+
 /** A held row is never a change: it keeps its before/after and says why it is held. */
 function holdRows(plan: ModulePlan, observed: MonitoringObserved): ModulePlan {
   const why = observed.held;
@@ -71,26 +88,32 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
     module: "monitoring",
     async observe(desired: DesiredState): Promise<MonitoringObserved> {
       const review = ctx.monitoringReview?.();
-      const base = { at: ctx.now().getTime(), ...(review ? { review } : {}) };
+      // ctx.run is read here, never at creation: the engine sets it after the modules are created.
+      const why = ctx.run && !ctx.run.base && ctx.run.baseUnavailable ? BASE_UNKNOWN[ctx.run.baseUnavailable] : undefined;
+      const base = { at: ctx.now().getTime(), ...(review ? { review } : {}), ...(why ? { baseUnknown: why } : {}) };
       const nodes = new Set(desired.droplets.filter((d) => d.monitoring).map((d) => d.name));
       for (const d of review ?? []) if (d.oldPin !== undefined) nodes.add(d.node);
       // A legacy run (no monitoring on either side and no fleet pin) reads nothing. With a fleet
       // pin the inventory is still read, so earlier cleanup tombstones keep being retried.
-      if (!nodes.size && !desired.account.monitoring) return { ...base, access: new Map() };
+      if (!monitoringRelevant(desired, review)) return { ...base, access: new Map() };
       const missing = [...deps.missing ?? []];
-      const unconfigured = () => (missing.length ? { held: notConfigured(missing) } : {});
-      if (!deps.inventory) return { ...base, access: new Map(), ...unconfigured() };
+      // An apply without its approved run holds every row, saying so (names only).
+      const runHeld = ctx.mode === "apply" && !ctx.run ? [NO_APPROVED_RUN] : [];
+      const held = (...more: string[]) => {
+        const all = [...(missing.length ? [notConfigured(missing)] : []), ...runHeld, ...more];
+        return all.length ? { held: all.join("; ") } : {};
+      };
+      if (!deps.inventory) return { ...base, access: new Map(), ...held() };
       let read: MonitoringInventory;
       try {
         read = await deps.inventory([...nodes].sort(), desired);
       } catch (cause) {
         // Never fail the observe stage (which would stop every other module's apply) over monitoring state.
-        const unreadable = stateUnreadable(cause);
-        return { ...base, access: new Map(), held: missing.length ? `${notConfigured(missing)}; ${unreadable}` : unreadable };
+        return { ...base, access: new Map(), ...held(stateUnreadable(cause)) };
       }
       missing.push(...read.missing ?? []);
       return { ...base, inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}),
-        ...(read.enrolledIn?.size ? { enrolledIn: read.enrolledIn } : {}), ...unconfigured() };
+        ...(read.enrolledIn?.size ? { enrolledIn: read.enrolledIn } : {}), ...held() };
     },
     diff: (desired, observed) => holdRows(planAgents(desired, observed), observed),
     async apply(ops: PlanOp[]): Promise<ApplyResult> {

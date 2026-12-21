@@ -72,6 +72,8 @@ export interface AgentObserved {
   at: number;
   /** Reviewed intent against the base (previewMonitoring); undefined without a base. */
   review?: readonly MonitoringDelta[];
+  /** Why there is no reviewed base, when the run knows (an apply given no base, or one whose base failed to load). */
+  baseUnknown?: string;
   /** Keyed by node. Undefined when no inventory is configured or it could not be read. */
   inventory?: ReadonlyMap<string, Enrollment>;
   access: ReadonlyMap<string, AgentAccess>;
@@ -181,7 +183,7 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       }
       const step: AgentStep = !e?.deployed ? "install" : e.deployed.version !== target.version ? "upgrade" : "config";
       const unknown = !review || delta.get(name)?.kind === "unknown";
-      const blocked = held ?? (unknown ? "base unknown: no reviewed base to compare" : accessBlock(a, false));
+      const blocked = held ?? (unknown ? (!review && observed.baseUnknown) || "base unknown: no reviewed base to compare" : accessBlock(a, false));
       const executable = push(name, e?.deployed ? { ...e.deployed } : null,
         { service: node.service, version: target.version, configHash: target.configHash, step, grant: !!a && !a.derived && !a.independent },
         `${verb[step]} agent ${target.version}`, step === "install" ? "create" : "update", blocked);

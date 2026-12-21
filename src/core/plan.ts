@@ -161,8 +161,9 @@ export interface RunContext {
    * never get it.
    */
   run?: ApprovedRun;
-  /** apply only: what earlier providers verified in their own apply this run (RunResults). */
-  results?: RunResults;
+  /** apply only: what earlier providers verified in their own apply this run. Getters only: the writer
+   * (RunResultsWriter) is handed to the Cloudflare and OneUptime providers alone (registry.ts). */
+  results?: RunResultsReader;
 }
 
 /** The commit an apply was dispatched for, and the checkouts it planned from. */
@@ -173,12 +174,25 @@ export interface ApprovedRun {
   readonly head: InfraConfig;
   /** The commit main was at before the push, when its checkout loaded. */
   readonly base?: InfraConfig;
+  /** Why base is absent: "none" (the run was given no base checkout) or "unloadable" (it failed to load). */
+  readonly baseUnavailable?: "none" | "unloadable";
 }
 
 /** The verified OneUptime routing getter after its apply (the Worker config's RoutingSource). */
 export type VerifiedRouting = Pick<OneUptimeRefs, "monitoringIds">;
 /** The account's zones as the Cloudflare provider observed them (the Worker config's zones input). */
 export type VerifiedZones = readonly Pick<Zone, "id" | "name">[];
+
+/** The read side of RunResults: all any module sees through ctx.results. */
+export interface RunResultsReader {
+  oneuptimeRefs(): VerifiedRouting | undefined;
+  cloudflareZones(): VerifiedZones | undefined;
+}
+/** The write side of RunResults: each method is handed only to the provider it names. */
+export interface RunResultsWriter {
+  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined): void;
+  publishCloudflare(zones: readonly Pick<Zone, "id" | "name">[] | undefined): void;
+}
 
 /**
  * Results of earlier providers' apply in this run, for the monitoring module (last in the registry)
@@ -187,7 +201,7 @@ export type VerifiedZones = readonly Pick<Zone, "id" | "name">[];
  * Never a value from an earlier plan, a failed apply or a partial one. Only the named provider
  * publishes or withdraws its own entry.
  */
-export class RunResults {
+export class RunResults implements RunResultsReader, RunResultsWriter {
   #routes: ReadonlyMap<string, RoutingIds> | undefined;
   #zones: VerifiedZones | undefined;
 

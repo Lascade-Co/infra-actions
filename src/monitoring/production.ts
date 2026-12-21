@@ -12,6 +12,8 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { cloudflareClient, type CloudflareInstallerDeps } from "../cloudflare/index.js";
+import { INSTALLER_HOLDS, installerAccess, installerView } from "../cloudflare/installer-inventory.js";
 import type { DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
 import type { RunContext } from "../core/plan.js";
@@ -21,9 +23,10 @@ import type { AgentApplyDeps, ApplyEnrollment, FreshAgentAccess } from "./apply-
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
 import type { MonitoringDeps, MonitoringInventory } from "./index.js";
-import { retainedOnly } from "./plan.js";
+import { readInstallerRecords, type InstallerRecord } from "./installer-records.js";
+import { retainedOnly, type AgentAccess } from "./plan.js";
 import type { SshRemoteOptions } from "./remote.js";
-import { monitoringWorkerOrigin } from "./resolve.js";
+import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
 import { openRolloutJournal } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, type StateBranch } from "./state-branch.js";
 import type { PendingActivation } from "./worker-deploy.js";
@@ -126,9 +129,9 @@ async function hasCredentialRecord(state: StateBranch, node: string): Promise<bo
 }
 
 /**
- * The complete roster of services with a rollout journal in Monitoring state, sorted: every
- * rollout/<service>.json, including services gone from both checkouts and services left only as
- * tombstones. Any other file under rollout/ (a nested path, a name no service can have) is
+ * The complete roster of services with a rollout journal in Monitoring state, sorted by service name:
+ * every rollout/<service>.json, including services gone from both checkouts and services left only as
+ * tombstones. Any other .json state file under rollout/ (a nested path, a name no service can have) is
  * malformed state, never skipped: skipping it could hide a tombstone.
  */
 export async function rolloutServices(state: Pick<StateBranch, "list">): Promise<string[]> {
@@ -140,7 +143,36 @@ export async function rolloutServices(state: Pick<StateBranch, "list">): Promise
     if (file !== path) throw new StateBranchError("malformed", "a rollout journal has an unsafe file name");
     services.push(service);
   }
-  return services;
+  // By service name (code point), not path: "a-b.json" lists before "a.json" but "a" sorts before "a-b".
+  return services.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** Opens Monitoring state on first use (a failed open is retried by a later call); undefined without a token or a branch. */
+function stateOpener(ctx: RunContext, token: string | undefined, writable: boolean): () => Promise<StateBranch | undefined> {
+  let opening: Promise<StateBranch | undefined> | undefined;
+  return () => {
+    if (!token) return Promise.resolve(undefined);
+    opening ??= openStateBranch({ repo: ctx.account.github.infra_repo, token, fetch: ctx.fetch, writable })
+      .catch((e: unknown) => {
+        opening = undefined;
+        // No branch yet (before monitoring-bootstrap): nothing was ever enrolled or attached.
+        if (e instanceof StateBranchError && e.code === "missing") return undefined;
+        throw e;
+      });
+    return opening;
+  };
+}
+
+/**
+ * The Cloudflare provider's installer grant inputs: Monitoring state (writable in apply only, so apply can record
+ * the attachments it makes and the revocations it finds; read-only in check and drift) and the rollout approval,
+ * exactly MONITORING_AGENTS_ENABLED === "true", read once here. Nothing is opened until the provider asks, which
+ * it does only when monitoring is on.
+ */
+export function createProductionInstallerDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): CloudflareInstallerDeps {
+  const secrets = new Secrets(env);
+  const token = secrets.has("INFRA_GH_TOKEN") ? secrets.require("INFRA_GH_TOKEN") : undefined;
+  return { rolloutEnabled: env["MONITORING_AGENTS_ENABLED"] === "true", state: stateOpener(ctx, token, ctx.mode === "apply") };
 }
 
 export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): ProductionMonitoringDeps {
@@ -159,22 +191,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   if (!token) return { missing };
 
   // Opened on first use, read-only in every mode: observing never writes. A failed open is retried by a later read.
-  let opening: Promise<StateBranch | undefined> | undefined;
-  const state = () => {
-    opening ??= openStateBranch({ repo: ctx.account.github.infra_repo, token, fetch: ctx.fetch, writable: false })
-      .catch((e: unknown) => {
-        opening = undefined;
-        // No branch yet (before monitoring-bootstrap): nothing was ever enrolled.
-        if (e instanceof StateBranchError && e.code === "missing") return undefined;
-        throw e;
-      });
-    return opening;
-  };
+  const state = stateOpener(ctx, token, false);
 
   // Reads the rollout journal of every service in Monitoring state (rolloutServices), so a tombstone in a
   // service named by neither checkout is found too. Only called when monitoring is on either side
   // (index.ts): a legacy run lists and reads nothing.
-  async function inventory(_nodes: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
+  async function inventory(asked: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
     const found = new Map<string, ApplyEnrollment>();
     /** node -> every service whose journal enrolls it (a hold must cover each). */
     const services = new Map<string, string[]>();
@@ -199,10 +221,43 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     for (const d of desired.droplets) {
       if (d.monitoring?.needsAgent && d.monitoring.settings.diagnostics.traces?.enabled && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
     }
-    // No production installer-access reader exists yet: access stays unknown, which holds every change.
+    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, holds);
     const enrolledIn = new Map([...services].filter(([, list]) => list.length > 1));
-    return { inventory: found, access: new Map(), ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}),
+    return { inventory: found, access, ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}),
       ...(enrolledIn.size ? { enrolledIn } : {}) };
+  }
+
+  /**
+   * Installer access per node, from the installer grant records plus a fresh, complete read of the account's
+   * Access apps and reusable policies (installer-inventory.ts, the classification the Cloudflare plan uses).
+   * Every node with a record is included. A node held here keeps its existing Worker entry as is; a hold already
+   * set for a node stays. Any failed read: every node held, no access known. Never throws.
+   */
+  async function installerAccessMap(s: StateBranch | undefined, asked: readonly string[], desired: DesiredState,
+    holds: Map<string, string>): Promise<Map<string, AgentAccess>> {
+    const access = new Map<string, AgentAccess>();
+    const hold = (node: string, why: string) => { if (!holds.has(node)) holds.set(node, why); };
+    let records: ReadonlyMap<string, InstallerRecord> = new Map();
+    let apps, policies;
+    try {
+      if (s) records = (await readInstallerRecords(s)).records;
+      if (!ctx.secrets.has("CF_API_TOKEN")) throw new Error("no Cloudflare token");
+      const cf = cloudflareClient(ctx);
+      apps = await cf.listAccessApps();
+      policies = await cf.listAccessPolicies();
+    } catch {
+      for (const node of new Set([...asked, ...records.keys()])) hold(node, INSTALLER_HOLDS.unreadable);
+      return access;
+    }
+    const zoneNames = desired.account.cloudflare.zones;
+    const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
+    const view = installerView({ records, apps, policies, principalId, zoneNames, droplets: desired.droplets });
+    for (const node of [...new Set([...asked, ...records.keys()])].sort()) {
+      const a = installerAccess(view, { apps, principalId, zoneNames }, node);
+      if (a.access) access.set(node, a.access);
+      if (a.hold) hold(node, a.hold);
+    }
+    return access;
   }
 
   return { missing, inventory };

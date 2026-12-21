@@ -16,8 +16,8 @@ import type { ApplyResult, OpFailure, PlanOp } from "../core/plan.js";
 import type { CfClient } from "./client.js";
 import { mergeIngress, rulesFor, sameGroup, type UpsertTarget } from "./ingress.js";
 import { PHASE } from "./ops.js";
-import { checkInstallerWrite, type ReadInstaller } from "./installer-access.js";
-import type { IngressRule } from "./types.js";
+import { checkInstallerWrite, type InstallerAuthority, type ReadInstaller } from "./installer-access.js";
+import type { AccessApp, IngressRule } from "./types.js";
 import { wafRuleBody } from "./waf.js";
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -30,7 +30,19 @@ const hostOf = (op: PlanOp) => op.key.slice(op.key.indexOf(" ") + 1);
 
 type Status = "ok" | "failed" | "skipped";
 
-export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: ReadInstaller): Promise<ApplyResult> {
+/** The installer grant record of an attachment this apply just made (Monitoring state, one transaction). */
+export type RecordAttached = (auth: InstallerAuthority) => Promise<void>;
+
+/** Op error of an attachment whose PUT answered without the link: nothing is recorded. */
+export const ATTACH_UNCONFIRMED = "monitoring installer write: Cloudflare answered without the attachment; it was not recorded; replan";
+/** Op error of an attachment made whose record could not be written: the next run holds the node until it is reconciled. */
+export const ATTACH_UNRECORDED = "monitoring installer write: attached, but its record could not be written to Monitoring state; the node is held until it is reconciled";
+
+/**
+ * installer (the provider always passes it): each attachment is recorded right after Cloudflare confirms it, and
+ * an attachment is never made when it cannot be recorded (no `record`). Without it, as before: no recording.
+ */
+export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: ReadInstaller, installer?: { record?: RecordAttached }): Promise<ApplyResult> {
   const applied: PlanOp[] = [];
   const failed: OpFailure[] = [];
   const skipped: Array<{ op: PlanOp; reason: string }> = [];
@@ -75,13 +87,32 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
         return;
       case "infra-app":
       case "access-app":
+      {
+        let auth: InstallerAuthority | undefined;
         if (op.kind === "access-app" && (op.ids?.installerProof || op.key.startsWith("ssh-") || phaseOf(op) === PHASE.sshApp || phaseOf(op) === PHASE.sshAppDelete)) {
-          await checkInstallerWrite(op, readInstaller, () => cf.listAccessApps());
+          auth = await checkInstallerWrite(op, readInstaller, () => cf.listAccessApps());
+        }
+        // An attachment that cannot be recorded is never made.
+        const attach = op.kind === "access-app" && op.ids?.installerAttach !== undefined;
+        const recordAttached = installer?.record;
+        if (attach && (!auth || op.action !== "update" || (installer && !recordAttached))) {
+          throw new Error("monitoring installer write held: missing authorization or changed Access app; replan");
         }
         if (op.action === "create") await cf.createApp(op.after);
-        else if (op.action === "update") await cf.updateApp(id, op.after);
-        else await cf.deleteApp(id);
+        else if (op.action === "update") {
+          const res: AccessApp | undefined = await cf.updateApp(id, op.after);
+          if (attach && recordAttached) {
+            // Recorded only once Cloudflare confirms the link: a record of a link that never landed would later read as a revocation.
+            if (!Array.isArray(res?.policies) || res.id !== id || !res.policies.some((p) => p?.id === auth!.policyId)) throw new Error(ATTACH_UNCONFIRMED);
+            try {
+              await recordAttached(auth!);
+            } catch {
+              throw new Error(ATTACH_UNRECORDED);
+            }
+          }
+        } else await cf.deleteApp(id);
         return;
+      }
       case "dns-record":
         if (op.action === "create") await cf.createDns(zone, op.after);
         else if (op.action === "update") await cf.patchDns(zone, id, op.after);

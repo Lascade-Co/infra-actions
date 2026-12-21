@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PlanOp, RunContext, RunMode } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
-import { createMonitoringProvider } from "../../src/monitoring/index.js";
+import { BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, notConfigured } from "../../src/monitoring/index.js";
 import { simulateAgents, type AgentSimulation } from "../../src/monitoring/installer.js";
 import { planAgents, type AgentObserved } from "../../src/monitoring/plan.js";
 import { access, config, desiredOf, enrolled, expected, fakeTransport, fixture, now, old, shop, workerName } from "./fake-transport.js";
@@ -198,6 +198,8 @@ describe("monitoring provider: fail-closed production guard", () => {
     secrets: new Secrets({ MONITORING_SSH_KEY: "synthetic-key", MONITORING_ACCESS_ID: "id", MONITORING_ACCESS_SECRET: "synthetic-secret", MONITORING_ROLLOUT: "approved" }),
     fetch: async () => { throw new Error("no network"); },
     monitoringReview: () => review,
+    // An apply has its approved run (the engine sets it from the dispatched commit).
+    ...(mode === "apply" ? { run: { approvedSha: "a".repeat(40), head: config(), base: config() } } : {}),
   });
 
   it.each(["check", "drift", "apply"] as const)("only reads synthetic inventory and holds every change in %s", async (mode) => {
@@ -245,6 +247,32 @@ describe("monitoring provider: fail-closed production guard", () => {
     desired.account.monitoring = { agent: { version: "1.2.3" } };
     await createMonitoringProvider({ ...ctx("apply"), monitoringReview: () => undefined }, deps).observe(desired);
     expect(reads).toEqual([[]]);
+  });
+
+  it("in apply, names a missing approved run on every row, next to any missing input, and says why the base is unknown", async () => {
+    const f = fixture();
+    const { run: _run, ...noRun } = ctx("apply");
+    const inventory = async () => ({ inventory: f.observed.inventory, access: f.observed.access });
+    const held = createMonitoringProvider(noRun, { inventory, missing: ["MONITORING_SSH_KEY"] });
+    const observed = await held.observe(f.desired);
+    expect(observed.held).toBe(`${notConfigured(["MONITORING_SSH_KEY"])}; ${NO_APPROVED_RUN}`);
+    const rows = held.diff(f.desired, observed).ops;
+    expect(rows.length).toBeGreaterThan(0);
+    for (const op of rows) expect(op).toMatchObject({ action: "report", reason: observed.held });
+    expect(rows.some((op) => op.heldAction)).toBe(false);
+    // Check never has a run: nothing is held for it there.
+    expect((await createMonitoringProvider(ctx("check"), { inventory }).observe(f.desired)).held).toBeUndefined();
+    // A run without a base: the install row says whether none was given or it failed to load.
+    for (const why of ["none", "unloadable"] as const) {
+      const c = { ...ctx("apply", undefined), monitoringReview: () => undefined, run: { approvedSha: "a".repeat(40), head: config(), baseUnavailable: why } };
+      const p = createMonitoringProvider(c, { inventory: async () => ({ inventory: new Map(), access: f.observed.access }) });
+      const o = await p.observe(f.desired);
+      expect(o.held).toBeUndefined();
+      const install = p.diff(f.desired, o).ops.find((op) => op.kind === "agent-installation")!;
+      expect(install.reason).toMatch(/^base unknown: /);
+      expect(install.reason).toContain(BASE_UNKNOWN[why]);
+    }
+    expect(BASE_UNKNOWN.none).not.toBe(BASE_UNKNOWN.unloadable);
   });
 
   it("reports an unconfigured inventory instead of reading anything", async () => {

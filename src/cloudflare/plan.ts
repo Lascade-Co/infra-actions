@@ -110,17 +110,25 @@ export interface Cfg {
   /** account.yaml groups and email_domain (who-lists). */
   account: AccountConfig;
   /**
-   * Monitoring rollout approval for newly derived installer grants. Never set from account.yaml or
-   * the environment (cfgFrom leaves it unset): in this build every new derived grant is held.
+   * Monitoring rollout approval for newly derived installer grants: exactly MONITORING_AGENTS_ENABLED === "true",
+   * read once per run by the production provider. Never set from account.yaml (cfgFrom leaves it unset).
    */
   installerRollout?: "approved";
-  /** Trusted per-node controller data only. Neither cfgFrom nor the production provider supplies it. */
+  /** Trusted per-node controller data only: the installer grant records in Monitoring state plus a fresh Access
+   * read (installer-inventory.ts), supplied by the production provider. cfgFrom leaves it unset. */
   installerInventory?: ReadonlyMap<string, InstallerAuthority>;
   /**
-   * Nodes whose installer access an operator revoked, or whose cleanup is marked manual, from the
-   * monitoring inventory (wired later). The plan never adds the derived grant back for them.
+   * Nodes whose installer access an operator revoked (an emergency revocation: recorded, or the recorded
+   * attachment found gone). The plan never adds the derived grant back for them.
    */
   installerRevoked?: ReadonlySet<string>;
+  /**
+   * Nodes whose SSH app carries an installer link with no record in Monitoring state: held, never adopted. The
+   * row (when the link is verifiably the installer policy alone) only lets the gate check prove the rest of the app.
+   */
+  installerUnrecorded?: ReadonlyMap<string, InstallerAuthority | undefined>;
+  /** Why no new derived grant may be attached this run (an apply input is missing). Names only, never values. */
+  installerHold?: string;
 }
 
 /** A droplet as the planner sees it (the Worker's Droplet, built from a droplet file). */
@@ -585,7 +593,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     if (f.ok) evidenceHosts.add(f.sshHostname);
   }
   const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (!!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
-    !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name));
+    !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name) || !!cfg.installerUnrecorded?.has(c.name));
   for (const a of snap.apps) {
     if (!suspectInstaller(a, appDomains(a).some((h) => evidenceHosts.has(h) || nodeEvidence(candidates.get(h))))) continue;
     const domains = appDomains(a);
@@ -876,6 +884,8 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   // verified replacement, block the run and surface the exposure even if its tunnel fell out of
   // the mapping (a surviving DNS record can still point at it). A path-only app is insufficient.
   const expectedGates = new Map(Array.from(cfg.installerInventory?.values() ?? [], (row) => [row.host, row]));
+  // An unrecorded link that is verifiably the installer policy alone leaves a provable gate: held, not unprotected.
+  for (const row of cfg.installerUnrecorded?.values() ?? []) if (row && !expectedGates.has(row.host)) expectedGates.set(row.host, row);
   for (const host of installerHolds) {
     if (provenSshGate(host, snap.apps, expectedGates.get(host))) continue;
     const routed = Object.values(snap.tunnels).some((tc) => !isErr(tc) && sshIngressIn(tc).includes(host));
