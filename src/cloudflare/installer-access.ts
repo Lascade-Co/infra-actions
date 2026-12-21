@@ -25,6 +25,9 @@ export interface InstallerAuthority {
   revoked: boolean;
   frozen: boolean;
   policy: AccessPolicy;
+  /** A held record's keep row: people and group writes may proceed with the link exactly as observed (kept, or kept
+   * absent). It never authorizes an attachment, a detach or an adoption. */
+  held?: true;
 }
 /** Must read current approval, ownership, emergency state and account policy, not a cached row. */
 export type ReadInstaller = (node: string) => Promise<InstallerAuthority | undefined>;
@@ -214,7 +217,17 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   // Never adopted by shape: a person removes it, then a later apply attaches and records it.
   if (cfg.installerUnrecorded?.has(node)) return manual("attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it");
   const heldRecord = cfg.installerHeldRecords?.get(node);
-  if (heldRecord) return manual(heldRecord.reason);
+  if (heldRecord) {
+    // A held record (a removal detaching, or a record that does not match) never blocks people and group changes on the
+    // app: they proceed as for a node without monitoring, with the installer link left exactly as it is (kept, or kept
+    // absent). Only when the app's shape proves neither is the chain quarantined.
+    const keep = heldRecord.keep;
+    if (keep?.held && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      return { binding: binding(keep, apps[0]!, keep.attached),
+        note: `${INSTALLER_TOKEN} held: ${heldRecord.reason}; its link is kept as it is (pending manual cleanup); people and group changes proceed` };
+    }
+    return manual(heldRecord.reason);
+  }
   if (!want && !protectedApp && !auth) return {};
   if (!id) return protectedApp || auth ? manual("principal not in account.yaml cloudflare.service_tokens")
     : { note: `${add}: held: not in account.yaml cloudflare.service_tokens` };
@@ -313,7 +326,7 @@ export async function checkInstallerWrite(op: PlanOp, read: ReadInstaller | unde
     if (matches.length !== 1 || !app || app.id !== op.ids?.id || !verified(auth, op.droplet, op.key, app)
       || digest([binding(auth, app).snapshot, op.after]) !== proof) throw refused();
     // An attaching write must attach exactly the row's policy to an app it does not already carry.
-    if (op.ids?.installerAttach !== undefined && (auth.attached || op.ids.installerAttach !== auth.policyId)) throw refused();
+    if (op.ids?.installerAttach !== undefined && (auth.held || auth.attached || op.ids.installerAttach !== auth.policyId)) throw refused();
     return auth;
   } catch {
     throw refused(); // no inventory or API error payloads

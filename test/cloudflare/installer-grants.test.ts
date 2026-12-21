@@ -670,6 +670,29 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(state.record(A)).toBeUndefined();
   });
 
+  it.each([
+    ["the removal failing at SSH (record attached, node opted out)", "attached"],
+    ["a removal detaching (mark written, link still present)", "marked"],
+    ["a removal detaching (mark written, link already gone)", "detached"],
+  ] as const)("people changes on the SSH app proceed during %s; the installer link is left exactly as it is", async (_, phase) => {
+    const { f, state } = await attached();
+    if (phase !== "attached") await state.transaction((tx) => putDetachingRecord(tx, A));
+    if (phase === "detached") live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    const record = structuredClone(state.record(A));
+    const before = linked(f);
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    f.ssh[A] = ["dev@example.com"]; // admins removed: a revocation of people's access
+    const r = await run(f, state, { want: [] });
+    expect(errors(r.plan)).toEqual([]);
+    expect(ssh(r.ready)).toHaveLength(1);
+    expect((await r.apply()).failed).toEqual([]);
+    const policies = JSON.stringify(live(f).policies);
+    expect(policies).toContain("dev@example.com");
+    expect(policies).not.toContain("admin@example.com");
+    expect(linked(f)).toBe(before);
+    expect(state.record(A)).toEqual(record);
+  });
+
   it("an app that names the SSH hostname only as a destination hostname is never read as gone", async () => {
     const f = fake();
     const state = new MemState();

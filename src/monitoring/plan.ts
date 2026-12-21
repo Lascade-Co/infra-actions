@@ -136,10 +136,10 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     return !frozen && !blocked;
   };
   const accessBlock = (a: AgentAccess | undefined, removal: boolean): string | undefined => {
-    if (a?.block === "revoked") return "emergency revocation: installer access is not recreated and cleanup is manual";
+    if (a?.block === "revoked") return "emergency revocation: installer access is not recreated; a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access";
     if (a?.block === "denied") return "installer access denied";
     if (a === undefined) return "installer access unknown";
-    if (removal && !a.derived && !a.independent) return "cleanup pending: installer access unavailable";
+    if (removal && !a.derived && !a.independent) return "cleanup pending: no SSH route to the node; a person must restore its SSH access or delete the droplet";
     return undefined;
   };
   // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing

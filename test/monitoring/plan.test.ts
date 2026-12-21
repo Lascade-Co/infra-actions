@@ -96,7 +96,7 @@ describe("planAgents", () => {
     };
     blocked((f) => { f.desired.droplets[0]!.frozen = true; }, /^frozen droplet, would upgrade agent/);
     blocked((f) => f.observed.access.set(shop, access.denied), /installer access denied/);
-    blocked((f) => f.observed.access.set(shop, { ...access.both, block: "revoked" }), /emergency revocation.*not recreated.*manual/);
+    blocked((f) => f.observed.access.set(shop, { ...access.both, block: "revoked" }), /emergency revocation.*not recreated.*uninstall the agent by hand/);
     blocked((f) => f.observed.access.delete(shop), /installer access unknown/);
     blocked((f) => { f.observed.inventory.get(shop)!.managed = false; }, /did not install.*ambiguous/);
     // A rollback whose recovery was never verified: the deployed pair is unknown, not "previous".
@@ -166,7 +166,7 @@ describe("planAgents", () => {
     expect(planAgents(f.desired, f.observed).ops[0]!.reason).toMatch(/did not install/);
     f.observed.inventory.get(shop)!.managed = true;
     f.observed.access.set(shop, access.revoked);
-    expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ reason: expect.stringMatching(/emergency revocation.*manual/), before: { tombstone: true } });
+    expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ reason: expect.stringMatching(/emergency revocation.*uninstall the agent by hand/), before: { tombstone: true } });
     f.observed.access.set(shop, access.both);
     expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ heldAction: "delete", before: { access: "derived+independent" } });
   });

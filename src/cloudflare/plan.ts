@@ -132,7 +132,7 @@ export interface Cfg {
    * Nodes whose record is held as it is (detaching, or not naming the one account policy and the node's one SSH
    * app): never a trusted row, never attached from. The reason names no value; the gate row as for unrecorded.
    */
-  installerHeldRecords?: ReadonlyMap<string, { reason: string; gate?: InstallerAuthority }>;
+  installerHeldRecords?: ReadonlyMap<string, { reason: string; gate?: InstallerAuthority; keep?: InstallerAuthority }>;
   /** Why no new derived grant may be attached this run (an apply input is missing). Names only, never values. */
   installerHold?: string;
   /**

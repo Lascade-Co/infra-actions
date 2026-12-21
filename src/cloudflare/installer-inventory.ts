@@ -51,7 +51,7 @@ export interface InstallerView {
   /** Records held as they are (never a trusted row): a detaching record, or one that does not name the one account
    * policy and the node's one owned SSH app. The gate row, as for unrecorded, when the live link is verifiably the
    * installer policy alone on the node's one app. */
-  heldRecords: Map<string, { why: keyof typeof RECORD_HOLDS; record: InstallerRecord; gate?: InstallerAuthority }>;
+  heldRecords: Map<string, { why: keyof typeof RECORD_HOLDS; record: InstallerRecord; gate?: InstallerAuthority; keep?: InstallerAuthority }>;
   /** The one account policy a new derived grant attaches, when exactly one exists. */
   policyId?: string;
 }
@@ -140,7 +140,14 @@ export function installerView(i: InstallerInputs): InstallerView {
         node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal!, attached: true,
         approved: true, revoked: false, frozen, policy: core(link[0]!),
       } : undefined;
-      view.heldRecords.set(node, { why, record: r, ...(gate ? { gate } : {}) });
+      // The keep row: people writes on the node's one app keep the link exactly as observed. The gate when the link is
+      // there; otherwise its verified absence (the plan checks the app's shape). Never an attach, detach or adoption.
+      const keep: InstallerAuthority | undefined = gate ? { ...gate, held: true }
+        : apps.length === 1 && principal && !link.length ? {
+          node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal, attached: false,
+          approved: true, revoked: false, frozen, policy: accountPolicy(r.policyId, principal), held: true,
+        } : undefined;
+      view.heldRecords.set(node, { why, record: r, ...(gate ? { gate } : {}), ...(keep ? { keep } : {}) });
       continue;
     }
     // Only an attachment that matches, as apply recorded it, can be revoked; a detaching record's gap is apply's own work.
@@ -184,7 +191,7 @@ export function installerView(i: InstallerInputs): InstallerView {
 
 /** Hold reasons the monitoring module shows for a node (names only, never ids or values). */
 export const INSTALLER_HOLDS = {
-  revoked: "emergency revocation: installer access is not recreated and cleanup is manual",
+  revoked: "emergency revocation: installer access is not recreated; a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access",
   unrecorded: "held: an installer grant is present without its record in Monitoring state (a record write failed, or it was attached by hand); remove it in Cloudflare Access so apply can attach and record it",
   overlap: "held: an independent grant overlaps the installer attachment; pending manual cleanup",
   unverified: "held: the recorded installer grant could not be verified against Cloudflare Access",

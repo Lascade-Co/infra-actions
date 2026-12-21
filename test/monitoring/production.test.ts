@@ -477,7 +477,7 @@ describe("production monitoring deps: gate closed", () => {
     // Known access (none), not the unknown-access hold: the service is no longer held around it. The agent's removal
     // itself still needs a route to the node (or the instance gone, which the journal forgets).
     expect(row).toMatchObject({ action: "report", before: { access: "none", tombstone: true },
-      reason: "cleanup pending: installer access unavailable; would remove agent" });
+      reason: "cleanup pending: no SSH route to the node; a person must restore its SSH access or delete the droplet; would remove agent" });
     // Not retired around it either: with the removal pending, its service gets no Worker row at all.
     expect(agentRows(r.plan.ops).some((op) => op.kind === "monitoring-worker" && op.key === gone)).toBe(false);
     expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);

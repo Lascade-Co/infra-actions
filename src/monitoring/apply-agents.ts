@@ -298,7 +298,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
     function accessFor(snapshot: Awaited<ReturnType<typeof check>>, node: string, needsRoute: boolean) {
       const a = snapshot.access.get(node);
       requireCondition(!snapshot.frozen.has(node), "pending: node is frozen");
-      requireCondition(a?.block !== "revoked", "cleanup manual: installer access was explicitly revoked");
+      requireCondition(a?.block !== "revoked", "cleanup manual: installer access was explicitly revoked; a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access");
       requireCondition(a && a.revision && !a.block && (!needsRoute || a.derived || a.independent), "pending: fresh installer access unavailable");
       return a;
     }

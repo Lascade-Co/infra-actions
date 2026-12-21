@@ -140,7 +140,7 @@ function installerCfg(inst: InstallerObserved | undefined): Partial<Cfg> {
     ...(inst.rollout ? { installerRollout: "approved" as const } : {}),
     ...(inst.hold ? { installerHold: inst.hold } : {}),
     ...(inst.view ? { installerInventory: inst.view.inventory, installerRevoked: inst.view.revoked, installerUnrecorded: inst.view.unrecorded,
-      installerHeldRecords: new Map(Array.from(inst.view.heldRecords, ([node, h]) => [node, { reason: RECORD_HOLDS[h.why], ...(h.gate ? { gate: h.gate } : {}) }])) }
+      installerHeldRecords: new Map(Array.from(inst.view.heldRecords, ([node, h]) => [node, { reason: RECORD_HOLDS[h.why], ...(h.gate ? { gate: h.gate } : {}), ...(h.keep ? { keep: h.keep } : {}) }])) }
       : { installerUnread: inst.hold ?? "unknown" }),
   };
 }
@@ -173,7 +173,9 @@ export function createReadInstaller(
     const policies = await cf.listAccessPolicies();
     const view = installerView({ records: new Map(record ? [[node, record]] : []), apps, policies, principalId: scope.principalId,
       zoneNames: scope.zoneNames, droplets: scope.droplets.filter((d) => d.name === node) });
-    if (view.revoked.has(node) || view.unrecorded.has(node) || view.heldRecords.has(node)) return undefined;
+    if (view.revoked.has(node) || view.unrecorded.has(node)) return undefined;
+    // A held record authorizes only a people write that keeps the link as observed (its keep row, never an attach).
+    if (view.heldRecords.has(node)) return view.heldRecords.get(node)!.keep;
     return view.inventory.get(node);
   };
 }
