@@ -184,6 +184,9 @@ class MemoryState implements StateBranch {
   async read(path: string) {
     return structuredClone(this.files.get(path));
   }
+  async list(prefix: string) {
+    return [...this.files.keys()].filter((p) => p.startsWith(prefix) && p.endsWith(".json")).sort();
+  }
   async transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T> {
     const staged = new Map<string, unknown>();
     const tx: StateTx = {

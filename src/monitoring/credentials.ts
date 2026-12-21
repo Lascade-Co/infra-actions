@@ -114,8 +114,8 @@ export interface CredentialStoreOptions {
 }
 
 /**
- * Each node's issue counter is read from Monitoring state on first use and cached for the run (the state
- * branch cannot list files, so there is no read of every node at open), so verifier() and enrollment()
+ * Each node's issue counter is read from Monitoring state on first use and cached for the run (there is
+ * no read of every node at open), so verifier() and enrollment()
  * always derive from the same counter. Only revokeFirst() changes it.
  */
 export async function openCredentialStore(o: CredentialStoreOptions): Promise<CoordinatorCredentialStore> {

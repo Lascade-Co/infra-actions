@@ -25,7 +25,7 @@ import { retainedOnly } from "./plan.js";
 import type { SshRemoteOptions } from "./remote.js";
 import { monitoringWorkerOrigin } from "./resolve.js";
 import { openRolloutJournal } from "./rollout-journal.js";
-import { openStateBranch, rolloutStorage, StateBranchError, type StateBranch } from "./state-branch.js";
+import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, type StateBranch } from "./state-branch.js";
 import type { PendingActivation } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
 import type { WorkerUploaderDeps } from "./worker-uploader.js";
@@ -67,8 +67,9 @@ const exactKeys = (x: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(x).length === keys.length && keys.every((k) => Object.hasOwn(x, k));
 
 export type ProductionMonitoringDeps = MonitoringDeps & {
-  /** The agent applier's dependencies. Not built yet: its run inputs (approved plan, desired state, Worker
-   * deployment, installer access, Remote) do not reach this factory. Until it is, no agent op can run. */
+  /** The agent applier's dependencies. Not built yet. ctx.run (approved commit, head and base) and ctx.results
+   * (OneUptime routes, Cloudflare zones) now reach apply, and the roster comes from rolloutServices; the
+   * Worker deployment, installer access and Remote do not yet. Until it is built, no agent op can run. */
   applier?: () => Promise<AgentApplyDeps>;
   /** Absent apply inputs, by name. Empty in check and drift. */
   missing: readonly string[];
@@ -100,7 +101,7 @@ export async function readBootstrap(state: Pick<StateBranch, "read">): Promise<B
 /** One service's enrollments, validated by the rollout journal itself. Absent file: none. */
 async function readRollout(state: StateBranch, service: string): Promise<ReadonlyMap<string, ApplyEnrollment>> {
   const storage = rolloutStorage(state, service);
-  const raw = await state.read(`rollout/${service}.json`);
+  const raw = await state.read(rolloutFile(service));
   if (raw === undefined) return new Map();
   const file = raw as Record<string, unknown>;
   const agents = file["agents"], ids = file["instanceIds"];
@@ -124,15 +125,22 @@ async function hasCredentialRecord(state: StateBranch, node: string): Promise<bo
   }
 }
 
-/** Every service whose rollout journal this run may hold: the head's, and the reviewed base's. */
-function servicesOf(desired: DesiredState, ctx: RunContext): string[] {
-  const services = new Set<string>();
-  for (const d of desired.droplets) if (d.monitoring?.service) services.add(d.monitoring.service);
-  for (const r of ctx.monitoringReview?.() ?? []) {
-    if (r.service) services.add(r.service);
-    if (r.oldService) services.add(r.oldService);
+/**
+ * The complete roster of services with a rollout journal in Monitoring state, sorted: every
+ * rollout/<service>.json, including services gone from both checkouts and services left only as
+ * tombstones. Any other file under rollout/ (a nested path, a name no service can have) is
+ * malformed state, never skipped: skipping it could hide a tombstone.
+ */
+export async function rolloutServices(state: Pick<StateBranch, "list">): Promise<string[]> {
+  const services: string[] = [];
+  for (const path of await state.list(ROLLOUT_PREFIX)) {
+    const service = path.slice(ROLLOUT_PREFIX.length, -".json".length);
+    let file: string | undefined;
+    try { file = rolloutFile(service); } catch { /* malformed below */ }
+    if (file !== path) throw new StateBranchError("malformed", "a rollout journal has an unsafe file name");
+    services.push(service);
   }
-  return [...services].sort();
+  return services;
 }
 
 export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): ProductionMonitoringDeps {
@@ -163,8 +171,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     return opening;
   };
 
-  // Reads the rollout journals of the head's and the reviewed base's services. The state branch cannot list
-  // files, so a tombstone in a service named by neither checkout is not found here.
+  // Reads the rollout journal of every service in Monitoring state (rolloutServices), so a tombstone in a
+  // service named by neither checkout is found too. Only called when monitoring is on either side
+  // (index.ts): a legacy run lists and reads nothing.
   async function inventory(_nodes: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
     const found = new Map<string, ApplyEnrollment>();
     /** node -> every service whose journal enrolls it (a hold must cover each). */
@@ -174,7 +183,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const s = await state();
     if (apply && (!s || !(await readBootstrap(s)))) absent.push(BOOTSTRAP_FILE);
     if (s) {
-      for (const service of servicesOf(desired, ctx)) {
+      for (const service of await rolloutServices(s)) {
         for (const [node, entry] of await readRollout(s, service)) {
           services.set(node, [...(services.get(node) ?? []), service]);
           const prior = found.get(node);

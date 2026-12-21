@@ -44,6 +44,13 @@ export interface StateTx {
 
 export interface StateBranch {
   read(path: string): Promise<unknown | undefined>;
+  /**
+   * Every state file under prefix ("" or slash-ended segments, such as "rollout/"), sorted by code
+   * point, from one read of the head tree: no request beyond that read. Only paths a state file may
+   * have (ending in .json), so README.md and anything outside the prefix are never returned. Throws
+   * as read does; a tree GitHub could not list in full is an error, never a partial list.
+   */
+  list(prefix: string): Promise<string[]>;
   transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T>;
   readonly writable: boolean;
 }
@@ -53,6 +60,8 @@ const MAX_ATTEMPTS = 3;
 const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 /** Slash-separated segments of letters, digits, . _ -, none starting with a dot, ending in .json. */
 const PATH_RE = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.json$/;
+/** A listing prefix: nothing, or whole directory segments each ending in a slash. */
+const PREFIX_RE = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*$/;
 const SECRET_KEY = /(?:Token|Secret|Key)$/;
 const SERVICE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -266,10 +275,18 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
     }
   }
 
+  async function list(prefix: string): Promise<string[]> {
+    if (typeof prefix !== "string" || !PREFIX_RE.test(prefix) || prefix.length > 255) throw new StateBranchError("malformed", "unsafe state listing prefix");
+    const head = await readHead();
+    return [...head.files.keys()].filter((path) => path.startsWith(prefix) && path.length <= 255 && PATH_RE.test(path))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
   await refSha();
   return {
     writable: o.writable,
     read: (path) => transaction((tx) => tx.get(path)),
+    list,
     transaction,
   };
 }
@@ -333,10 +350,18 @@ export async function createStateBranch(o: { repo: string; token: string; fetch:
   }
 }
 
+/** Where the rollout journals live: rollout/<service>.json. */
+export const ROLLOUT_PREFIX = "rollout/";
+
+/** The rollout journal file of a service. Throws malformed for a name no service can have. */
+export function rolloutFile(service: string): string {
+  if (typeof service !== "string" || !SERVICE_RE.test(service) || service.includes("..")) throw new StateBranchError("malformed", "unsafe service name");
+  return `${ROLLOUT_PREFIX}${service}.json`;
+}
+
 /** The rollout journal's storage for one service: file rollout/<service>.json holds its state. A fresh object per call. */
 export function rolloutStorage(state: StateBranch, service: string): RolloutStorage {
-  if (typeof service !== "string" || !SERVICE_RE.test(service) || service.includes("..")) throw new StateBranchError("malformed", "unsafe service name");
-  const path = `rollout/${service}.json`;
+  const path = rolloutFile(service);
   const file = (key: string) => {
     if (key !== ROLLOUT_KEY) throw new StateBranchError("malformed", "the rollout storage holds only the rollout journal key");
     return path;

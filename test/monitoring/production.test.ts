@@ -10,7 +10,7 @@ import { parse } from "yaml";
 import { MONITORING_STATE_BRANCH as CORE_BRANCH } from "../../src/core/constants.js";
 import type { DesiredState } from "../../src/core/desired.js";
 import type { InfraConfig } from "../../src/core/model.js";
-import type { PlanOp, RunContext, RunMode } from "../../src/core/plan.js";
+import { RunResults, type PlanOp, type RunContext, type RunMode } from "../../src/core/plan.js";
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
@@ -19,7 +19,7 @@ import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import {
   bumpBeforeRetire, bumpFirstRevokeNode, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
-  MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, TRACES_HELD, transportEnrollment, workerBundle,
+  MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, rolloutServices, TRACES_HELD, transportEnrollment, workerBundle,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, shop, workerName } from "./fake-transport.js";
@@ -114,17 +114,24 @@ describe("production monitoring deps: gate closed", () => {
     }
   });
 
-  it("does no I/O when built, and reads nothing on a legacy run", async () => {
-    const gh = fakeGitHub({});
+  it("does no I/O when built, and reads nothing on a legacy run, also with the apply's run and results present", async () => {
     const legacy = config();
     for (const { file } of legacy.droplets) delete file.monitoring;
     delete legacy.account.monitoring;
-    const ctx = ctxOf("apply", legacy, gh.fetch, undefined, false);
-    const provider = createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, allEnv()));
-    expect(gh.calls).toEqual([]);
-    const desired = desiredOf(legacy);
-    expect(provider.diff(desired, await provider.observe(desired)).ops).toEqual([]);
-    expect(gh.calls).toEqual([]);
+    const results = new RunResults();
+    results.publishOneUptime(new Map());
+    results.publishCloudflare([{ id: "0".repeat(32), name: "example.com" }]);
+    for (const extra of [{}, { run: { approvedSha: "a".repeat(40), head: legacy, base: legacy }, results }]) {
+      const gh = fakeGitHub({});
+      const ctx: RunContext = { ...ctxOf("apply", legacy, gh.fetch, undefined, false), ...extra };
+      const provider = createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, allEnv()));
+      expect(gh.calls).toEqual([]);
+      const desired = desiredOf(legacy);
+      const observed = await provider.observe(desired);
+      expect(provider.diff(desired, observed)).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
+      expect(observed.held).toBeUndefined();
+      expect(gh.calls).toEqual([]);
+    }
   });
 
   it("check and drift read no monitoring secret: the same plan without any", async () => {
@@ -313,7 +320,7 @@ describe("production monitoring deps: gate closed", () => {
 
   it("the inventory reports every service of a node enrolled in two, and holds it in both", async () => {
     const b = "b.example.com";
-    // worker-1 is desired in b, so the reader reads b's journal too.
+    // Every journal in state is read (the roster), whichever checkout names its service.
     const f = fixture(2);
     for (const d of f.desired.droplets) if (d.monitoring) d.monitoring.settings.diagnostics.traces = { enabled: false, slow_request_seconds: 5 };
     f.desired.droplets.find((d) => d.name === workerName(1))!.monitoring!.service = b;
@@ -332,6 +339,61 @@ describe("production monitoring deps: gate closed", () => {
     const p = provider.diff(f.desired, observed);
     for (const service of [shop, b]) {
       expect(p.ops.find((op) => op.kind === "monitoring-worker" && op.key === service)).toMatchObject({ after: { held: [shop], steps: [] } });
+    }
+  });
+
+  it("reads the journal of a service present only in state: its tombstone is in the inventory", async () => {
+    const gone = "gone.example.org", node = "old.example.org";
+    const tombstone = { managed: true, service: gone, credentialGeneration: 1, tombstone: true } satisfies ApplyEnrollment;
+    const files = {
+      "README.md": "state\n",
+      [BOOTSTRAP_FILE]: bootstrap,
+      [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }),
+      [`credentials/${shop}.json`]: credentials(shop),
+      [`rollout/${gone}.json`]: rollout({ [node]: tombstone }, gone),
+      [`credentials/${node}.json`]: credentials(node),
+    };
+    for (const mode of ["check", "apply"] as const) {
+      const r = await plan(mode, files, allEnv());
+      // Neither checkout names gone.example.org or its node.
+      expect(r.observed.review?.some((d) => d.service === gone || d.oldService === gone || d.node === node)).toBe(false);
+      expect(pilot().desired.droplets.some((d) => d.name === node || d.monitoring?.service === gone)).toBe(false);
+      expect(r.observed.held).toBeUndefined();
+      expect(r.observed.holds).toBeUndefined();
+      expect(r.observed.inventory?.get(node)).toEqual(tombstone);
+      expect([...r.observed.inventory!.keys()].sort()).toEqual([node, shop]);
+      expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+    }
+  });
+
+  it("holds every row, naming only the class, when a file under rollout/ has no service's name or the listing fails", async () => {
+    for (const bad of ["rollout/nested/x.example.com.json", "rollout/UPPER.json", "rollout/-x.json"]) {
+      const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [bad]: rollout({}) }, allEnv());
+      expect(r.observed.held).toBe("held: Monitoring state could not be read (malformed)");
+      expect(JSON.stringify(r.plan)).not.toContain(bad);
+    }
+    const gh = fakeGitHub({ [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({}) });
+    const f = pilot();
+    const failingTree: RunContext["fetch"] = async (url, init) =>
+      String(url).includes("/git/trees/") ? new Response(JSON.stringify({ message: "synthetic-detail-text" }), { status: 500 }) : gh.fetch(String(url), init);
+    const ctx = ctxOf("check", f.head, failingTree, f.observed.review);
+    const provider = createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, allEnv()));
+    const observed = await provider.observe(f.desired);
+    expect(observed.held).toBe("held: Monitoring state could not be read (unknown)");
+    const p = provider.diff(f.desired, observed);
+    expect(agentRows(p.ops).length).toBeGreaterThan(0);
+    for (const op of agentRows(p.ops)) expect(op).toMatchObject({ action: "report", reason: "held: Monitoring state could not be read (unknown)" });
+    expect(JSON.stringify(p)).not.toContain("synthetic-detail-text");
+  });
+
+  it("rolloutServices lists every journal's service, sorted, and refuses any other file under rollout/", async () => {
+    const list = (paths: string[]) => rolloutServices({ list: async (prefix) => { expect(prefix).toBe("rollout/"); return paths; } });
+    expect(await list(["rollout/a.example.com.json", "rollout/b.example.org.json"])).toEqual(["a.example.com", "b.example.org"]);
+    expect(await list([])).toEqual([]);
+    for (const bad of ["rollout/x/y.json", "rollout/..json", "rollout/a..b.json", "rollout/A.json"]) {
+      const e = await list([bad]).catch((err: unknown) => err);
+      expect(e).toBeInstanceOf(StateBranchError);
+      expect((e as StateBranchError).code).toBe("malformed");
     }
   });
 

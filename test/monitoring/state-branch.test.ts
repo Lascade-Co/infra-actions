@@ -421,6 +421,52 @@ describe("monitoring state branch", () => {
     expect(String((e as Error).message)).not.toContain(TOKEN);
   });
 
+  it("lists the state files under a prefix, sorted by code point, from one read of the head tree", async () => {
+    const { gh, state } = await setup({ files: {
+      "README.md": "state\n",
+      "rollout/b.example.com.json": file({ v: 1 }),
+      "rollout/a.example.com.json": file({ v: 1 }),
+      "rollout/Z.json": file({ v: 1 }),
+      "rollout/nested/d.json": file({ v: 1 }),
+      "rollout/notes.txt": "not state\n",
+      "rollout-old/c.example.com.json": file({ v: 1 }),
+      "credentials/a.example.com.json": file({ v: 1 }),
+    } });
+    expect(await state.list("rollout/")).toEqual(["rollout/Z.json", "rollout/a.example.com.json", "rollout/b.example.com.json", "rollout/nested/d.json"]);
+    // The ref, its commit and the tree: no blob is read and nothing is written.
+    expect(gh.calls.map((c) => `${c.method} ${c.path.replace(/[0-9a-f]{40}/, "<sha>")}`)).toEqual([
+      `GET /git/ref/heads/${MONITORING_STATE_BRANCH}`, "GET /git/commits/<sha>", "GET /git/trees/<sha>",
+    ]);
+    expect(await state.list("")).toEqual([
+      "credentials/a.example.com.json", "rollout-old/c.example.com.json", "rollout/Z.json", "rollout/a.example.com.json",
+      "rollout/b.example.com.json", "rollout/nested/d.json",
+    ]);
+    expect(await state.list("worker/")).toEqual([]);
+    expect(gh.writes()).toEqual([]);
+  });
+
+  it.each(["rollout", "/rollout/", "../", "rollout//", "rollout/../", ".hidden/", "README.md"])("refuses the unsafe listing prefix %s before any request", async (prefix) => {
+    const { gh, state } = await setup();
+    expect(await code(state.list(prefix))).toBe("malformed");
+    expect(gh.calls).toEqual([]);
+  });
+
+  it("never lists part of a tree: a truncated or failed tree read throws unknown", async () => {
+    const { gh } = await setup({ files: { "rollout/a.example.com.json": file({ v: 1 }) } });
+    for (const answer of [{ status: 200, truncated: true }, { status: 500, truncated: false }]) {
+      const fetch = async (url: string, init?: RequestInit) => {
+        if (!url.includes("/git/trees/")) return gh.fetch(url, init);
+        const real = (await (await gh.fetch(url, init)).json()) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ...real, truncated: answer.truncated }), { status: answer.status });
+      };
+      const s = await openStateBranch({ repo: REPO, token: TOKEN, fetch, writable: false });
+      const e = await s.list("rollout/").catch((err: unknown) => err);
+      expect(e).toBeInstanceOf(StateBranchError);
+      expect((e as StateBranchError).code).toBe("unknown");
+      expect(String((e as Error).message)).not.toContain(TOKEN);
+    }
+  });
+
   it("rejects a put whose value has a key ending in Token, Secret or Key at any depth", async () => {
     const { gh, state } = await setup();
     const secret = "do-not-store-me";
