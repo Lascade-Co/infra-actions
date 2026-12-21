@@ -13,11 +13,13 @@
 // - A record is trusted only when it names that one policy and the node's one owned SSH app, checked before
 //   revocation. Any other record is held, never attached from, adopted or marked revoked. A detaching record (attached:false, the removal's write-ahead mark) only
 //   ever moves toward detach and completion: it is held too, never attached from.
+import { createHash } from "node:crypto";
 import type { DesiredDroplet } from "../core/desired.js";
 import { flattenName } from "../core/naming.js";
+import { canonicalJson } from "../monitoring/canonical-json.js";
 import type { InstallerRecord } from "../monitoring/installer-records.js";
 import type { AgentAccess } from "../monitoring/plan.js";
-import { appDomains, isOwnedApp, lc } from "./bodies.js";
+import { appDestinations, appDomains, isOwnedApp, lc } from "./bodies.js";
 import { installerPolicyShape, ruleToken, type InstallerAuthority } from "./installer-access.js";
 import type { AccessApp, AccessPolicy } from "./types.js";
 
@@ -49,7 +51,7 @@ export interface InstallerView {
   /** Records held as they are (never a trusted row): a detaching record, or one that does not name the one account
    * policy and the node's one owned SSH app. The gate row, as for unrecorded, when the live link is verifiably the
    * installer policy alone on the node's one app. */
-  heldRecords: Map<string, { why: keyof typeof RECORD_HOLDS; gate?: InstallerAuthority }>;
+  heldRecords: Map<string, { why: keyof typeof RECORD_HOLDS; record: InstallerRecord; gate?: InstallerAuthority }>;
   /** The one account policy a new derived grant attaches, when exactly one exists. */
   policyId?: string;
 }
@@ -63,7 +65,8 @@ function core(p: AccessPolicy): AccessPolicy {
 /** A policy that can never verify: its record's account policy is missing or not installer-only. */
 const unverifiable = (policyId: string): AccessPolicy => ({ id: policyId, name: "", decision: "non_identity", include: [], reusable: true });
 
-const sshHost = (node: string, zones: readonly string[]) => {
+/** The node's SSH hostname under the account's zones, or undefined. */
+export const sshHost = (node: string, zones: readonly string[]) => {
   const f = flattenName(lc(node), zones);
   return f.ok ? f.sshHostname : undefined;
 };
@@ -126,7 +129,7 @@ export function installerView(i: InstallerInputs): InstallerView {
         node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal!, attached: true,
         approved: true, revoked: false, frozen, policy: core(link[0]!),
       } : undefined;
-      view.heldRecords.set(node, { why, ...(gate ? { gate } : {}) });
+      view.heldRecords.set(node, { why, record: r, ...(gate ? { gate } : {}) });
       continue;
     }
     // Only an attachment that matches, as apply recorded it, can be revoked; a detaching record's gap is apply's own work.
@@ -185,17 +188,42 @@ export const INSTALLER_HOLDS = {
 /**
  * The monitoring module's view of one node's installer access, from the same classification: the access entry
  * (undefined: unknown) and a hold. A held node keeps its existing Worker entry as is (planAgents).
+ *
+ * `droplets` (the approved head) tells which nodes still want monitoring. Without it every node counts as wanted.
+ * A node that no longer wants it is being removed, and its removal must be able to finish:
+ * - a detaching record (the removal's own write-ahead mark): the link still there, exactly the installer policy alone on
+ *   the record's app, is derived access, so the removal detaches it again; the link affirmatively gone is no derived
+ *   access, so the removal completes and deletes the record; anything else stays held.
+ * - a record whose app is affirmatively gone (no app covers the node's SSH hostname and none has the recorded id, in a
+ *   complete read): attached is derived access, so the removal marks it and completes with nothing to detach;
+ *   detaching is none.
+ * - no record and no app at all on the node's SSH hostname: known, no access (an orphan tombstone can complete).
+ * A node that wants monitoring keeps the holds as they were: unknown access is never guessed for it.
  */
-export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "apps" | "principalId" | "zoneNames">, node: string): { access?: AgentAccess; hold?: string } {
+export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "apps" | "principalId" | "zoneNames"> & { droplets?: readonly DesiredDroplet[] },
+  node: string): { access?: AgentAccess; hold?: string } {
   const principal = i.principalId ? lc(i.principalId) : undefined;
   const host = sshHost(node, i.zoneNames);
   const apps = host ? hostApps(i.apps, host) : [];
   const independent = !!principal && independentOn(apps, principal);
+  const d = i.droplets?.find((x) => x.name === node);
+  const wanted = !i.droplets || !!(d?.monitoring || d?.derivedInstaller);
+  // No app of any kind on the hostname, in a complete read: nothing can grant access there.
+  const bare = !!host && !i.apps.some((a) => appDomains(a).includes(host));
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
   if (view.unmapped.has(node)) return { hold: INSTALLER_HOLDS.unmapped };
   if (view.unrecorded.has(node)) return { hold: INSTALLER_HOLDS.unrecorded };
   const rh = view.heldRecords.get(node);
-  if (rh) return { hold: INSTALLER_HOLDS[rh.why] };
+  if (rh) {
+    const r = rh.record;
+    if (!wanted && bare && !i.apps.some((a) => a.id === r.appId)) return { access: { derived: r.attached, independent: false } };
+    if (!wanted && rh.why === "detaching" && apps.length === 1 && apps[0]!.id === r.appId) {
+      if (rh.gate?.appId === r.appId) return independent ? { hold: INSTALLER_HOLDS.overlap } : { access: { derived: true, independent } };
+      if (attachmentGone(r, i.apps)) return { access: { derived: false, independent } };
+    }
+    return { hold: INSTALLER_HOLDS[rh.why] };
+  }
+  if (!wanted && bare && !view.inventory.has(node)) return { access: { derived: false, independent: false } };
   // Unknown access is a hold, so the node's Worker entry is kept as is in every service (never retired around it).
   if (!principal) return { hold: INSTALLER_HOLDS.noPrincipal };
   const row = view.inventory.get(node);
@@ -212,4 +240,19 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   }
   // No record: no derived grant. Known only for a node with exactly one SSH app.
   return apps.length === 1 ? { access: { derived: false, independent } } : { hold: INSTALLER_HOLDS.noApp };
+}
+
+/**
+ * The revision of one node's installer access snapshot: its record and every app on its SSH hostname or with the
+ * recorded app id, reduced to what decides who gets in (read-only metadata left out). The applier's fresh access
+ * read carries it; the removal's grant write compares it with its own re-read and refuses any change in between.
+ */
+export function installerRevision(node: string, record: InstallerRecord | undefined, apps: readonly AccessApp[], zoneNames: readonly string[]): string {
+  const host = sshHost(node, zoneNames);
+  const relevant = apps.filter((a) => (!!host && appDomains(a).includes(host)) || (!!record && a.id === record.appId));
+  const norm = relevant.map((a) => JSON.parse(JSON.stringify({
+    id: a.id ?? null, name: a.name ?? null, type: a.type ?? null, destinations: appDestinations(a).sort(),
+    policies: Array.isArray(a.policies) ? a.policies.map((p) => (p && typeof p === "object" ? { ...core(p), precedence: p.precedence ?? null } : null)) : null,
+  }))).sort((x, y) => canonicalJson(x) < canonicalJson(y) ? -1 : 1);
+  return createHash("sha256").update(canonicalJson({ v: 1, node, record: record ?? null, apps: norm })).digest("hex");
 }

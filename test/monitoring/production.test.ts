@@ -18,7 +18,7 @@ import { AgentTransportDisabledError, createMonitoringProvider, stateUnreadable 
 import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import {
-  bumpBeforeRetire, bumpFirstRevokeNode, createProductionInstallerDeps, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, rolloutServices, TRACES_HELD, transportEnrollment, workerBundle,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
@@ -558,34 +558,22 @@ describe("production monitoring deps: applier pieces", () => {
     expect(await heartbeat({ node: shop, service: shop, ready, after: 0, deadline: 15_000 })).toBeUndefined();
   });
 
-  it("revokeNode bumps the credential counter before calling the Worker revoke", async () => {
+  it("removal cleanup refuses before any counter bump or Worker call for a held node or service, or the service root", async () => {
     const calls: string[] = [];
-    const entry = { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "removed" } satisfies ApplyEnrollment;
-    const revoke = bumpFirstRevokeNode({ revokeFirst: async (node) => { await Promise.resolve(); calls.push(`bump ${node}`); } },
-      async (node) => { calls.push(`worker revoke ${node}`); });
-    await revoke(shop, entry);
-    expect(calls).toEqual([`bump ${shop}`, `worker revoke ${shop}`]);
-
-    calls.length = 0;
-    const refused = bumpFirstRevokeNode({ revokeFirst: async () => { throw new Error("synthetic conflict"); } },
-      async (node) => { calls.push(`worker revoke ${node}`); });
-    await expect(refused(shop, entry)).rejects.toThrow("synthetic conflict");
+    const record = (what: string) => async (): Promise<never> => { calls.push(what); throw new Error(what); };
+    const cleanup = (held: string[]) => removalCleanup({ credentials: { revokeFirst: record("bump") }, deploy: record("deploy"), committed: record("committed"),
+      serving: record("serving"), held: new Set(held), operator: { origin: "https://operator.example.test", readToken: "r", fetch: record("fetch") },
+      rolloutEnabled: true, installer: { state: {} as never, cf: {} as never, principalId: tokenId, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
+    const entry = { managed: true, service: shop, credentialGeneration: 0 } as ApplyEnrollment;
+    await expect(cleanup([workerName(1)]).quiesce(workerName(1), entry)).rejects.toThrow(/held/);
+    await expect(cleanup([shop]).quiesce(workerName(1), entry)).rejects.toThrow(/held/);
+    await expect(cleanup([]).quiesce(shop, entry)).rejects.toThrow(/retires the service/);
     expect(calls).toEqual([]);
-  });
-
-  it("bumps every node of a retiring service before the deployer retires it, and holds out a service whose bump failed", async () => {
-    const calls: string[] = [];
-    const store = { revokeFirst: async (node: string) => {
-      calls.push(`bump ${node}`);
-      if (node === "b1.example.com") throw new Error("synthetic unknown");
-    } };
-    const retiring = new Map([["b.example.com", ["b1.example.com", "b2.example.com"]], ["a.example.com", ["a1.example.com", "a2.example.com"]]]);
-    const result = await bumpBeforeRetire(store, retiring, async (bumped) => {
-      calls.push(`retire ${[...bumped].join(",")}`);
-      return "done";
-    });
-    expect(result).toBe("done");
-    expect(calls).toEqual(["bump a1.example.com", "bump a2.example.com", "bump b1.example.com", "retire a.example.com"]);
+    // An unreadable Worker is never proof that no verifier remains.
+    await expect(cleanup([]).revokeNode(workerName(1), entry)).rejects.toThrow(/could not be read/);
+    // The counter bump commits first: a failed bump makes no Worker call.
+    await expect(cleanup([]).quiesce(workerName(1), entry)).rejects.toThrow("bump");
+    expect(calls).toEqual(["serving", "fetch", "bump"]);
   });
 
   it("adapts the credential store's 4-argument enrollment to the transport's 3-argument form", async () => {

@@ -138,17 +138,18 @@ interface Options {
   /** Test-only fault injection for one named coordinator's collection RPC. */
   broken?: string;
 }
-export async function runtime(options: Options, test: (r: ReturnType<typeof client>) => Promise<void>) {
+export async function runtime(options: Options, test: (r: ReturnType<typeof client> & { rebind(bindings: Record<string, string>): Promise<void> }) => Promise<void>) {
   const resolveDir = fileURLToPath(new URL("../", import.meta.url));
   const { outputFiles } = await build({ stdin: { contents: entry, resolveDir }, logLevel: "silent", platform: "browser",
     bundle: true, write: false, format: "esm", target: "es2023", external: ["cloudflare:workers"] });
   const folder = await mkdtemp(join(tmpdir(), "coordinator-test-"));
   const calls: Effect[] = [], lookups: string[] = [], unexpected: string[] = [], heartbeatResponses: number[] = [];
   let mf: Miniflare | undefined;
+  let rebind: (next: Record<string, string>) => Promise<void> = async () => {};
   try {
-    const bindings: Record<string, string> = { ...(options.bindings ?? fixture()), TEST_PROVIDER: options.unavailable ? "off" : "enabled",
-      ...(options.broken ? { BROKEN_SERVICE: options.broken } : {}) };
-    mf = new Miniflare({
+    const extra = { TEST_PROVIDER: options.unavailable ? "off" : "enabled", ...(options.broken ? { BROKEN_SERVICE: options.broken } : {}) };
+    let bindings: Record<string, string> = { ...(options.bindings ?? fixture()), ...extra };
+    const config = (): ConstructorParameters<typeof Miniflare>[0] => ({
       cf: false, host: "127.0.0.1", enableDevRegistry: false, telemetry: { enabled: false },
       resourcePersistencePath: folder, unsafeInspectDurableObjects: true,
       workers: [{ config: {
@@ -188,8 +189,11 @@ export async function runtime(options: Options, test: (r: ReturnType<typeof clie
         unexpected.push("unexpected outbound HTTP"); throw new Error("unexpected outbound HTTP");
       } } } }],
     });
+    mf = new Miniflare(config());
+    /** A promoted Worker version: new bindings, the same persisted Durable Object storage. */
+    rebind = async (next: Record<string, string>) => { bindings = { ...next, ...extra }; await mf!.setOptions(config()); };
     await mf.ready;
-    await test(client(mf, calls, lookups, heartbeatResponses));
+    await test({ ...client(mf, calls, lookups, heartbeatResponses), rebind: (next: Record<string, string>) => rebind(next) });
     expect(unexpected).toEqual([]);
   } finally {
     try { await mf?.dispose(); } finally { await rm(folder, { recursive: true, force: true }); }

@@ -3,7 +3,7 @@
 // Synthetic account and Monitoring state only; no real inventory, policy or remote service.
 import { describe, expect, it } from "vitest";
 import { ATTACH_UNCONFIRMED, ATTACH_UNRECORDED } from "../../src/cloudflare/apply.js";
-import { createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
+import { cloudflareClient, createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
 import { INSTALLER_HOLDS, installerAccess, installerView, RECORD_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
 import type { DesiredState } from "../../src/core/desired.js";
@@ -11,7 +11,9 @@ import type { AccountConfig, InfraConfig } from "../../src/core/model.js";
 import { isChange, type ModulePlan, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { freezeOps } from "../../src/engine.js";
 import { deleteInstallerRecord, installerFile, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
+import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
+import { freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
 import { StateBranchError, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
 import { desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
@@ -572,5 +574,120 @@ describe("installer grants: review fixes", () => {
     expect(linked(f)).toBe(true);
     expect(JSON.stringify(live(f).policies)).toContain("dev@example.com");
     expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+  });
+});
+
+describe("installer grants: single-node removal (the applier's grant step)", () => {
+  const errors = (p: ModulePlan) => p.diagnostics.filter((d) => d.level === "error");
+  const never = async (): Promise<never> => { throw new Error("not this step"); };
+  /** The production grant step, over the fake account through the real Cloudflare client. */
+  function grantStep(f: FakeCloudflare, state: MemState, rolloutEnabled = true) {
+    const cf = cloudflareClient(testContext(f, account()));
+    const cleanup = removalCleanup({ credentials: { revokeFirst: never }, deploy: never, committed: never, serving: never, held: new Set(),
+      operator: { origin: "https://operator.example.test", readToken: "r", fetch: never }, rolloutEnabled,
+      installer: { state, cf, principalId: INSTALLER, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
+    const access = async (want: string[] = []) => {
+      const desired = (await run(f, state, { want })).desired;
+      return (await freshInstallerAccess({ state, cf, principalId: INSTALLER, zoneNames: ["example.com"], droplets: desired.droplets })([A])).get(A);
+    };
+    return { cleanup, access };
+  }
+  /** The rollout journal's completion commit (the node leaves node-revoked), through removalStorage. */
+  async function complete(state: MemState, to: Partial<ApplyEnrollment> | undefined) {
+    const storage = removalStorage(state, A);
+    await storage.transaction(async (tx) => tx.put("rollout-v1", { agents: { [A]: { managed: true, service: A, cleanup: "node-revoked" } } }));
+    await storage.transaction(async (tx) => tx.put("rollout-v1", { agents: to ? { [A]: { managed: true, service: A, ...to } } : {} }));
+  }
+
+  it("detaches with the write-ahead mark in the same call, raises no run-wide error before or after, and the completion commit deletes the record", async () => {
+    const { f, state } = await attached();
+    const out = await run(f, state, { want: [] });
+    expect(errors(out.plan)).toEqual([]);
+    const { cleanup, access } = grantStep(f, state);
+    const seen = await access();
+    expect(seen).toMatchObject({ derived: true, independent: false, revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const writes = f.writes().length;
+    const local = live(f).policies!.filter((p) => p.id !== POLICY).map(({ id, name, decision, include }) => ({ id, name, decision, include }));
+    await cleanup.reconcileDerived(A, seen!, "revoke");
+    expect(f.writes().length).toBe(writes + 1);
+    expect(linked(f)).toBe(false);
+    // Only the installer link leaves: the app's own people and CI policies stay as they were.
+    expect(live(f).policies!.map(({ id, name, decision, include }) => ({ id, name, decision, include }))).toEqual(local);
+    expect(state.record(A)).toMatchObject({ attached: false, revoked: false });
+    // The detached state is the removal's own: no emergency revocation, no run-wide error, nothing planned on the app.
+    const after = await run(f, state, { want: [] });
+    expect(errors(after.plan)).toEqual([]);
+    expect(after.observed.installer?.view?.revoked.has(A)).toBe(false);
+    expect(notes(after.plan)).not.toMatch(/emergency/);
+    expect(await access()).toEqual({ derived: false, independent: false, revision: expect.any(String) });
+    // A retry after a lost reply is a no-op.
+    await cleanup.reconcileDerived(A, (await access())!, "revoke");
+    expect(f.writes().length).toBe(writes + 1);
+    // Completion (cleared or retained) deletes the record in the same commit; a later opt-in starts fresh.
+    const commits = state.commits;
+    await complete(state, { cleanup: "retained", retained: true } as Partial<ApplyEnrollment>);
+    expect(state.commits).toBe(commits + 2);
+    expect(state.record(A)).toBeUndefined();
+    const back = await run(f, state);
+    expect((await back.apply()).failed).toEqual([]);
+    expect(linked(f)).toBe(true);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+  });
+
+  it("a crash between the mark and the detach resumes: the marked record with its link still present is derived access, never a run-wide error", async () => {
+    const { f, state } = await attached();
+    await state.transaction((tx) => putDetachingRecord(tx, A));
+    const out = await run(f, state, { want: [] });
+    expect(errors(out.plan)).toEqual([]);
+    const { cleanup, access } = grantStep(f, state);
+    const seen = await access();
+    expect(seen).toMatchObject({ derived: true, independent: false });
+    await cleanup.reconcileDerived(A, seen!, "revoke");
+    expect(linked(f)).toBe(false);
+    // A re-opt-in while detaching stays held until the removal completes.
+    expect(await access([A])).toBeUndefined();
+  });
+
+  it("refuses the grant write when the switch is off, access changed since the recheck, or an independent grant overlaps", async () => {
+    const { f, state } = await attached();
+    const { access } = grantStep(f, state);
+    const seen = (await access())!;
+    await expect(grantStep(f, state, false).cleanup.reconcileDerived(A, seen, "revoke")).rejects.toThrow(/switch/);
+    await expect(grantStep(f, state).cleanup.reconcileDerived(A, seen, "detach")).rejects.toThrow(/independent/);
+    await expect(grantStep(f, state).cleanup.reconcileDerived(A, { ...seen, revision: "0".repeat(64) }, "revoke")).rejects.toThrow(/changed/);
+    expect(linked(f)).toBe(true);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+  });
+
+  it("never completes over a record that still shows the grant", async () => {
+    const { state } = await attached();
+    const before = state.commits;
+    await expect(complete(state, undefined)).rejects.toThrow(StateBranchError);
+    expect(state.commits).toBe(before + 1); // the node-revoked write only
+    expect(state.record(A)).toMatchObject({ attached: true });
+  });
+
+  it("an opted-out node whose SSH app is affirmatively gone: no derived access to keep, so its removal can complete; unknown stays held", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    f.apps = f.apps.filter((a) => a.domain !== SSH_A);
+    const r = await run(f, state, { want: [] });
+    const view = r.observed.installer!.view!;
+    const inputs = { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] };
+    expect(installerAccess(view, { ...inputs, droplets: r.desired.droplets }, A)).toEqual({ access: { derived: false, independent: false } });
+    // Wanted (or no droplet list): an app-less node is still the unknown-access hold.
+    expect(installerAccess(view, inputs, A)).toEqual({ hold: INSTALLER_HOLDS.noApp });
+    // A held record whose app is gone: derived access exactly as recorded, which the grant step then marks.
+    const forged: InstallerRecord = { v: 1, node: A, appId: "app-gone", policyId: POLICY, principalId: INSTALLER, attached: true, revoked: false };
+    state.files.set(installerFile(A), forged);
+    const held = await run(f, state, { want: [] });
+    expect(installerAccess(held.observed.installer!.view!, { apps: held.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"],
+      droplets: held.desired.droplets }, A)).toEqual({ access: { derived: true, independent: false } });
+    const { cleanup, access } = grantStep(f, state);
+    await cleanup.reconcileDerived(A, (await access())!, "revoke");
+    expect(state.record(A)).toMatchObject({ attached: false, revoked: false });
+    await complete(state, undefined);
+    expect(state.record(A)).toBeUndefined();
   });
 });

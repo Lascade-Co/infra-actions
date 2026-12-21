@@ -174,6 +174,23 @@ function verified(auth: InstallerAuthority, node: string, host: string, app: Acc
     local.every((p) => p.id !== auth.policyId && knownLocal(p));
 }
 
+/**
+ * The PUT body that removes exactly this recorded attachment from the node's SSH app, for apply's own removal
+ * (monitoring cleanup). `auth` is the attached row; the app must be in exactly the shape a recorded attachment
+ * leaves (verified): its one or two familiar local policies, then the link last. The body keeps every local policy
+ * as it is and drops only the link, so no other access changes. Undefined when the app is in any other shape.
+ */
+export function detachedAppBody(auth: InstallerAuthority, node: string, host: string, app: AccessApp): AppBody | undefined {
+  if (!auth.attached || !verified(auth, node, host, app)) return undefined;
+  const local = (app.policies ?? []).slice(0, -1);
+  return {
+    name: app.name!, type: "self_hosted", domain: app.domain!, app_launcher_visible: false, session_duration: "24h",
+    allow_authenticate_via_warp: true,
+    policies: local.map((p, i) => ({ id: p.id, name: p.name, decision: p.decision, include: p.include,
+      ...(p.exclude?.length ? { exclude: p.exclude } : {}), ...(p.require?.length ? { require: p.require } : {}), precedence: i + 1 })),
+  };
+}
+
 const digest = (x: unknown) => createHash("sha256").update(canonicalJson(JSON.parse(JSON.stringify(x)))).digest("hex");
 const binding = (auth: InstallerAuthority, app: AccessApp, includeLink = true): InstallerBinding => ({
   attached: auth.attached, ...(includeLink ? { policyId: auth.policyId } : {}), snapshot: digest({ auth, app }),
