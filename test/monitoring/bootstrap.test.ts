@@ -298,7 +298,7 @@ describe("monitoring-bootstrap", () => {
     expect(t.infisicalSets.every((s) => s.path === "/monitoring")).toBe(true);
     expect(Object.keys(byName)).toEqual([...INFISICAL_WRITES]);
     expect(t.githubSets.map((s) => s.name)).toEqual([...GITHUB_WRITES]);
-    const apply = { ...byName, MONITORING_WORKER_TOKEN: WORKER_TOKEN };
+    const apply: Record<string, string> = { ...byName, MONITORING_WORKER_TOKEN: WORKER_TOKEN };
     expect(t.githubSets.every((s) => s.environment === "production" && s.value === apply[s.name])).toBe(true);
     expect(t.githubSets.find((s) => s.name === "MONITORING_WORKER_TOKEN")!.value).toBe(WORKER_TOKEN);
     expect(byName["MONITORING_OTLP_TOKEN"]).toBe(OTLP_SECRET);
