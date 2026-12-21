@@ -10,7 +10,7 @@
 //                                           account.yaml + droplet files (src/export/run.ts)
 //   infra owners   <infra-dir> [--group <name>] [--out <notes.md>]   F1.2e, one-off: owners: [admins]
 //                                           and monitors: [] where needed (src/export/owners.ts)
-//   infra monitoring-bootstrap <infra-dir> [--dry-run]   one-time, by a person on an operator machine,
+//   infra monitoring-bootstrap <infra-dir> [--dry-run] [--resume]   one-time, by a person on an operator machine,
 //                                           never CI: creates the monitoring Worker, its secrets and
 //                                           the start of Monitoring state (src/monitoring/bootstrap.ts)
 //

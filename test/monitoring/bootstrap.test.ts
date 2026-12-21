@@ -52,6 +52,9 @@ class FakeCloudflare {
   tamper?: (version: Record<string, unknown>) => void;
   /** Fails this "METHOD path" with a 500 carrying a value in its error text. */
   failOn?: string;
+  /** Successful script uploads. */
+  uploads = 0;
+  events?: string[];
 
   writes(): string[] {
     return this.calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.path}`);
@@ -75,6 +78,8 @@ class FakeCloudflare {
       this.metadata = JSON.parse(String(form.get("metadata")));
       this.module = await (form.get("worker.mjs") as Blob).text();
       this.workerExists = true;
+      this.uploads++;
+      this.events?.push("cloudflare upload");
       return cfOk({ id: "monitoring-worker", deployment_id: VERSION.replaceAll("-", "") });
     }
     if (method === "POST" && path === `${script}/subdomain`) {
@@ -87,6 +92,7 @@ class FakeCloudflare {
     }
     if (method === "PUT" && path === `${script}/domains/records`) {
       this.domainRecords = JSON.parse(String(init.body));
+      this.domains = [{ id: "domain-1", hostname: HOSTNAME, service: "monitoring-worker", zone_name: "example.com" }];
       return cfOk([]);
     }
     if (method === "GET" && path === `${script}/deployments` && this.metadata) {
@@ -125,6 +131,7 @@ class FakeOneUptime {
   keys: Array<Record<string, unknown>> = [];
   calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
   failOn?: string;
+  events?: string[];
   statuses = [
     { _id: "status-operational", name: "Operational", isOperationalState: true, isOfflineState: false, priority: 1 },
     { _id: "status-offline", name: "Offline", isOperationalState: false, isOfflineState: true, priority: 3 },
@@ -156,10 +163,12 @@ class FakeOneUptime {
     if (method === "POST" && path === "/api/monitor") {
       const row: Record<string, unknown> = { ...(body["data"] as Record<string, unknown>), _id: "monitor-1", incomingRequestSecretKey: { _type: "ObjectID", value: HEARTBEAT_KEY } };
       this.monitors.push(row);
+      this.events?.push("oneuptime monitor");
       return json(200, { _id: "monitor-1", name: row["name"] });
     }
     if (method === "POST" && path === "/api/telemetry-ingestion-key") {
       this.keys.push({ ...(body["data"] as Record<string, unknown>), _id: "key-1", secretKey: OTLP_SECRET });
+      this.events?.push("oneuptime key");
       return json(200, { _id: "key-1" });
     }
     throw new Error(`fake OneUptime refused ${method} ${path}`);
@@ -199,6 +208,10 @@ const MODULE = "export default { fetch() { return new Response(null, { status: 4
 async function setup(over: { branch?: boolean; dryRun?: boolean; infisical?: Record<string, string>; hostname?: string } = {}) {
   const cf = new FakeCloudflare();
   const ou = new FakeOneUptime();
+  const events: string[] = [];
+  cf.events = events;
+  ou.events = events;
+  let randomCalls = 0;
   const state = new MemoryState();
   let created = 0;
   const branch = { exists: over.branch ?? true };
@@ -217,7 +230,11 @@ async function setup(over: { branch?: boolean; dryRun?: boolean; infisical?: Rec
         expect(path).toBe("/monitoring");
         return vault.get(name);
       },
-      set: async (s) => void infisicalSets.push(s),
+      set: async (s) => {
+        infisicalSets.push(s);
+        vault.set(s.name, s.value);
+        events.push(`infisical ${s.name}`);
+      },
     },
     github: async (s) => void githubSets.push(s),
     state: {
@@ -230,7 +247,10 @@ async function setup(over: { branch?: boolean; dryRun?: boolean; infisical?: Rec
     },
     bundle: { source: "a".repeat(40), module: MODULE, sha256: createHash("sha256").update(MODULE).digest("hex"), bindingFormat: "chunks-v1" },
     preflight: (env) => !!auth.trust(env),
-    random: (bytes) => new Uint8Array(createHash("sha512").update(`seed-${++n}`).digest().subarray(0, bytes)),
+    random: (bytes) => {
+      randomCalls++;
+      return new Uint8Array(createHash("sha512").update(`seed-${++n}`).digest().subarray(0, bytes));
+    },
     log: (line) => void lines.push(line),
   };
   const noWrites = () => {
@@ -241,7 +261,7 @@ async function setup(over: { branch?: boolean; dryRun?: boolean; infisical?: Rec
     expect(state.puts).toEqual([]);
     expect(created).toBe(0);
   };
-  return { cf, ou, state, deps, lines, infisicalSets, githubSets, created: () => created, noWrites };
+  return { cf, ou, state, deps, lines, vault, events, infisicalSets, githubSets, created: () => created, randomCalls: () => randomCalls, noWrites };
 }
 
 const refusal = async (p: Promise<unknown>) => {
@@ -278,7 +298,9 @@ describe("monitoring-bootstrap", () => {
     expect(t.infisicalSets.every((s) => s.path === "/monitoring")).toBe(true);
     expect(Object.keys(byName)).toEqual([...INFISICAL_WRITES]);
     expect(t.githubSets.map((s) => s.name)).toEqual([...GITHUB_WRITES]);
-    expect(t.githubSets.every((s) => s.environment === "production" && s.value === byName[s.name])).toBe(true);
+    const apply = { ...byName, MONITORING_WORKER_TOKEN: WORKER_TOKEN };
+    expect(t.githubSets.every((s) => s.environment === "production" && s.value === apply[s.name])).toBe(true);
+    expect(t.githubSets.find((s) => s.name === "MONITORING_WORKER_TOKEN")!.value).toBe(WORKER_TOKEN);
     expect(byName["MONITORING_OTLP_TOKEN"]).toBe(OTLP_SECRET);
     expect(byName["WORKER_HEARTBEAT_URL"]).toBe(`${OU_URL}/heartbeat/${HEARTBEAT_KEY}`);
     expect(byName["WORKER_HEARTBEAT_ORIGIN"]).toBe(OU_URL);
@@ -430,8 +452,9 @@ describe("monitoring-bootstrap", () => {
     t.cf.tamper = tamper;
     expect(await refusal(runBootstrap(t.deps))).toBe("monitoring-bootstrap: inspecting the deployed version failed");
     expect(t.state.puts).toEqual([]);
-    expect(t.infisicalSets).toEqual([]);
     expect(t.githubSets).toEqual([]);
+    // Every value is already durable in Infisical, so --resume can finish once the cause is fixed.
+    expect(t.infisicalSets.map((x) => x.name)).toEqual([...INFISICAL_WRITES]);
   });
 
   it("refuses to record when the Worker kept workers.dev on", async () => {
@@ -489,6 +512,125 @@ describe("monitoring-bootstrap", () => {
     for (const v of [...seen, ANALYTICS, WORKER_TOKEN, CF_TOKEN, OTLP_SECRET, HEARTBEAT_KEY]) expect(message).not.toContain(v);
     expect(message).toMatch(/^monitoring-bootstrap: [a-zA-Z ]+[a-zA-Z_ ]* failed$/);
     expect(t.lines).toEqual([]);
+  });
+
+  it("writes every generated value to Infisical before any OneUptime create or upload, and each returned value right after its create", async () => {
+    const t = await setup();
+    await runBootstrap(t.deps);
+    expect(t.events).toEqual([
+      "infisical MONITORING_CREDENTIAL_KEY", "infisical MONITORING_OPERATOR_TOKEN", "infisical MONITORING_OPERATOR_READ_TOKEN",
+      "infisical WORKER_HEARTBEAT_SECRET",
+      "oneuptime monitor", "infisical WORKER_HEARTBEAT_URL", "infisical WORKER_HEARTBEAT_ORIGIN",
+      "oneuptime key", "infisical MONITORING_OTLP_TOKEN",
+      "cloudflare upload",
+    ]);
+  });
+
+  type T = Awaited<ReturnType<typeof setup>>;
+  /** Runs once with a fault, then removes it: each case names where the first run stopped. */
+  const interruptions: Array<[string, (t: T) => () => void, boolean]> = [
+    ["after the Infisical writes (the monitor create fails)", (t) => {
+      t.ou.failOn = "POST /api/monitor";
+      return () => { t.ou.failOn = undefined; };
+    }, false],
+    ["between the monitor create and storing its URL", (t) => {
+      const set = t.deps.infisical.set;
+      t.deps.infisical.set = async (x) => {
+        if (x.name === "WORKER_HEARTBEAT_URL") throw new Error("network");
+        return set(x);
+      };
+      return () => { t.deps.infisical.set = set; };
+    }, false],
+    ["after the OneUptime creates (the upload fails)", (t) => {
+      t.cf.failOn = "PUT /workers/scripts/monitoring-worker";
+      return () => { t.cf.failOn = undefined; };
+    }, false],
+    ["after the upload (the cron fails)", (t) => {
+      t.cf.failOn = "PUT /workers/scripts/monitoring-worker/schedules";
+      return () => { t.cf.failOn = undefined; };
+    }, true],
+    ["after the GitHub secrets (the version journal fails)", (t) => {
+      const tx = t.state.transaction.bind(t.state);
+      t.state.transaction = async () => { throw new Error("state"); };
+      return () => { t.state.transaction = tx; };
+    }, true],
+    ["after the version journal (bootstrap.json fails)", (t) => {
+      const tx = t.state.transaction.bind(t.state);
+      let n = 0;
+      t.state.transaction = async (body) => {
+        if (++n === 2) throw new Error("state");
+        return tx(body);
+      };
+      return () => { t.state.transaction = tx; };
+    }, true],
+  ];
+
+  it.each(interruptions)("--resume finishes a run interrupted %s, generating nothing and creating nothing twice", async (_, fault, workerExists) => {
+    const t = await setup({ branch: false });
+    const heal = fault(t);
+    const first = await runBootstrap(t.deps).then(() => undefined, (e: unknown) => e);
+    expect(first).toBeInstanceOf(BootstrapError);
+    heal();
+    expect(t.cf.uploads).toBe(workerExists ? 1 : 0);
+    const generatedBefore = Object.fromEntries(["MONITORING_CREDENTIAL_KEY", "MONITORING_OPERATOR_TOKEN", "MONITORING_OPERATOR_READ_TOKEN", "WORKER_HEARTBEAT_SECRET"].map((n) => [n, t.vault.get(n)]));
+    expect(Object.values(generatedBefore).every(Boolean)).toBe(true);
+
+    // A plain rerun refuses whatever the first run already created outside Infisical.
+    if (t.ou.monitors.length) {
+      const writes = [t.cf.writes().length, t.ou.writes().length, t.infisicalSets.length, t.githubSets.length];
+      expect(await refusal(runBootstrap(t.deps))).toMatch(/already exists/);
+      expect([t.cf.writes().length, t.ou.writes().length, t.infisicalSets.length, t.githubSets.length]).toEqual(writes);
+    }
+
+    const randomCalls = t.randomCalls();
+    t.deps.resume = true;
+    const result = await runBootstrap(t.deps);
+    expect(result).toMatchObject({ versionId: VERSION, namespaceId: NAMESPACE });
+    expect(t.randomCalls()).toBe(randomCalls);
+    for (const [name, value] of Object.entries(generatedBefore)) expect(t.vault.get(name)).toBe(value);
+    expect(t.ou.monitors).toHaveLength(1);
+    expect(t.ou.keys).toHaveLength(1);
+    expect(t.cf.uploads).toBe(1);
+    expect(t.created()).toBe(1);
+    // The Worker carries the stored values, and GitHub and state agree with Infisical.
+    const secrets = Object.fromEntries(t.cf.metadata!.bindings.filter((b) => b.type === "secret_text").map((b) => [b.name, b["text"]]));
+    for (const name of ["WORKER_HEARTBEAT_SECRET", "WORKER_HEARTBEAT_URL", "WORKER_HEARTBEAT_ORIGIN"]) expect(secrets[name]).toBe(t.vault.get(name));
+    expect(secrets["OPERATOR_WRITE_SHA256"]).toBe(createHash("sha256").update(t.vault.get("MONITORING_OPERATOR_TOKEN")!).digest("hex"));
+    const github = new Map(t.githubSets.map((x) => [x.name, x.value]));
+    for (const name of GITHUB_WRITES) expect(github.get(name)).toBe(t.vault.get(name));
+    expect(t.state.files.get(BOOTSTRAP_FILE)).toMatchObject({ v: 1, versionId: VERSION, namespaceId: NAMESPACE, operatorDigests: (result as { operatorDigests: unknown }).operatorDigests });
+    expect(await versionJournal(t.state).read(VERSION)).toMatchObject({ versionId: VERSION });
+
+    // No value in any printed line or thrown message, across both runs.
+    const values = new Set([...t.vault.values(), ...github.values(), ...Object.values(secrets).map(String), CF_TOKEN, OTLP_SECRET, HEARTBEAT_KEY]);
+    values.delete("[]");
+    values.delete(String(secrets["OPERATOR_READ_SHA256"]));
+    values.delete(String(secrets["OPERATOR_WRITE_SHA256"]));
+    const printed = [...t.lines, (first as Error).message].join("\n");
+    for (const v of values) expect(printed).not.toContain(v);
+
+    // Done means done: neither a resume nor a plain run touches it again.
+    expect(await refusal(runBootstrap(t.deps))).toMatch(/bootstrap\.json already exists/);
+  });
+
+  it("a plain rerun refuses while the Worker exists", async () => {
+    const t = await setup();
+    t.cf.failOn = "PUT /workers/scripts/monitoring-worker/schedules";
+    await refusal(runBootstrap(t.deps));
+    t.cf.failOn = undefined;
+    const sets = t.infisicalSets.length;
+    expect(await refusal(runBootstrap(t.deps))).toMatch(/the monitoring Worker already exists.*--resume/);
+    expect(t.infisicalSets).toHaveLength(sets);
+    expect(t.ou.monitors).toHaveLength(1);
+  });
+
+  it("--resume refuses, naming them, when generated values are missing from Infisical", async () => {
+    const t = await setup();
+    t.deps.resume = true;
+    expect(await refusal(runBootstrap(t.deps))).toBe(
+      "monitoring-bootstrap: missing in Infisical /monitoring: MONITORING_CREDENTIAL_KEY, MONITORING_OPERATOR_TOKEN, MONITORING_OPERATOR_READ_TOKEN, WORKER_HEARTBEAT_SECRET");
+    t.noWrites();
+    expect(t.randomCalls()).toBe(0);
   });
 
   it("--dry-run makes no write calls", async () => {
@@ -589,6 +731,6 @@ describe("monitoring-bootstrap command line", () => {
     const err: string[] = [];
     const io = { stdout: () => undefined, stderr: (l: string) => void err.push(l), env: {}, fetch: async () => { throw new Error("no network"); } };
     expect(await main(["monitoring-bootstrap"], io)).toBe(2);
-    expect(err).toEqual(["usage: infra monitoring-bootstrap <infra-checkout> [--dry-run]"]);
+    expect(err).toEqual(["usage: infra monitoring-bootstrap <infra-checkout> [--dry-run] [--resume]"]);
   });
 });
