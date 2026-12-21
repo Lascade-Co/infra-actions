@@ -76,8 +76,12 @@ export interface AgentObserved {
   inventory?: ReadonlyMap<string, Enrollment>;
   access: ReadonlyMap<string, AgentAccess>;
   /** Nodes held by the inventory reader (malformed state for the node, an unsupported setting), with the reason.
-   * A held node is never a change: it stays out of its service's Worker cohort and retirement. */
+   * A held node is never a change. In every service it is desired or enrolled in, its existing Worker entry is
+   * kept as is: never added to a new cohort, never dropped, never retired, and its credential is never re-issued. */
   holds?: ReadonlyMap<string, string>;
+  /** Every service each node is enrolled in, from all the rollout journals read, when that is more than its
+   * inventory entry shows (a node enrolled in two services). A hold covers each of them. */
+  enrolledIn?: ReadonlyMap<string, readonly string[]>;
 }
 
 export type AgentStep = "install" | "upgrade" | "config";
@@ -111,7 +115,7 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
   const wanted = (d: DesiredDroplet | undefined) => (d?.monitoring?.needsAgent && d.monitoring.version ? d.monitoring : undefined);
   const { inventory, access, review } = observed;
   const holds = observed.holds ?? new Map<string, string>();
-  // Per service: held member nodes, left out of the Worker generation until their holds clear.
+  // Per service: held nodes desired or enrolled in it. Their existing Worker entries are kept as is.
   const heldBy = new Map<string, string[]>();
   const names = new Set(desired.droplets.filter((d) => wanted(d)).map((d) => d.name));
   for (const name of inventory?.keys() ?? []) names.add(name);
@@ -136,7 +140,8 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     if (removal && !a.derived && !a.independent) return "cleanup pending: installer access unavailable";
     return undefined;
   };
-  // Every opted-in node of a service, also when held: the Worker cohort it must keep expecting.
+  // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing
+  // entry is kept as is; see heldBy).
   const members = new Set(desired.droplets.flatMap((d) => (wanted(d) ? [wanted(d)!.service] : [])));
   const retired = new Map<string, string[]>();
   const retire = (service: string, name: string) => retired.set(service, [...(retired.get(service) ?? []), name]);
@@ -152,8 +157,10 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     const a = access.get(name);
     const held = holds.get(name);
     if (held) {
-      const service = node?.service ?? e?.service;
-      if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
+      // Every service the node is in: a hold in one must not let another prepare it, drop it or retire it.
+      for (const service of new Set([node?.service, e?.service, ...observed.enrolledIn?.get(name) ?? []])) {
+        if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
+      }
     }
     if (node) {
       const target = targetOf(node, e);
@@ -203,27 +210,29 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     if (push(name, before, null, would, "delete", held ?? (reviewed ? accessBlock(a, true) : "ownership ambiguous: no reviewed removal, nothing deleted"))) retire(e.service, name);
   }
 
-  const leftOut = "held nodes are left out of the service's Worker generation until their holds clear (see each node's row)";
+  const keptAsIs = "held nodes keep their existing Worker entry as is until their holds clear: never added to a new cohort, " +
+    "dropped or retired, and no credential is issued for them (see each node's row)";
+  const notRetired = "held: the service is not retired while a node of it is held (see each node's row)";
   for (const service of [...new Set([...cohorts.keys(), ...retired.keys(), ...heldBy.keys()])].sort()) {
     const nodes = cohorts.get(service) ?? [], removed = retired.get(service) ?? [], held = heldBy.get(service) ?? [];
     const keep = members.has(service);
     const after = { nodes, ...(removed.length ? { removed } : {}), ...(held.length ? { held } : {}) };
     const base = { provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "report", before: null } as const;
-    if (!nodes.length && !removed.length) {
-      // Only held nodes: no Worker change, just why.
-      plan.ops.push({ ...base, after: { ...after, steps: [] }, reason: `held: ${leftOut}` });
-      continue;
-    }
     if (!keep && held.length) {
       // Retirement revokes every key of the service, the held node's too: never while a node of it is held.
-      plan.ops.push({ ...base, after: { nodes: [], held, steps: [] }, reason: `held: the service is not retired while a node of it is held (see each node's row)` });
+      plan.ops.push({ ...base, after: { nodes: [], held, steps: [] }, reason: notRetired });
+      continue;
+    }
+    if (!nodes.length && !removed.length) {
+      // Only held nodes: no Worker change, just why.
+      plan.ops.push({ ...base, after: { ...after, steps: [] }, reason: `held: ${keptAsIs}` });
       continue;
     }
     const reason = keep
       ? `${guard}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
       : `${guard}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`;
     plan.ops.push({ ...base, heldAction: "update", after: { ...after, steps: keep ? ["prepare", "activate"] : ["retire"] },
-      reason: held.length ? `${reason}; ${leftOut}` : reason });
+      reason: held.length ? `${reason}; ${keptAsIs}` : reason });
   }
   return plan;
 }

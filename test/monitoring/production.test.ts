@@ -39,9 +39,11 @@ const allEnv = (): Record<string, string> => ({
 
 const bootstrap = { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
   operatorDigests: { read: "b".repeat(64), write: "c".repeat(64) }, versionId: "00000000-0000-4000-8000-000000000001" };
-const rollout = (agents: Record<string, ApplyEnrollment>) => ({
-  v: 1, service: shop, revision: 1, agents, instanceIds: Object.fromEntries(Object.keys(agents).map((n, i) => [n, i + 1])),
+const rollout = (agents: Record<string, ApplyEnrollment>, service = shop) => ({
+  v: 1, service, revision: 1, agents, instanceIds: Object.fromEntries(Object.keys(agents).map((n, i) => [n, i + 1])),
 });
+const KEPT_AS_IS = /held nodes keep their existing Worker entry as is until their holds clear: never added to a new cohort, dropped or retired, and no credential is issued for them/;
+const NOT_RETIRED = "held: the service is not retired while a node of it is held (see each node's row)";
 const credentials = (node: string) => ({ v: 1, node, issue: 0 });
 
 /** Read-only in-memory git-data API for the state branch. undefined files: no branch. fail: every call answers 500. */
@@ -251,7 +253,7 @@ describe("production monitoring deps: gate closed", () => {
 
     const held = planAgents(f.desired, { ...f.observed, holds: new Map([[workerName(1), MALFORMED_CREDENTIALS]]) });
     expect(worker(held).after).toEqual({ nodes: [shop], held: [workerName(1)], steps: ["prepare", "activate"] });
-    expect(worker(held).reason).toMatch(/held nodes are left out of the service's Worker generation/);
+    expect(worker(held).reason).toMatch(KEPT_AS_IS);
     const row = held.ops.find((op) => op.key === workerName(1) && op.kind === "agent-installation")!;
     expect(row.heldAction).toBeUndefined();
     expect(row.reason.startsWith(MALFORMED_CREDENTIALS)).toBe(true);
@@ -261,6 +263,7 @@ describe("production monitoring deps: gate closed", () => {
     expect(worker(all)).toMatchObject({ action: "report", after: { nodes: [], held: [shop, workerName(1)], steps: [] } });
     expect(worker(all).heldAction).toBeUndefined();
     expect(worker(all).reason).toMatch(/^held: /);
+    expect(worker(all).reason).toMatch(KEPT_AS_IS);
 
     // A reviewed removal with access: retired, unless one of its nodes is held.
     const r = fixture(2, expected, { remove: true });
@@ -269,7 +272,67 @@ describe("production monitoring deps: gate closed", () => {
     const heldRemoval = planAgents(r.desired, { ...r.observed, holds: new Map([[workerName(1), MALFORMED_CREDENTIALS]]) });
     expect(worker(heldRemoval)).toMatchObject({ action: "report", after: { nodes: [], held: [workerName(1)], steps: [] } });
     expect(worker(heldRemoval).heldAction).toBeUndefined();
-    expect(worker(heldRemoval).reason).toBe("held: the service is not retired while a node of it is held (see each node's row)");
+    expect(worker(heldRemoval).reason).toBe(NOT_RETIRED);
+  });
+
+  it("a node held in its new service B while still enrolled in A keeps A from retiring", () => {
+    const b = "b.example.com";
+    const f = fixture(2, expected, { remove: true });
+    const wantedIn = fixture(2, expected).desired.droplets.find((d) => d.name === workerName(1))!.monitoring!;
+    f.desired.droplets.find((d) => d.name === workerName(1))!.monitoring = { ...wantedIn, service: b };
+    const rows = (p: ReturnType<typeof planAgents>) => new Map(p.ops.filter((op) => op.kind === "monitoring-worker").map((op) => [op.key, op]));
+
+    // Without a hold, shop's reviewed removal retires shop (the mover's old service).
+    expect(rows(planAgents(f.desired, f.observed)).get(shop)).toMatchObject({ heldAction: "update", after: { steps: ["retire"] } });
+
+    const held = rows(planAgents(f.desired, { ...f.observed, holds: new Map([[workerName(1), MALFORMED_CREDENTIALS]]) }));
+    expect(held.get(shop)).toMatchObject({ action: "report", after: { nodes: [], held: [workerName(1)], steps: [] }, reason: NOT_RETIRED });
+    expect(held.get(shop)!.heldAction).toBeUndefined();
+    expect(held.get(b)).toMatchObject({ action: "report", after: { nodes: [], held: [workerName(1)], steps: [] } });
+    expect(held.get(b)!.reason).toMatch(KEPT_AS_IS);
+    expect(held.get(b)!.heldAction).toBeUndefined();
+  });
+
+  it("a held node enrolled in two services: neither retires it nor drops it", () => {
+    const other = "a.example.com", gone = "gone.example.com";
+    const f = fixture(2, expected);
+    // Another service, being retired by a reviewed removal (its tombstone), where worker-1 is also enrolled.
+    f.observed.inventory.set(gone, { managed: true, service: other, credentialGeneration: 0, tombstone: true });
+    f.observed.access.set(gone, access.derived);
+    const rows = (p: ReturnType<typeof planAgents>) => new Map(p.ops.filter((op) => op.kind === "monitoring-worker").map((op) => [op.key, op]));
+    expect(rows(planAgents(f.desired, f.observed)).get(other)).toMatchObject({ heldAction: "update", after: { removed: [gone], steps: ["retire"] } });
+
+    const held = rows(planAgents(f.desired, { ...f.observed, holds: new Map([[workerName(1), MALFORMED_CREDENTIALS]]),
+      enrolledIn: new Map([[workerName(1), [shop, other]]]) }));
+    expect(held.get(other)).toMatchObject({ action: "report", after: { nodes: [], held: [workerName(1)], steps: [] }, reason: NOT_RETIRED });
+    expect(held.get(other)!.heldAction).toBeUndefined();
+    // Its own service keeps expecting it: kept as is, not dropped.
+    expect(held.get(shop)).toMatchObject({ action: "report", after: { nodes: [], held: [workerName(1)], steps: [] } });
+    expect(held.get(shop)!.reason).toMatch(KEPT_AS_IS);
+  });
+
+  it("the inventory reports every service of a node enrolled in two, and holds it in both", async () => {
+    const b = "b.example.com";
+    // worker-1 is desired in b, so the reader reads b's journal too.
+    const f = fixture(2);
+    for (const d of f.desired.droplets) if (d.monitoring) d.monitoring.settings.diagnostics.traces = { enabled: false, slow_request_seconds: 5 };
+    f.desired.droplets.find((d) => d.name === workerName(1))!.monitoring!.service = b;
+    const files = {
+      [BOOTSTRAP_FILE]: bootstrap,
+      [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }),
+      [`rollout/${b}.json`]: rollout({ [shop]: { ...enrolled(), service: b } as ApplyEnrollment }, b),
+      [`credentials/${shop}.json`]: credentials(shop),
+    };
+    const gh = fakeGitHub(files);
+    const ctx = ctxOf("apply", f.head, gh.fetch, f.observed.review);
+    const provider = createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, allEnv()));
+    const observed = await provider.observe(f.desired);
+    expect(observed.holds?.get(shop)).toBe("held: Monitoring state is malformed: the node is enrolled in more than one service");
+    expect(observed.enrolledIn).toEqual(new Map([[shop, [b, shop]]]));
+    const p = provider.diff(f.desired, observed);
+    for (const service of [shop, b]) {
+      expect(p.ops.find((op) => op.kind === "monitoring-worker" && op.key === service)).toMatchObject({ after: { held: [shop], steps: [] } });
+    }
   });
 
   it("shows a hold on a healthy, unchanged node instead of counting it unchanged", () => {

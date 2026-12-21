@@ -12,8 +12,10 @@ export interface MonitoringInventory {
   access: ReadonlyMap<string, AgentAccess>;
   /** Further apply inputs found absent while reading (names only, never values): every agent row is held. */
   missing?: readonly string[];
-  /** Per-node hold reasons (malformed state for that node, an unsupported setting), shown in place of the plan's. */
+  /** Per-node hold reasons (malformed state for that node, an unsupported setting): AgentObserved.holds. */
   holds?: ReadonlyMap<string, string>;
+  /** Every service a node is enrolled in, when it is in more than one: AgentObserved.enrolledIn. */
+  enrolledIn?: ReadonlyMap<string, readonly string[]>;
 }
 
 export interface MonitoringDeps {
@@ -87,7 +89,8 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
         return { ...base, access: new Map(), held: missing.length ? `${notConfigured(missing)}; ${unreadable}` : unreadable };
       }
       missing.push(...read.missing ?? []);
-      return { ...base, inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}), ...unconfigured() };
+      return { ...base, inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}),
+        ...(read.enrolledIn?.size ? { enrolledIn: read.enrolledIn } : {}), ...unconfigured() };
     },
     diff: (desired, observed) => holdRows(planAgents(desired, observed), observed),
     async apply(ops: PlanOp[]): Promise<ApplyResult> {

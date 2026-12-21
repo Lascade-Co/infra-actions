@@ -167,6 +167,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   // files, so a tombstone in a service named by neither checkout is not found here.
   async function inventory(_nodes: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
     const found = new Map<string, ApplyEnrollment>();
+    /** node -> every service whose journal enrolls it (a hold must cover each). */
+    const services = new Map<string, string[]>();
     const holds = new Map<string, string>();
     const absent: string[] = [];
     const s = await state();
@@ -174,6 +176,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (s) {
       for (const service of servicesOf(desired, ctx)) {
         for (const [node, entry] of await readRollout(s, service)) {
+          services.set(node, [...(services.get(node) ?? []), service]);
           const prior = found.get(node);
           // A finished retained-data marker in a former service never hides a live enrollment.
           if (!prior || retainedOnly(prior)) found.set(node, entry);
@@ -188,7 +191,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       if (d.monitoring?.needsAgent && d.monitoring.settings.diagnostics.traces?.enabled && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
     }
     // No production installer-access reader exists yet: access stays unknown, which holds every change.
-    return { inventory: found, access: new Map(), ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}) };
+    const enrolledIn = new Map([...services].filter(([, list]) => list.length > 1));
+    return { inventory: found, access: new Map(), ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}),
+      ...(enrolledIn.size ? { enrolledIn } : {}) };
   }
 
   return { missing, inventory };
