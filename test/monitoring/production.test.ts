@@ -1,0 +1,367 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import { MONITORING_STATE_BRANCH as CORE_BRANCH } from "../../src/core/constants.js";
+import type { DesiredState } from "../../src/core/desired.js";
+import type { InfraConfig } from "../../src/core/model.js";
+import type { PlanOp, RunContext, RunMode } from "../../src/core/plan.js";
+import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
+import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
+import { AgentTransportDisabledError, createMonitoringProvider, STATE_UNREADABLE } from "../../src/monitoring/index.js";
+import {
+  BOOTSTRAP_FILE, bumpBeforeRetire, bumpFirstRevokeNode, createProductionMonitoringDeps, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, TRACES_HELD, transportEnrollment, workerBundle,
+} from "../../src/monitoring/production.js";
+import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
+import { config, desiredOf, enrolled, expected, fixture, now, shop } from "./fake-transport.js";
+
+const run = promisify(execFile);
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const REPO = "example-org/infra";
+const API = `https://api.github.com/repos/${REPO}`;
+const COMMIT = "1".repeat(40), TREE = "2".repeat(40);
+
+/** A fresh synthetic value per name; the credential key is 32 bytes as unpadded base64url. */
+const allEnv = (): Record<string, string> => ({
+  INFRA_GH_TOKEN: "synthetic-infra-gh-token-value",
+  ...Object.fromEntries(MONITORING_ENV.map((n) => [n, n === "MONITORING_CREDENTIAL_KEY"
+    ? Buffer.alloc(32, 7).toString("base64url") : `synthetic-${n.toLowerCase().replace(/_/g, "-")}-value`])),
+});
+
+const bootstrap = { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
+  operatorDigests: { read: "b".repeat(64), write: "c".repeat(64) }, versionId: "00000000-0000-4000-8000-000000000001" };
+const rollout = (agents: Record<string, ApplyEnrollment>) => ({
+  v: 1, service: shop, revision: 1, agents, instanceIds: Object.fromEntries(Object.keys(agents).map((n, i) => [n, i + 1])),
+});
+const credentials = (node: string) => ({ v: 1, node, issue: 0 });
+
+/** Read-only in-memory git-data API for the state branch. undefined files: no branch. fail: every call answers 500. */
+function fakeGitHub(files: Record<string, unknown> | undefined, { fail = false } = {}) {
+  const calls: string[] = [];
+  const blobs = new Map<string, string>();
+  const tree = Object.entries(files ?? {}).map(([path, value]) => {
+    const text = typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
+    const sha = createHash("sha1").update(path).digest("hex");
+    blobs.set(sha, text);
+    return { path, mode: "100644", type: "blob", sha };
+  });
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    const method = (init.method ?? "GET").toUpperCase();
+    const path = url.startsWith(API) ? new URL(url).pathname.slice(`/repos/${REPO}`.length) : url;
+    calls.push(`${method} ${path}`);
+    if (method !== "GET") throw new Error("the fake refuses writes");
+    if (fail) return json(500, {});
+    let m: RegExpMatchArray | null;
+    if (path === `/git/ref/heads/${MONITORING_STATE_BRANCH}`) return files ? json(200, { object: { sha: COMMIT } }) : json(404, {});
+    if (path === `/git/commits/${COMMIT}`) return json(200, { tree: { sha: TREE } });
+    if (path === `/git/trees/${TREE}`) return json(200, { tree, truncated: false });
+    if ((m = path.match(/^\/git\/blobs\/([0-9a-f]{40})$/)) && blobs.has(m[1]!)) {
+      return json(200, { content: Buffer.from(blobs.get(m[1]!)!).toString("base64"), encoding: "base64" });
+    }
+    return json(404, {});
+  };
+  return { calls, fetch };
+}
+
+function ctxOf(mode: RunMode, head: InfraConfig, fetch: RunContext["fetch"], review?: ReturnType<typeof fixture>["observed"]["review"], worker = true): RunContext {
+  const account = structuredClone(head.account);
+  if (worker) account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.net" } };
+  return { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep: async () => {},
+    ...(review ? { monitoringReview: () => review } : {}) };
+}
+
+/** The fixture with traces off (the pilot's setting), so nothing but the case under test holds a row. */
+function pilot() {
+  const f = fixture();
+  for (const d of f.desired.droplets) if (d.monitoring) d.monitoring.settings.diagnostics.traces = { enabled: false, slow_request_seconds: 5 };
+  return f;
+}
+
+async function plan(mode: RunMode, files: Record<string, unknown> | undefined, env: Record<string, string>, f = pilot(), opts: { fail?: boolean; worker?: boolean } = {}) {
+  const gh = fakeGitHub(files, opts);
+  const ctx = ctxOf(mode, f.head, gh.fetch, f.observed.review, opts.worker ?? true);
+  const deps = createProductionMonitoringDeps(ctx, env);
+  const provider = createMonitoringProvider(ctx, deps);
+  const observed = await provider.observe(f.desired as DesiredState);
+  return { gh, deps, provider, observed, plan: provider.diff(f.desired, observed) };
+}
+
+const agentRows = (ops: readonly PlanOp[]) => ops.filter((op) => op.module === "monitoring");
+
+describe("production monitoring deps: gate closed", () => {
+  it("check mode builds no applier and opens state read-only", async () => {
+    const files = { "README.md": "state\n", [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
+    for (const mode of ["check", "drift"] as const) {
+      const r = await plan(mode, files, allEnv());
+      expect(r.deps.applier).toBeUndefined();
+      expect(r.deps.missing).toEqual([]);
+      expect(r.gh.calls.length).toBeGreaterThan(0);
+      expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+      expect(r.observed.inventory?.get(shop)).toEqual(enrolled());
+      expect(r.observed.held).toBeUndefined();
+    }
+  });
+
+  it("does no I/O when built, and reads nothing on a legacy run", async () => {
+    const gh = fakeGitHub({});
+    const legacy = config();
+    for (const { file } of legacy.droplets) delete file.monitoring;
+    delete legacy.account.monitoring;
+    const ctx = ctxOf("apply", legacy, gh.fetch, undefined, false);
+    const provider = createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, allEnv()));
+    expect(gh.calls).toEqual([]);
+    const desired = desiredOf(legacy);
+    expect(provider.diff(desired, await provider.observe(desired)).ops).toEqual([]);
+    expect(gh.calls).toEqual([]);
+  });
+
+  it("check and drift read no monitoring secret: the same plan without any", async () => {
+    const files = { [`rollout/${shop}.json`]: rollout({}) };
+    const withSecrets = await plan("check", files, allEnv());
+    const without = await plan("check", files, { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value" });
+    expect(without.plan).toEqual(withSecrets.plan);
+  });
+
+  it("apply with one missing secret holds every agent row and names only the missing variable", async () => {
+    const env = allEnv();
+    delete env["MONITORING_OPERATOR_TOKEN"];
+    const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, env);
+    expect(r.deps.missing).toEqual(["MONITORING_OPERATOR_TOKEN"]);
+    expect(r.deps.applier).toBeUndefined();
+    const rows = agentRows(r.plan.ops);
+    expect(rows.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
+    for (const op of rows) {
+      expect(op).toMatchObject({ action: "report", reason: "monitoring is not configured: MONITORING_OPERATOR_TOKEN" });
+      expect(op.heldAction).toBeUndefined();
+    }
+    const text = JSON.stringify(r.plan);
+    for (const value of Object.values(env)) expect(text).not.toContain(value);
+    expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+  });
+
+  it("apply names a blank or undecodable credential key, the Worker entry and the bootstrap record as missing", async () => {
+    const env = { ...allEnv(), MONITORING_CREDENTIAL_KEY: "too-short", MONITORING_SSH_KEY: "  \n" };
+    const r = await plan("apply", { "README.md": "state\n" }, env, pilot(), { worker: false });
+    expect(r.deps.missing).toEqual(["MONITORING_CREDENTIAL_KEY", "MONITORING_SSH_KEY", "account.monitoring.worker"]);
+    for (const op of agentRows(r.plan.ops)) {
+      expect(op.reason).toBe(`monitoring is not configured: MONITORING_CREDENTIAL_KEY, MONITORING_SSH_KEY, account.monitoring.worker, ${BOOTSTRAP_FILE}`);
+    }
+    expect(JSON.stringify(r.plan)).not.toContain("too-short");
+  });
+
+  it("before bootstrap (no state branch): check sees an empty inventory, apply holds on the missing bootstrap record", async () => {
+    const check = await plan("check", undefined, allEnv());
+    expect(check.observed.inventory).toEqual(new Map());
+    expect(check.observed.held).toBeUndefined();
+    const apply = await plan("apply", undefined, allEnv());
+    expect(apply.deps.missing).toEqual([]);
+    for (const op of agentRows(apply.plan.ops)) expect(op.reason).toBe(`monitoring is not configured: ${BOOTSTRAP_FILE}`);
+  });
+
+  it("apply with all inputs still throws AgentTransportDisabledError when given an op", async () => {
+    const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv());
+    expect(r.deps.missing).toEqual([]);
+    expect(r.deps.applier).toBeUndefined();
+    expect(r.observed.held).toBeUndefined();
+    const rows = agentRows(r.plan.ops);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((op) => op.action === "report")).toBe(true);
+    await expect(r.provider.apply([], r.observed)).resolves.toEqual({ module: "monitoring", applied: [], failed: [], skipped: [] });
+    await expect(r.provider.apply([{ ...rows[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
+  });
+
+  it("holds every row, without failing observe, when state cannot be read or a file is malformed", async () => {
+    const unreadable = await plan("check", {}, allEnv(), pilot(), { fail: true });
+    const malformed = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: { v: 1, service: shop, revision: 1, agents: { [shop]: { managed: "yes" } } } }, allEnv());
+    const badBootstrap = await plan("apply", { [BOOTSTRAP_FILE]: { ...bootstrap, extra: 1 } }, allEnv());
+    const wrongVersion = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: { v: 2 } }, allEnv());
+    for (const r of [unreadable, malformed, badBootstrap, wrongVersion]) {
+      expect(r.observed.held).toBe(STATE_UNREADABLE);
+      for (const op of agentRows(r.plan.ops)) expect(op).toMatchObject({ action: "report", reason: STATE_UNREADABLE });
+    }
+  });
+
+  it("holds an enrolled node whose credential record is missing: never issue 0", async () => {
+    const f = pilot();
+    const enrollment = { managed: true, service: shop, credentialGeneration: 0, tombstone: true } satisfies ApplyEnrollment;
+    const files = { [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({ [shop]: enrollment }) };
+    const held = await plan("apply", files, allEnv(), f);
+    expect(held.observed.holds?.get(shop)).toBe(MALFORMED_CREDENTIALS);
+    expect(agentRows(held.plan.ops).find((op) => op.key === shop && op.kind === "agent-installation")).toMatchObject({ action: "report", reason: MALFORMED_CREDENTIALS });
+    const ok = await plan("apply", { ...files, [`credentials/${shop}.json`]: credentials(shop) }, allEnv(), pilot());
+    expect(ok.observed.holds).toBeUndefined();
+  });
+
+  it("holds a node whose configuration enables traces: there is no receiver token yet", async () => {
+    const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv(), fixture());
+    expect(agentRows(r.plan.ops).find((op) => op.kind === "agent-installation")).toMatchObject({ key: shop, action: "report", reason: TRACES_HELD });
+  });
+});
+
+describe("production monitoring deps: applier pieces", () => {
+  it("apply with MONITORING_AGENTS_ENABLED unset reports rolloutAllowed false", async () => {
+    const recheck = (env: NodeJS.ProcessEnv) => productionRecheck({
+      env, head: async () => "d".repeat(40), roster: new Map([[shop, [shop, "worker-1.example.com"]]]),
+      pending: async () => [{ service: shop, generation: 2, hash: "e".repeat(64), previous: 1, previousHash: "f".repeat(64), approvedSha: "d".repeat(40) }],
+      access: async () => new Map(),
+    })([shop]);
+    for (const value of [undefined, "", "TRUE", "1", "yes"]) {
+      expect((await recheck(value === undefined ? {} : { MONITORING_AGENTS_ENABLED: value })).rolloutAllowed).toBe(false);
+    }
+    const open = await recheck({ MONITORING_AGENTS_ENABLED: "true" });
+    expect(open.rolloutAllowed).toBe(true);
+    expect(open.head).toBe("d".repeat(40));
+    expect([...open.frozen].sort()).toEqual([shop, "worker-1.example.com"]);
+  });
+
+  it("heartbeat returns the first authenticated beat after the boundary and undefined at the deadline", async () => {
+    let clock = 10_000;
+    const sleeps: number[] = [];
+    const requests: Array<{ url: string; auth: string | null }> = [];
+    const ready = { version: expected.version, configHash: expected.configHash, bootId: "boot-2", active: true };
+    const beat = (at: number, bootId = "boot-2") => ({ version: expected.version, configHash: expected.configHash, bootId, at, features: [] });
+    const replies = [
+      { heartbeats: { [shop]: beat(9_000) }, candidate: null }, // before the boundary
+      { heartbeats: { [shop]: beat(16_000, "boot-1") }, candidate: null }, // another boot
+      { heartbeats: {}, candidate: { generation: 2, heartbeats: { [shop]: beat(20_500) } } },
+    ];
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      requests.push({ url, auth: new Headers(init.headers).get("authorization") });
+      return Response.json(replies.shift() ?? { heartbeats: {}, candidate: null });
+    };
+    const heartbeat = operatorHeartbeat({ origin: "https://monitor.example.net", readToken: "synthetic-read-token", fetch,
+      now: () => clock, sleep: async (ms) => { sleeps.push(ms); clock += ms; } });
+    const query = { node: shop, service: shop, ready, after: 10_000, deadline: 160_000 };
+    expect(await heartbeat(query)).toEqual({ version: expected.version, configHash: expected.configHash, bootId: "boot-2", at: 20_500,
+      authenticated: true, node: shop, service: shop });
+    expect(sleeps).toEqual([HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS]);
+    expect(requests[0]).toEqual({ url: `https://monitor.example.net/v1/status?service=${encodeURIComponent(shop)}`, auth: "Bearer synthetic-read-token" });
+
+    // Nothing ever arrives: polls every 5 s, once more at the deadline, then undefined.
+    sleeps.length = 0;
+    clock = 0;
+    expect(await heartbeat({ ...query, after: 0, deadline: 12_000 })).toBeUndefined();
+    expect(sleeps).toEqual([5_000, 5_000, 2_000]);
+    expect(clock).toBe(12_000);
+  });
+
+  it("heartbeat treats an unreadable or refused status as no beat", async () => {
+    let clock = 0;
+    const answers = [new Response("{", { status: 200 }), new Response("no", { status: 403 })];
+    const heartbeat = operatorHeartbeat({ origin: "https://monitor.example.net", readToken: "synthetic-read-token",
+      fetch: async () => { const a = answers.shift(); if (!a) throw new TypeError("fetch failed"); return a; },
+      now: () => clock, sleep: async (ms) => { clock += ms; } });
+    const ready = { ...expected, bootId: "boot", active: true };
+    expect(await heartbeat({ node: shop, service: shop, ready, after: 0, deadline: 15_000 })).toBeUndefined();
+  });
+
+  it("revokeNode bumps the credential counter before calling the Worker revoke", async () => {
+    const calls: string[] = [];
+    const entry = { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "removed" } satisfies ApplyEnrollment;
+    const revoke = bumpFirstRevokeNode({ revokeFirst: async (node) => { await Promise.resolve(); calls.push(`bump ${node}`); } },
+      async (node) => { calls.push(`worker revoke ${node}`); });
+    await revoke(shop, entry);
+    expect(calls).toEqual([`bump ${shop}`, `worker revoke ${shop}`]);
+
+    calls.length = 0;
+    const refused = bumpFirstRevokeNode({ revokeFirst: async () => { throw new Error("synthetic conflict"); } },
+      async (node) => { calls.push(`worker revoke ${node}`); });
+    await expect(refused(shop, entry)).rejects.toThrow("synthetic conflict");
+    expect(calls).toEqual([]);
+  });
+
+  it("bumps every node of a retiring service before the deployer retires it, and holds out a service whose bump failed", async () => {
+    const calls: string[] = [];
+    const store = { revokeFirst: async (node: string) => {
+      calls.push(`bump ${node}`);
+      if (node === "b1.example.com") throw new Error("synthetic unknown");
+    } };
+    const retiring = new Map([["b.example.com", ["b1.example.com", "b2.example.com"]], ["a.example.com", ["a1.example.com", "a2.example.com"]]]);
+    const result = await bumpBeforeRetire(store, retiring, async (bumped) => {
+      calls.push(`retire ${[...bumped].join(",")}`);
+      return "done";
+    });
+    expect(result).toBe("done");
+    expect(calls).toEqual(["bump a1.example.com", "bump a2.example.com", "bump b1.example.com", "retire a.example.com"]);
+  });
+
+  it("adapts the credential store's 4-argument enrollment to the transport's 3-argument form", async () => {
+    const seen: unknown[][] = [];
+    const enrollment = transportEnrollment({ enrollment: async (...args) => { seen.push(args); return undefined; } }, new Map([[shop, "svc.example.com"]]));
+    await enrollment(shop, 0, "a".repeat(64));
+    expect(await enrollment("other.example.com", 0, "a".repeat(64))).toBeUndefined();
+    expect(seen).toEqual([[shop, 0, "a".repeat(64), "svc.example.com"]]);
+  });
+
+  it("decodes the credential key only from 32 bytes of unpadded base64url", () => {
+    const bytes = Buffer.alloc(32, 9);
+    expect(decodeCredentialKey(bytes.toString("base64url"))).toEqual(new Uint8Array(bytes));
+    for (const bad of [undefined, "", bytes.toString("base64"), `${bytes.toString("base64url")}=`, Buffer.alloc(31).toString("base64url"),
+      Buffer.alloc(33).toString("base64url")]) {
+      expect(decodeCredentialKey(bad)).toBeUndefined();
+    }
+  });
+
+  it("builds the uploader bundle from GITHUB_SHA and the bundled module", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "infra-t5-bundle-"));
+    try {
+      const path = join(dir, "worker.js");
+      await writeFile(path, "export default {};\n");
+      expect(await workerBundle({ GITHUB_SHA: "e".repeat(40) }, path)).toEqual({ source: "e".repeat(40), module: "export default {};\n",
+        sha256: createHash("sha256").update("export default {};\n").digest("hex"), bindingFormat: "chunks-v1" });
+      expect(await workerBundle({}, path)).toBeUndefined();
+      expect(await workerBundle({ GITHUB_SHA: "e".repeat(40) }, join(dir, "absent.js"))).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("production monitoring deps: wiring", () => {
+  it("masks every MONITORING_ENV value in all output", () => {
+    for (const name of MONITORING_ENV) expect(SECRET_NAMES).toContain(name);
+    const env = allEnv();
+    const secrets = new Secrets(env);
+    for (const name of MONITORING_ENV) expect(secrets.redact(`error near ${env[name]}!`)).toBe("error near ***!");
+  });
+
+  it("the Apply step env of apply.yml contains every MONITORING_ENV name", async () => {
+    const wf = parse(await readFile(join(ROOT, ".github/workflows/apply.yml"), "utf8")) as {
+      jobs: Record<string, { steps: Array<{ name?: string; id?: string; env?: Record<string, string> }> }>;
+    };
+    const apply = wf.jobs["apply"]!.steps.find((s) => s.name === "Apply" && s.id === "apply")!;
+    for (const name of MONITORING_ENV) expect(apply.env?.[name]).toBe(`\${{ secrets.${name} }}`);
+  });
+
+  it("the state branch name has one home", () => {
+    expect(MONITORING_STATE_BRANCH).toBe(CORE_BRANCH);
+  });
+
+  it("the bundle script produces one ESM file", async () => {
+    const pkg = JSON.parse(await readFile(join(ROOT, "monitoring-worker/package.json"), "utf8")) as { scripts: Record<string, string> };
+    const [bin, ...args] = pkg.scripts["bundle"]!.split(" ");
+    expect(bin).toBe("esbuild");
+    expect(args).toContain("--outfile=dist/worker.js");
+    const dir = await mkdtemp(join(tmpdir(), "infra-t5-esbuild-"));
+    try {
+      const out = join(dir, "worker.js");
+      await run(join(ROOT, "monitoring-worker/node_modules/.bin/esbuild"),
+        args.map((a) => (a === "--outfile=dist/worker.js" ? `--outfile=${out}` : a)), { cwd: join(ROOT, "monitoring-worker") });
+      expect(await readdir(dir)).toEqual(["worker.js"]);
+      const text = await readFile(out, "utf8");
+      const imports = [...text.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
+      expect(imports.every((i) => i!.startsWith("cloudflare:"))).toBe(true);
+      expect(text).toMatch(/^export \{/m);
+      expect(text).not.toMatch(/\brequire\(/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

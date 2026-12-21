@@ -7,6 +7,7 @@ import type { ApplyResult, PlanOp, Provider, RunContext } from "./core/plan.js";
 import { createDropletsProvider, type DropletsProvider } from "./droplets/index.js";
 import { createFirewallProvider } from "./firewall/index.js";
 import { createMonitoringProvider } from "./monitoring/index.js";
+import { createProductionMonitoringDeps } from "./monitoring/production.js";
 import { createOneUptimeProvider, sendInvites } from "./oneuptime/index.js";
 import { renderTelegram, sendTelegram } from "./output/index.js";
 import type { Snapshot } from "./snapshot/index.js";
@@ -57,8 +58,8 @@ export function createModules(ctx: RunContext): Modules {
       createCloudflareProvider(ctx),
       createOneUptimeProvider(ctx),
       createSshConfigProvider(ctx),
-      // Last, after every route and grant. No inventory client yet: agent nodes are reported only.
-      createMonitoringProvider(ctx),
+      // Last, after every route and grant. Read-only Monitoring state; the agent gate stays closed.
+      createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx)),
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },

@@ -16,13 +16,14 @@
 // Every file is canonical JSON with v: 1. The state never holds a secret: a put whose value has
 // an object key ending in Token, Secret or Key (case-sensitive, any depth) is refused.
 
+import { MONITORING_STATE_BRANCH } from "../core/constants.js";
 import { ApiClient, ApiError, type FetchFn } from "../core/http.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
 import { canonicalJson } from "./canonical-json.js";
 import type { RolloutStorage } from "./rollout-journal.js";
 import type { WorkerUploaderDeps, WorkerVersionManifest } from "./worker-uploader.js";
 
-export const MONITORING_STATE_BRANCH = "monitoring-state";
+export { MONITORING_STATE_BRANCH };
 
 export type StateBranchErrorCode = "missing" | "malformed" | "conflict" | "readonly" | "unknown";
 
