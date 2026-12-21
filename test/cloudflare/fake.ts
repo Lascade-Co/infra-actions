@@ -231,6 +231,14 @@ export class FakeCloudflare {
       }
     }
 
+    // The account's reusable policies, with read-only metadata as the real API returns it: app_count changes
+    // whenever an app links or unlinks one.
+    if (method === "GET" && p === `${acct}/access/policies`) {
+      return list(Object.values(this.reusablePolicies).map((x: any) => ({
+        ...apiPolicyDefaults(), ...structuredClone(x),
+        app_count: this.apps.filter((a) => (a.policies ?? []).some((q: any) => q.id === x.id)).length,
+      })));
+    }
     if (p === `${acct}/access/apps`) {
       if (method === "GET") return list(this.apps);
       if (method === "POST") {

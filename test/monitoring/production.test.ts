@@ -22,7 +22,8 @@ import {
   MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, rolloutServices, TRACES_HELD, transportEnrollment, workerBundle,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
-import { access, config, desiredOf, enrolled, expected, fixture, now, shop, workerName } from "./fake-transport.js";
+import { access, config, desiredOf, enrolled, expected, fixture, now, shop, tokenId, workerName } from "./fake-transport.js";
+import { INSTALLER_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 
 const run = promisify(execFile);
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -100,7 +101,8 @@ function pilot() {
   return f;
 }
 
-async function plan(mode: RunMode, files: Record<string, unknown> | undefined, env: Record<string, string>, f = pilot(), opts: { fail?: boolean; worker?: boolean } = {}) {
+async function plan(mode: RunMode, files: Record<string, unknown> | undefined, env: Record<string, string>, f = pilot(),
+  opts: { fail?: boolean; worker?: boolean; access?: { apps: unknown[]; policies: unknown[] } } = {}) {
   const gh = fakeGitHub(files, opts);
   const ctx = ctxOf(mode, f.head, gh.fetch, f.observed.review, opts.worker ?? true);
   const deps = createProductionMonitoringDeps(ctx, env);
@@ -142,6 +144,7 @@ describe("production monitoring deps: gate closed", () => {
       expect(provider.diff(desired, observed)).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
       expect(observed.held).toBeUndefined();
       expect(gh.calls).toEqual([]);
+      expect(gh.cfCalls).toEqual([]);
     }
   });
 
@@ -351,6 +354,63 @@ describe("production monitoring deps: gate closed", () => {
     for (const service of [shop, b]) {
       expect(p.ops.find((op) => op.kind === "monitoring-worker" && op.key === service)).toMatchObject({ after: { held: [shop], steps: [] } });
     }
+  });
+
+  describe("installer access (installer grant records plus a fresh Access read)", () => {
+    const SSH = `ssh-${shop}`, POLICY = "00000000-0000-4000-8000-0000000001bb";
+    const link = { id: POLICY, name: "shared agent access", decision: "non_identity", reusable: true, include: [{ service_token: { token_id: tokenId } }] };
+    const people = { id: "pol-people", name: "infra-sync: ssh-admins", decision: "allow", include: [{ email: { email: "admin@example.com" } }], precedence: 1 };
+    const app = (...policies: unknown[]) => ({ id: "app-shop", name: `infra-sync: ${SSH}`, type: "self_hosted", domain: SSH, policies });
+    const record = (over: Record<string, unknown> = {}) => ({ v: 1, node: shop, appId: "app-shop", policyId: POLICY, principalId: tokenId, attached: true, revoked: false, ...over });
+    const base = { "README.md": "state\n", [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
+    const row = (r: Awaited<ReturnType<typeof plan>>) => agentRows(r.plan.ops).find((op) => op.key === shop)!;
+
+    it("a recorded attachment present on the node's app is the derived grant; no record and no link is no grant", async () => {
+      const r = await plan("apply", { ...base, [`installer/${shop}.json`]: record() }, allEnv(), pilot(), { access: { apps: [app(people, { ...link, precedence: 2 })], policies: [link] } });
+      expect(r.observed.access.get(shop)).toEqual({ derived: true, independent: false });
+      expect(r.observed.holds).toBeUndefined();
+      expect(r.gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
+      const none = await plan("apply", base, allEnv(), pilot(), { access: { apps: [app(people)], policies: [link] } });
+      expect(none.observed.access.get(shop)).toEqual({ derived: false, independent: false });
+      expect(none.observed.holds).toBeUndefined();
+    });
+
+    it("a recorded attachment gone from the app is an emergency revocation: block revoked, and the node is held", async () => {
+      for (const files of [{ ...base, [`installer/${shop}.json`]: record() }, { ...base, [`installer/${shop}.json`]: record({ revoked: true }) }]) {
+        const r = await plan("apply", files, allEnv(), pilot(), { access: { apps: [app(people)], policies: [link] } });
+        expect(r.observed.access.get(shop)).toEqual({ derived: false, independent: false, block: "revoked" });
+        expect(r.observed.holds?.get(shop)).toBe(INSTALLER_HOLDS.revoked);
+        expect(row(r)).toMatchObject({ action: "report", reason: expect.stringMatching(/^emergency revocation/) });
+        expect(row(r).heldAction).toBeUndefined();
+      }
+    });
+
+    it("holds an unrecorded link, an overlapping independent grant and an unreadable Access read, naming only the class", async () => {
+      const ci = { id: "pol-ci", name: "infra-sync: ci-deploy (prod)", decision: "non_identity", include: [{ service_token: { token_id: tokenId } }], precedence: 1 };
+      const cases: Array<[Record<string, unknown>, { apps: unknown[]; policies: unknown[] }, string]> = [
+        [base, { apps: [app(people, { ...link, precedence: 2 })], policies: [link] }, INSTALLER_HOLDS.unrecorded],
+        [{ ...base, [`installer/${shop}.json`]: record() }, { apps: [app(ci, { ...people, precedence: 2 }, { ...link, precedence: 3 })], policies: [link] }, INSTALLER_HOLDS.overlap],
+        [{ ...base, [`installer/${shop}.json`]: record() }, { apps: undefined as unknown as unknown[], policies: [link] }, INSTALLER_HOLDS.unreadable],
+        [{ ...base, [`installer/${shop}.json`]: record({ principalId: "00000000-0000-4000-8000-0000000001cc" }) }, { apps: [app(people, { ...link, precedence: 2 })], policies: [link] }, INSTALLER_HOLDS.unverified],
+      ];
+      for (const [files, access, why] of cases) {
+        const r = await plan("apply", files, allEnv(), pilot(), { access });
+        expect(r.observed.access.has(shop)).toBe(false);
+        expect(r.observed.holds?.get(shop)).toBe(why);
+        expect(row(r)).toMatchObject({ action: "report", reason: expect.stringContaining(why) });
+        expect(JSON.stringify(r.plan)).not.toContain(tokenId);
+        expect(JSON.stringify(r.plan)).not.toContain(POLICY);
+      }
+      // An independent grant alone (no record) is known access, not a hold.
+      const independent = await plan("apply", base, allEnv(), pilot(), { access: { apps: [app(ci, { ...people, precedence: 2 })], policies: [link] } });
+      expect(independent.observed.access.get(shop)).toEqual({ derived: false, independent: true });
+      expect(independent.observed.holds).toBeUndefined();
+    });
+
+    it("a malformed installer record holds every row with the class only", async () => {
+      const r = await plan("apply", { ...base, [`installer/${shop}.json`]: record({ extra: 1 }) }, allEnv(), pilot(), { access: { apps: [app(people)], policies: [link] } });
+      expect(r.observed.holds?.get(shop)).toBe(INSTALLER_HOLDS.unreadable);
+    });
   });
 
   it("reads the journal of a service present only in state: its tombstone is in the inventory", async () => {

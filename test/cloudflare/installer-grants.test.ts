@@ -1,0 +1,405 @@
+// Installer grant records through the production Cloudflare provider: the rollout switch, the record written
+// right after a confirmed attachment, emergency revocation, unrecorded links and the removal path.
+// Synthetic account and Monitoring state only; no real inventory, policy or remote service.
+import { describe, expect, it } from "vitest";
+import { ATTACH_UNCONFIRMED, ATTACH_UNRECORDED } from "../../src/cloudflare/apply.js";
+import { createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
+import { INSTALLER_HOLDS, installerAccess, installerView } from "../../src/cloudflare/installer-inventory.js";
+import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
+import type { DesiredState } from "../../src/core/desired.js";
+import type { AccountConfig, InfraConfig } from "../../src/core/model.js";
+import { isChange, type ModulePlan, type PlanOp, type RunContext } from "../../src/core/plan.js";
+import { freezeOps } from "../../src/engine.js";
+import { deleteInstallerRecord, installerFile, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
+import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
+import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
+import { StateBranchError, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
+import { desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
+
+const A = "a.example.com", SSH_A = "ssh-a.example.com", B = "b.example.com", SSH_B = "ssh-b.example.com";
+const INSTALLER = "00000000-0000-4000-8000-0000000001aa";
+const POLICY = "00000000-0000-4000-8000-0000000001bb";
+const OTHER = "00000000-0000-4000-8000-0000000001cc";
+const token = (id: string) => ({ service_token: { token_id: id } });
+const reusable = (id = POLICY): AccessPolicy => ({ id, name: "shared agent access", decision: "non_identity", reusable: true, include: [token(INSTALLER)] });
+
+/** In-memory Monitoring state: one commit per transaction that writes, as the real store. */
+class MemState implements StateBranch {
+  files = new Map<string, unknown>();
+  writable = true;
+  commits = 0;
+  reads = 0;
+  failPut?: (path: string) => boolean;
+  async read(path: string) {
+    this.reads++;
+    return structuredClone(this.files.get(path));
+  }
+  async list(prefix: string) {
+    this.reads++;
+    return [...this.files.keys()].filter((p) => p.startsWith(prefix) && p.endsWith(".json")).sort();
+  }
+  async transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T> {
+    const staged = new Map<string, unknown>();
+    const tx: StateTx = {
+      get: async (p) => structuredClone(staged.has(p) ? (staged.get(p) ?? undefined) : this.files.get(p)),
+      put: async (p, v) => {
+        if (!this.writable) throw new StateBranchError("readonly", "read-only");
+        if (this.failPut?.(p)) throw new StateBranchError("unknown", "synthetic write failure");
+        staged.set(p, structuredClone(v));
+      },
+      delete: async (p) => {
+        if (!this.writable) throw new StateBranchError("readonly", "read-only");
+        staged.set(p, null);
+      },
+    };
+    const result = await body(tx);
+    if (staged.size) {
+      this.commits++;
+      for (const [p, v] of staged) v === null ? this.files.delete(p) : this.files.set(p, v);
+    }
+    return result;
+  }
+  record(node: string) {
+    return this.files.get(installerFile(node)) as InstallerRecord | undefined;
+  }
+}
+
+/** fleet: the account's monitoring section (the fleet pin), present whenever monitoring is in use. */
+function account(fleet = true): AccountConfig {
+  const base = testAccount();
+  return { ...base, cloudflare: { ...base.cloudflare, service_tokens: { ...base.cloudflare.service_tokens, [INSTALLER_TOKEN]: INSTALLER } },
+    oneuptime: { url: "https://status.example.com", project_id: "p", team_id: "t", probes: {}, mode: "apply" },
+    ...(fleet ? { monitoring: { agent: { version: "1.2.3" } } } : {}) };
+}
+function fake(...extra: string[]) {
+  const f = new FakeCloudflare();
+  f.droplets = [droplet(1, A, "blr1", "10.0.1.2", ["env-staging", "ci-deploy"]), ...extra.map((n, i) => droplet(2 + i, n, "blr1", `10.0.1.${3 + i}`, ["env-staging", "ci-deploy"]))];
+  f.reusablePolicies[POLICY] = reusable();
+  return f;
+}
+const live = (f: FakeCloudflare, host = SSH_A) => f.apps.find((a) => a.domain === host)!;
+const linked = (f: FakeCloudflare, host = SSH_A) => (live(f, host).policies ?? []).some((p) => p.id === POLICY);
+const ssh = (ops: PlanOp[], host = SSH_A) => ops.filter((op) => op.kind === "access-app" && op.key.startsWith(host));
+const notes = (p: ModulePlan) => p.diagnostics.filter((d) => d.code.startsWith("cloudflare-installer")).map((d) => d.message).join("\n");
+const approvedRun = { approvedSha: "a".repeat(40), head: {} as InfraConfig, baseUnavailable: "none" as const };
+
+interface Opts {
+  /** The account has the fleet pin (default true). */
+  fleet?: boolean;
+  /** Opted-in nodes (monitoring intent and a derived grant). Default: A. */
+  want?: string[];
+  rollout?: boolean;
+  run?: boolean;
+  state?: StateBranch | undefined;
+  /** Whether the provider is given installer deps at all. */
+  deps?: boolean;
+  fetch?: RunContext["fetch"];
+}
+
+/** Observe, plan (frozen as the engine does) and, on request, apply through the production provider. */
+async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {}) {
+  const acct = account(o.fleet ?? true);
+  const desired: DesiredState = desiredFor(f, acct);
+  for (const d of desired.droplets) {
+    if (!(o.want ?? [A]).includes(d.name)) continue;
+    d.derivedInstaller = true;
+    d.monitoring = {} as NonNullable<typeof d.monitoring>;
+  }
+  const ctx: RunContext = { ...testContext(f, acct), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.run ?? true ? { run: approvedRun } : {}) };
+  let stateCalls = 0;
+  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; } };
+  const provider = createCloudflareProvider(ctx, o.deps === false ? {} : { installer: deps });
+  const observed: CloudflareObserved = await provider.observe(desired);
+  const plan = freezeOps(provider.diff(desired, observed), new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name)));
+  const ready = plan.ops.filter((op) => isChange(op) && !op.pending);
+  return { desired, observed, plan, ready, stateCalls: () => stateCalls, apply: () => provider.apply(ready, observed) };
+}
+
+/** A node whose route exists (a legacy apply made it), then attached and recorded by a switched-on apply. */
+async function attached(...extra: string[]) {
+  const f = fake(...extra);
+  const state = new MemState();
+  expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+  const r = await run(f, state, { want: [A, ...extra] });
+  expect((await r.apply()).failed).toEqual([]);
+  return { f, state };
+}
+
+describe("installer grants: the rollout switch", () => {
+  it("switch off: no new grant, the derived grant is held with the closed guard named, and nothing is recorded", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const r = await run(f, state, { rollout: false });
+    expect(JSON.stringify(r.plan.ops)).not.toContain(POLICY);
+    expect(notes(r.plan)).toContain(AGENT_GUARD_REASON);
+    expect((await r.apply()).failed).toEqual([]);
+    expect(linked(f)).toBe(false);
+    expect(state.files.size).toBe(0);
+  });
+
+  it.each([
+    ["no approved run", { run: false }, /no approved run/],
+    ["no Monitoring state", { state: undefined }, /Monitoring state is unavailable/],
+  ] as const)("holds a new grant with the switch on but %s, naming why", async (_, o, why) => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const r = await run(f, state, o);
+    expect(JSON.stringify(r.plan.ops)).not.toContain(POLICY);
+    expect(notes(r.plan)).toMatch(why);
+    expect((await r.apply()).failed).toEqual([]);
+    expect(linked(f)).toBe(false);
+  });
+
+  it("holds a new grant when Monitoring state is read-only in apply, or its records cannot be read", async () => {
+    const f = fake();
+    const ro = new MemState();
+    expect((await (await run(f, ro, { want: [] })).apply()).failed).toEqual([]);
+    ro.writable = false;
+    const p = await run(f, ro);
+    expect(JSON.stringify(p.plan.ops)).not.toContain(POLICY);
+    expect(notes(p.plan)).toMatch(/read-only/);
+    const bad = new MemState();
+    bad.files.set(installerFile(A), { v: 1, node: A, appId: "x", policyId: POLICY, principalId: INSTALLER, attached: true });
+    const q = await run(f, bad);
+    expect(JSON.stringify(q.plan.ops)).not.toContain(POLICY);
+    expect(notes(q.plan)).toMatch(/installer grant records could not be read \(malformed\)/);
+    expect(q.observed.installer?.view).toBeUndefined();
+  });
+
+  it("a legacy run (no monitoring on either side) opens no state and lists no Access policy: the same plan as without installer deps", async () => {
+    const f = fake();
+    const state = new MemState();
+    const withDeps = await run(f, state, { want: [], fleet: false });
+    const without = await run(f, state, { want: [], fleet: false, deps: false });
+    expect(withDeps.stateCalls()).toBe(0);
+    expect(withDeps.observed.installer).toBeUndefined();
+    expect(withDeps.plan).toEqual(without.plan);
+    expect(f.calls.some((c) => c.path.endsWith("/access/policies"))).toBe(false);
+    expect((await withDeps.apply()).failed).toEqual([]);
+    expect(withDeps.stateCalls()).toBe(0);
+    expect(state.reads + state.commits).toBe(0);
+  });
+});
+
+describe("installer grants: attach and record", () => {
+  it("attaches only the verified account policy, records it in the same run, then converges", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const r = await run(f, state);
+    const [op] = ssh(r.ready);
+    expect((op!.after as { policies: unknown[] }).policies.at(-1)).toEqual({ id: POLICY, precedence: 3 });
+    expect(op!.ids?.["installerAttach"]).toBe(POLICY);
+    expect(JSON.stringify(r.plan.ops)).not.toContain(INSTALLER);
+    expect((await r.apply()).failed).toEqual([]);
+    expect(linked(f)).toBe(true);
+    expect(state.record(A)).toEqual({ v: 1, node: A, appId: live(f).id, policyId: POLICY, principalId: INSTALLER, attached: true, revoked: false });
+    expect(state.commits).toBe(1);
+    const again = await run(f, state);
+    expect(ssh(again.ready)).toEqual([]);
+    expect(notes(again.plan)).toBe("");
+    expect(again.observed.installer?.view?.inventory.get(A)).toMatchObject({ attached: true });
+  });
+
+  it("attaches two nodes in one apply although the account policy's read-only metadata changes after the first", async () => {
+    const f = fake(B);
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const r = await run(f, state, { want: [A, B] });
+    expect(ssh(r.ready, SSH_A)).toHaveLength(1);
+    expect(ssh(r.ready, SSH_B)).toHaveLength(1);
+    expect((await r.apply()).failed).toEqual([]);
+    expect([linked(f, SSH_A), linked(f, SSH_B)]).toEqual([true, true]);
+    expect([state.record(A)?.attached, state.record(B)?.attached]).toEqual([true, true]);
+  });
+
+  it("never attaches what it cannot record: a record write that fails after the attach fails the op, and the next run holds the unrecorded link", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    state.failPut = (p) => p === installerFile(A);
+    const r = await run(f, state);
+    const res = await r.apply();
+    expect(res.failed.map((x) => x.error)).toEqual([ATTACH_UNRECORDED]);
+    expect(linked(f)).toBe(true);
+    expect(state.record(A)).toBeUndefined();
+    state.failPut = undefined;
+
+    // Never adopted, never revoked, never independent: held with a clear reason. The rest of the app is a provable
+    // gate (the link is the installer policy alone), so this is a warning on the node, not a run-wide error.
+    const next = await run(f, state);
+    expect(notes(next.plan)).toMatch(/attached without its record in Monitoring state; remove it in Cloudflare Access/);
+    expect(next.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+    expect(next.plan.diagnostics.find((d) => d.message.includes("without its record"))?.level).toBe("warning");
+    expect(ssh(next.ready)).toEqual([]);
+    expect(next.observed.installer?.view?.revoked.has(A)).toBe(false);
+    expect((await next.apply()).failed).toEqual([]);
+    expect(state.record(A)).toBeUndefined();
+    const view = next.observed.installer!.view!;
+    expect(installerAccess(view, { apps: next.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.unrecorded });
+
+    // Reconciled by a person removing the link: the next apply attaches afresh and records it.
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY);
+    const fresh = await run(f, state);
+    expect((await fresh.apply()).failed).toEqual([]);
+    expect(linked(f)).toBe(true);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+  });
+
+  it("records nothing when Cloudflare answers without the attachment", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const fetch: RunContext["fetch"] = async (input, init) => {
+      const res = await f.fetch(input, init);
+      if ((init?.method ?? "GET") !== "PUT" || !String(input).includes("/access/apps/")) return res;
+      const body = await res.json() as { result: AccessApp };
+      body.result.policies = body.result.policies?.filter((p) => p.id !== POLICY);
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const r = await run(f, state, { fetch });
+    expect((await r.apply()).failed.map((x) => x.error)).toEqual([ATTACH_UNCONFIRMED]);
+    expect(state.record(A)).toBeUndefined();
+  });
+
+  it("holds an independent grant that overlaps the attachment (an extra non-reusable policy listing the token)", async () => {
+    const { f, state } = await attached();
+    f.ciTokens = { staging: ["ci-staging", INSTALLER_TOKEN] };
+    const r = await run(f, state);
+    expect(notes(r.plan)).toMatch(/independent grant overlaps the attachment/);
+    expect(ssh(r.ready)).toEqual([]);
+    // The ci-deploy policy listing the token is applied by a person editing the app the same way; monitoring holds too.
+    live(f).policies!.splice(0, 0, { id: "pol-ci", name: "infra-sync: ci-deploy (staging)", decision: "non_identity", include: [token(INSTALLER)], precedence: 1 });
+    const view = installerView({ records: (await readInstallerRecords(state)).records, apps: f.apps, policies: [reusable()], principalId: INSTALLER, zoneNames: ["example.com"], droplets: r.desired.droplets });
+    expect(installerAccess(view, { apps: f.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.overlap });
+  });
+});
+
+describe("installer grants: emergency revocation", () => {
+  it("a recorded attachment gone from Cloudflare becomes a revoked record; the grant is never re-added, also after a re-opt-in without removal", async () => {
+    const { f, state } = await attached();
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY); // removed in the dashboard
+    const r = await run(f, state);
+    expect([...r.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    expect(notes(r.plan)).toMatch(/emergency revocation; access is not recreated/);
+    expect(JSON.stringify(r.ready)).not.toContain(POLICY);
+    expect(installerAccess(r.observed.installer!.view!, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A))
+      .toEqual({ access: { derived: false, independent: false, block: "revoked" }, hold: INSTALLER_HOLDS.revoked });
+    const commits = state.commits;
+    expect((await r.apply()).failed).toEqual([]);
+    expect(state.commits).toBe(commits + 1);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    expect(linked(f)).toBe(false);
+
+    // Every later run: still revoked, never re-added. An opt-out then an opt-in without a completed removal changes nothing.
+    for (const want of [[A], [], [A]]) {
+      const next = await run(f, state, { want });
+      expect(next.observed.installer?.view?.revoked.has(A)).toBe(true);
+      expect(JSON.stringify(next.ready)).not.toContain(POLICY);
+      expect((await next.apply()).failed).toEqual([]);
+      expect(linked(f)).toBe(false);
+      expect(state.record(A)).toMatchObject({ revoked: true });
+    }
+  });
+
+  it("a failed, partial or ambiguous read is never a revocation", async () => {
+    const { f, state } = await attached();
+    const ambiguous: Array<[string, (a: AccessApp) => void]> = [
+      ["app gone", (a) => { f.apps = f.apps.filter((x) => x !== a); }],
+      ["unexpanded link", (a) => { a.policies = [...a.policies!.filter((p) => p.id !== POLICY), { id: OTHER } as AccessPolicy]; }],
+      ["policy without an id", (a) => { a.policies = [...a.policies!.filter((p) => p.id !== POLICY), { ...reusable(), id: undefined } as AccessPolicy]; }],
+      ["duplicate app id", (a) => { a.policies = a.policies!.filter((p) => p.id !== POLICY); f.apps.push({ ...structuredClone(a), domain: "ssh-z.example.com" }); }],
+      ["no policies array", (a) => { delete a.policies; }],
+    ];
+    for (const [label, change] of ambiguous) {
+      const saved = structuredClone(f.apps);
+      change(live(f));
+      const r = await run(f, state);
+      expect([label, r.observed.installer?.view?.revoked.has(A), r.observed.installer?.view?.newlyRevoked.size]).toEqual([label, false, 0]);
+      expect(JSON.stringify(r.ready)).not.toContain(POLICY);
+      // (The duplicate app's own deletion is refused by the existing teardown check; only the record matters here.)
+      await r.apply();
+      expect([label, state.record(A)?.revoked]).toEqual([label, false]);
+      f.apps = saved;
+    }
+    // A failed Access read fails observe as it always did: nothing is planned at all.
+    f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined));
+    const failed = await run(f, state);
+    expect(failed.observed.installer?.view).toBeUndefined();
+    expect(notes(failed.plan)).toMatch(/Access policies could not be read/);
+    expect(state.record(A)).toMatchObject({ revoked: false });
+  });
+
+  it("marks only what a fresh, complete read right before the write still shows gone, and applies nothing when it cannot record the revocation", async () => {
+    const { f, state } = await attached();
+    const app = live(f);
+    const link = app.policies!.find((p) => p.id === POLICY)!;
+    app.policies = app.policies!.filter((p) => p.id !== POLICY);
+    const r = await run(f, state);
+    app.policies.push(link); // back before the apply: not marked
+    expect((await r.apply()).failed).toEqual([]);
+    expect(state.record(A)).toMatchObject({ revoked: false });
+
+    app.policies = app.policies.filter((p) => p.id !== POLICY);
+    const s = await run(f, state);
+    state.failPut = () => true;
+    const writes = f.writes().length;
+    await expect(s.apply()).rejects.toThrow(REVOCATION_UNRECORDED);
+    expect(f.writes().length).toBe(writes);
+    expect(state.record(A)).toMatchObject({ revoked: false });
+  });
+
+  it("apply's own detach (a detaching record) is never an emergency revocation; removal completes by deleting the record, and a re-opt-in attaches afresh", async () => {
+    const { f, state } = await attached();
+    // 5d's removal: the write-ahead mark, then the detach. A crash here must not read as a revocation.
+    await state.transaction((tx) => putDetachingRecord(tx, A));
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY);
+    const gap = await run(f, state, { want: [] });
+    expect(gap.observed.installer?.view?.revoked.has(A)).toBe(false);
+    expect(gap.observed.installer?.view?.newlyRevoked.size).toBe(0);
+    expect(notes(gap.plan)).not.toMatch(/emergency/);
+
+    // An emergency revocation is cleared only by a completed removal: the removal deletes the record.
+    const revoked = await attached();
+    live(revoked.f).policies = live(revoked.f).policies!.filter((p) => p.id !== POLICY);
+    expect((await (await run(revoked.f, revoked.state)).apply()).failed).toEqual([]);
+    expect(revoked.state.record(A)).toMatchObject({ revoked: true });
+    await expect(revoked.state.transaction((tx) => putDetachingRecord(tx, A))).rejects.toThrow(StateBranchError);
+    await revoked.state.transaction((tx) => deleteInstallerRecord(tx, A));
+    const out = await run(revoked.f, revoked.state, { want: [] });
+    expect((await out.apply()).failed).toEqual([]);
+    const back = await run(revoked.f, revoked.state);
+    expect(ssh(back.ready)).toHaveLength(1);
+    expect((await back.apply()).failed).toEqual([]);
+    expect(linked(revoked.f)).toBe(true);
+    expect(revoked.state.record(A)).toMatchObject({ attached: true, revoked: false });
+  });
+});
+
+describe("installer grant records", () => {
+  it("refuses an invalid record, an unsafe file name and a revocation without an attachment", async () => {
+    const good: InstallerRecord = { v: 1, node: A, appId: "app-1", policyId: POLICY, principalId: INSTALLER, attached: true, revoked: false };
+    const bad: Array<[string, unknown]> = [
+      [installerFile(A), { ...good, extra: 1 }],
+      [installerFile(A), { ...good, node: B }],
+      [installerFile(A), { ...good, attached: false, revoked: true }],
+      [installerFile(A), { ...good, policyId: INSTALLER }],
+      [installerFile(A), { ...good, appId: "../x" }],
+      ["installer/nested/a.example.com.json", good],
+      ["installer/A.example.com.json", { ...good, node: "A.example.com" }],
+    ];
+    for (const [path, value] of bad) {
+      const s = new MemState();
+      s.files.set(path, value);
+      await expect(readInstallerRecords(s)).rejects.toMatchObject({ code: "malformed" });
+    }
+    const s = new MemState();
+    s.files.set(installerFile(A), good);
+    s.files.set(installerFile(B), { ...good, node: B, revoked: true });
+    const read = await readInstallerRecords(s);
+    expect([...read.records.keys()]).toEqual([A, B]);
+    expect([...read.revoked]).toEqual([B]);
+  });
+});
