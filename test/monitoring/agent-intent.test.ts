@@ -711,6 +711,36 @@ describe("buildAgentAllowlist", () => {
       expect(result.ops).toEqual([]);
     });
 
+    describe("a retained-data marker re-opted in behind a new instance", () => {
+      const marker = { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "retained", retained: true } as const;
+      const reopted = () => {
+        const f = enrolledOn(buildDesired(config(1), live([shop, 202])), seen([shop, 202]));
+        delete f.base.droplets[0]!.file.monitoring;
+        record(f, shop, { ...marker }, 101);
+        return f;
+      };
+
+      it.each([
+        ["frozen", (f: Input) => { f.frozen.add(shop); }],
+        ["pending", (f: Input) => { f.pendingServices.add(shop); }],
+      ] as const)("is held with the retained-marker reason, not the replacement reason, while %s", (_name, mutate) => {
+        const f = reopted();
+        mutate(f);
+        const result = ready(f);
+        expect(result.holds.get(shop)).toBe("retained marker cannot be cleared yet: frozen, pending, unbound or ambiguous observation");
+        expect(result.holds.get(shop)).not.toMatch(/replacement detected/);
+        expect(result.ops).toEqual([]);
+        expect(result.approvedPlan.forget).toEqual(new Set());
+      });
+
+      it("installs fresh on the new instance once nothing blocks the marker", () => {
+        const result = ready(reopted());
+        expect(result.approvedPlan.forget).toEqual(new Set([shop]));
+        expect(result.ops).toMatchObject([{ key: shop, action: "create", before: null, after: { step: "install" } }]);
+        expect(result.holds).toEqual(new Map());
+      });
+    });
+
     it("keeps its own reason for a duplicated name", () => {
       // Two live droplets of one name are a desired-state error: the whole intent holds, not a replacement.
       expect(reconstructAgentIntent(enrolledOn(buildDesired(config(1), live([shop, 101], [shop, 202])), seen([shop, 202]))))

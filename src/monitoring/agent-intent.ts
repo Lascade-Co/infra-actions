@@ -231,9 +231,13 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     if (!finished && (enrolled ? (!validInstanceId(originalId) || originalId !== allowed?.instanceId) : instanceIds.has(node) && !forget.has(node))) {
       // A valid recorded instance and a different, valid live one is a replacement node. The applier cannot yet
       // retire one enrollment and install another under the same name, so it is held with its own reason.
-      const replaced = enrolled && validInstanceId(originalId) && validInstanceId(allowed?.instanceId);
+      // A finished retained-data marker is not one: its re-opt-in installs fresh through forget above once the
+      // freeze, pending service or ambiguous observation that kept the marker clears.
+      const retained = retainedOnly(enrolled);
+      const replaced = enrolled && !retained && validInstanceId(originalId) && validInstanceId(allowed?.instanceId);
       hold(node, replaced ? `replacement detected: recorded instance ${originalId}, live instance ${allowed!.instanceId}; ` +
         `held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")`
+        : retained ? "retained marker cannot be cleared yet: frozen, pending, unbound or ambiguous observation"
         : "durable agent enrollment does not match the trusted instance scope", previous?.service, next?.service, enrolled?.service);
       continue;
     }
