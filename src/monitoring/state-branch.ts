@@ -1,0 +1,294 @@
+// Durable Monitoring state between apply runs: the apply-only `monitoring-state` branch of the
+// infra repo, written with the GitHub git-data API.
+//
+// Each transaction reads the branch head once, runs its body against that tree and, if anything
+// was put, writes blobs -> tree (base = head tree) -> commit (parent = head) -> ref PATCH with
+// force: false. That PATCH is the compare-and-swap: when another run moved the branch first,
+// GitHub refuses it and the body re-runs on the new head. A PATCH with no clear answer (network
+// error, timeout, 5xx) is settled by re-reading the ref: our commit at the head means committed,
+// the old head means not applied (retry), anything else is reported as unknown and never re-run,
+// because our commit may lie under the other one.
+//
+// Every file is canonical JSON with v: 1. The state never holds a secret: a put whose value has
+// an object key ending in Token, Secret or Key (case-sensitive, any depth) is refused.
+
+import { ApiClient, ApiError, type FetchFn } from "../core/http.js";
+import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
+import { canonicalJson } from "./canonical-json.js";
+import type { RolloutStorage } from "./rollout-journal.js";
+import type { WorkerUploaderDeps, WorkerVersionManifest } from "./worker-uploader.js";
+
+export const MONITORING_STATE_BRANCH = "monitoring-state";
+
+export type StateBranchErrorCode = "missing" | "malformed" | "conflict" | "readonly" | "unknown";
+
+export class StateBranchError extends Error {
+  constructor(
+    readonly code: StateBranchErrorCode,
+    message: string,
+  ) {
+    super(`monitoring state ${code}: ${message}`);
+    this.name = "StateBranchError";
+  }
+}
+
+export interface StateTx {
+  get(path: string): Promise<unknown | undefined>;
+  put(path: string, value: unknown): Promise<void>;
+}
+
+export interface StateBranch {
+  read(path: string): Promise<unknown | undefined>;
+  transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T>;
+  readonly writable: boolean;
+}
+
+const REQUEST_MS = 20_000;
+const MAX_ATTEMPTS = 3;
+const AUTHOR_EMAIL = "infra-actions@noreply.invalid";
+const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+/** Slash-separated segments of letters, digits, . _ -, none starting with a dot, ending in .json. */
+const PATH_RE = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.json$/;
+const SECRET_KEY = /(?:Token|Secret|Key)$/;
+const SERVICE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** rollout-journal.ts keeps its whole state under this one key. */
+const ROLLOUT_KEY = "rollout-v1";
+
+const plainObject = (x: unknown): x is Record<string, unknown> =>
+  !!x && typeof x === "object" && (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null);
+
+function checkPath(path: string): string {
+  if (typeof path !== "string" || !PATH_RE.test(path) || path.length > 255) throw new StateBranchError("malformed", "unsafe state file path");
+  return path;
+}
+
+/** A copy without undefined object fields; throws on a key that may name a secret. */
+function withoutSecrets(x: unknown): unknown {
+  if (Array.isArray(x)) return x.map(withoutSecrets);
+  if (!plainObject(x)) return x;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(x)) {
+    if (SECRET_KEY.test(k)) throw new StateBranchError("malformed", `refusing to store the field ${k}: a key ending in Token, Secret or Key may hold a secret`);
+    if (v !== undefined) out[k] = withoutSecrets(v);
+  }
+  return out;
+}
+
+/** The file text for a value: canonical JSON of a v: 1 object, newline-terminated. */
+function encode(value: unknown): string {
+  const clean = withoutSecrets(value);
+  if (!plainObject(clean) || clean["v"] !== 1) throw new StateBranchError("malformed", "a state file must be an object with v: 1");
+  try {
+    return `${canonicalJson(clean)}\n`;
+  } catch {
+    throw new StateBranchError("malformed", "a state file must be plain JSON data with finite numbers");
+  }
+}
+
+function decode(text: string): Record<string, unknown> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new StateBranchError("malformed", "a state file is not JSON");
+  }
+  if (!plainObject(value) || value["v"] !== 1) throw new StateBranchError("malformed", "a state file is not an object with v: 1");
+  return value;
+}
+
+/** Any failure that is not already a StateBranchError, as unknown. The message names no secret. */
+function unknownError(e: unknown, what: string): StateBranchError {
+  if (e instanceof StateBranchError) return e;
+  return new StateBranchError("unknown", `${what}: ${e instanceof ApiError ? `GitHub answered HTTP ${e.status}` : "request failed"}`);
+}
+
+interface Head {
+  commit: string;
+  tree: string;
+  /** path -> blob sha */
+  files: Map<string, string>;
+}
+
+/** Opens the branch; throws missing when it does not exist. Read-only unless writable. */
+export async function openStateBranch(o: { repo: string; token: string; fetch: FetchFn; writable: boolean; author?: string }): Promise<StateBranch> {
+  if (!REPO_RE.test(o.repo)) throw new StateBranchError("malformed", "the state repo must be owner/name");
+  const gh = new ApiClient({
+    baseUrl: `${GITHUB_API}/repos/${o.repo}`,
+    headers: githubHeaders(o.token),
+    fetch: (url, init) => o.fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_MS) }),
+    allowWrites: o.writable,
+    name: "github",
+  });
+  const author = { name: o.author ?? "infra-actions", email: AUTHOR_EMAIL };
+  const branch = encodePath(MONITORING_STATE_BRANCH);
+  const blobs = new Map<string, string>(); // blob sha -> text; blobs never change
+
+  async function refSha(): Promise<string> {
+    try {
+      const ref = await gh.get<{ object?: { sha?: unknown } }>(`/git/ref/heads/${branch}`);
+      if (typeof ref.object?.sha !== "string") throw new StateBranchError("unknown", "the branch ref has no commit");
+      return ref.object.sha;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) throw new StateBranchError("missing", `the ${MONITORING_STATE_BRANCH} branch does not exist`);
+      throw unknownError(e, "reading the branch ref");
+    }
+  }
+
+  async function readHead(): Promise<Head> {
+    const commit = await refSha();
+    try {
+      const c = await gh.get<{ tree?: { sha?: unknown } }>(`/git/commits/${commit}`);
+      if (typeof c.tree?.sha !== "string") throw new StateBranchError("unknown", "the head commit has no tree");
+      const t = await gh.get<{ tree?: unknown; truncated?: unknown }>(`/git/trees/${c.tree.sha}`, { recursive: 1 });
+      if (t.truncated !== false || !Array.isArray(t.tree)) throw new StateBranchError("unknown", "the head tree could not be listed in full");
+      const files = new Map<string, string>();
+      for (const e of t.tree as Array<{ path?: unknown; type?: unknown; sha?: unknown }>) {
+        if (e.type === "blob" && typeof e.path === "string" && typeof e.sha === "string") files.set(e.path, e.sha);
+      }
+      return { commit, tree: c.tree.sha, files };
+    } catch (e) {
+      throw unknownError(e, "reading the branch head");
+    }
+  }
+
+  async function blobText(sha: string): Promise<string> {
+    const cached = blobs.get(sha);
+    if (cached !== undefined) return cached;
+    let b: { content?: unknown; encoding?: unknown };
+    try {
+      b = await gh.get(`/git/blobs/${sha}`);
+    } catch (e) {
+      throw unknownError(e, "reading a state file");
+    }
+    if (typeof b.content !== "string" || b.encoding !== "base64") throw new StateBranchError("unknown", "a state file blob is not base64");
+    const text = Buffer.from(b.content.replace(/\s+/g, ""), "base64").toString("utf8");
+    blobs.set(sha, text);
+    return text;
+  }
+
+  /** Blobs, tree and commit on top of head; returns the commit sha. */
+  async function writeCommit(head: Head, staged: Map<string, string>): Promise<string> {
+    try {
+      const entries = [];
+      for (const [path, content] of staged) {
+        const blob = await gh.request<{ sha: string }>("POST", "/git/blobs", { body: { content, encoding: "utf-8" } });
+        entries.push({ path, mode: "100644", type: "blob", sha: blob.sha });
+      }
+      const tree = await gh.request<{ sha: string }>("POST", "/git/trees", { body: { base_tree: head.tree, tree: entries } });
+      const paths = [...staged.keys()];
+      const message = `monitoring state: ${paths[0]}${paths.length > 1 ? ` +${paths.length - 1}` : ""}`;
+      const commit = await gh.request<{ sha: string }>("POST", "/git/commits", {
+        body: { message, tree: tree.sha, parents: [head.commit], author },
+      });
+      return commit.sha;
+    } catch (e) {
+      throw unknownError(e, "writing the state commit");
+    }
+  }
+
+  /** Moves the branch from base to commit. "stale" means it was not moved and the body may re-run. */
+  async function advance(base: string, commit: string): Promise<"committed" | "stale"> {
+    try {
+      await gh.request("PATCH", `/git/refs/heads/${branch}`, { body: { sha: commit, force: false } });
+      return "committed";
+    } catch (e) {
+      // Not a fast-forward: another run moved the branch first.
+      if (e instanceof ApiError && e.status === 422) return "stale";
+      // Any other answer GitHub gave definitively refuses the update.
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500) throw unknownError(e, "updating the branch ref");
+    }
+    // No clear answer: the update may or may not have been applied.
+    const now = await refSha().catch((e: unknown) => {
+      throw new StateBranchError("unknown", `the branch update had no answer and the ref could not be re-read (${unknownError(e, "re-read").message})`);
+    });
+    if (now === commit) return "committed";
+    if (now === base) return "stale";
+    throw new StateBranchError("unknown", "the branch update had no answer and the branch has moved on; this transaction may or may not be committed");
+  }
+
+  async function transaction<T>(body: (tx: StateTx) => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      const head = await readHead();
+      const staged = new Map<string, string>();
+      let open = true;
+      const tx: StateTx = {
+        async get(path) {
+          if (!open) throw new StateBranchError("unknown", "the transaction is over");
+          checkPath(path);
+          const own = staged.get(path);
+          if (own !== undefined) return decode(own);
+          const sha = head.files.get(path);
+          return sha === undefined ? undefined : decode(await blobText(sha));
+        },
+        async put(path, value) {
+          if (!open) throw new StateBranchError("unknown", "the transaction is over");
+          checkPath(path);
+          if (!o.writable) throw new StateBranchError("readonly", "the state branch was opened read-only");
+          const text = encode(value);
+          staged.set(path, text); // a re-put keeps the path's first-put position
+        },
+      };
+      let result: T;
+      try {
+        result = await body(tx);
+      } finally {
+        open = false;
+      }
+      if (staged.size === 0) return result;
+      const commit = await writeCommit(head, staged);
+      if ((await advance(head.commit, commit)) === "committed") return result;
+      if (attempt >= MAX_ATTEMPTS) throw new StateBranchError("conflict", `the branch kept moving; gave up after ${MAX_ATTEMPTS} attempts`);
+    }
+  }
+
+  await refSha();
+  return {
+    writable: o.writable,
+    read: (path) => transaction((tx) => tx.get(path)),
+    transaction,
+  };
+}
+
+/** The rollout journal's storage for one service: file rollout/<service>.json holds its state. A fresh object per call. */
+export function rolloutStorage(state: StateBranch, service: string): RolloutStorage {
+  if (typeof service !== "string" || !SERVICE_RE.test(service) || service.includes("..")) throw new StateBranchError("malformed", "unsafe service name");
+  const path = `rollout/${service}.json`;
+  const file = (key: string) => {
+    if (key !== ROLLOUT_KEY) throw new StateBranchError("malformed", "the rollout storage holds only the rollout journal key");
+    return path;
+  };
+  return {
+    transaction: (body) => state.transaction((tx) => body({ get: (key) => tx.get(file(key)), put: (key, value) => tx.put(file(key), value) })),
+  };
+}
+
+type VersionJournal = WorkerUploaderDeps["journal"];
+
+/** The Worker version journal: worker/versions/<versionId>.json holds { v: 1, manifest }. Entries never change. */
+export function versionJournal(state: StateBranch): VersionJournal {
+  const pathOf = (id: string) => {
+    if (typeof id !== "string" || !UUID.test(id)) throw new StateBranchError("malformed", "unsafe Worker version ID");
+    return `worker/versions/${id}.json`;
+  };
+  const manifestOf = (raw: unknown, id: string): WorkerVersionManifest | undefined => {
+    if (raw === undefined) return undefined;
+    const file = raw as Record<string, unknown>;
+    const m = file["manifest"];
+    if (Object.keys(file).length !== 2 || !plainObject(m) || m["versionId"] !== id) {
+      throw new StateBranchError("malformed", "a Worker version file does not hold that version's manifest");
+    }
+    return m as unknown as WorkerVersionManifest;
+  };
+  return {
+    read: async (id) => manifestOf(await state.read(pathOf(id)), id),
+    record: (manifest) =>
+      state.transaction(async (tx) => {
+        const path = pathOf(manifest.versionId);
+        const next = { v: 1, manifest };
+        const old = manifestOf(await tx.get(path), manifest.versionId);
+        if (old === undefined) return tx.put(path, next);
+        if (encode({ v: 1, manifest: old }) !== encode(next)) throw new StateBranchError("conflict", "a different manifest is already recorded for this Worker version");
+      }),
+  };
+}
