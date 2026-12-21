@@ -363,6 +363,11 @@ describe("production monitoring deps: gate closed", () => {
       expect(r.observed.inventory?.get(node)).toEqual(tombstone);
       expect([...r.observed.inventory!.keys()].sort()).toEqual([node, shop]);
       expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+      // The extra journal never turns into an error (which would stop every apply) or a change.
+      expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+      expect(agentRows(r.plan.ops).every((op) => op.action === "report")).toBe(true);
+      // Its cleanup is now visible: a held removal row (installer access is still unknown).
+      expect(agentRows(r.plan.ops).find((op) => op.key === node)).toMatchObject({ kind: "agent-installation", action: "report", reason: expect.stringMatching(/would remove agent/) });
     }
   });
 
