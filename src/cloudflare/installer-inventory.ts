@@ -10,6 +10,9 @@
 //   unexpanded link is ambiguous: the row stays in the inventory and the plan's own verification holds it.
 // - The policy a new grant attaches is the one account policy that admits exactly the installer principal and
 //   nothing else (installerPolicyShape). None or more than one: no new grant.
+// - A record is trusted only when it names that one policy and the node's one owned SSH app. Any other record is
+//   held, never attached from or adopted. A detaching record (attached:false, the removal's write-ahead mark) only
+//   ever moves toward detach and completion: it is held too, never attached from.
 import type { DesiredDroplet } from "../core/desired.js";
 import { flattenName } from "../core/naming.js";
 import type { InstallerRecord } from "../monitoring/installer-records.js";
@@ -43,6 +46,10 @@ export interface InstallerView {
   unrecorded: Map<string, InstallerAuthority | undefined>;
   /** Records of a node whose name maps to no SSH hostname under the account's zones. */
   unmapped: Set<string>;
+  /** Records held as they are (never a trusted row): a detaching record, or one that does not name the one account
+   * policy and the node's one owned SSH app. The gate row, as for unrecorded, when the live link is verifiably the
+   * installer policy alone on the node's one app. */
+  heldRecords: Map<string, { why: keyof typeof RECORD_HOLDS; gate?: InstallerAuthority }>;
   /** The one account policy a new derived grant attaches, when exactly one exists. */
   policyId?: string;
 }
@@ -79,8 +86,14 @@ export function attachmentGone(r: InstallerRecord, apps: readonly AccessApp[]): 
 const independentOn = (apps: readonly AccessApp[], principal: string) =>
   apps.some((a) => (a.policies ?? []).some((p) => !!p && !isLink(p) && lists(p, principal)));
 
+/** Why a record is held (names only): the Cloudflare plan's note and the monitoring hold. */
+export const RECORD_HOLDS = {
+  mismatch: "installer record does not match the account policy or app",
+  detaching: "installer record is detaching (a removal in progress); never attached from",
+} as const;
+
 export function installerView(i: InstallerInputs): InstallerView {
-  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set() };
+  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map() };
   const principal = i.principalId ? lc(i.principalId) : undefined;
   const byName = new Map(i.droplets.map((d) => [d.name, d]));
   const candidates = principal ? i.policies.filter((p) => installerPolicyShape(p, principal)) : [];
@@ -106,9 +119,23 @@ export function installerView(i: InstallerInputs): InstallerView {
       view.unmapped.add(node);
       continue;
     }
+    const apps = hostApps(i.apps, host);
+    const frozen = !!byName.get(node)?.frozen;
+    const why = !r.attached ? "detaching" as const
+      : r.policyId !== view.policyId || apps.length !== 1 || apps[0]!.id !== r.appId ? "mismatch" as const : undefined;
+    if (why) {
+      // The remaining gate is still provable when the live link is exactly the installer policy alone on the one app.
+      const link = apps.length === 1 && principal ? (apps[0]!.policies ?? []).filter((p) => p?.id === r.policyId) : [];
+      const gate = link.length === 1 && installerPolicyShape(link[0]!, principal!) && apps[0]!.id === r.appId ? {
+        node, host, appId: r.appId, policyId: r.policyId, principalId: principal!, attached: true,
+        approved: true, revoked: false, frozen, policy: core(link[0]!),
+      } : undefined;
+      view.heldRecords.set(node, { why, ...(gate ? { gate } : {}) });
+      continue;
+    }
     view.inventory.set(node, {
-      node, host, appId: r.appId, policyId: r.policyId, principalId: r.principalId, attached: r.attached,
-      approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: accountPolicy(r.policyId, r.principalId),
+      node, host, appId: r.appId, policyId: r.policyId, principalId: r.principalId, attached: true,
+      approved: true, revoked: false, frozen, policy: accountPolicy(r.policyId, r.principalId),
     });
   }
 
@@ -149,6 +176,8 @@ export const INSTALLER_HOLDS = {
   unreadable: "held: installer access could not be read",
   noPrincipal: "held: installer access unknown: infra-monitoring is not in account.yaml cloudflare.service_tokens",
   noApp: "held: installer access unknown: the node does not have exactly one SSH Access app",
+  mismatch: `held: ${RECORD_HOLDS.mismatch}`,
+  detaching: `held: ${RECORD_HOLDS.detaching}`,
 } as const;
 
 /**
@@ -163,6 +192,8 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
   if (view.unmapped.has(node)) return { hold: INSTALLER_HOLDS.unmapped };
   if (view.unrecorded.has(node)) return { hold: INSTALLER_HOLDS.unrecorded };
+  const rh = view.heldRecords.get(node);
+  if (rh) return { hold: INSTALLER_HOLDS[rh.why] };
   // Unknown access is a hold, so the node's Worker entry is kept as is in every service (never retired around it).
   if (!principal) return { hold: INSTALLER_HOLDS.noPrincipal };
   const row = view.inventory.get(node);

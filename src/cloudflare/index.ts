@@ -10,7 +10,7 @@ import { StateBranchError, type StateBranch } from "../monitoring/state-branch.j
 import { applyOps } from "./apply.js";
 import { CfClient } from "./client.js";
 import type { ReadInstaller } from "./installer-access.js";
-import { attachmentGone, installerView } from "./installer-inventory.js";
+import { attachmentGone, installerView, RECORD_HOLDS } from "./installer-inventory.js";
 import { toOps } from "./ops.js";
 import { PHASE } from "./ops.js";
 import { adaptDroplets, buildPlan, cfgFrom, snapshotFrom, type Cfg } from "./plan.js";
@@ -139,8 +139,9 @@ function installerCfg(inst: InstallerObserved | undefined): Partial<Cfg> {
   return {
     ...(inst.rollout ? { installerRollout: "approved" as const } : {}),
     ...(inst.hold ? { installerHold: inst.hold } : {}),
-    ...(inst.view ? { installerInventory: inst.view.inventory, installerRevoked: inst.view.revoked, installerUnrecorded: inst.view.unrecorded }
-      : { installerUnread: true }),
+    ...(inst.view ? { installerInventory: inst.view.inventory, installerRevoked: inst.view.revoked, installerUnrecorded: inst.view.unrecorded,
+      installerHeldRecords: new Map(Array.from(inst.view.heldRecords, ([node, h]) => [node, { reason: RECORD_HOLDS[h.why], ...(h.gate ? { gate: h.gate } : {}) }])) }
+      : { installerUnread: inst.hold ?? "unknown" }),
   };
 }
 
@@ -159,7 +160,7 @@ function installerDiagnostics(inst: InstallerObserved | undefined): Diagnostic[]
 /**
  * The trusted row a protected write is checked against (checkInstallerWrite), rebuilt from a fresh read: the
  * node's record, every Access app and the account's reusable policies, classified exactly as the plan was.
- * Undefined for a revoked or unrecorded node, or one with no row.
+ * Undefined for a revoked, unrecorded or held-record node, or one with no row.
  */
 export function createReadInstaller(
   state: Pick<StateBranch, "read"> | undefined,
@@ -172,7 +173,7 @@ export function createReadInstaller(
     const policies = await cf.listAccessPolicies();
     const view = installerView({ records: new Map(record ? [[node, record]] : []), apps, policies, principalId: scope.principalId,
       zoneNames: scope.zoneNames, droplets: scope.droplets.filter((d) => d.name === node) });
-    if (view.revoked.has(node) || view.unrecorded.has(node)) return undefined;
+    if (view.revoked.has(node) || view.unrecorded.has(node) || view.heldRecords.has(node)) return undefined;
     return view.inventory.get(node);
   };
 }

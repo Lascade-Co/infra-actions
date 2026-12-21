@@ -99,6 +99,11 @@ const installerShaped = (app: AccessApp) => (app.policies ?? []).some((p) => (p.
  * intent, trusted inventory or a cleanup tombstone. Without it only the historical installer name
  * counts, so a node that never opted in plans exactly as before (no change without opt-in). */
 export const suspectInstaller = (app: AccessApp, evidence: boolean) => namedInstaller(app) || (evidence && installerShaped(app));
+/** While the installer inventory is unread: an app whose links could be the installer grant. That is an unexpanded
+ * link, a reusable one listing the installer principal, or the historical installer name. An expanded link for
+ * another principal is known not to be it. */
+export const couldBeInstaller = (app: AccessApp, principal: string | undefined) => namedInstaller(app) ||
+  (app.policies ?? []).some((p) => !p || !p.decision || (p.reusable === true && !!principal && (p.include ?? []).some((r) => lc(token(r)) === principal)));
 /** A link the plan did not see: reusable or unexpanded, not a positively identified human Allow. */
 const unseenLink = (app: AccessApp, seen: ReadonlySet<string>) => (app.policies ?? []).some((p) =>
   (p.reusable || !p.decision) && !humanLink(p) && !(p.id && seen.has(p.id)));
@@ -191,6 +196,8 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   if (cfg.installerRevoked?.has(node) || auth?.revoked) return manual("emergency revocation; access is not recreated");
   // Never adopted by shape: a person removes it, then a later apply attaches and records it.
   if (cfg.installerUnrecorded?.has(node)) return manual("attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it");
+  const heldRecord = cfg.installerHeldRecords?.get(node);
+  if (heldRecord) return manual(heldRecord.reason);
   if (!want && !protectedApp && !auth) return {};
   if (!id) return protectedApp || auth ? manual("principal not in account.yaml cloudflare.service_tokens")
     : { note: `${add}: held: not in account.yaml cloudflare.service_tokens` };
@@ -202,10 +209,16 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   const independent = explicit.includes(id);
   const alsoListed = apps.some((a) => a.policies?.some((p) => !p.reusable && p.include?.some((r) => lc(token(r)) === id)));
   if (auth?.attached && (independent || alsoListed)) return manual("independent grant overlaps the attachment");
+  // The switch (and the run's other inputs) gates only a NEW attachment (and, in 5d, a detach). A verified,
+  // recorded attachment is kept as it is whatever they say, and people and group changes on its app, additions and
+  // revocations alike, proceed exactly as for a node without monitoring: the switch never blocks a human revocation.
+  if (auth?.attached) {
+    return { binding: binding(auth, apps[0]!), ...(!want ? { note: `SSH: keep ${INSTALLER_TOKEN}; pending manual cleanup after teardown` } : {}) };
+  }
   const open = cfg.installerRollout === "approved" && !cfg.installerHold && cfg.account.oneuptime?.mode === "apply";
-  if (!auth?.attached && (independent || !want)) {
-    if (!auth) return {};
-    return open ? { binding: binding(auth, apps[0]!, false) } : manual("rollout approval unavailable");
+  if (independent || !want) {
+    // Nothing to attach: bind the observed absence so a people write keeps it absent.
+    return auth ? { binding: binding(auth, apps[0]!, false) } : {};
   }
   if (!open || !auth) {
     if (protectedApp) return manual("rollout or inventory approval unavailable");
@@ -216,8 +229,8 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
     // even when the rollout itself is held, so a late attachment cannot be overwritten.
     return { note: `${add}: ${why}`, ...(auth ? { binding: binding(auth, apps[0]!, false) } : {}) };
   }
-  if (frozen && !auth.attached) return { note: `${add}: held: frozen droplet`, binding: binding(auth, apps[0]!, false) };
-  return { binding: binding(auth, apps[0]!), note: !want ? `SSH: keep ${INSTALLER_TOKEN}; pending manual cleanup after teardown` : auth.attached ? undefined : add };
+  if (frozen) return { note: `${add}: held: frozen droplet`, binding: binding(auth, apps[0]!, false) };
+  return { binding: binding(auth, apps[0]!), note: add };
 }
 
 /** Only the link crosses the write boundary. Never copy expanded account policy fields into a PUT. */
