@@ -86,7 +86,9 @@ const opFor = (node: string, action: "create" | "update" | "delete", before: Pla
  * then node, with instanceId set to that droplet's live ID. The opt-in carries no instance ID, so the name is the
  * only link; the host key in MONITORING_KNOWN_HOSTS is the identity check. A duplicate name (status "conflict"),
  * a droplet not in `observed`, or a live ID that disagrees with the desired state's gets no entry and is held.
- * Only instanceId is set: architecture, credential generation and installer access come from their own sources. */
+ * It supplies only instanceId: the caller merges in arch, credentialGeneration and access from their own trusted
+ * sources. An opted-out node (no monitoring in the desired state) gets no entry, so its cleanup scope must come
+ * from elsewhere. */
 export function buildAgentAllowlist(
   desired: DesiredState,
   observed: ReadonlyMap<string, { id: number; status: string }>,
@@ -227,7 +229,12 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     // A finished retained-data removal needs no installer scope; only a re-opt-in rebinds the instance.
     const finished = retainedOnly(enrolled) && !next?.needsAgent;
     if (!finished && (enrolled ? (!validInstanceId(originalId) || originalId !== allowed?.instanceId) : instanceIds.has(node) && !forget.has(node))) {
-      hold(node, "durable agent enrollment does not match the trusted instance scope", previous?.service, next?.service, enrolled?.service);
+      // A valid recorded instance and a different, valid live one is a replacement node. The applier cannot yet
+      // retire one enrollment and install another under the same name, so it is held with its own reason.
+      const replaced = enrolled && validInstanceId(originalId) && validInstanceId(allowed?.instanceId);
+      hold(node, replaced ? `replacement detected: recorded instance ${originalId}, live instance ${allowed!.instanceId}; ` +
+        `held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")`
+        : "durable agent enrollment does not match the trusted instance scope", previous?.service, next?.service, enrolled?.service);
       continue;
     }
     const instanceMatches = validInstanceId(allowed?.instanceId) && allowed.instanceId === observedId;

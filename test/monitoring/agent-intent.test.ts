@@ -43,6 +43,12 @@ function ready(input: Parameters<typeof reconstructAgentIntent>[0]) {
   return result;
 }
 
+const replacementHold = (recorded: number, live: number) => `replacement detected: recorded instance ${recorded}, live instance ${live}; ` +
+  'held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")';
+/** A built allowlist with the fields its caller merges in from their own trusted sources. */
+const withTrustedFields = (built: ReturnType<typeof buildAgentAllowlist>) =>
+  new Map([...built].map(([service, nodes]) => [service, new Map([...nodes].map(([node, scope]) => [node, { ...target, ...scope }]))]));
+
 const expectNoOps = (f: Input) => expect(reconstructAgentIntent(f).ops).toEqual([]);
 
 describe("approved agent intent", () => {
@@ -585,6 +591,7 @@ describe("approved agent intent", () => {
     expect(result.ops).toEqual([]);
     expect(result.approvedPlan.changes.has(shop)).toBe(false);
     expect(result.heldServices.has(shop)).toBe(true);
+    expect(result.holds.get(shop)).toBe(replacementHold(target.instanceId, replacement));
   });
 
   it.each([undefined, 0, 1.25])("does not cancel a wanted tombstone without a valid enrolled instance ID (%s)", (id) => {
@@ -668,12 +675,53 @@ describe("buildAgentAllowlist", () => {
     expect(buildAgentAllowlist(buildDesired(head, live([shop, 101])), seen([shop, 101]))).toEqual(new Map());
   });
 
+  describe("replacement nodes", () => {
+    const enrolledOn = (desired: ReturnType<typeof buildDesired>, observed: ReturnType<typeof seen>) => {
+      const f = fixture();
+      record(f, shop, enrolled(), 101);
+      f.desired = desired;
+      f.allowlist = withTrustedFields(buildAgentAllowlist(desired, observed));
+      return f;
+    };
+
+    it("holds enrolled on instance 101, live is 202, with the replacement reason and no ops", () => {
+      const result = ready(enrolledOn(buildDesired(config(1), live([shop, 202])), seen([shop, 202])));
+      expect(result.holds.get(shop)).toBe(
+        'replacement detected: recorded instance 101, live instance 202; held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")');
+      expect(result.ops).toEqual([]);
+      expect(result.approvedPlan.changes.has(shop)).toBe(false);
+      expect(result.heldServices.has(shop)).toBe(true);
+    });
+
+    it("unchanged: same instance -> no ops and no hold", () => {
+      const result = ready(enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101])));
+      expect(result.ops).toEqual([]);
+      expect(result.holds).toEqual(new Map());
+    });
+
+    it.each([
+      // The frozen fence is recorded first, then the installer-scope hold reports it for the node.
+      ["frozen", (f: Input) => { f.frozen.add(shop); }, "agent is outside the ready, allowed installer scope"],
+      ["pending", (f: Input) => { f.pendingServices.add(shop); }, "agent is outside the ready, allowed installer scope"],
+    ] as const)("keeps its own reason for a %s node on its recorded instance", (_name, mutate, reason) => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      mutate(f);
+      const result = ready(f);
+      expect(result.holds.get(shop)).toBe(reason);
+      expect(result.ops).toEqual([]);
+    });
+
+    it("keeps its own reason for a duplicated name", () => {
+      // Two live droplets of one name are a desired-state error: the whole intent holds, not a replacement.
+      expect(reconstructAgentIntent(enrolledOn(buildDesired(config(1), live([shop, 101], [shop, 202])), seen([shop, 202]))))
+        .toEqual({ status: "held", reason: "post-provision desired state has errors", ops: [] });
+    });
+  });
+
   it("scopes a first install once the other trusted inputs are added", () => {
     const f = fixture();
     f.desired = buildDesired(f.head.config, live([shop, 101]));
-    const built = buildAgentAllowlist(f.desired, seen([shop, 101]));
-    f.allowlist = new Map([...built].map(([service, nodes]) => [service, new Map([...nodes].map(([node, scope]) =>
-      [node, { ...target, ...scope }]))]));
+    f.allowlist = withTrustedFields(buildAgentAllowlist(f.desired, seen([shop, 101])));
     const result = ready(f);
     expect(result.ops).toMatchObject([{ key: shop, action: "create" }]);
     expect(result.holds).toEqual(new Map());
