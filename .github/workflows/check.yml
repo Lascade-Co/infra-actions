@@ -76,7 +76,8 @@ jobs:
           persist-credentials: false
 
       # infra has no branch protection: a pull request into a branch only apply writes
-      # (ssh-config, snapshot, monitoring-state) fails here. The base is read from the API.
+      # (ssh-config, snapshot, monitoring-state) fails here. The dispatch carries only the base commit, so the branch is read from the API;
+      # if that read fails the check warns and is skipped.
       - name: The base branch must not be apply-owned
         env:
           GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}

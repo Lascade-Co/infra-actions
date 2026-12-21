@@ -15,17 +15,17 @@ let dir: string;
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), "owned-branch-"));
   // The stub records its arguments and prints $STUB_BASE.
-  writeFileSync(join(dir, "gh"), '#!/bin/sh\necho "$@" > "$STUB_ARGS"\nprintf "%s\\n" "$STUB_BASE"\n');
+  writeFileSync(join(dir, "gh"), '#!/bin/sh\necho "$@" > "$STUB_ARGS"\n[ -z "$STUB_FAIL" ] || { echo "secret-token-value" >&2; exit 1; }\nprintf "%s\\n" "$STUB_BASE"\n');
   chmodSync(join(dir, "gh"), 0o755);
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function run(pr: string, base: string) {
+function run(pr: string, base: string, fail = "") {
   const args = join(dir, "args");
   rmSync(args, { force: true });
   const r = spawnSync("bash", [script, pr], {
     encoding: "utf8",
-    env: { PATH: `${dir}:${process.env["PATH"] ?? ""}`, STUB_BASE: base, STUB_ARGS: args, INFRA_REPO: "example/infra" },
+    env: { PATH: `${dir}:${process.env["PATH"] ?? ""}`, STUB_BASE: base, STUB_FAIL: fail, STUB_ARGS: args, INFRA_REPO: "example/infra" },
   });
   return { code: r.status, out: r.stdout + r.stderr, args: (() => { try { return readFileSync(args, "utf8"); } catch { return ""; } })() };
 }
@@ -54,8 +54,23 @@ describe("apply-owned-branch.sh", () => {
     expect(r.args).toBe("");
   });
 
-  it("fails when the base cannot be read", () => {
-    expect(run("12", "").code).toBe(1);
+  it("warns and skips, exiting 0, when the API read fails, without echoing gh's error output", () => {
+    const r = run("12", "", "1");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("::warning::");
+    expect(r.out).toContain("skipped");
+    expect(r.out).not.toContain("::error::");
+    expect(r.out).not.toContain("secret-token-value");
+  });
+
+  it.each(["", "null"])("warns and skips when the API returns %j as the base", (base) => {
+    const r = run("12", base);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("::warning::");
+  });
+
+  it("still fails a confirmed apply-owned base", () => {
+    expect(run("12", "snapshot").code).toBe(1);
   });
 
   it("keeps the script's list equal to APPLY_OWNED_BRANCHES", () => {

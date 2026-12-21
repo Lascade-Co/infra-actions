@@ -80,6 +80,17 @@ describe("test.yml", () => {
     }
   });
 
+  it("bundles the Worker after installing it, with the command apply.yml runs", async () => {
+    const all = await steps("test.yml");
+    const commands = all.map((s) => s.run);
+    const bundle = commands.indexOf("npm --prefix monitoring-worker run bundle");
+    expect(bundle).toBeGreaterThan(commands.indexOf("npm ci --prefix monitoring-worker"));
+    expect(all[bundle]!.if).toBeUndefined();
+    expect(all[bundle]!["continue-on-error"]).toBeUndefined();
+    const applyBuild = (await steps("apply.yml")).find((s) => s.name === "Build")!;
+    expect(applyBuild.run).toContain("npm --prefix monitoring-worker run bundle");
+  });
+
   it("runs synthetic tests on push and PR with read-only permissions and sealed output", async () => {
     const wf = await workflow("test.yml");
     const job = wf.jobs.test!;

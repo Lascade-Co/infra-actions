@@ -34,6 +34,8 @@ jobs:
       - run: npm test
       - run: npm --prefix monitoring-worker run typecheck
       - run: npm --prefix monitoring-worker test
+      # apply.yml bundles the Worker on every live apply; fail a broken bundle here first.
+      - run: npm --prefix monitoring-worker run bundle
       - run: npm ci --prefix ui
       - run: npm --prefix ui run typecheck
       - run: npm --prefix ui test
