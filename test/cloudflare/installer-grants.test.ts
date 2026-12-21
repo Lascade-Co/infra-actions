@@ -659,12 +659,28 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
   });
 
-  it("never completes over a record that still shows the grant", async () => {
+  it("never completes over a record that still shows the grant; a revoked one (link already gone) is cleared by the completion", async () => {
     const { state } = await attached();
     const before = state.commits;
     await expect(complete(state, undefined)).rejects.toThrow(StateBranchError);
     expect(state.commits).toBe(before + 1); // the node-revoked write only
     expect(state.record(A)).toMatchObject({ attached: true });
+    state.files.set(installerFile(A), { ...state.record(A)!, revoked: true });
+    await complete(state, undefined);
+    expect(state.record(A)).toBeUndefined();
+  });
+
+  it("an app that names the SSH hostname only as a destination hostname is never read as gone", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const app = live(f);
+    f.apps = f.apps.filter((a) => a !== app);
+    f.apps.push({ id: "app-by-hostname", name: "other", type: "self_hosted", domain: "elsewhere.example.com",
+      destinations: [{ type: "private", hostname: SSH_A }], policies: [] } as AccessApp);
+    const r = await run(f, state, { want: [] });
+    expect(installerAccess(r.observed.installer!.view!, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"],
+      droplets: r.desired.droplets }, A)).not.toEqual({ access: { derived: false, independent: false } });
   });
 
   it("an opted-out node whose SSH app is affirmatively gone: no derived access to keep, so its removal can complete; unknown stays held", async () => {

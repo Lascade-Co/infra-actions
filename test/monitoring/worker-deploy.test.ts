@@ -687,6 +687,23 @@ describe("independent rollout holds", () => {
     expect(puts().map((p) => p.service)).toEqual([blog, other.service, other.service]);
   });
 
+  it("leaves a service it is not given exactly as it is, also with a held node in it (a removal's one-service proposal)", async () => {
+    fake.seed(old());
+    const before = fake.config().services.filter((s) => s.service === blog);
+    const keys = () => fake.served!.upload.verifiers.filter((k) => k.service === blog);
+    const blogKeys = keys();
+    expect(before).toHaveLength(1);
+    const config = next();
+    config.services = config.services.filter((s) => s.service === shop);
+    const result = await deploy(config, { holdOut: new Set([blog]) });
+    expect(result.outcome).toBe("deployed");
+    expect(result.services.get(shop)).toMatchObject({ state: "prepared", generation: 2 });
+    expect(result.services.has(blog)).toBe(false);
+    expect(puts().map((p) => [p.action, p.service])).toEqual([["prepare", shop]]);
+    expect(fake.config().services.filter((s) => s.service === blog)).toEqual(before);
+    expect(keys()).toEqual(blogKeys);
+  });
+
   it("never relaxes global ownership validation for a local hold", async () => {
     fake.seed(old()); const conflict = next();
     conflict.services[0]!.generation = 2;

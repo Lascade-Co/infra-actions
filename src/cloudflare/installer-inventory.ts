@@ -209,7 +209,8 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   const d = i.droplets?.find((x) => x.name === node);
   const wanted = !i.droplets || !!(d?.monitoring || d?.derivedInstaller);
   // No app of any kind on the hostname, in a complete read: nothing can grant access there.
-  const bare = !!host && !i.apps.some((a) => appDomains(a).includes(host));
+  const bare = !!host && !i.apps.some((a) => appDomains(a).includes(host) ||
+    (a.destinations ?? []).some((d) => typeof d?.hostname === "string" && lc(d.hostname) === host));
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
   if (view.unmapped.has(node)) return { hold: INSTALLER_HOLDS.unmapped };
   if (view.unrecorded.has(node)) return { hold: INSTALLER_HOLDS.unrecorded };

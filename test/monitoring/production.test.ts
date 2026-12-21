@@ -459,6 +459,28 @@ describe("production monitoring deps: gate closed", () => {
     }
   });
 
+  it("an orphan tombstone in the account's zones whose SSH app is affirmatively gone is no longer held for unknown access", async () => {
+    const gone = "gone.example.com", node = "old.example.com";
+    const tombstone = { managed: true, service: gone, credentialGeneration: 1, tombstone: true } satisfies ApplyEnrollment;
+    const files = {
+      "README.md": "state\n",
+      [BOOTSTRAP_FILE]: bootstrap,
+      [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }),
+      [`credentials/${shop}.json`]: credentials(shop),
+      [`rollout/${gone}.json`]: rollout({ [node]: tombstone }, gone),
+      [`credentials/${node}.json`]: credentials(node),
+    };
+    const r = await plan("check", files, allEnv());
+    // No app of any kind names its SSH hostname in a complete read, and it is not opted in: nothing to revoke.
+    expect(r.observed.holds?.has(node) ?? false).toBe(false);
+    const row = agentRows(r.plan.ops).find((op) => op.key === node);
+    // Known access (none), not the unknown-access hold: the service is no longer held around it. The agent's removal
+    // itself still needs a route to the node (or the instance gone, which the journal forgets).
+    expect(row).toMatchObject({ action: "report", before: { access: "none", tombstone: true },
+      reason: "cleanup pending: installer access unavailable; would remove agent" });
+    expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+  });
+
   it("holds every row, naming only the class, when a file under rollout/ has no service's name or the listing fails", async () => {
     for (const bad of ["rollout/nested/x.example.com.json", "rollout/UPPER.json", "rollout/-x.json"]) {
       const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap, [bad]: rollout({}) }, allEnv());
@@ -558,7 +580,7 @@ describe("production monitoring deps: applier pieces", () => {
     expect(await heartbeat({ node: shop, service: shop, ready, after: 0, deadline: 15_000 })).toBeUndefined();
   });
 
-  it("removal cleanup refuses before any counter bump or Worker call for a held node or service, or the service root", async () => {
+  it("removal cleanup refuses before any counter bump or Worker call for a held node or service, and never bumps or proves on an unread Worker", async () => {
     const calls: string[] = [];
     const record = (what: string) => async (): Promise<never> => { calls.push(what); throw new Error(what); };
     const cleanup = (held: string[]) => removalCleanup({ credentials: { revokeFirst: record("bump") }, deploy: record("deploy"), committed: record("committed"),
@@ -567,13 +589,12 @@ describe("production monitoring deps: applier pieces", () => {
     const entry = { managed: true, service: shop, credentialGeneration: 0 } as ApplyEnrollment;
     await expect(cleanup([workerName(1)]).quiesce(workerName(1), entry)).rejects.toThrow(/held/);
     await expect(cleanup([shop]).quiesce(workerName(1), entry)).rejects.toThrow(/held/);
-    await expect(cleanup([]).quiesce(shop, entry)).rejects.toThrow(/retires the service/);
     expect(calls).toEqual([]);
-    // An unreadable Worker is never proof that no verifier remains.
+    // An unreadable Worker is never proof that no verifier remains, nor a reason to bump and change it blind.
     await expect(cleanup([]).revokeNode(workerName(1), entry)).rejects.toThrow(/could not be read/);
-    // The counter bump commits first: a failed bump makes no Worker call.
-    await expect(cleanup([]).quiesce(workerName(1), entry)).rejects.toThrow("bump");
-    expect(calls).toEqual(["serving", "fetch", "bump"]);
+    await expect(cleanup([]).quiesce(workerName(1), entry)).rejects.toThrow(/could not be read/);
+    await expect(cleanup([]).quiesce(shop, entry)).rejects.toThrow(/could not be read/);
+    expect(calls).toEqual(["serving", "fetch", "serving", "fetch", "serving", "fetch"]);
   });
 
   it("adapts the credential store's 4-argument enrollment to the transport's 3-argument form", async () => {

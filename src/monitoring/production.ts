@@ -545,7 +545,12 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
   async function quiesce(node: string, entry: ApplyEnrollment) {
     const { service } = entry;
     if (o.held.has(node) || o.held.has(service)) throw new Error("the node or its service is held");
-    if (node === service) throw new Error("the service root's removal retires the service");
+    // The root leaves only with its service (retirement, bump-first at service scope). Once retired, no slot holds it
+    // and its removal goes on like any other node's.
+    const first = await slots(service);
+    if (node === service && (holdsNode(first.serving, first.active, node) || holdsNode(first.serving, first.candidate, node))) {
+      throw new Error("the service root's removal retires the service");
+    }
     // 1. The counter bump commits before any Worker change: once it has, no later derivation re-issues the token,
     // even if this run dies here. A retry bumps again (the counter only ever grows).
     await o.credentials.revokeFirst(node);
@@ -554,7 +559,7 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       const { serving, active, candidate } = await slots(service);
       if (!holdsNode(serving, active, node) && !holdsNode(serving, candidate, node)) return;
       if (!active) throw new Error("a prepared generation names the node and none is active");
-      if (pass >= QUIESCE_PASSES || o.now() > deadline) throw new Error("the generation without the node did not activate in time");
+      if (pass >= QUIESCE_PASSES || o.now() >= deadline) throw new Error("the generation without the node did not activate in time");
       // 2. Removal only: the active slot as it is, without the node. Every other entry, a held node's included, is carried
       // unchanged with its bound verifier (the deployer looks up no credential for it). The deployer picks the generation.
       // A stale prepared generation that still names the node is withdrawn by the same pass.
@@ -590,7 +595,7 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
     if (installerRevision(node, record, apps, zoneNames) !== observed.revision) throw new Error("installer access changed since the recheck");
     const host = sshHost(node, zoneNames);
     if (!host) throw new Error("the node has no SSH hostname");
-    const covering = apps.filter((a) => appDomains(a).includes(host));
+    const covering = apps.filter((a) => namesHost(a, host));
     const mark = async () => { if (record.attached) await state.transaction((tx) => putDetachingRecord(tx, node)); };
     if (!covering.length && !apps.some((a) => a.id === record.appId)) {
       // The app is affirmatively gone (complete read), and with it the attachment: nothing to detach.
@@ -628,6 +633,10 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
   return { quiesce, revokeNode, reconcileDerived };
 }
 
+/** The app names the hostname anywhere: its domains, or a destination by hostname. */
+const namesHost = (a: AccessApp, host: string) => appDomains(a).includes(host) ||
+  (a.destinations ?? []).some((d) => typeof d?.hostname === "string" && lc(d.hostname) === host);
+
 /** The app with this id as read, reduced to what a write would replace (for a compare right before it). */
 const appView = (apps: readonly AccessApp[], id: string) =>
   JSON.parse(JSON.stringify(apps.filter((a) => a.id === id).map(({ id: _i, name, domain, destinations, self_hosted_domains, policies, type }) =>
@@ -638,7 +647,7 @@ const appView = (apps: readonly AccessApp[], id: string) =>
  * The rollout journal's storage for one service in Monitoring state (rolloutStorage), where the commit that records a
  * removal's completion (the node leaves "node-revoked": cleared, or kept as a retained-data marker) also deletes the
  * node's installer grant record. One commit, so a later opt-in starts fresh and nothing is ever left between the two.
- * Only an absent or detaching record is deleted: a record that still shows the grant (attached or revoked) refuses
+ * A detaching or revoked record is deleted; a record that still shows a live grant (attached, not revoked) refuses
  * the completion, which stays pending.
  */
 export function removalStorage(state: StateBranch, service: string): RolloutStorage {
@@ -657,7 +666,9 @@ export function removalStorage(state: StateBranch, service: string): RolloutStor
         const file = installerFile(node);
         const record = parseInstallerRecord(await tx.get(file), node);
         if (!record) continue;
-        if (record.attached || record.revoked) throw new StateBranchError("conflict", "a removal completed while its installer grant record still shows the grant");
+        // Attached and not revoked: the recorded link may still be live. A detaching record is this removal's own; a
+        // revoked one (the link is already gone, emergency) is cleared only by a completed removal, as here.
+        if (record.attached && !record.revoked) throw new StateBranchError("conflict", "a removal completed while its installer grant record still shows the grant");
         await tx.delete(file);
       }
       return result;
