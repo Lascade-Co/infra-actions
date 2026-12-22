@@ -50,4 +50,15 @@ export class WorkersClient {
   listPagesProjects(): Promise<Array<{ name: string }>> {
     return this.cf.listAll<{ name: string }>(`${this.acct}/pages/projects`, {}, 10);
   }
+
+  // The writes of custom domains take CF_WORKERS_TOKEN: apply.ts builds a client of its own for them.
+
+  /** Attaches, or changes what is attached; 409 for another Worker's hostname without override_existing_origin. */
+  async putDomain(body: unknown): Promise<void> {
+    await this.cf.api.request("PUT", `${this.acct}/workers/domains`, { body });
+  }
+  /** Detaches; the DNS record Cloudflare made for the domain goes with it. */
+  async deleteDomain(id: string): Promise<void> {
+    await this.cf.api.request("DELETE", `${this.acct}/workers/domains/${id}`);
+  }
 }
