@@ -166,6 +166,12 @@ export interface RunContext {
    * never get it.
    */
   run?: ApprovedRun;
+  /**
+   * check and drift only, and only when the engine was given the run's infra commit (a full 40-hex SHA): that commit
+   * and its checkouts, for read-only planning (the monitoring module plans the agent changes the head would be
+   * approved for). Never an approval: nothing may be written from it. Set like `run`; apply never gets it.
+   */
+  proposed?: ProposedRun;
   /** apply only: what earlier providers verified in their own apply this run. Getters only: the writer
    * (RunResultsWriter) is handed to the Cloudflare and OneUptime providers alone (registry.ts). */
   results?: RunResultsReader;
@@ -181,6 +187,16 @@ export interface ApprovedRun {
   readonly base?: InfraConfig;
   /** Why base is absent: "none" (the run was given no base checkout) or "unloadable" (it failed to load). */
   readonly baseUnavailable?: "none" | "unloadable";
+}
+
+/** The commit a check or drift run was given, and its checkouts (read-only planning only). */
+export interface ProposedRun {
+  /** The infra commit the run is pinned to (EngineOptions.infraCommit). */
+  readonly sha: string;
+  /** That commit's checkout. */
+  readonly head: InfraConfig;
+  /** The base checkout (check's --base), when it loaded. Drift has none. */
+  readonly base?: InfraConfig;
 }
 
 /** The verified OneUptime routing getter after its apply (the Worker config's RoutingSource). */

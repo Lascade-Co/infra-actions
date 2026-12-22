@@ -14,7 +14,8 @@
 //        stops neither the snapshot write nor a check's OneUptime invites.
 //   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
 //        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
-//        monitoring module (last) to read. check and drift get neither.
+//        monitoring module (last) to read. check and drift get neither; given a full --commit they
+//        get ctx.proposed instead (the commit and its checkouts, for read-only planning only).
 //   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
 //        last observed droplets: drift whenever the droplets were observed, apply only when nothing
 //        blocked the run (a deferred-only failure still writes it), check never. A failed write is a warning; it never fails the run.
@@ -346,6 +347,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   if (mode === "apply" && typeof opts.infraCommit === "string" && FULL_SHA.test(opts.infraCommit)) {
     ctx.run = Object.freeze({ approvedSha: opts.infraCommit, head: config,
       ...(base ? { base } : { baseUnavailable: opts.baseDir ? "unloadable" as const : "none" as const }) });
+  }
+  // check and drift: the same commit and checkouts, for read-only planning only (never an approval).
+  if (mode !== "apply" && typeof opts.infraCommit === "string" && FULL_SHA.test(opts.infraCommit)) {
+    ctx.proposed = Object.freeze({ sha: opts.infraCommit, head: config, ...(base ? { base } : {}) });
   }
   if (mode === "check") {
     ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);

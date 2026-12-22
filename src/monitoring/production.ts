@@ -1,11 +1,12 @@
 // Production dependencies of the monitoring provider. Built once per run with no I/O: Monitoring
-// state is opened on first use, read-only. The agent gate stays closed in this build: the applier
-// is built (applier below) but the provider's apply still refuses every agent op (index.ts), so
-// nothing calls it outside tests until the gate opens.
+// state is opened on first use, read-only. While MONITORING_AGENTS_ENABLED is "true" (read once here),
+// `changes` derives the approved agent plan from the same read-only inputs the applier uses (approvedIntent),
+// so the plan's change ops are the applier's own. The provider's apply builds the applier (applier below)
+// only for planned change ops, and the applier re-derives that plan from fresh reads before any write.
 //
-// Check and drift get a read-only inventory and nothing else: no monitoring secret is read. Apply
-// also names every absent input (names only, never values); while any is absent, every agent row is
-// held with that list and no applier is offered.
+// Check and drift get a read-only inventory and `changes` (the head as the would-be approved commit) and
+// nothing else: no monitoring secret is read. Apply also names every absent input (names only, never
+// values); while any is absent, every agent row is held with that list and no applier is offered.
 //
 // The helpers below are the pieces of the applier's dependencies: heartbeat polling, the approval
 // recheck, bump-first revocation and retirement, the transport's enrollment adapter, the credential
@@ -21,6 +22,7 @@ import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, in
 import type { AccessApp } from "../cloudflare/types.js";
 import { optedOut, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
+import type { InfraConfig } from "../core/model.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
@@ -30,10 +32,11 @@ import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
 import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
 import { withVerifiedAgent } from "./download.js";
-import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type MonitoringDeps, type MonitoringInventory } from "./index.js";
-import { HEARTBEAT_DEADLINE_MS, type Remote } from "./installer.js";
+import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type ApplierRun, type BuiltApplier, type MonitoringDeps,
+  type MonitoringInventory } from "./index.js";
+import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { retainedOnly, type AgentAccess } from "./plan.js";
+import { PLAN_MISMATCH, retainedOnly, type AgentAccess, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -83,27 +86,9 @@ const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 
 const exactKeys = (x: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(x).length === keys.length && keys.every((k) => Object.hasOwn(x, k));
 
-/** What the applier is built for: the engine's full, unfiltered desired state of this run and the module's planned ops. */
-export interface ApplierRun {
-  desired: DesiredState;
-  ops: readonly PlanOp[];
-}
-/** The applier's dependencies and transport for one run (createAgentApplier(deps).applyAgents(ops, remote)). */
-export interface BuiltApplier {
-  deps: AgentApplyDeps;
-  remote: Remote;
-  /**
-   * Set when this run may change nothing, with the reason (names and classes only, never a value). Then no Worker,
-   * state or Access write and no SSH connection was made: deps yield no approved plan (applyAgents skips every op),
-   * the Worker result is inert and the remote refuses every operation.
-   */
-  held?: string;
-}
+export type { ApplierRun, BuiltApplier } from "./index.js";
 
 export type ProductionMonitoringDeps = MonitoringDeps & {
-  /** The agent applier, offered in apply only and only while nothing is missing. Calling it may write (the run's
-   * own Worker pass, credential records): only the gated apply path may call it, and today none does (index.ts). */
-  applier?: (run: ApplierRun) => Promise<BuiltApplier>;
   /** Absent apply inputs, by name. Empty in check and drift. */
   missing: readonly string[];
 };
@@ -150,7 +135,7 @@ export function releaseArch(releases: Readonly<Record<string, ReleaseManifest>>)
 export const APPLIER_HELD = {
   switchOff: "held: the agent rollout switch is off (MONITORING_AGENTS_ENABLED is not \"true\")",
   results: "held: the Cloudflare zones or OneUptime routes this run verified are unavailable",
-  ops: "held: the planned agent changes do not match the approved agent plan",
+  ops: PLAN_MISMATCH,
   tokens: "held: the operator tokens do not match the Worker bootstrap record",
   roster: "held: Monitoring state is malformed: the rollout journals do not open for this roster",
   config: "held: the Worker configuration could not be built from desired state",
@@ -290,6 +275,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (!monitoringWorkerOrigin(ctx.account)) missing.push(WORKER_ACCOUNT_ENTRY);
   }
   if (!token) return { missing };
+  // Read once per run (the job env): anything but exactly "true" offers no `changes`, so every agent change is held.
+  const switchOn = env["MONITORING_AGENTS_ENABLED"] === "true";
+  const transport = seams.transportAvailable !== undefined ? { transportAvailable: seams.transportAvailable } : {};
 
   // Opened on first use, read-only in every mode: observing never writes. A failed open is retried by a later read.
   const state = seams.state ?? stateOpener(ctx, token, false);
@@ -373,7 +361,28 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     return access;
   }
 
-  if (!apply || missing.length) return { missing, inventory };
+  /**
+   * The approved agent plan of this run, read-only, over what observe read: in apply the dispatched commit and its
+   * checkouts (ctx.run), in check and drift the head as the would-be approved commit (ctx.proposed). The same
+   * computation as the applier's (approvedIntent), so its change ops are exactly the ones the applier will accept,
+   * unless a fresh read at apply time differs (then the applier holds every agent change).
+   */
+  async function changes(desired: DesiredState, read: MonitoringInventory): Promise<AgentGate> {
+    const source = ctx.mode === "apply"
+      ? ctx.run && { sha: ctx.run.approvedSha, head: ctx.run.head, ...(ctx.run.base ? { base: ctx.run.base } : {}) }
+      : ctx.proposed;
+    if (!source) return { held: ctx.mode === "apply" ? NO_APPROVED_RUN : NO_PROPOSED_COMMIT };
+    const s = await state();
+    if (!s || !(await readBootstrap(s))) return { held: `held: ${notConfigured([BOOTSTRAP_FILE])}` };
+    const r = await approvedIntent({ state: s, storage: (service) => rolloutStorage(s, service), desired, access: read.access,
+      holds: read.holds ?? new Map(), approvedSha: source.sha, head: source.head, ...(source.base ? { base: source.base } : {}),
+      roster: "plan" });
+    if (r.status === "held") return { held: r.reason };
+    return { ops: new Map(r.intent.ops.map((op) => [op.key, op])), holds: r.intent.holds, heldServices: r.intent.heldServices };
+  }
+  const gate = switchOn ? { changes } : {};
+
+  if (!apply || missing.length) return { missing, inventory, ...gate, ...transport };
 
   // ---------- the applier (apply only, nothing missing) ----------
   // Writable Monitoring state, opened on the applier's first call only.
@@ -427,28 +436,13 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (read.missing?.length) return hold(notConfigured(read.missing));
     const holds = read.holds ?? new Map<string, string>();
 
-    // One rollout journal session over the complete roster: every rollout/<service>.json service (so pending() covers
-    // services gone from both checkouts) plus every desired agent service, with removalStorage.
-    const roster = await journalRoster(s, desired);
-    if (!roster) return hold(APPLIER_HELD.roster);
-    let session: Awaited<ReturnType<typeof openRolloutJournal>>;
-    try {
-      session = await openRolloutJournal(approvedSha, roster.map((r) => ({ ...r, storage: removalStorage(s, r.service) })));
-    } catch {
-      return hold(APPLIER_HELD.roster);
-    }
-    const pendingServices = new Set((await session.journal.pending()).map((p) => p.service));
-
-    // The single credentialGenerations map: the Worker config, the intent and the credential store all use it.
-    const inputs = rolloutInputs(desired, { inventory: session.observed });
+    // The plan's own computation (approvedIntent) over these fresh reads, with the journal session writable (removalStorage).
+    const r = await approvedIntent({ state: s, storage: (service) => removalStorage(s, service), desired, access: read.access, holds,
+      approvedSha, head: i.head, base: i.base, roster: "apply" });
+    if (r.status === "held") return hold(r.reason);
+    const { intent, inputs, roster } = r;
+    const session = r.session!;
     const { credentialGenerations } = inputs;
-    const allowlist = trustedAllowlist({ desired, entries: session.observed, instanceIds: session.instanceIds, credentialGenerations,
-      access: read.access, arch: releaseArch(i.head.agentReleases) });
-    // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
-    const intent = reconstructAgentIntent({ approvedSha, base: i.base, head: { sha: approvedSha, config: i.head }, desired,
-      inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist, credentialGenerations,
-      frozen: new Set(holds.keys()), pendingServices });
-    if (intent.status !== "ready") return hold(`held: ${intent.reason}`);
     if (!sameChanges(run.ops, intent.ops)) return hold(APPLIER_HELD.ops);
     const approved = intent.approvedPlan;
 
@@ -549,7 +543,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     return { deps, remote };
   }
 
-  return { missing, inventory, applier };
+  return { missing, inventory, applier, ...gate, ...transport };
 }
 
 /**
@@ -592,6 +586,52 @@ export function activationFence(inner: ActivationJournal): {
     }),
     pending: async () => (await inner.pending()).filter((p) => !own.has(keyOf(p))),
   };
+}
+
+/** Every agent row of a check or drift run given no full --commit: there is no commit to plan agent changes for. */
+export const NO_PROPOSED_COMMIT = "held: no commit to plan agent changes for: the run was given no full --commit";
+
+type ReadyIntent = Extract<ReturnType<typeof reconstructAgentIntent>, { status: "ready" }>;
+
+/**
+ * The approved agent plan over one set of reads: the rollout journal session over the complete roster (every
+ * rollout/<service>.json service, so pending() covers services gone from both checkouts, plus every desired agent
+ * service), the single credentialGenerations map (the Worker config, the intent and the credential store all use it),
+ * the trusted allowlist and reconstructAgentIntent. The plan (`roster: "plan"`, read-only storage) and the applier
+ * (`"apply"`, its writable removalStorage) both call it, so the plan's change ops are the ones the applier accepts.
+ * An empty roster (no journal and no provisioned agent node) has no session: the plan derives over an empty
+ * inventory, the applier holds (it needs a session, and nothing can change then).
+ */
+async function approvedIntent(o: {
+  state: StateBranch; storage: (service: string) => RolloutStorage; desired: DesiredState;
+  access: ReadonlyMap<string, AgentAccess>; holds: ReadonlyMap<string, string>;
+  approvedSha: string; head: InfraConfig; base?: InfraConfig; roster: "plan" | "apply";
+}): Promise<{ status: "held"; reason: string } | {
+  status: "ready"; intent: ReadyIntent; inputs: ReturnType<typeof rolloutInputs>;
+  roster: Omit<RolloutService, "storage">[]; session?: Awaited<ReturnType<typeof openRolloutJournal>>;
+}> {
+  const { desired, approvedSha } = o;
+  const roster = await journalRoster(o.state, desired);
+  if (!roster || (!roster.length && o.roster === "apply")) return { status: "held", reason: APPLIER_HELD.roster };
+  let session: Awaited<ReturnType<typeof openRolloutJournal>> | undefined;
+  if (roster.length) {
+    try {
+      session = await openRolloutJournal(approvedSha, roster.map((r) => ({ ...r, storage: o.storage(r.service) })));
+    } catch {
+      return { status: "held", reason: APPLIER_HELD.roster };
+    }
+  }
+  const entries = session?.observed ?? new Map<string, ApplyEnrollment>();
+  const instanceIds = session?.instanceIds ?? new Map<string, number>();
+  const pendingServices = new Set(session ? (await session.journal.pending()).map((p) => p.service) : []);
+  const inputs = rolloutInputs(desired, { inventory: entries });
+  const { credentialGenerations } = inputs;
+  const allowlist = trustedAllowlist({ desired, entries, instanceIds, credentialGenerations, access: o.access, arch: releaseArch(o.head.agentReleases) });
+  // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
+  const intent = reconstructAgentIntent({ approvedSha, ...(o.base ? { base: o.base } : {}), head: { sha: approvedSha, config: o.head }, desired,
+    inventory: { complete: true, entries, instanceIds }, allowlist, credentialGenerations, frozen: new Set(o.holds.keys()), pendingServices });
+  if (intent.status !== "ready") return { status: "held", reason: `held: ${intent.reason}` };
+  return { status: "ready", intent, inputs, roster, ...(session ? { session } : {}) };
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */

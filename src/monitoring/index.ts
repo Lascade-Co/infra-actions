@@ -1,9 +1,13 @@
 // The monitoring module: plans agent installations last in the registry, from read-only inventory.
-// Fail closed: this build has no agent transport. Every agent change is a held report op, and
-// apply refuses any change op it is given. Nothing in account.yaml or the environment enables it.
+// The agent gate: while MONITORING_AGENTS_ENABLED is not "true" (or a build has no agent transport), every
+// agent change is a held report op and apply refuses any change op it is given. While it is open, the plan's
+// change ops are the approved agent plan's own (MonitoringDeps.changes), and apply builds the applier for
+// exactly those ops and runs it. Check and drift never build or call the applier.
 import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
-import { planAgents, type AgentAccess, type AgentObserved, type Enrollment } from "./plan.js";
+import { createAgentApplier, type AgentApplyDeps } from "./apply-agents.js";
+import type { Remote } from "./installer.js";
+import { planAgents, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
 import { StateBranchError } from "./state-branch.js";
 
@@ -30,6 +34,36 @@ export interface MonitoringDeps {
   inventory?: (nodes: readonly string[], desired: DesiredState) => Promise<MonitoringInventory>;
   /** Apply inputs known to be absent before anything is read (names only): every agent row is held. */
   missing?: readonly string[];
+  /**
+   * Offered only while MONITORING_AGENTS_ENABLED is "true" (read once per run): the approved agent plan of this run
+   * over what the inventory read (AgentGate), read-only. Asked only when the transport is open and no row is held
+   * as a whole. A rejection holds every agent row; it never fails the run.
+   */
+  changes?: (desired: DesiredState, read: MonitoringInventory) => Promise<AgentGate>;
+  /**
+   * The agent applier, offered in apply only and only while nothing is missing. Calling it may write (credential
+   * records, the run's own Worker pass): apply calls it only for planned change ops, right before running them.
+   */
+  applier?: (run: ApplierRun) => Promise<BuiltApplier>;
+  /** Whether the agent transport is open (default AGENT_TRANSPORT_AVAILABLE). Tests of a build without it set false. */
+  transportAvailable?: boolean;
+}
+
+/** What the applier is built for: the engine's full, unfiltered desired state of this run and the module's planned ops. */
+export interface ApplierRun {
+  desired: DesiredState;
+  ops: readonly PlanOp[];
+}
+/** The applier's dependencies and transport for one run (createAgentApplier(deps).applyAgents(ops, remote)). */
+export interface BuiltApplier {
+  deps: AgentApplyDeps;
+  remote: Remote;
+  /**
+   * Set when this run may change nothing, with the reason (names and classes only, never a value). Then no Worker,
+   * state or Access write and no SSH connection was made: deps yield no approved plan (applyAgents skips every op),
+   * the Worker result is inert and the remote refuses every operation.
+   */
+  held?: string;
 }
 
 /** Observed agent state plus the reason this run holds every row. Per-node holds are AgentObserved.holds:
@@ -50,7 +84,7 @@ export function monitoringRelevant(desired: DesiredState, review: readonly Monit
 /**
  * Whether this build has the agent transport: the one source of truth for "transport closed". PR 2 (Task 9) flips it
  * here when it ships the transport, and nowhere else. While it is false:
- * - the monitoring module's apply refuses every op (AgentTransportDisabledError);
+ * - the monitoring module's plan holds every agent change and its apply refuses every op (AgentTransportDisabledError);
  * - the Cloudflare provider holds every new installer grant attach (TRANSPORT_CLOSED_HOLD), whatever
  *   MONITORING_AGENTS_ENABLED says (createProductionInstallerDeps passes it as CloudflareInstallerDeps.transportAvailable);
  * - the applier's removal cleanup never detaches an installer grant (RemovalCleanupOptions.transportAvailable).
@@ -62,9 +96,11 @@ export const AGENT_TRANSPORT_AVAILABLE: boolean = false;
 export const TRANSPORT_CLOSED_HOLD =
   "the agent transport is not available in this build (MONITORING_AGENTS_ENABLED has no effect on installer grants until it ships)";
 
+/** Thrown by apply when it is given a change op with no transport or no applier (a check, a drift, or an apply with an input
+ * missing, where the plan holds every agent row): never a silent success. */
 export class AgentTransportDisabledError extends Error {
   constructor() {
-    super("monitoring agent changes are disabled in this build: no agent transport exists, nothing was installed");
+    super("monitoring agent changes are disabled in this run: no agent transport or applier, nothing was installed");
     this.name = "AgentTransportDisabledError";
   }
 }
@@ -79,6 +115,10 @@ export const notConfigured = (names: readonly string[]): string => `monitoring i
 export const stateUnreadable = (cause: unknown): string =>
   `held: Monitoring state could not be read (${cause instanceof StateBranchError ? cause.code : "unexpected error"})`;
 
+/** Every monitoring row while the approved agent plan could not be built. A value-free class only, as stateUnreadable. */
+export const planUnavailable = (cause: unknown): string =>
+  `held: the approved agent plan could not be built (${cause instanceof StateBranchError ? `Monitoring state ${cause.code}` : "unexpected error"})`;
+
 /** Every monitoring row of an apply that was not given the dispatched infra commit (ctx.run absent). */
 export const NO_APPROVED_RUN = "held: no approved run: apply was not given the dispatched infra commit";
 /** The "base unknown" reason, by why an apply's approved run has no base. */
@@ -87,7 +127,7 @@ export const BASE_UNKNOWN = {
   unloadable: "base unknown: the base checkout failed to load",
 } as const;
 
-/** A held row is never a change: it keeps its before/after and says why it is held. */
+/** A held row is never a change: it keeps its before/after and says why it is held. A change op becomes a report too. */
 function holdRows(plan: ModulePlan, observed: MonitoringObserved): ModulePlan {
   const why = observed.held;
   if (!why) return plan;
@@ -99,6 +139,9 @@ function holdRows(plan: ModulePlan, observed: MonitoringObserved): ModulePlan {
 }
 
 export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps = {}): Provider<MonitoringObserved> {
+  const transport = deps.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE;
+  /** The desired state of the last plan (diff): after a droplet re-plan, the new one. The applier is built for it. */
+  let planned: DesiredState | undefined;
   return {
     module: "monitoring",
     async observe(desired: DesiredState): Promise<MonitoringObserved> {
@@ -127,15 +170,27 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
         return { ...base, access: new Map(), ...held(stateUnreadable(cause)) };
       }
       missing.push(...read.missing ?? []);
+      const holdAll = held();
+      // The open gate: the approved agent plan, asked only when nothing holds every row (its reasons win).
+      let gate: AgentGate | undefined;
+      if (transport && deps.changes && !holdAll.held) gate = await deps.changes(desired, read).catch((cause: unknown) => ({ held: planUnavailable(cause) }));
       return { ...base, inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}),
-        ...(read.enrolledIn?.size ? { enrolledIn: read.enrolledIn } : {}), ...held() };
+        ...(read.enrolledIn?.size ? { enrolledIn: read.enrolledIn } : {}), ...(gate ? { gate } : {}), ...holdAll };
     },
-    diff: (desired, observed) => holdRows(planAgents(desired, observed), observed),
+    diff: (desired, observed) => {
+      planned = desired;
+      return holdRows(planAgents(desired, observed), observed);
+    },
     async apply(ops: PlanOp[]): Promise<ApplyResult> {
       if (!ops.length) return { module: "monitoring", applied: [], failed: [], skipped: [] };
-      if (!AGENT_TRANSPORT_AVAILABLE) throw new AgentTransportDisabledError();
-      // Task 9 wires the applier here in the same change that opens the transport. Until then, never a silent success.
-      throw new Error("monitoring agent changes have no applier wired in this build; nothing was installed");
+      // Never a silent success: no transport or no applier (an input missing) refuses every change op.
+      if (!transport || !deps.applier) throw new AgentTransportDisabledError();
+      if (!planned) throw new Error("monitoring apply was called before its plan; nothing was installed");
+      // Built here, for exactly these planned change ops, and only now: building it may write (credential records, the
+      // run's own Worker pass). It re-derives the approved plan and holds everything unless the ops match it.
+      const built = await deps.applier({ desired: planned, ops });
+      if (built.held) return { module: "monitoring", applied: [], failed: [], skipped: ops.map((op) => ({ op, reason: built.held! })) };
+      return createAgentApplier(built.deps).applyAgents(ops, built.remote);
     },
   };
 }

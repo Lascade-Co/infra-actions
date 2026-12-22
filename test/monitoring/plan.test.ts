@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlanOp } from "../../src/core/plan.js";
-import { AGENT_GUARD_REASON, planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, PLAN_MISMATCH, planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, old, shop, tokenId, workerName } from "./fake-transport.js";
@@ -29,9 +29,9 @@ describe("planAgents", () => {
       after: { service: shop, version: "1.2.3", configHash: expected.configHash, step: "install", grant: true },
     });
     expect(install!.reason).toMatch(/^held: .*transport.*would install agent 1\.2\.3/);
-    // The guard names both things that open it: the agent transport and the MONITORING_AGENTS_ENABLED switch.
+    // The guard names both things that open it: the MONITORING_AGENTS_ENABLED switch and the agent transport.
     expect(install!.reason.startsWith(AGENT_GUARD_REASON)).toBe(true);
-    expect(AGENT_GUARD_REASON).toMatch(/^held: .*agent transport.*MONITORING_AGENTS_ENABLED/);
+    expect(AGENT_GUARD_REASON).toMatch(/^held: .*MONITORING_AGENTS_ENABLED.*agent transport/);
     expect(worker).toMatchObject({ kind: "monitoring-worker", key: shop, action: "report", heldAction: "update", after: { nodes: [shop], steps: ["prepare", "activate"] } });
     expect(plan.ops.every((op) => op.action === "report" && !op.appliesWhenFrozen && !op.sshAccess && !op.ids && !op.pending)).toBe(true);
     const text = JSON.stringify(plan);
@@ -218,5 +218,77 @@ describe("planAgents", () => {
     const ops = planAgents(desired, { at: now, review: observed.review, access: new Map() }).ops;
     expect(ops.map((op) => [op.key, op.action, op.heldAction])).toEqual([[shop, "report", undefined], [workerName(1), "report", undefined]]);
     expect(ops[0]!.reason).toMatch(/inventory is not configured/);
+  });
+});
+
+describe("planAgents: the open agent gate (AgentObserved.gate)", () => {
+  /** The applier's own change op for a node, as reconstructAgentIntent builds it. */
+  const change = (node: string, action: "create" | "update" | "delete", before: PlanOp["before"], after: PlanOp["after"]): PlanOp => ({
+    module: "monitoring", provider: "monitoring", kind: "agent-installation", key: node, droplet: node, action, before, after, reason: "approved agent change",
+  });
+  const install = (node = shop) => change(node, "create", null, { service: shop, version: "1.2.3", configHash: expected.configHash, step: "install" });
+  const ready = (ops: PlanOp[], holds: [string, string][] = [], heldServices: string[] = []) =>
+    ({ ops: new Map(ops.map((op) => [op.key, op])), holds: new Map(holds), heldServices: new Set(heldServices) });
+
+  it("emits the approved change op itself for an actionable node, and a plain report for its Worker cohort", () => {
+    const f = fixture();
+    f.observed.access.set(shop, access.derived);
+    const op = install();
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([op]) });
+    expect(plan.ops[0]).toBe(op);
+    expect(plan.ops.filter((o) => o.action !== "report")).toEqual([op]);
+    const worker = plan.ops[1]!;
+    expect(worker).toMatchObject({ kind: "monitoring-worker", key: shop, action: "report", after: { nodes: [shop], steps: ["prepare", "activate"] } });
+    expect(worker.heldAction).toBeUndefined();
+    expect(worker.reason).not.toMatch(/^held/);
+  });
+
+  it("holds an actionable node the approved plan does not change, with the plan's reason; a node without a grant yet says it installs later", () => {
+    const f = fixture(2);
+    f.observed.access.set(shop, access.derived);
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([], [[shop, "agent release or architecture is unverified"]]) });
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+    const [a, b] = agentOps(plan.ops);
+    expect(held(a)).toEqual(["report", "create"]);
+    expect(a!.reason).toBe("held: agent release or architecture is unverified: would install agent 1.2.3");
+    expect(held(b)).toEqual(["report", "create"]);
+    expect(b!.reason).toMatch(/^held: not a change in the approved agent plan; no installer grant on the node yet: the apply that attaches it installs nothing, the next one installs: would install agent 1\.2\.3$/);
+    // No Worker cohort without a change in it.
+    expect(plan.ops.filter((op) => op.kind === "monitoring-worker")).toEqual([]);
+  });
+
+  it("holds every actionable row with the gate's run-wide reason when the approved plan is held", () => {
+    const f = fixture(1, undefined);
+    f.observed.access.set(shop, access.derived);
+    const plan = planAgents(f.desired, { ...f.observed, gate: { held: "held: reviewed base is unavailable" } });
+    expect(agentOps(plan.ops).map(held)).toEqual([["report", "create"]]);
+    expect(plan.ops[0]!.reason).toBe("held: reviewed base is unavailable: would install agent 1.2.3");
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+  });
+
+  it("emits no change op at all when the approved plan changes a node this plan does not act on (they must match exactly)", () => {
+    const f = fixture(2);
+    for (const name of [shop, workerName(1)]) f.observed.access.set(name, access.derived);
+    f.desired.droplets[1]!.frozen = true; // the plan holds a frozen node; an approved op for it must not slip through
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([install(), install(workerName(1))]) });
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+    expect(agentOps(plan.ops)[0]!.reason).toBe(`${PLAN_MISMATCH}: would install agent 1.2.3`);
+    // Also when this plan would make no change at all.
+    const none = fixture(2);
+    none.desired.droplets[1]!.frozen = true;
+    const only = planAgents(none.desired, { ...none.observed, gate: ready([install(workerName(1))]) });
+    expect(only.ops.every((op) => op.action === "report")).toBe(true);
+    expect(agentOps(only.ops)[0]!.reason).toBe(`${PLAN_MISMATCH}: would install agent 1.2.3`);
+  });
+
+  it("never turns a blocked or held row into a change, whatever the gate says", () => {
+    const f = fixture();
+    f.observed.access.set(shop, access.revoked);
+    expect(planAgents(f.desired, { ...f.observed, gate: ready([]) }).ops.every((op) => op.action === "report")).toBe(true);
+    const h = fixture();
+    h.observed.access.set(shop, access.derived);
+    const plan = planAgents(h.desired, { ...h.observed, holds: new Map([[shop, "held: synthetic"]]), gate: ready([]) });
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+    expect(agentOps(plan.ops)[0]!.reason).toMatch(/^held: synthetic; would install/);
   });
 });
