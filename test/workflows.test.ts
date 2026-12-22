@@ -66,7 +66,8 @@ describe("test.yml", () => {
   it("installs the Worker package before A can import it, then typechecks and tests the Worker", async () => {
     const all = await steps("test.yml");
     const commands = all.map((s) => s.run);
-    const installWorker = commands.indexOf("npm ci --prefix monitoring-worker");
+    // The exact install apply.yml runs (no install script at all), so CI exercises that variant on Linux.
+    const installWorker = commands.indexOf("npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund");
     const typecheckWorker = commands.indexOf("npm --prefix monitoring-worker run typecheck");
     const testWorker = commands.indexOf("npm --prefix monitoring-worker test");
     expect([installWorker, typecheckWorker, testWorker]).not.toContain(-1);
@@ -80,15 +81,19 @@ describe("test.yml", () => {
     }
   });
 
-  it("bundles the Worker after installing it, with the bundle script apply.yml runs", async () => {
+  it("installs and bundles the Worker with exactly apply.yml's two commands", async () => {
     const all = await steps("test.yml");
     const commands = all.map((s) => s.run);
-    const bundle = commands.indexOf("npm --prefix monitoring-worker run bundle");
-    expect(bundle).toBeGreaterThan(commands.indexOf("npm ci --prefix monitoring-worker"));
+    const applyBundle = (await steps("apply.yml")).find((s) => s.name === "Bundle the monitoring Worker")!;
+    const [install, bundleCommand] = applyBundle.run!.trim().split("\n");
+    const installAt = commands.indexOf(install);
+    const bundle = commands.indexOf(bundleCommand);
+    expect(installAt).toBeGreaterThan(-1);
+    expect(bundle).toBeGreaterThan(installAt);
+    // The only Worker install: nothing in test.yml installs it with scripts.
+    expect(commands.filter((c) => c?.includes("monitoring-worker") && c.includes(" ci"))).toEqual([install]);
     expect(all[bundle]!.if).toBeUndefined();
     expect(all[bundle]!["continue-on-error"]).toBeUndefined();
-    const applyBundle = (await steps("apply.yml")).find((s) => s.name === "Bundle the monitoring Worker")!;
-    expect(applyBundle.run).toContain("npm --prefix monitoring-worker run bundle");
   });
 
   it("runs synthetic tests on push and PR with read-only permissions and sealed output", async () => {
