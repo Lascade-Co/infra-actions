@@ -4,13 +4,24 @@ This runbook describes how one service moves from shadow monitoring to live pagi
 uptime monitors are finally retired. It is for the person running the rollout and for the reviewers of each per-service
 pull request.
 
-**Agent changes wait for the agent transport, then for a switch.** This build has no agent transport: apply installs,
-upgrades and removes no agent, and it attaches or detaches no installer SSH grant, whatever the repository variable
-`MONITORING_AGENTS_ENABLED` says. The switch has no effect until the agent transport ships (PR 2 of the monitoring
-hookup); leave it unset until then. After that, once the one-time bootstrap has run (see "Worker bootstrap") and the
-switch is `true`, apply installs, upgrades and removes agents on opted-in nodes and deploys new monitoring Worker
-versions. With the switch off, every agent change is held. Live paging is still a separate, per-service decision (see
-"Cutover"). Changing a service's YAML alone never enables paging.
+**Agent changes wait for a switch.** The repository variable `MONITORING_AGENTS_ENABLED` is the switch, and it takes
+effect in this build. Once the one-time bootstrap has run (see "Worker bootstrap") and the switch is exactly `true`,
+apply attaches the installer SSH grant to opted-in nodes, installs, upgrades and removes their agents, and deploys new
+monitoring Worker versions. With the switch unset or anything else, every agent change and every new installer grant is
+held, and the plan says so on each row. Live paging is still a separate, per-service decision (see "Cutover"). Changing
+a service's YAML alone never enables paging.
+
+**What the plan shows.** With the switch on, the PR check and apply plan the same agent changes: each change row is the
+exact change apply will make, and every other node's row says why it is held. Apply works out those changes again from
+fresh reads right before it acts. If anything changed in between (a grant attached earlier in the same run, a link
+removed in the dashboard, a journal moved), it makes no agent change in that run and every change is skipped with
+"held: the planned agent changes do not match the approved agent plan". Run apply again.
+
+**A node's first install takes two applies.** The apply that attaches a node's installer grant plans the agent changes
+before the grant exists, so it installs nothing on that node (its row says "no installer grant on the node yet"). The
+next apply installs it. If no push to `main` follows, dispatch apply by hand. When other nodes have agent changes in the
+same run as an attach, that run holds every agent change (the plans differ, as above), and the next apply makes all of
+them.
 
 Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
 `service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
@@ -130,7 +141,7 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
    `MONITORING_VERIFIERS`), copies the apply secrets, including `MONITORING_WORKER_TOKEN`, to the GitHub `production`
    environment through stdin, and creates the `monitoring-state` branch.
 4. If it stops part way, run it again with `--resume`. It reads the values back from Infisical and generates nothing new.
-5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. Leave the repository variable `MONITORING_AGENTS_ENABLED` unset until the agent transport ships (PR 2): before that it has no effect, and every agent change and installer grant stays held with "the agent transport is not available in this build". Once it has shipped, set the variable to `true` only when you want apply to start changing agents.
+5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. The repository variable `MONITORING_AGENTS_ENABLED` takes effect: set it to `true` only when you want apply to start attaching installer grants and changing agents. Until then every agent change and installer grant stays held with "rollout guard closed".
 
 The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
 secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,
@@ -194,7 +205,9 @@ node back:
 2. Let the removal finish. Apply can no longer log in, so a person must uninstall the agent by hand.
 3. Opt the node in again.
 
-Do not add the grant back by hand. Apply treats it as an unprotected link and fails every run until it is removed.
+Do not add the grant back by hand. Apply leaves such a link as it is and never uses it: the node stays revoked (no SSH,
+no agent changes), people and group changes on its app still go through, and every run ends failed with a security
+finding naming the node until a person removes the link.
 
 ## Removing a node and replacement nodes
 
@@ -229,6 +242,9 @@ Traces stay off during the pilot. A node with traces on is held.
 | A node held with "attached without its record in Monitoring state" | The node's SSH app carries an `infra-monitoring` grant that Monitoring state has no record of: an attach worked but its record did not save, or someone added the grant by hand. Remove the grant in the Access dashboard. The next apply attaches it again and records it. Meanwhile the node's agent changes stay held, and people and group changes on its SSH app, revocations included, still go through with the grant left exactly as it is. Only when the app is in some other shape (the grant not last, or another link next to it) is the app held as a whole until you clean it up. |
 | Nodes held because no installer policy was found, or several | Apply finds the policy itself: the one reusable account Access policy whose only rule is the `infra-monitoring` service token. Make sure exactly one exists. Do not create a second. |
 | A node held as a replacement | See "Removing a node and replacement nodes". |
+| Every agent change skipped with "held: the planned agent changes do not match the approved agent plan" | Something the plan read changed before apply acted: an installer grant attached earlier in the same run, a link removed in the dashboard, or a journal moved. Nothing was written. Run apply again; it plans from the new state. |
+| A node's row says "no installer grant on the node yet" | Expected on the apply that attaches its grant. The next apply installs the agent (dispatch it by hand if no push follows). |
+| Every agent change skipped with "held: the agent rollout switch is off" or "monitoring is not configured: ..." | The switch is not exactly `true`, or an apply input is missing (the reason names it). Nothing was written and no SSH connection was made. |
 
 ## Heartbeat privacy and operator access
 
