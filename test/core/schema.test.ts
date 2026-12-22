@@ -32,6 +32,19 @@ describe("schemas", () => {
     expect(Object.keys(s.definitions.monitor!.properties!).sort()).toEqual(["accept_app_404", "hostname", "path", "type"]);
   });
 
+  // schema/worker.schema.json copies these from the droplet schema (a schema file can't refer to another).
+  it("the Worker schema's copied definitions match the droplet schema's", () => {
+    type Node = Record<string, unknown>;
+    const droplet = readSchema("droplet") as { definitions: Record<string, Node> & { web: { properties: { access: Node } } } };
+    const worker = readSchema("worker") as { definitions: Record<string, Node> };
+    const copied = Object.keys(worker.definitions).filter((k) => k in droplet.definitions).sort();
+    expect(copied).toEqual(["domain", "path", "slug", "whoEntry", "whoList"]);
+    for (const k of copied) expect(worker.definitions[k], k).toEqual(droplet.definitions[k]);
+    // pathRules is the droplet's web.access with its own wording.
+    const rules = ({ description: _d, "x-error": _e, propertyNames, ...rest }: Node) => ({ ...rest, names: (propertyNames as Node).anyOf });
+    expect(rules(worker.definitions.pathRules!)).toEqual(rules(droplet.definitions.web.properties.access));
+  });
+
   it("account keys match the TypeScript model", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "oneuptime", "ssh_config", "telegram"]);

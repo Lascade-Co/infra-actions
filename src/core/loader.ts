@@ -200,7 +200,10 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
     const base = rel.split("/").pop()!;
     if (rel === ACCOUNT_FILE) continue;
     if (IGNORED_NAMES.has(base) && [DROPLETS_DIR, PROFILES_DIR, WORKERS_DIR].some((dir) => rel.startsWith(`${dir}/`))) continue;
-    if (USER_DATA_FILE_RE.test(rel)) userData.set(USER_DATA_FILE_RE.exec(rel)![1]!, files[rel]!);
+    if (rel === WORKERS_DIR) {
+      // A file here would otherwise be ignored, and every Worker file would seem to be gone.
+      diagnostics.push({ level: "error", code: "layout", file: rel, message: "workers must be a folder of <worker name>.yaml files, not a file: move it into workers/ or remove it" });
+    } else if (USER_DATA_FILE_RE.test(rel)) userData.set(USER_DATA_FILE_RE.exec(rel)![1]!, files[rel]!);
     else if (PROFILE_FILE_RE.test(rel)) profileFiles.push([rel, files[rel]!]);
     else if (DROPLET_FILE_RE.test(rel)) dropletFiles.push([rel, files[rel]!]);
     else if (WORKER_FILE_RE.test(rel)) workerFiles.push([rel, files[rel]!]);

@@ -1,6 +1,8 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadInfraDir, loadInfraFiles } from "../../src/core/loader.js";
-import { EXAMPLE_DIR, exampleWith } from "../helpers.js";
+import { EXAMPLE_DIR, exampleWith, tempDir } from "../helpers.js";
 
 async function load(changes: Record<string, string | null>) {
   return loadInfraFiles(await exampleWith(changes));
@@ -60,6 +62,16 @@ describe("workers/", () => {
     expect(noRoot.diagnostics.every((d) => d.droplet === undefined)).toBe(true);
     const two = await load({ "workers/a-web.yaml": "name: a-web\nowners: [admins]\n", "workers/site-web.yaml": FILE });
     expect(two.config!.workers.map((w) => w.file.name)).toEqual(["a-web", "site-web"]);
+  });
+  it("refuses a regular file named workers, which would otherwise load as no Workers", async () => {
+    const { dir, cleanup } = await tempDir();
+    try {
+      await writeFile(join(dir, "workers"), FILE);
+      const { diagnostics } = await loadInfraDir(dir);
+      expect(diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "layout", file: "workers" }));
+    } finally {
+      await cleanup();
+    }
   });
   it("is read from disk too", async () => {
     // EXAMPLE_DIR holds workers/site-web.yaml; loadInfraFiles alone would not notice a missing folder in readInfraDir
