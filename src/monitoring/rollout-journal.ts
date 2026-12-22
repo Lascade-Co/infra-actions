@@ -534,7 +534,38 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     owner.started.delete(node);
   }
 
+  /**
+   * Adopt, as this approval's own pending activation, a cohort switch an earlier run started and never journaled (it was
+   * cancelled or stopped between the switch and the activation's journal write). Only for exactly the switched nodes
+   * (every transition, all of this generation, none unknown or tombstoned), over the committed predecessor, and never
+   * over a pending row. The caller proves first that the Worker holds that slot prepared and each member runs it.
+   */
+  async function adoptSwitched(input: PendingActivation, nodes: readonly string[]) {
+    try {
+      const row = structuredClone(input), owner = services.get(row?.service);
+      check(owner && row.approvedSha === approvedSha && Array.isArray(nodes));
+      activation(row, owner.service);
+      const written = await change(owner, s => {
+        check(!s.pending && row.closeOutProofs === undefined);
+        check(row.previous === (s.committed?.generation ?? null) && row.previousHash === (s.committed?.hash ?? null));
+        if (s.cleared) check(row.generation > s.cleared.generation || (row.generation === s.cleared.generation && row.hash === s.cleared.hash));
+        const switched = Object.entries(s.agents).filter(([, e]) => e.transition);
+        check(switched.length > 0 && switched.length === nodes.length && new Set(nodes).size === nodes.length &&
+          switched.every(([n, e]) => nodes.includes(n) && e.transition!.generation === row.generation && !e.unknown && !e.tombstone));
+        delete s.cleared;
+        s.pending = row;
+        // The switched transitions are this approval's own from here (the pending row and its transitions agree).
+        s.transitionSha = approvedSha;
+      });
+      if (!written) return "not-begun" as const;
+      owner.intent = row;
+      for (const n of nodes) owner.started.add(n);
+      return "begun" as const;
+    } catch { return "unknown" as const; }
+  }
+
   return {
+    adoptSwitched,
     journal, inventory, observed, committed, recoveryDescriptor, settleRecovery,
     /** Existing bound enrollments only. Never include roster-only nodes or send this over the wire. */
     instanceIds: recordedIds as ReadonlyMap<string, number>,

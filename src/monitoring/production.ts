@@ -47,7 +47,7 @@ import {
   ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
-import { MAX_CLOCK_SKEW_MS, readyFeatures, trust } from "./worker-contract.js";
+import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
 import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
@@ -474,13 +474,17 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     // The journal as this run left it: affirmative evidence for each trigger op's outcome, read afresh.
     const after = async () => {
-      const pending = new Set<string>(), agents = new Map<string, ApplyEnrollment>();
+      const pending = new Set<string>(), switched = new Set<string>(), agents = new Map<string, ApplyEnrollment>();
       for (const { service } of roster) {
         const raw = await s.read(rolloutFile(service)) as { agents?: Record<string, ApplyEnrollment>; pending?: unknown } | undefined;
         if (raw?.pending) pending.add(service);
-        for (const [node, entry] of Object.entries(raw?.agents ?? {})) agents.set(node, entry);
+        for (const [node, entry] of Object.entries(raw?.agents ?? {})) {
+          agents.set(node, entry);
+          // A switch still unjournaled after the run is as unresolved as a pending row.
+          if (entry.transition) switched.add(service);
+        }
       }
-      return { pending, agents };
+      return { pending, switched, agents };
     };
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
@@ -523,18 +527,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // removal's, carried from the active slot as it is; retirement only with every node's counter bump committed first.
     const operator = { origin, readToken, fetch: ctx.fetch };
     let serving = await uploader.serving().catch(() => undefined);
-    // Settle every pending activation that landed, whichever run or approval began it (U3): an edge one on the Worker's
-    // readback, a host cohort also on each switched member's fresh authenticated heartbeat. Before the Worker pass, so
-    // the pass sees it committed; after it again, for one the pass resent. Anything unproven stays pending, fails its row.
     const heartbeat = operatorHeartbeat({ ...operator, now, sleep: ctx.sleep });
-    const settle = async (current: ServingWorker | undefined, only?: ReadonlySet<string>) => settleLandedActivations({
-      pending: (await session.journal.pending()).filter((p) => !only || only.has(p.service)), serving: current, status: operatorStatus(operator), heartbeat, now,
-      agents: async (service) => ((await s.read(rolloutFile(service))) as { agents?: Record<string, ApplyEnrollment> } | undefined)?.agents ?? {},
-      held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined) ??
-        (intent.holds.get(node) === ACTIVATION_PENDING ? undefined : intent.holds.get(node)),
-      settle: (input) => session.settleLanded(input),
-    });
-    const notes = new Map(await settle(serving));
     const slots = await readWorkerSlots(serving, operatorStatus(operator));
     let config: WorkerConfigV1;
     try {
@@ -569,7 +562,23 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>, journal = session.journal) =>
       createWorkerDeployer({ ...deployDeps, journal, committed, holdOut }).deployWorker(i.source, desiredConfig);
     const deployMain = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>) =>
-      createWorkerDeployer({ ...deployDeps, journal: fence.journal, committed, holdOut: deployHoldOut, resendable }).deployWorker(i.source, desiredConfig);
+      createWorkerDeployer({ ...deployDeps, journal: fence.journal, committed, holdOut: deployHoldOut, resendable, recovered: first.proofs })
+        .deployWorker(i.source, desiredConfig);
+    // Resume every activation an earlier run (of any approval) left unresolved, from verified evidence only (U3): settle a
+    // landed one, build fresh proofs for one not landed, adopt an unjournaled switch this commit wants. Before the Worker
+    // pass, so the pass sees it committed or sends its activation; after it again, for one the pass resent.
+    const resume = async (current: ServingWorker | undefined, only?: ReadonlySet<string>) => resumeActivations({
+      pending: (await session.journal.pending()).filter((p) => !only || only.has(p.service)), serving: current,
+      status: operatorStatus(operator), heartbeat, now,
+      agents: async (service) => ((await s.read(rolloutFile(service))) as { agents?: Record<string, ApplyEnrollment> } | undefined)?.agents ?? {},
+      held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined) ??
+        (intent.holds.get(node) === ACTIVATION_PENDING ? undefined : intent.holds.get(node)),
+      settle: (input) => session.settleLanded(input),
+      ...(only ? {} : { adopt: { services: roster.map((r) => r.service), approvedSha, resendable,
+        begin: (row: PendingActivation, nodes: string[]) => session.adoptSwitched(row, nodes) } }),
+    });
+    const first = await resume(serving);
+    const notes = first.notes;
     // Receipts read afresh: a row settled above is committed now.
     const receipts = await committedReceipts(s).catch(() => session.committed);
     const worker = fence.worker(retiring.size
@@ -582,7 +591,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const resent = new Set([...worker.services].flatMap(([service, r]) => (r.state === "activated" ? [service] : [])));
     if (resent.size && (await session.journal.pending().catch(() => [])).some((p) => resent.has(p.service))) {
       serving = await uploader.serving().catch(() => undefined);
-      for (const [service, note] of await settle(serving, resent)) notes.set(service, note);
+      for (const [service, note] of (await resume(serving, resent)).notes) notes.set(service, note);
     }
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
@@ -719,6 +728,8 @@ async function approvedIntent(o: {
 /** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
 export const DUE = {
   pending: (generation: number) => `${PENDING_DUE} (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
+  switched: (generation: number) => `resume the cohort switch an earlier run left unjournaled (generation ${generation}): the Worker pass ` +
+    "adopts and activates it on its members' evidence, or reports why not",
   worker: "deploy the reviewed Worker change: no agent change in this service",
   first: "deploy the service's first Worker generation: it has no agent",
   forget: "forget the retained-data marker: the instance it was kept on is gone",
@@ -738,6 +749,10 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   const { intent } = o;
   const worker = new Map<string, string>();
   for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
+  // A switch an earlier run started and never journaled: the Worker pass adopts it, or reports why it cannot.
+  for (const entry of intent.approvedPlan.inventory.values()) {
+    if (entry.transition && !worker.has(entry.service)) worker.set(entry.service, DUE.switched(entry.transition.generation));
+  }
   // A service with an agent change op has its Worker step carried by that change.
   const carried = new Set(intent.ops.map(serviceOfOp));
   const byService = (config: InfraConfig | undefined) => {
@@ -819,77 +834,131 @@ export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent,
   return { intent, skip };
 }
 
+type Member = { node: string; expected: NonNullable<ApplyEnrollment["transition"]>; entry: ApplyEnrollment };
+
 /**
- * Settles each pending activation that landed, whichever run or approval journaled it (a cancelled run, a timed-out
- * close-out resent since). Affirmative evidence only, failing closed: the Worker's own status shows exactly the row's
- * slot active with no candidate, and that slot's hash is the serving bindings' (slotHash); then each member the row
- * switched (a journal entry with its transition) is free of any hold, and beats now with its candidate pair, an
- * authenticated heartbeat after this check began and after its switch started. An edge row has no member. The journal
- * (settleLanded) checks the exact pending row and cohort again. Returns, per pending service, "settled" or why not.
+ * Resumes, from verified evidence only, every activation an earlier run (of any approval) left unresolved, failing closed:
+ * - a pending row that landed (the Worker's own status shows exactly its slot active, no candidate) is settled: each
+ *   member it switched beats now with its candidate pair, an authenticated heartbeat after this check began;
+ * - a pending row not landed (its slot still the prepared candidate over the journaled predecessor) with no journaled
+ *   close-out proofs gets activation proofs built from the same evidence, for the Worker pass to send;
+ * - a switch an earlier run started and never journaled (transitions, no pending row) whose candidate this approval
+ *   desires exactly is adopted as this approval's pending activation, then proven the same way.
+ * The members are always the slot's own cohort (its versioned nodes new since the previous slot), every one free of any
+ * hold; the serving bindings must hash to the journaled slot. Returns, per service, "settled" or what it did or why not.
  */
-export async function settleLandedActivations(o: {
+export async function resumeActivations(o: {
   pending: readonly PendingActivation[];
   serving: ServingWorker | undefined;
   status: (service: string) => Promise<Record<string, unknown> | undefined>;
   heartbeat: AgentApplyDeps["heartbeat"];
   agents: (service: string) => Promise<Readonly<Record<string, ApplyEnrollment>>>;
   held: (node: string) => string | undefined;
-  settle: (input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: null };
-    members: { node: string; expected: NonNullable<ApplyEnrollment["transition"]>; entry: ApplyEnrollment }[] }) => Promise<string>;
+  settle: (input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: null }; members: Member[] }) => Promise<string>;
   now: () => number;
-}): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  for (const row of o.pending) {
-    const { service } = row;
-    const raw = await o.status(service).catch(() => undefined);
-    const st = parseStatus(raw);
-    if (!st) { out.set(service, "the Worker status could not be read"); continue; }
-    const slot = o.serving?.config.services.find((x) => x.service === service && x.generation === row.generation);
-    if (st.generation !== row.generation || st.activeHash !== row.hash || st.candidate !== null || !o.serving || !slot ||
-        slotHash(o.serving, slot) !== row.hash) {
-      out.set(service, "the activation has not landed");
-      continue;
-    }
+  /** Services to look at for an unjournaled switch (adopt), with this approval and its desire for the exact slot. */
+  adopt?: { services: readonly string[]; approvedSha: string; resendable: (service: string, entry: ServiceConfig) => boolean;
+    begin: (row: PendingActivation, nodes: string[]) => Promise<string> };
+}): Promise<{ notes: Map<string, string>; proofs: Map<string, ActivationProof[]> }> {
+  const notes = new Map<string, string>(), proofs = new Map<string, ActivationProof[]>();
+  const slotOf = (service: string, generation: number | null) =>
+    generation === null ? undefined : o.serving?.config.services.find((x) => x.service === service && x.generation === generation);
+  /** The slot's cohort switched to it, each member proven now; or why not. */
+  const prove = async (service: string, slot: ServiceConfig, previous: number | null, beats: unknown, generation: number):
+    Promise<Member[] | string> => {
     const agents = await o.agents(service).catch(() => undefined);
-    if (!agents) { out.set(service, "Monitoring state could not be read"); continue; }
-    const switched = Object.entries(agents).filter(([, e]) => e.transition?.generation === row.generation);
-    // The members are the slot's own cohort (its versioned nodes new since the previous slot), never just the journal's:
-    // a cohort row whose transitions are missing never settles on the Worker's readback alone.
-    const predecessor = row.previous === null ? undefined
-      : o.serving.config.services.find((x) => x.service === service && x.generation === row.previous);
-    const cohort = row.previous !== null && !predecessor ? undefined : cohortOf(slot, predecessor);
-    if (!cohort || cohort.length !== switched.length || !switched.every(([node]) => cohort.includes(node))) {
-      out.set(service, "the switched members do not match the activation's cohort");
-      continue;
+    if (!agents) return "Monitoring state could not be read";
+    const switched = Object.entries(agents).filter(([, e]) => e.transition);
+    const predecessor = slotOf(service, previous);
+    const cohort = previous !== null && !predecessor ? undefined : cohortOf(slot, predecessor);
+    if (!cohort || cohort.length !== switched.length ||
+        !switched.every(([node, e]) => cohort.includes(node) && e.transition!.generation === generation)) {
+      return "the switched members do not match the activation's cohort";
     }
-    const beats = raw?.["heartbeats"];
-    const members: Parameters<typeof o.settle>[0]["members"] = [];
-    let why: string | undefined;
+    const members: Member[] = [];
     for (const [node, e] of switched) {
       const held = o.held(node);
-      if (held) { why = `${node} is held (${held})`; break; }
+      if (held) return `${node} is held (${held})`;
       const { candidate, startedAt } = e.transition!;
+      const want = slot.nodes.find((n) => n.node === node);
+      if (!want || want.version !== candidate.version || want.configHash !== candidate.configHash) return "the switched members do not match the activation's cohort";
       const seen = beats && typeof beats === "object" ? (beats as Record<string, unknown>)[node] : undefined;
       const bootId = seen && typeof seen === "object" && (seen as Record<string, unknown>)["version"] === candidate.version &&
         (seen as Record<string, unknown>)["configHash"] === candidate.configHash ? (seen as Record<string, unknown>)["bootId"] : undefined;
-      if (typeof bootId !== "string") { why = `${node} has no heartbeat of its candidate`; break; }
+      if (typeof bootId !== "string") return `${node} has no heartbeat of its candidate`;
       const ready = { version: candidate.version, configHash: candidate.configHash, bootId, active: true };
       const after = o.now();
       const hb = await o.heartbeat({ node, service, ready, after, deadline: after + HEARTBEAT_DEADLINE_MS }).catch(() => undefined);
       if (!hb || hb.authenticated !== true || hb.node !== node || hb.service !== service || hb.bootId !== bootId ||
           hb.version !== candidate.version || hb.configHash !== candidate.configHash || !(hb.at > after) || !(hb.at > startedAt)) {
-        why = `${node} has no fresh authenticated heartbeat of its candidate`;
-        break;
+        return `${node} has no fresh authenticated heartbeat of its candidate`;
       }
       members.push({ node, expected: e.transition!, entry: { managed: true, service, credentialGeneration: e.credentialGeneration,
         deployed: { version: candidate.version, configHash: candidate.configHash }, ready,
         heartbeat: { version: candidate.version, configHash: candidate.configHash, bootId, at: hb.at, authenticated: true } } });
     }
-    if (why) { out.set(service, why); continue; }
-    const result = await o.settle({ row, worker: { generation: row.generation, activeHash: row.hash, candidate: null }, members }).catch(() => "unknown");
-    out.set(service, result === "committed" ? "settled" : `the journal did not settle it (${result})`);
+    return members;
+  };
+  /** Proofs for the Worker's own check: this boot runs the candidate, switched no earlier than its preparation. */
+  const proofsOf = (members: Member[], preparedAt: number) => members.every((m) => m.expected.startedAt >= preparedAt)
+    ? members.map((m) => ({ node: m.node, bootId: m.entry.ready!.bootId, switchedAt: m.expected.startedAt })) : undefined;
+
+  for (const row of o.pending) {
+    const { service } = row;
+    const raw = await o.status(service).catch(() => undefined);
+    const st = parseStatus(raw);
+    if (!st) { notes.set(service, "the Worker status could not be read"); continue; }
+    const slot = slotOf(service, row.generation);
+    if (!o.serving || !slot || slotHash(o.serving, slot) !== row.hash) { notes.set(service, "the activation has not landed"); continue; }
+    const landed = st.generation === row.generation && st.activeHash === row.hash && st.candidate === null;
+    const prepared = st.candidate?.generation === row.generation && st.candidate.hash === row.hash &&
+      st.generation === row.previous && st.activeHash === row.previousHash;
+    if (!landed && !prepared) { notes.set(service, "the activation has not landed"); continue; }
+    if (prepared && row.closeOutProofs) { notes.set(service, "the activation has not landed: the Worker pass resends its journaled activation"); continue; }
+    const members = await prove(service, slot, row.previous, landed ? raw?.["heartbeats"] : st.candidate!.heartbeats, row.generation);
+    if (typeof members === "string") { notes.set(service, members); continue; }
+    if (landed) {
+      const result = await o.settle({ row, worker: { generation: row.generation, activeHash: row.hash, candidate: null }, members }).catch(() => "unknown");
+      notes.set(service, result === "committed" ? "settled" : `the journal did not settle it (${result})`);
+      continue;
+    }
+    const built = proofsOf(members, st.candidate!.preparedAt);
+    if (!built) { notes.set(service, "the activation has not landed: a member's switch predates its candidate"); continue; }
+    proofs.set(service, built);
+    notes.set(service, "the activation has not landed: the Worker pass activates it on its members' fresh evidence");
   }
-  return out;
+
+  const pendingServices = new Set(o.pending.map((p) => p.service));
+  for (const service of o.adopt?.services ?? []) {
+    if (pendingServices.has(service)) continue;
+    const agents = await o.agents(service).catch(() => undefined);
+    const generations = new Set(Object.values(agents ?? {}).flatMap((e) => (e.transition ? [e.transition.generation] : [])));
+    if (!agents || !generations.size) continue;
+    const raw = await o.status(service).catch(() => undefined);
+    const st = parseStatus(raw);
+    const generation = [...generations][0]!;
+    const slot = slotOf(service, generation), active = slotOf(service, st?.generation ?? null);
+    if (!st || generations.size !== 1 || !o.serving || !slot || st.candidate?.generation !== generation ||
+        st.candidate.hash !== slotHash(o.serving, slot) || (st.generation !== null && (!active || slotHash(o.serving, active) !== st.activeHash))) {
+      notes.set(service, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared");
+      continue;
+    }
+    if (!o.adopt!.resendable(service, slot)) {
+      notes.set(service, "an earlier run's switch is unresolved: this commit does not want its candidate");
+      continue;
+    }
+    const members = await prove(service, slot, st.generation, st.candidate.heartbeats, generation);
+    if (typeof members === "string") { notes.set(service, `an earlier run's switch is unresolved: ${members}`); continue; }
+    const built = proofsOf(members, st.candidate.preparedAt);
+    if (!built) { notes.set(service, "an earlier run's switch is unresolved: a member's switch predates its candidate"); continue; }
+    const row: PendingActivation = { service, generation, hash: st.candidate.hash, previous: st.generation, previousHash: st.activeHash,
+      approvedSha: o.adopt!.approvedSha };
+    const begun = await o.adopt!.begin(row, members.map((m) => m.node)).catch(() => "unknown");
+    if (begun !== "begun") { notes.set(service, `an earlier run's switch is unresolved: the journal did not adopt it (${begun})`); continue; }
+    proofs.set(service, built);
+    notes.set(service, "adopted an earlier run's switch: the Worker pass activates it on its members' fresh evidence");
+  }
+  return { notes, proofs };
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */

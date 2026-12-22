@@ -385,6 +385,29 @@ describe("service rollout journal", () => {
     expect(reopened.observed).toEqual(new Map([[service, a.entry], [sibling, b.entry]]));
   });
 
+  it("adopts a switch an earlier approval left unjournaled, as this approval's own pending activation, only for exactly its switched cohort", async () => {
+    const storage = local();
+    const first = await open(storage);
+    await first.inventory.save(service, attempt(a));
+    await first.inventory.save(sibling, attempt(b));
+    // Cancelled after the switch, before the activation was journaled.
+    const later = await open(storage, otherSha);
+    const row = { ...activation, approvedSha: otherSha };
+    // Never another approval's row, a different cohort or generation, or a predecessor the journal did not commit.
+    for (const [r, nodes] of [
+      [activation, [service, sibling]], [row, [service]], [row, [service, sibling, "other.example.com"]],
+      [{ ...row, generation: 8 }, [service, sibling]], [{ ...row, previous: 6, previousHash: "d".repeat(64) }, [service, sibling]],
+    ] as const) expect(await later.adoptSwitched(r as never, nodes)).not.toBe("begun");
+    expect(await later.journal.pending()).toEqual([]);
+    expect(await later.adoptSwitched(row, [sibling, service])).toBe("begun");
+    expect(await later.journal.pending()).toEqual([row]);
+    // A second adoption never replaces a pending row.
+    expect(await later.adoptSwitched(row, [service, sibling])).not.toBe("begun");
+    // Then it settles like any landed activation.
+    expect(await later.settleLanded({ row, worker: { generation: 7, activeHash: row.hash, candidate: null }, members: [a, b] })).toBe("committed");
+    expect((await open(storage, otherSha)).committed.get(service)).toBe(row.hash);
+  });
+
   it("settles a landed edge activation (no switched member) begun under an earlier approval", async () => {
     const storage = local();
     await (await open(storage)).journal.begin(activation);

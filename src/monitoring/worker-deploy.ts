@@ -104,6 +104,10 @@ export interface DeployDeps {
   /** Whether this approval desires exactly the given pending slot's content: only then may it resend a closing-out
    * activation that an earlier approval journaled (its own are always resent). Absent: only its own. */
   resendable?(service: string, entry: ServiceConfig): boolean;
+  /** Per service, activation proofs the caller built from its members' fresh evidence for a pending row that journaled
+   * none (the run stopped before its activation request, or an adopted switch). Sent as a resend would be; a refusal
+   * keeps the row (the members' switch stays journaled). */
+  recovered?: ReadonlyMap<string, ActivationProof[]>;
   now(): number;
   /** Waits between close-out retries. Defaults to a real timer. */
   sleep?(ms: number): Promise<void>;
@@ -283,6 +287,8 @@ interface Change {
   rollout: ServiceRollout;
   proofs: Map<string, SwitchProof>;
   intent?: PendingActivation;
+  /** A recovered activation's resend: its journaled close-out proofs, or the caller's evidence-built ones. */
+  resendProofs?: ActivationProof[];
 }
 
 /** One serialized apply. Never drop a slot on the strength of a transport response alone. */
@@ -469,10 +475,11 @@ class Deployment {
       // out since, stays a refusal to proceed.
       const hold = this.deps.holdOut ?? new Set<string>();
       const approved = intent.approvedSha === this.deps.approval.sha || this.deps.resendable?.(service, structuredClone(entry)) === true;
+      const proofs = intent.closeOutProofs ?? this.deps.recovered?.get(service);
       if (!active && status.candidate?.hash === intent.hash && approved &&
           !hold.has(service) && !entry.nodes.some((n) => hold.has(n.node)) &&
-          Array.isArray(intent.closeOutProofs) &&
-          isCommand({ v: 1, service, generation: target, action: "activate", proofs: intent.closeOutProofs })) {
+          Array.isArray(proofs) && isCommand({ v: 1, service, generation: target, action: "activate", proofs })) {
+        change.resendProofs = structuredClone(proofs);
         this.resends.push(change);
       }
     }
@@ -653,11 +660,12 @@ class Deployment {
   private async resend(change: Change) {
     const intent = change.intent!;
     await this.approve();
-    const { code, after } = await this.dispatch(intent, intent.closeOutProofs!);
+    const { code, after } = await this.dispatch(intent, change.resendProofs!);
     if (!after || after.generation !== intent.generation || after.candidate || after.activeHash !== intent.hash) {
       // A definite refusal (say a node rebooted while waiting, so its proof no longer matches) with the Worker
-      // untouched: clear the row, as for a first refusal, so later runs are not held forever.
-      if (code === 409 && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
+      // untouched: clear the row, as for a first refusal, so later runs are not held forever. Only for the journaled
+      // close-out proofs: an evidence-built resend keeps its row, and the next run builds fresh evidence.
+      if (code === 409 && intent.closeOutProofs && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
         await this.deps.journal.clear(intent).catch(() => fail("activation-pending"));
         delete change.intent;
         this.recovery.delete(intent.service);

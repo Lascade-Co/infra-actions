@@ -1248,6 +1248,25 @@ describe("deployment recovery", () => {
       expect(moved.outcome).not.toBe("failed");
     });
 
+    it("activates a pending row that has no journaled proofs with the caller's evidence-built proofs, and keeps the row on a refusal", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      const row = (await fake.journal.pending())[0]!;
+      // As if no close-out proofs were journaled (the run stopped before the activation request).
+      const { closeOutProofs: _dropped, ...unproven } = row;
+      fake.pending.set(blog, unproven);
+      fake.closingOut = 0;
+      fake.rejectActivation = true;
+      const refused = await deploy(edge(), { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } });
+      expect(refused).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(fake.pending.size).toBe(1); // Never cleared: the members' switch stays journaled.
+      fake.rejectActivation = false;
+      const next = await deploy(edge(), { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } });
+      expect(next).toMatchObject({ outcome: "deployed" });
+      expect(fake.slot(blog).candidate).toBeUndefined();
+      expect(fake.pending.size).toBe(0); // The same approval's edge row, settled on the readback.
+    });
+
     it("contains an unresendable pending activation to its own service: the others deploy, its slots carried byte for byte", async () => {
       fake.seed(empty());
       await timedOut(edge, []);

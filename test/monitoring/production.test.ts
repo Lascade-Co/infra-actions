@@ -21,7 +21,7 @@ import type { ActivationJournal, DeployResult, PendingActivation } from "../../s
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
-  settleLandedActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
+  resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
@@ -1074,9 +1074,20 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
+
+  it("names a switch an earlier run left unjournaled (transitions, no pending row), even for its held service", () => {
+    const switching = { ...enrolled(), transition: { generation: 2, startedAt: now, candidate: expected } };
+    const due = dueWork({ intent: intent({ held: [shop], inventory: [[shop, switching]] }), base: head, head, pending: [],
+      committed: new Map([[shop, "a".repeat(64)]]) });
+    expect(due.worker).toEqual(new Map([[shop, DUE.switched(2)]]));
+    // A pending row names itself instead.
+    const pending = [{ service: shop, generation: 2, hash: "a".repeat(64), previous: 1, previousHash: "b".repeat(64), approvedSha: sha }];
+    expect(dueWork({ intent: intent({ held: [shop], inventory: [[shop, switching]] }), base: head, head, pending, committed: new Map() }).worker)
+      .toEqual(new Map([[shop, DUE.pending(2)]]));
+  });
 });
 
-describe("settleLandedActivations: a landed activation settled on affirmative evidence only", () => {
+describe("resumeActivations: a landed activation settled on affirmative evidence only", () => {
   const node = workerName(1);
   const service = shop;
   const pair = { version: "1.2.3", configHash: "c".repeat(64) };
@@ -1095,13 +1106,13 @@ describe("settleLandedActivations: a landed activation settled on affirmative ev
   async function settle(o: { status?: Record<string, unknown> | undefined; beat?: ReturnType<typeof beat> | undefined; held?: string;
     agents?: Record<string, ApplyEnrollment>; serving?: unknown; result?: string; row?: PendingActivation } = {}) {
     const settled: unknown[] = [];
-    const out = await settleLandedActivations({
+    const { notes: out } = await resumeActivations({
       pending: [o.row ?? row], serving: ("serving" in o ? o.serving : serving) as never,
       status: async () => ("status" in o ? o.status : status()),
       heartbeat: async () => ("beat" in o ? o.beat : beat()) as never,
       agents: async () => o.agents ?? { [node]: agent() },
       held: () => o.held, now: () => 5_000,
-      settle: async (input) => { settled.push(input); return o.result ?? "committed"; },
+      settle: async (input: unknown) => { settled.push(input); return o.result ?? "committed"; },
     });
     return { note: out.get(service), settled };
   }
@@ -1121,6 +1132,52 @@ describe("settleLandedActivations: a landed activation settled on affirmative ev
       row: { ...row, hash: edgeHash }, status: status({ activeHash: edgeHash }) });
     expect(note).toBe("settled");
     expect(settled).toMatchObject([{ members: [] }]);
+  });
+
+  const preparedStatus = (over: Record<string, unknown> = {}) => status({ generation: null, activeHash: null, candidate: { generation: 4, hash, preparedAt: 900,
+    heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } }, heartbeats: {}, ...over });
+  async function resume(o: { status?: Record<string, unknown>; agents?: Record<string, ApplyEnrollment>; pending?: PendingActivation[];
+    resendable?: boolean; begin?: string; held?: string } = {}) {
+    const begun: unknown[] = [];
+    const out = await resumeActivations({
+      pending: o.pending ?? [], serving, status: async () => o.status ?? preparedStatus(), heartbeat: async () => beat() as never,
+      agents: async () => o.agents ?? { [node]: agent() }, held: () => o.held, now: () => 5_000, settle: async () => "committed",
+      adopt: { services: [service], approvedSha: "f".repeat(40), resendable: () => o.resendable ?? true,
+        begin: async (r, nodes) => { begun.push([r, nodes]); return o.begin ?? "begun"; } },
+    });
+    return { note: out.notes.get(service), proofs: out.proofs.get(service), begun };
+  }
+
+  it("builds activation proofs from fresh evidence for a pending row not landed that journaled none", async () => {
+    const r = await resume({ pending: [row] });
+    expect(r.note).toBe("the activation has not landed: the Worker pass activates it on its members' fresh evidence");
+    expect(r.proofs).toEqual([{ node, bootId: "boot-1", switchedAt: startedAt }]);
+    // Journaled close-out proofs are the Worker pass's own resend.
+    const marked = await resume({ pending: [{ ...row, closeOutProofs: [{ node, bootId: "boot-1", switchedAt: startedAt }] }] });
+    expect(marked).toMatchObject({ note: "the activation has not landed: the Worker pass resends its journaled activation", proofs: undefined });
+    // A switch that predates the candidate's preparation is no proof of running it.
+    expect((await resume({ pending: [row], status: preparedStatus({ candidate: { generation: 4, hash, preparedAt: 1_500,
+      heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } } }) })).proofs).toBeUndefined();
+  });
+
+  it("adopts an unjournaled switch this approval desires exactly, as its own pending row, with fresh proofs", async () => {
+    const r = await resume();
+    expect(r.begun).toEqual([[{ service, generation: 4, hash, previous: null, previousHash: null, approvedSha: "f".repeat(40) }, [node]]]);
+    expect(r.proofs).toEqual([{ node, bootId: "boot-1", switchedAt: startedAt }]);
+    expect(r.note).toBe("adopted an earlier run's switch: the Worker pass activates it on its members' fresh evidence");
+  });
+
+  it.each([
+    ["this commit does not want the candidate", { resendable: false }, "an earlier run's switch is unresolved: this commit does not want its candidate"],
+    ["the Worker holds no candidate", { status: status({ generation: null, activeHash: null }) }, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared"],
+    ["the candidate is another slot", { status: preparedStatus({ candidate: { generation: 4, hash: "f".repeat(64), preparedAt: 900, heartbeats: {} } }) },
+      "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared"],
+    ["a member is held", { held: "frozen" }, `an earlier run's switch is unresolved: ${node} is held (frozen)`],
+    ["the journal refuses", { begin: "not-begun" }, "an earlier run's switch is unresolved: the journal did not adopt it (not-begun)"],
+  ] as const)("never adopts when %s", async (_name, o, why) => {
+    const r = await resume(o as never);
+    expect(r.note).toBe(why);
+    expect(r.proofs).toBeUndefined();
   });
 
   it.each([

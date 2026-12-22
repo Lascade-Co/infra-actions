@@ -72,7 +72,7 @@ export interface BuiltApplier {
   triggers?: {
     due: ReadonlySet<string>;
     held: ReadonlyMap<string, string>;
-    after(): Promise<{ pending: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }> }>;
+    after(): Promise<{ pending: ReadonlySet<string>; switched?: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }> }>;
   };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
   pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string }>;
@@ -175,7 +175,7 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
     else if (!t.due.has(key)) out.skipped.push({ op, reason: NOT_DUE });
     else if (!after) out.failed.push({ op, error: "Monitoring state could not be read back after the run: the outcome is unknown" });
     else if (op.kind === "monitoring-worker") {
-      const outcome = workerOutcome(op.key, built.pass, after.pending);
+      const outcome = workerOutcome(op.key, built.pass, after.pending, after.switched);
       if (outcome === "done") out.applied.push(op);
       else if ("error" in outcome) out.failed.push({ op, error: outcome.error });
       else out.skipped.push({ op, reason: outcome.held });
@@ -196,11 +196,15 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
   return out;
 }
 
-function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>): "done" | { held: string } | { error: string } {
+function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>, switched?: ReadonlySet<string>):
+  "done" | { held: string } | { error: string } {
   const rollout = pass?.services.get(service);
   const detail = pass?.notes?.get(service) ?? pass?.reason ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
   if (pending.has(service)) {
     return { error: `activation pending: still unresolved after this run (${detail}); see the runbook's "If an agent rollout stops midway"` };
+  }
+  if (switched?.has(service)) {
+    return { error: `switch unresolved: an earlier run's cohort switch is still unjournaled after this run (${detail}); see the runbook's "If an agent rollout stops midway"` };
   }
   if (!pass) return { error: "the Worker pass did not run" };
   // Its landed activation was recorded in this run, on the Worker's readback and its members' evidence.
