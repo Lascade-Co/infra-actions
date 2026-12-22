@@ -218,7 +218,7 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   }
   if (rollout?.state === "restored") return { error: RESTORED };
   if (rollout?.failure) {
-    return { error: `the Worker refused this service's resent activation (${rollout.failure}): the row is cleared and the next apply plans the change again` };
+    return { error: `the Worker refused this service's resent activation (${rollout.failure}): the row is cleared and the next apply plans the change again or resumes its switch` };
   }
   if (rollout?.state === "prepared") return { error: "the Worker prepared the new generation but did not activate it (an agent's heartbeat was not fresh): re-run apply" };
   if (rollout && !["unchanged", "activated"].includes(rollout.state)) return { error: `the Worker pass left this service ${rollout.state}` };
@@ -234,7 +234,7 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
 
 /** A pending row whose activation never landed: the Worker serves the previous slot, so the pass cleared the row. */
 export const RESTORED = "not deployed: the earlier run's activation never landed and the Worker serves the previous config; " +
-  "the row is cleared, and the next apply plans the change again";
+  "the row is cleared: run apply again (see the runbook's \"Apply problems and their fixes\")";
 
 /** A Worker trigger op whose pass had nothing to deploy for its service (it already serves the reviewed config). */
 export const NO_OP = "no-op: the Worker pass had nothing to deploy for this service";

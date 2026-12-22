@@ -960,6 +960,8 @@ export async function resumeActivations(o: {
     const landed = st.generation === row.generation && st.activeHash === row.hash && st.candidate === null;
     const prepared = st.candidate?.generation === row.generation && st.candidate.hash === row.hash &&
       st.generation === row.previous && st.activeHash === row.previousHash;
+    const withdrawn = st.candidate === null && st.generation === row.previous && st.activeHash === row.previousHash;
+    if (withdrawn) { notes.set(service, "the activation did not land: the Worker withdrew its candidate and serves the previous config, so the Worker pass clears the row"); continue; }
     if (!landed && !prepared) { notes.set(service, "the activation has not landed"); continue; }
     if (prepared && row.approvedSha !== o.approval.sha && !o.approval.resendable(service, slot)) {
       notes.set(service, NOT_WANTED);

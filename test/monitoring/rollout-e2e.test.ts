@@ -21,7 +21,7 @@ import {
   APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
   WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
-import { createMonitoringProvider, notConfigured } from "../../src/monitoring/index.js";
+import { createMonitoringProvider, notConfigured, RESTORED } from "../../src/monitoring/index.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
@@ -2021,6 +2021,37 @@ describe("the production applier", () => {
       });
     });
 
+    it("a pending edge-only row whose candidate was withdrawn is reported not deployed, and the next commit's plan deploys it again", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const infra = edgeOnly(), base = head([shop, W1]);
+        h.control.dropActivate = true;
+        await h.planApply(sha, infra, base);
+        expect(await journalOf(h)).toMatchObject({ pending: { generation: 1 } });
+        h.control.dropActivate = false;
+        // The candidate is withdrawn before anything activates it: the Worker serves nothing new.
+        const restore = await c.mf.dispatchFetch("https://monitor.example.test/v1/config", { method: "PUT",
+          headers: { authorization: `Bearer ${write}`, "content-type": "application/json" },
+          body: JSON.stringify({ v: 1, service: shop, generation: 1, action: "restore" }) });
+        expect(restore.status).toBe(200);
+        expect(await c.status(shop)).toMatchObject({ candidate: null });
+        h.events.length = 0;
+        const later = await h.planApply(sha2, infra, infra);
+        expect(later.result!.applied).toEqual([]);
+        expect(later.result!.failed.map((f) => [f.op.kind, f.op.key, f.error])).toEqual([["monitoring-worker", shop, RESTORED]]);
+        expect((await journalOf(h))?.pending).toBeUndefined();
+        expect(h.events.filter((e) => e.startsWith("worker"))).toEqual([]);
+        // The next commit's plan (read-only check) plans the service's Worker deploy again; its apply deploys it.
+        const check = await h.planApply(sha2, infra, infra, { mode: "check" });
+        expect(triggers(check.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.first]]);
+        const again = await h.planApply(sha2, infra, infra);
+        expect(again.result!.failed).toEqual([]);
+        expect(again.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect(await c.status(shop)).toMatchObject({ generation: expect.any(Number), candidate: null });
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
     /** The cohort commit's write is dropped, as when the runner is cancelled after the Worker activated the cohort. */
     const cancelCommit = (h: Awaited<ReturnType<typeof harness>>) => {
       h.state.beforeCommit = (staged) => {
@@ -2292,7 +2323,7 @@ describe("the production applier", () => {
           ["monitoring-worker", shop, "update", DUE.pending(1)]]);
         expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", W1]]);
         expect(later.result!.failed.map((f) => [f.op.kind, f.op.key, f.error])).toEqual([["monitoring-worker", shop,
-          expect.stringMatching(/^activation pending: still unresolved after this run \(/)]]);
+          `activation pending: still unresolved after this run (the activation has not landed: the Worker pass resends its journaled activation); see the runbook's "If an agent rollout stops midway"`]]);
         expect(h.events.filter((e) => e.startsWith("worker activate (closing out)")).length).toBeGreaterThan(0);
         expect(h.events.filter((e) => e === "worker activate")).toEqual(["worker activate"]); // W1's own.
         expect(shopSlots()).toEqual(before.slots);

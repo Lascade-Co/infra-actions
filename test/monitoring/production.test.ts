@@ -1273,6 +1273,8 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     ["a candidate is still prepared", { status: status({ highWater: 5, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 1, heartbeats: {} } }) }, "the activation has not landed"],
     ["another generation is active", { status: status({ generation: 3, activeHash: "e".repeat(64) }) }, "the activation has not landed"],
     ["the active hash differs", { status: status({ activeHash: "f".repeat(64) }) }, "the activation has not landed"],
+    ["the candidate was withdrawn, the previous slot serving", { status: status({ generation: null, activeHash: null }) },
+      "the activation did not land: the Worker withdrew its candidate and serves the previous config, so the Worker pass clears the row"],
     ["the serving bindings are unknown", { serving: undefined }, "the serving Worker could not be read"],
     ["the serving slot hashes otherwise", { serving: { ...(serving as object), verifiers: [] } }, "the activation has not landed"],
     ["a member is held", { held: "frozen" }, `${node} is held (frozen)`],

@@ -120,7 +120,7 @@ describe("the applier-only work: trigger ops (U3)", () => {
       ["failed", `activation pending: still unresolved after this run (verification); see the runbook's "If an agent rollout stops midway"`]],
     ["the earlier activation never landed and was cleared", pass("deployed", [[shop, { state: "restored" }]]), [], ["failed", RESTORED]],
     ["a resent activation was definitely refused", pass("deployed", [[shop, { state: "failed", failure: "activation-refused" }]]), [],
-      ["failed", "the Worker refused this service's resent activation (activation-refused): the row is cleared and the next apply plans the change again"]],
+      ["failed", "the Worker refused this service's resent activation (activation-refused): the row is cleared and the next apply plans the change again or resumes its switch"]],
     ["settled, with nothing pending", pass("unchanged", [[shop, { state: "activated" }]]), [], ["applied"]],
     ["the pass did nothing for the service", pass("unchanged"), [], ["skipped", NO_OP]],
     ["the pass left the service unchanged", pass("deployed", [[shop, { state: "unchanged" }]]), [], ["skipped", NO_OP]],
