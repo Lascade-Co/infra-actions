@@ -408,6 +408,30 @@ describe("service rollout journal", () => {
     expect((await open(storage, otherSha)).committed.get(service)).toBe(row.hash);
   });
 
+  it("settles a landed upgrade over a committed predecessor, begun under an earlier approval (the Rollback step 1 shape)", async () => {
+    const storage = local();
+    const first = await prepared(storage);
+    expect(await first.settleLanded({ row: activation, worker: { generation: 7, activeHash: activation.hash, candidate: null }, members: [a, b] }))
+      .toBe("committed");
+    // An upgrade of both members to generation 8, over the committed 7: begun, switched, landed, never committed.
+    const run = await open(storage);
+    const a2 = member(service, "3", 8), b2 = member(sibling, "4", 8);
+    await run.inventory.save(service, { ...a.entry, transition: a2.expected });
+    await run.inventory.save(sibling, { ...b.entry, transition: b2.expected });
+    const upgrade = { ...activation, generation: 8, hash: "d".repeat(64), previous: 7, previousHash: activation.hash };
+    await run.journal.begin(upgrade);
+    const later = await open(storage, otherSha);
+    const worker = { generation: 8, activeHash: upgrade.hash, candidate: null };
+    // Never on the predecessor's readback, nor with the old pairs.
+    expect(await later.settleLanded({ row: upgrade, worker: { ...worker, generation: 7, activeHash: activation.hash }, members: [a2, b2] })).not.toBe("committed");
+    expect(await later.settleLanded({ row: upgrade, worker, members: [{ ...a, expected: a2.expected }, b2] })).not.toBe("committed");
+    expect(await later.settleLanded({ row: upgrade, worker, members: [a2, b2] })).toBe("committed");
+    const reopened = await open(storage, otherSha);
+    expect(reopened.committed.get(service)).toBe(upgrade.hash);
+    expect(reopened.observed).toEqual(new Map([[service, a2.entry], [sibling, b2.entry]]));
+    expect(await reopened.journal.pending()).toEqual([]);
+  });
+
   it("settles a landed edge activation (no switched member) begun under an earlier approval", async () => {
     const storage = local();
     await (await open(storage)).journal.begin(activation);

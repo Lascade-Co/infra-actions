@@ -1510,7 +1510,13 @@ describe("the production applier", () => {
       const result = mode === "apply" && ready.length ? await provider.apply(ready, observed) : undefined;
       return { plan, ready, observed, result, deps, provider };
     }
-    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control };
+    /** Time passes between runs (the later commit's apply comes hours or days later). */
+    const tick = async (ms: number) => {
+      now += ms;
+      // Running agents keep beating meanwhile.
+      for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
+    };
+    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick };
   }
 
   it("holds every install when the pinned release manifest lists two architectures: no change, no write", async () => {
@@ -2034,6 +2040,7 @@ describe("the production applier", () => {
         expect(await journalOf(h)).toMatchObject({ pending: { generation: 1, approvedSha: sha } });
         expect(Object.values((await journalOf(h))!.agents).every((e) => e.transition)).toBe(true);
         delete h.state.beforeCommit;
+        await h.tick(24 * 60 * 60_000); // The later commit's apply comes a day later.
         // The next commit: the service's agents are held for the pending activation, and its Worker row resumes it.
         h.events.length = 0;
         const later = await h.planApply(sha2, head(), head());
@@ -2071,6 +2078,7 @@ describe("the production applier", () => {
         // main moves on; the live writer has closed out. The later commit's apply resends the very same activation
         // (it desires that exact slot), then settles the cohort on the Worker's readback and its agents' heartbeats.
         h.control.closingOut = false;
+        await h.tick(24 * 60 * 60_000); // The later commit's apply comes a day later.
         h.events.length = 0;
         const later = await h.planApply(sha2, head(), head());
         expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
@@ -2102,6 +2110,7 @@ describe("the production applier", () => {
         expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha });
         expect((await journalOf(h))!.pending as Record<string, unknown>).not.toHaveProperty("closeOutProofs");
         h.control.dropActivate = false;
+        await h.tick(24 * 60 * 60_000); // The later commit's apply comes a day later.
         h.events.length = 0;
         const later = await h.planApply(sha2, head(), head());
         expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
@@ -2222,7 +2231,8 @@ describe("the production applier", () => {
         h.control.dropActivate = false;
         // The later commit changes shop's settings: it no longer wants the pending slot, so the pass cannot resend it.
         const next = head([], own);
-        next.monitoringProfiles["web"]!.diagnostics.traces = { enabled: false, slow_request_seconds: 7 };
+        const shopFile = next.droplets.find((d) => d.file.name === shop)!.file;
+        shopFile.monitoring = { ...(shopFile.monitoring as object), checks: { http_5xx: { min_errors: 9 } } } as typeof shopFile.monitoring;
         const shopSlots = () => h.serving().config.services.filter((x) => x.service === shop);
         const shopKeys = () => h.serving().verifiers.filter((k) => k.service === shop);
         const before = { slots: structuredClone(shopSlots()), keys: structuredClone(shopKeys()) };
@@ -2241,6 +2251,20 @@ describe("the production applier", () => {
         expect(shopKeys()).toEqual(before.keys);
         expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha });
         expect(await c.status(W1)).toMatchObject({ generation: 1, candidate: null });
+        // The runbook's procedure: revert shop's later change so main's head wants the pending slot again. Its apply
+        // sends the activation on the agents' evidence and settles it; then nothing is held or due.
+        await h.tick(24 * 60 * 60_000);
+        h.events.length = 0;
+        const sha3 = "f".repeat(40);
+        const reverted = await h.planApply(sha3, head([], own), next);
+        expect(reverted.result!.failed).toEqual([]);
+        expect(reverted.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
+        expect((await journalOf(h))!.pending).toBeUndefined();
+        expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
+        const after = await h.planApply(sha3, head([], own), head([], own), { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);
       });
     });

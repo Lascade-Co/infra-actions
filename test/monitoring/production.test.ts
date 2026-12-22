@@ -1144,6 +1144,20 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
         heartbeat: { ...pair, bootId: "boot-1", at: 5_001, authenticated: true } } }] }]);
   });
 
+  it("settles a landed upgrade over a predecessor slot, its cohort the nodes new since that slot", async () => {
+    const oldPair = { version: "1.2.2", configHash: "b".repeat(64) };
+    const before = { ...slot, generation: 3, nodes: [{ node, ...oldPair }] };
+    const keys = [{ service, generation: 3, node, sha256: "d".repeat(64) }, ...verifiers];
+    const both = { versionId: "v", config: { v: 1, services: [before, slot], tombstones: [] }, verifiers: keys } as never;
+    const upgrade = { ...row, previous: 3, previousHash: "e".repeat(64) };
+    const settled: unknown[] = [];
+    const out = await resumeActivations({ pending: [upgrade], serving: both, status: async () => status(), heartbeat: async () => beat() as never,
+      agents: async () => ({ [node]: { ...agent(), deployed: oldPair } as ApplyEnrollment }), held: () => undefined, now: () => 5_000,
+      settle: async (input) => { settled.push(input); return "committed"; }, approval: { sha, resendable: () => false } });
+    expect(out.notes.get(service)).toBe("settled");
+    expect(settled).toMatchObject([{ row: upgrade, members: [{ node, entry: { deployed: pair, credentialGeneration: 1 } }] }]);
+  });
+
   it("settles a landed edge row (no versioned node new in the slot) on the Worker's readback alone", async () => {
     const edge = { ...slot, nodes: [{ node, configHash: pair.configHash }] };
     const edgeHash = createHash("sha256").update(canonicalJson({ ...edge, verifiers: {} })).digest("hex");
