@@ -7,7 +7,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { createAgentApplier, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
-import { planAgents, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
+import { PENDING_DUE, planAgents, SWITCHED_DUE, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
 import { StateBranchError } from "./state-branch.js";
 
@@ -175,7 +175,10 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
     else if (!t.due.has(key)) out.skipped.push({ op, reason: NOT_DUE });
     else if (!after) out.failed.push({ op, error: "Monitoring state could not be read back after the run: the outcome is unknown" });
     else if (op.kind === "monitoring-worker") {
-      const outcome = workerOutcome(op.key, built.pass, after.pending, after.switched);
+      // A resume trigger is judged by the journal (its row settled, its switch adopted and settled); any other by what
+      // the pass did for its service.
+      const resumed = op.reason.startsWith(PENDING_DUE) || op.reason.startsWith(SWITCHED_DUE);
+      const outcome = workerOutcome(op.key, built.pass, after.pending, after.switched, resumed);
       if (outcome === "done") out.applied.push(op);
       else if ("error" in outcome) out.failed.push({ op, error: outcome.error });
       else out.skipped.push({ op, reason: outcome.held });
@@ -196,8 +199,8 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
   return out;
 }
 
-function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>, switched?: ReadonlySet<string>):
-  "done" | { held: string } | { error: string } {
+function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>, switched?: ReadonlySet<string>,
+  resumed = false): "done" | { held: string } | { error: string } {
   const rollout = pass?.services.get(service);
   const detail = pass?.notes?.get(service) ?? pass?.reason ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
   if (pending.has(service)) {
@@ -220,8 +223,13 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
     return reasons.length && reasons.every((r) => r === "held") ? { held: "held: the Worker pass held the deployment" }
       : { error: `the Worker pass refused the deployment (${[...new Set(reasons)].join(", ") || pass.reason || "refused"})` };
   }
+  // Nothing deployed for the service: reported as such, never "applied".
+  if (!resumed && (!rollout || rollout.state === "unchanged")) return { held: NO_OP };
   return "done";
 }
+
+/** A Worker trigger op whose pass had nothing to deploy for its service (it already serves the reviewed config). */
+export const NO_OP = "no-op: the Worker pass had nothing to deploy for this service";
 
 export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps = {}): Provider<MonitoringObserved> {
   const transport = deps.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE;

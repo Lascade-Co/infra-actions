@@ -36,7 +36,7 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
   type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { describeOp, PENDING_DUE, PLAN_MISMATCH, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -454,7 +454,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const { credentialGenerations } = inputs;
     // Node by node: a planned change that differs from the fresh derivation holds that node (and its service's cohort);
     // the rest of the run proceeds. Holding everything stays the fail-safe when it cannot be settled per node.
-    const settled = reconcileChanges(run.ops, r.intent, holds, r.rederive);
+    const settled = reconcileChanges(run.ops, r.intent, holds, r.rederive,
+      (node) => desired.droplets.find((d) => d.name === node)?.monitoring?.service);
     if (!settled) return hold(APPLIER_HELD.ops);
     const { intent, skip } = settled;
     const approved = intent.approvedPlan;
@@ -730,7 +731,7 @@ async function approvedIntent(o: {
 /** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
 export const DUE = {
   pending: (generation: number) => `${PENDING_DUE} (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
-  switched: (generation: number) => `resume the cohort switch an earlier run left unjournaled (generation ${generation}): the Worker pass ` +
+  switched: (generation: number) => `${SWITCHED_DUE} (generation ${generation}): the Worker pass ` +
     "adopts and activates it on its members' evidence, or reports why not",
   worker: "deploy the reviewed Worker change: no agent change in this service",
   differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
@@ -803,8 +804,13 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
  * Returns the final derivation and, per planned op it does not run, why (naming the node and the op). undefined: the
  * divergence could not be settled node by node (the derivation itself became held), so the caller holds everything.
  */
+/** A planned agent change the approved plan derived at apply time no longer has (and holds nothing for): not run. */
+export const NOT_NEEDED = "no longer needed at apply time: the approved agent plan derived afresh has no change for this node";
+
 export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent, holds: Map<string, string>,
   rederive: (holds: ReadonlyMap<string, string>) => { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent },
+  /** The service each desired node belongs to: names a held node with no planned op as its siblings' cause. */
+  serviceOf: (node: string) => string | undefined = () => undefined,
 ): { intent: ReadyIntent; skip: Map<string, string> } | undefined {
   const plan = new Map(planned.filter((op) => op.kind === "agent-installation" && op.action !== "report").map((op) => [op.key, op]));
   const differs = new Map<string, string>();
@@ -836,7 +842,15 @@ export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent,
     if (cause) { skip.set(node, `held: ${cause}`); continue; }
     const service = serviceOfOp(op);
     const by = [...causes.keys()].filter((n) => n !== node && plan.get(n) && serviceOfOp(plan.get(n)!) === service);
-    skip.set(node, `held: its service's cohort is held at apply time${by.length ? `: ${by.join(", ")} changed between the plan and the apply` : ""}`);
+    // A node of the service held at apply time with no planned op of its own is a cause too, named with its reason.
+    const heldHere = [...intent.holds].filter(([n]) => n !== node && !plan.has(n) && service !== undefined && serviceOf(n) === service)
+      .map(([n, why]) => `${n} is held (${why})`);
+    if (!by.length && !heldHere.length && (service === undefined || !intent.heldServices.has(service))) {
+      skip.set(node, NOT_NEEDED);
+      continue;
+    }
+    const parts = [...(by.length ? [`${by.join(", ")} changed between the plan and the apply`] : []), ...heldHere];
+    skip.set(node, `held: its service's cohort is held at apply time${parts.length ? `: ${parts.join("; ")}` : ""}`);
   }
   return { intent, skip };
 }

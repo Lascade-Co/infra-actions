@@ -21,7 +21,7 @@ import type { ActivationJournal, DeployResult, PendingActivation } from "../../s
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
-  NOT_WANTED, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
+  NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { serviceContent } from "../../src/monitoring/worker-config.js";
@@ -1221,5 +1221,27 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     expect(note).toBe(why);
     if (why.startsWith("the journal")) expect(settled).toHaveLength(1);
     else expect(settled).toEqual([]);
+  });
+});
+
+describe("reconcileChanges: each planned op not run says why, naming the cause", () => {
+  type Intent = Parameters<typeof reconcileChanges>[1];
+  const W = workerName(1), W2 = workerName(2);
+  const opOf = (key: string) => ({ module: "monitoring", provider: "monitoring", kind: "agent-installation", key, droplet: key, action: "create",
+    before: null, after: { service: shop, step: "install", version: "1.2.3", configHash: "c".repeat(64) }, reason: "approved agent change" }) as PlanOp;
+  const intentOf = (o: { ops?: PlanOp[]; holds?: [string, string][]; held?: string[] }) =>
+    ({ ops: o.ops ?? [], holds: new Map(o.holds ?? []), heldServices: new Set(o.held ?? []), approvedPlan: {} }) as unknown as Intent;
+  const serviceOf = (n: string) => ([shop, W, W2].includes(n) ? shop : undefined);
+
+  it("names a held node of the service that had no planned op as its siblings' cause", () => {
+    const r = reconcileChanges([opOf(shop)], intentOf({ holds: [[W2, "agent is outside the ready, allowed installer scope"]], held: [shop] }), new Map(),
+      () => { throw new Error("no rederive"); }, serviceOf)!;
+    expect(r.skip.get(shop)).toBe(`held: its service's cohort is held at apply time: ${W2} is held (agent is outside the ready, allowed installer scope)`);
+  });
+
+  it("says a planned op the fresh plan no longer needs is not needed, not held", () => {
+    const r = reconcileChanges([opOf(shop), opOf(W)], intentOf({ ops: [opOf(W)] }), new Map(), () => { throw new Error("no rederive"); }, serviceOf)!;
+    expect(r.skip.get(shop)).toBe(NOT_NEEDED);
+    expect(r.skip.has(W)).toBe(false);
   });
 });

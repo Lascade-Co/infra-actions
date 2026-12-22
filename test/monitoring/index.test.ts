@@ -5,9 +5,9 @@ import type { DesiredState } from "../../src/core/desired.js";
 import type { PlanOp, RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
-import { AgentTransportDisabledError, createMonitoringProvider, NOT_DUE, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
+import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "../../src/monitoring/index.js";
-import { AGENT_GUARD_REASON, TRANSPORT_CLOSED_HOLD, type AgentDue, type AgentGate, type AgentRecordWork } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, PENDING_DUE, SWITCHED_DUE, TRANSPORT_CLOSED_HOLD, type AgentDue, type AgentGate, type AgentRecordWork } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, expected, fixture, now, shop } from "./fake-transport.js";
 
@@ -92,7 +92,8 @@ describe("the applier-only work: trigger ops (U3)", () => {
   };
 
   it("the plan turns due Worker work into its service's update op (in place of its report row), and apply builds the applier for it", async () => {
-    const { r, plan, result } = await run({ gate: gate(), built: { triggers: triggers([`monitoring-worker:${shop}`]), pass: pass("unchanged") } });
+    const { r, plan, result } = await run({ gate: gate(), built: { triggers: triggers([`monitoring-worker:${shop}`]),
+      pass: pass("deployed", [[shop, { state: "activated" }]]) } });
     const op = changes(plan.ops);
     expect(op.map((x) => [x.kind, x.key, x.action, x.reason])).toEqual([["monitoring-worker", shop, "update", worker]]);
     expect(plan.ops.filter((x) => x.kind === "monitoring-worker" && x.key === shop)).toHaveLength(1);
@@ -116,9 +117,22 @@ describe("the applier-only work: trigger ops (U3)", () => {
       ["failed", `activation pending: still unresolved after this run (activation-pending); see the runbook's "If an agent rollout stops midway"`]],
     ["no pass", undefined, [], ["failed", "the Worker pass did not run"]],
     ["settled, with nothing pending", pass("unchanged", [[shop, { state: "activated" }]]), [], ["applied"]],
+    ["the pass did nothing for the service", pass("unchanged"), [], ["skipped", NO_OP]],
+    ["the pass left the service unchanged", pass("deployed", [[shop, { state: "unchanged" }]]), [], ["skipped", NO_OP]],
   ] as const)("reports a Worker trigger op from what the run left: %s", async (_name, result, pending, row) => {
     const got = await run({ gate: gate(), built: { triggers: triggers([`monitoring-worker:${shop}`], { pending: [...pending] }), ...(result ? { pass: result } : {}) } });
     expect(rowOf(got.result, "monitoring-worker")).toEqual(row);
+  });
+
+  it("a resume trigger is done when the journal no longer has its row or switch, even if the pass itself deployed nothing", async () => {
+    const resume = { worker: new Map([[shop, `${PENDING_DUE} (generation 2): synthetic`]]), records: new Map() };
+    const settled = await run({ gate: gate(resume), built: { triggers: triggers([`monitoring-worker:${shop}`]), pass: pass("unchanged") } });
+    expect(rowOf(settled.result, "monitoring-worker")).toEqual(["applied"]);
+    const switching = { worker: new Map([[shop, `${SWITCHED_DUE} (generation 2): synthetic`]]), records: new Map() };
+    const left = await run({ gate: gate(switching), built: { triggers: { ...triggers([`monitoring-worker:${shop}`]),
+      after: async () => ({ pending: new Set<string>(), switched: new Set([shop]), agents: new Map() }) }, pass: pass("unchanged") } });
+    expect(rowOf(left.result, "monitoring-worker")).toEqual(["failed",
+      `switch unresolved: an earlier run's cohort switch is still unjournaled after this run (unchanged); see the runbook's "If an agent rollout stops midway"`]);
   });
 
   it("a record op is done only if the journal read back after the run shows it, never because nothing failed", async () => {
