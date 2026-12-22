@@ -79,9 +79,20 @@ export type InstallerRead =
  */
 export class InstallerReadShare {
   private read: InstallerRead | undefined;
-  /** A new plan round (the Cloudflare provider's observe starts): the last round's read is never used again. */
+  private attaches: ReadonlySet<string> | undefined;
+  /** A new plan round (the Cloudflare provider's observe starts): the last round's read and plan are never used again. */
   begin(): void {
     this.read = undefined;
+    this.attaches = undefined;
+  }
+  /** The nodes whose installer grant this round's Cloudflare plan attaches (its installerAttach change ops). */
+  planAttach(nodes: Iterable<string>): void {
+    this.attaches = new Set(nodes);
+  }
+  /** This round's planned attaches; undefined when Cloudflare planned none this round. Only a plan's prediction: the
+   * applier's fresh read at apply time decides, never this. */
+  attaching(): ReadonlySet<string> | undefined {
+    return this.attaches;
   }
   publish(read: InstallerRead): void {
     this.read = read;

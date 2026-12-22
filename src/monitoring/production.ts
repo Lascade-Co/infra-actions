@@ -374,7 +374,15 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (!source) return { held: ctx.mode === "apply" ? NO_APPROVED_RUN : NO_PROPOSED_COMMIT };
     const s = await state();
     if (!s || !(await readBootstrap(s))) return { held: `held: ${notConfigured([BOOTSTRAP_FILE])}` };
-    const r = await approvedIntent({ state: s, storage: (service) => rolloutStorage(s, service), desired, access: read.access,
+    // A first install in the apply that attaches the grant: a node whose installer grant this round's Cloudflare plan
+    // attaches (and no block) is planned as if derived. Only the plan predicts: the applier reads access afresh, and a
+    // node whose attach did not happen is then held with its service (reconcileChanges).
+    const access = new Map(read.access);
+    for (const node of seams.installerReads?.attaching() ?? []) {
+      const a = access.get(node);
+      if (a && a.block === undefined && !a.derived) access.set(node, { ...a, derived: true });
+    }
+    const r = await approvedIntent({ state: s, storage: (service) => rolloutStorage(s, service), desired, access,
       holds: read.holds ?? new Map(), approvedSha: source.sha, head: source.head, ...(source.base ? { base: source.base } : {}),
       roster: "plan" });
     if (r.status === "held") return { held: r.reason };

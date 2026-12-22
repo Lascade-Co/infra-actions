@@ -1830,33 +1830,62 @@ describe("the production applier", () => {
       }
     });
 
-    it("a first install with no grant yet: the apply that attaches it installs nothing, and the next apply installs", async () => {
+    /** No grant anywhere yet: no record, no link. attach() is what this run's Cloudflare stage does before monitoring. */
+    async function noGrant(h: Awaited<ReturnType<typeof harness>>, names: readonly string[]) {
+      const links = new Map(h.cfApps.map((a) => [a.id!, structuredClone(a.policies!)]));
+      for (const app of h.cfApps) app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+      await h.state.transaction(async (tx) => { for (const n of names) await tx.delete(installerFile(n)); });
+      h.events.length = 0;
+      return async () => {
+        for (const app of h.cfApps) app.policies = structuredClone(links.get(app.id!)!);
+        await h.state.transaction(async (tx) => {
+          for (const n of names) await tx.put(installerFile(n), { v: 1, node: n, appId: `app-${label(n)}`, policyId: POLICY_ID, principalId: tokenId, attached: true, revoked: false });
+        });
+        h.events.length = 0;
+      };
+    }
+    /** The round's share as the Cloudflare provider leaves it: its read (no grant) and the attaches its plan makes. */
+    async function cloudflareRound(h: Awaited<ReturnType<typeof harness>>, attaches: readonly string[]) {
+      const installerReads = new InstallerReadShare();
+      installerReads.publish({ records: (await readInstallerRecords(h.state)).records, apps: structuredClone(h.cfApps), policies: [installerPolicy()] });
+      installerReads.planAttach(attaches);
+      return installerReads;
+    }
+
+    it("a first install happens in the apply that attaches the grant: the plan expects the attach, and the applier finds it", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         const names = [shop, W1];
-        // No grant anywhere yet: no record, no link (the Cloudflare module attaches and records it in the same apply).
-        const links = new Map(h.cfApps.map((a) => [a.id!, structuredClone(a.policies!)]));
-        for (const app of h.cfApps) app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
-        await h.state.transaction(async (tx) => { for (const n of names) await tx.delete(installerFile(n)); });
-        h.events.length = 0;
-        const attach = async () => {
-          for (const app of h.cfApps) app.policies = structuredClone(links.get(app.id!)!);
-          await h.state.transaction(async (tx) => {
-            for (const n of names) await tx.put(installerFile(n), { v: 1, node: n, appId: `app-${label(n)}`, policyId: POLICY_ID, principalId: tokenId, attached: true, revoked: false });
-          });
-          h.events.length = 0;
-        };
-        const first = await h.planApply(sha, head(), head(names), { between: attach });
-        expect(first.ready).toEqual([]);
-        for (const op of first.plan.ops.filter((x) => x.kind === "agent-installation")) {
-          expect(op.reason).toMatch(/no installer grant on the node yet: the apply that attaches it installs nothing, the next one installs: would install/);
-        }
-        expect(first.result).toBeUndefined();
-        expect(h.given()).toBeUndefined();
-        const next = await h.planApply(sha, head(), head(names));
-        expect(changeRows(next.plan.ops)).toEqual(names.map((n) => [n, "create"]));
-        expect(next.result!.failed).toEqual([]);
+        const attach = await noGrant(h, names);
+        // check plans it the same way: the Cloudflare plan of the PR attaches both grants.
+        const check = await h.planApply(sha, head(), head(names), { mode: "check", seams: { installerReads: await cloudflareRound(h, names) } });
+        expect(changeRows(check.plan.ops)).toEqual(names.map((n) => [n, "create"]));
+        const r = await h.planApply(sha, head(), head(names), { seams: { installerReads: await cloudflareRound(h, names) }, between: attach });
+        expect(r.ready).toEqual(check.ready);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual(names);
         expect(h.events).toEqual(installEvents(names));
+      });
+    });
+
+    it("a planned attach that did not happen holds only that node's service; a node the plan attaches no grant for is held, saying when it installs", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        await noGrant(h, names);
+        // The Cloudflare stage failed before attaching: the applier's fresh read finds no grant.
+        const r = await h.planApply(sha, head(), head(names), { seams: { installerReads: await cloudflareRound(h, names) } });
+        expect(changeRows(r.plan.ops)).toEqual(names.map((n) => [n, "create"]));
+        expect(r.result!.applied).toEqual([]);
+        expect(r.result!.skipped.map((x) => x.reason)).toEqual(names.map((n) =>
+          `held: the planned create (install 1.2.3) of ${n} is not in the approved agent plan at apply time: agent is outside the ready, allowed installer scope`));
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([]);
+        // A round whose Cloudflare plan attaches no grant (say it is held there): no change op, and the row says why.
+        const none = await h.planApply(sha, head(), head(names), { seams: { installerReads: await cloudflareRound(h, []) } });
+        expect(none.ready).toEqual([]);
+        for (const op of none.plan.ops.filter((x) => x.kind === "agent-installation")) {
+          expect(op.reason).toMatch(/no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant: would install/);
+        }
       });
     });
   });

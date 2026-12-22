@@ -186,6 +186,25 @@ describe("installer grants: the rollout switch", () => {
     }
   });
 
+  it("shares the installer attaches it plans with the monitoring plan of the same round, in apply and check", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    for (const check of [false, true]) {
+      const share = new InstallerReadShare();
+      const r = await run(f, state, { share, check });
+      expect(r.plan.ops.filter((op) => op.ids?.["installerAttach"] !== undefined).map((op) => op.droplet)).toEqual([A]);
+      expect([...share.attaching() ?? []]).toEqual([A]);
+      // A new round starts empty: last round's plan is never used again.
+      share.begin();
+      expect(share.attaching()).toBeUndefined();
+    }
+    // Nothing attaches with the switch off, so nothing is shared as attaching.
+    const off = new InstallerReadShare();
+    await run(f, state, { share: off, rollout: false });
+    expect([...off.attaching() ?? []]).toEqual([]);
+  });
+
   it("the transport closed never blocks people changes or a recorded attachment: they proceed as with it open", async () => {
     const { f, state } = await attached();
     const files = structuredClone([...state.files]);

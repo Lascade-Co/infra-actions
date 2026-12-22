@@ -111,8 +111,9 @@ export type AgentGate =
 
 /** Every agent row while the approved agent plan's change ops differ from the ones this plan would make. */
 export const PLAN_MISMATCH = "held: the planned agent changes do not match the approved agent plan";
-/** Added to the hold of a node with no installer grant yet: the apply that attaches it plans before the attach. */
-const GRANT_PENDING = "no installer grant on the node yet: the apply that attaches it installs nothing, the next one installs";
+/** Added to the hold of a node with no installer grant yet: its install is planned in the round whose Cloudflare plan
+ * attaches the grant (a held attach, or one another hold blocks, plans no install). */
+const GRANT_PENDING = "no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant";
 
 export type AgentStep = "install" | "upgrade" | "config";
 

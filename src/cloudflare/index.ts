@@ -2,7 +2,7 @@
 
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import { DEFERRABLE_CODES, type Diagnostic } from "../core/diagnostics.js";
-import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
+import { isChange, type ApplyResult, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunResultsWriter } from "../core/plan.js";
 import { monitoringRelevant, TRANSPORT_CLOSED_HOLD } from "../monitoring/index.js";
 import { installerFile, parseInstallerRecord, putAttachedRecord, putRevokedRecord, readInstallerRecords, type InstallerRecord } from "../monitoring/installer-records.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -347,7 +347,11 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
     diff: (desired, observed) => {
       results?.publishCloudflare(undefined);
       planned = desired;
-      return planCloudflare(desired, observed);
+      const plan = planCloudflare(desired, observed);
+      // The monitoring plan of this round predicts a first install on a node whose grant this plan attaches (U1).
+      installer?.share?.planAttach(plan.ops.flatMap((op) =>
+        isChange(op) && op.ids?.["installerAttach"] !== undefined && op.droplet ? [op.droplet] : []));
+      return plan;
     },
     apply: async (ops, observed) => {
       results?.publishCloudflare(undefined);

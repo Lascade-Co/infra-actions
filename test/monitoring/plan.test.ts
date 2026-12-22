@@ -252,7 +252,7 @@ describe("planAgents: the open agent gate (AgentObserved.gate)", () => {
     expect(held(a)).toEqual(["report", "create"]);
     expect(a!.reason).toBe("held: agent release or architecture is unverified: would install agent 1.2.3");
     expect(held(b)).toEqual(["report", "create"]);
-    expect(b!.reason).toMatch(/^held: not a change in the approved agent plan; no installer grant on the node yet: the apply that attaches it installs nothing, the next one installs: would install agent 1\.2\.3$/);
+    expect(b!.reason).toMatch(/^held: not a change in the approved agent plan; no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant: would install agent 1\.2\.3$/);
     // No Worker cohort without a change in it.
     expect(plan.ops.filter((op) => op.kind === "monitoring-worker")).toEqual([]);
   });
