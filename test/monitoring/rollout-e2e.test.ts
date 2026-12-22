@@ -18,7 +18,7 @@ import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from
 import { installerFile, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import { resolveMonitoring } from "../../src/monitoring/resolve.js";
 import {
-  APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, removalCleanup, removalStorage,
+  APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
   WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { createMonitoringProvider, notConfigured } from "../../src/monitoring/index.js";
@@ -2115,6 +2115,40 @@ describe("the production applier", () => {
         const after = await h.planApply(sha2, head(), head(), { mode: "check" });
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("contains an unresendable pending activation to its own service: the other service installs, the run still fails", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        // Two services: shop's (shop) and worker-1's own (W1). shop's activation is lost on the way.
+        const h = await harness(c, { own: [W1] });
+        const own = { own: [W1] };
+        h.control.dropActivate = true;
+        await h.planApply(sha, head([W1], own), head([shop, W1], own));
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha });
+        h.control.dropActivate = false;
+        // The later commit changes shop's settings: it no longer wants the pending slot, so the pass cannot resend it.
+        const next = head([], own);
+        next.monitoringProfiles["web"]!.diagnostics.traces = { enabled: false, slow_request_seconds: 7 };
+        const shopSlots = () => h.serving().config.services.filter((x) => x.service === shop);
+        const shopKeys = () => h.serving().verifiers.filter((k) => k.service === shop);
+        const before = { slots: structuredClone(shopSlots()), keys: structuredClone(shopKeys()) };
+        h.events.length = 0;
+        const later = await h.planApply(sha2, next, head([W1], own));
+        expect(triggers(later.plan.ops)).toEqual([["agent-installation", W1, "create", "approved agent change"],
+          ["monitoring-worker", shop, "update", DUE.pending(1)]]);
+        // W1's own service installs; shop's row fails and keeps the run failing.
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", W1]]);
+        expect(later.result!.failed.map((f) => [f.op.kind, f.op.key, f.error])).toEqual([["monitoring-worker", shop,
+          `activation pending: still unresolved after this run (${NOT_WANTED}); see the runbook's "If an agent rollout stops midway"`]]);
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([`ssh status ${W1}`, `ssh install ${W1}`]);
+        expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
+        // shop's slots and verifiers are carried byte for byte; its row stays pending; W1 is committed.
+        expect(shopSlots()).toEqual(before.slots);
+        expect(shopKeys()).toEqual(before.keys);
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha });
+        expect(await c.status(W1)).toMatchObject({ generation: 1, candidate: null });
         expect(h.unexpected).toEqual([]);
       });
     });

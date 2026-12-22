@@ -21,7 +21,7 @@ import type { ActivationJournal, DeployResult, PendingActivation } from "../../s
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
-  resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
+  NOT_WANTED, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
@@ -1111,7 +1111,7 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
       status: async () => ("status" in o ? o.status : status()),
       heartbeat: async () => ("beat" in o ? o.beat : beat()) as never,
       agents: async () => o.agents ?? { [node]: agent() },
-      held: () => o.held, now: () => 5_000,
+      held: () => o.held, now: () => 5_000, approval: { sha, resendable: () => false },
       settle: async (input: unknown) => { settled.push(input); return o.result ?? "committed"; },
     });
     return { note: out.get(service), settled };
@@ -1142,8 +1142,8 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     const out = await resumeActivations({
       pending: o.pending ?? [], serving, status: async () => o.status ?? preparedStatus(), heartbeat: async () => beat() as never,
       agents: async () => o.agents ?? { [node]: agent() }, held: () => o.held, now: () => 5_000, settle: async () => "committed",
-      adopt: { services: [service], approvedSha: "f".repeat(40), resendable: () => o.resendable ?? true,
-        begin: async (r, nodes) => { begun.push([r, nodes]); return o.begin ?? "begun"; } },
+      approval: { sha: "f".repeat(40), resendable: () => o.resendable ?? true },
+      adopt: { services: [service], begin: async (r, nodes) => { begun.push([r, nodes]); return o.begin ?? "begun"; } },
     });
     return { note: out.notes.get(service), proofs: out.proofs.get(service), begun };
   }
@@ -1155,6 +1155,9 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     // Journaled close-out proofs are the Worker pass's own resend.
     const marked = await resume({ pending: [{ ...row, closeOutProofs: [{ node, bootId: "boot-1", switchedAt: startedAt }] }] });
     expect(marked).toMatchObject({ note: "the activation has not landed: the Worker pass resends its journaled activation", proofs: undefined });
+    // Another approval's row this commit no longer wants is never sent.
+    expect(await resume({ pending: [{ ...row, approvedSha: "e".repeat(40) }], resendable: false }))
+      .toMatchObject({ note: NOT_WANTED, proofs: undefined });
     // A switch that predates the candidate's preparation is no proof of running it.
     expect((await resume({ pending: [row], status: preparedStatus({ candidate: { generation: 4, hash, preparedAt: 1_500,
       heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } } }) })).proofs).toBeUndefined();

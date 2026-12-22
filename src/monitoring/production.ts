@@ -575,7 +575,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined) ??
         (resumable(intent.holds.get(node)) ? undefined : intent.holds.get(node)),
       settle: (input) => session.settleLanded(input),
-      ...(only ? {} : { adopt: { services: roster.map((r) => r.service), approvedSha, resendable,
+      approval: { sha: approvedSha, resendable },
+      ...(only ? {} : { adopt: { services: roster.map((r) => r.service),
         begin: (row: PendingActivation, nodes: string[]) => session.adoptSwitched(row, nodes) } }),
     });
     const first = await resume(serving);
@@ -836,6 +837,8 @@ export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent,
 }
 
 type Member = { node: string; expected: NonNullable<ApplyEnrollment["transition"]>; entry: ApplyEnrollment };
+/** A not-landed activation this commit's desired Worker config no longer matches: never sent for another slot. */
+export const NOT_WANTED = "the activation has not landed, and this commit no longer wants its slot: it is resent once a commit wants exactly that slot again";
 
 /**
  * Resumes, from verified evidence only, every activation an earlier run (of any approval) left unresolved, failing closed:
@@ -857,9 +860,10 @@ export async function resumeActivations(o: {
   held: (node: string) => string | undefined;
   settle: (input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: null }; members: Member[] }) => Promise<string>;
   now: () => number;
-  /** Services to look at for an unjournaled switch (adopt), with this approval and its desire for the exact slot. */
-  adopt?: { services: readonly string[]; approvedSha: string; resendable: (service: string, entry: ServiceConfig) => boolean;
-    begin: (row: PendingActivation, nodes: string[]) => Promise<string> };
+  /** This approval, and whether it desires exactly a given slot: only then is a not-landed activation sent or adopted. */
+  approval: { sha: string; resendable: (service: string, entry: ServiceConfig) => boolean };
+  /** Services to look at for an unjournaled switch (adopt). */
+  adopt?: { services: readonly string[]; begin: (row: PendingActivation, nodes: string[]) => Promise<string> };
 }): Promise<{ notes: Map<string, string>; proofs: Map<string, ActivationProof[]> }> {
   const notes = new Map<string, string>(), proofs = new Map<string, ActivationProof[]>();
   const slotOf = (service: string, generation: number | null) =>
@@ -915,6 +919,10 @@ export async function resumeActivations(o: {
     const prepared = st.candidate?.generation === row.generation && st.candidate.hash === row.hash &&
       st.generation === row.previous && st.activeHash === row.previousHash;
     if (!landed && !prepared) { notes.set(service, "the activation has not landed"); continue; }
+    if (prepared && row.approvedSha !== o.approval.sha && !o.approval.resendable(service, slot)) {
+      notes.set(service, NOT_WANTED);
+      continue;
+    }
     if (prepared && row.closeOutProofs) { notes.set(service, "the activation has not landed: the Worker pass resends its journaled activation"); continue; }
     const members = await prove(service, slot, row.previous, landed ? raw?.["heartbeats"] : st.candidate!.heartbeats, row.generation);
     if (typeof members === "string") { notes.set(service, members); continue; }
@@ -944,7 +952,7 @@ export async function resumeActivations(o: {
       notes.set(service, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared");
       continue;
     }
-    if (!o.adopt!.resendable(service, slot)) {
+    if (!o.approval.resendable(service, slot)) {
       notes.set(service, "an earlier run's switch is unresolved: this commit does not want its candidate");
       continue;
     }
@@ -953,7 +961,7 @@ export async function resumeActivations(o: {
     const built = proofsOf(members, st.candidate.preparedAt);
     if (!built) { notes.set(service, "an earlier run's switch is unresolved: a member's switch predates its candidate"); continue; }
     const row: PendingActivation = { service, generation, hash: st.candidate.hash, previous: st.generation, previousHash: st.activeHash,
-      approvedSha: o.adopt!.approvedSha };
+      approvedSha: o.approval.sha };
     const begun = await o.adopt!.begin(row, members.map((m) => m.node)).catch(() => "unknown");
     if (begun !== "begun") { notes.set(service, `an earlier run's switch is unresolved: the journal did not adopt it (${begun})`); continue; }
     proofs.set(service, built);
