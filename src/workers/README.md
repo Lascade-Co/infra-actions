@@ -1,6 +1,6 @@
 # workers: Cloudflare Workers' hostnames and logins
 
-Each `workers/<name>.yaml` decides one Worker's custom domains and the Access apps in front of them. The Worker is deployed by its own project: the tool never uploads code. What the file means to the people who write it is in the root [README](../../README.md#the-worker-file); this is how the module works. It runs last, so a Worker change that fails stops no other module.
+Each `workers/<name>.yaml` decides one Worker's custom domains and the Access apps in front of them. The Worker is deployed by its own project: this module never uploads code. What the file means to the people who write it is in the root [README](../../README.md#the-worker-file); this is how the module works. It runs last, so a Worker change that fails stops no other module.
 
 With no Worker file in the head or the base and `protect_worker_previews` off, it makes no request, plans nothing and reports nothing (`workersInUse`).
 

@@ -14,7 +14,7 @@
 //        stops neither the snapshot write nor a check's OneUptime invites.
 //   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
 //        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
-//        monitoring module (last) to read. check and drift get neither; given a full --commit they
+//        monitoring module (after them) to read. check and drift get neither; given a full --commit they
 //        get ctx.proposed instead (the commit and its checkouts, for read-only planning only).
 //   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
 //        last observed droplets: drift whenever the droplets were observed, apply only when nothing

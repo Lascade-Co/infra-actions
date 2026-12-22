@@ -80,7 +80,7 @@ const FLAT_DATA = [
 ] as const;
 
 function flatLayout(spec: (typeof FLAT_DATA)[number], file: string): Diagnostic {
-  if (file === spec.dir) {
+  if (spec.kind === "worker" && file === spec.dir) {
     // Ignored, it would make every file of the folder seem to be gone.
     return { level: "error", code: "layout", file, message: `${spec.dir} must be a folder of ${spec.format}.yaml files, not a file: move it into ${spec.dir}/ or remove it` };
   }
@@ -104,7 +104,7 @@ export async function readInfraDir(dir: string): Promise<{ files: InfraFiles; di
     if (st.isSymbolicLink()) {
       diagnostics.push({ level: "error", code: "layout", file: rel, message: "symlinks are not allowed in the infra repo" });
     } else if (flat && rel === flat.dir && !st.isDirectory()) {
-      diagnostics.push(flatLayout(flat, rel));
+      diagnostics.push(flat.kind === "worker" ? flatLayout(flat, rel) : { level: "error", code: "layout", file: rel, message: "not a directory" });
     } else if (flat && rel !== flat.dir && (st.isDirectory() || !flat.re.test(rel))) {
       if (!st.isFile() || !IGNORED_NAMES.has(rel.slice(flat.dir.length + 1))) diagnostics.push(flatLayout(flat, rel));
     } else if (st.isDirectory()) {
