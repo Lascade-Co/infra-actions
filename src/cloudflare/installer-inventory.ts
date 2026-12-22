@@ -14,13 +14,14 @@
 //   revocation. Any other record is held, never attached from, adopted or marked revoked. A detaching record (attached:false, the removal's write-ahead mark) only
 //   ever moves toward detach and completion: it is held too, never attached from.
 import { createHash } from "node:crypto";
-import type { DesiredDroplet } from "../core/desired.js";
+import { optedOut, type DesiredDroplet } from "../core/desired.js";
 import { flattenName } from "../core/naming.js";
 import { canonicalJson } from "../monitoring/canonical-json.js";
 import type { InstallerRecord } from "../monitoring/installer-records.js";
 import type { AgentAccess } from "../monitoring/plan.js";
+import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import { appDestinations, appDomains, isOwnedApp, lc } from "./bodies.js";
-import { installerPolicyShape, ruleToken, type InstallerAuthority } from "./installer-access.js";
+import { installerPolicyShape, ruleToken, verifiedInstallerApp, type InstallerAuthority } from "./installer-access.js";
 import type { AccessApp, AccessPolicy } from "./types.js";
 
 export interface InstallerInputs {
@@ -42,8 +43,12 @@ export interface InstallerView {
   /** Recorded revocations and attachments affirmatively found gone. */
   revoked: Set<string>;
   /** For a revoked node whose one owned SSH app carries no link to the recorded policy: the keep row under which
-   * people and group writes proceed with the link kept absent (never re-added). */
+   * people and group writes proceed with the link kept absent (never re-added). For a re-added node (below): the keep
+   * row under which they proceed with the link left exactly as it is (never used, adopted, recorded or removed). */
   revokedKeep: Map<string, InstallerAuthority>;
+  /** Revoked nodes whose installer link a person put back by hand, verifiably the installer policy alone on the node's
+   * one owned SSH app: contained to the node (it stays revoked), a security finding (a deferred error). */
+  readded: Set<string>;
   /** Records whose attachment was found gone this read, as read: apply marks each revoked. */
   newlyRevoked: Map<string, InstallerRecord>;
   /** Nodes whose SSH app carries an installer link with no record. The row, when the link is verifiably the
@@ -58,6 +63,44 @@ export interface InstallerView {
   heldRecords: Map<string, { why: keyof typeof RECORD_HOLDS; record: InstallerRecord; gate?: InstallerAuthority; keep?: InstallerAuthority }>;
   /** The one account policy a new derived grant attaches, when exactly one exists. */
   policyId?: string;
+}
+
+/** One installer read: the records in Monitoring state and complete reads of the account's Access apps and reusable
+ * policies, or why it could not be made (names only). */
+export type InstallerRead =
+  | { records: ReadonlyMap<string, InstallerRecord>; apps: readonly AccessApp[]; policies: readonly AccessPolicy[] }
+  | { unread: string };
+
+/**
+ * The installer read of one plan round, made once by the Cloudflare provider's observe and classified again, the same
+ * way (installerView), by the monitoring inventory that observes after it. So monitoring and Cloudflare never disagree
+ * on a node's installer access: a link removed between two reads, or one read failing while the other succeeds, can
+ * no longer make one hold what the other trusts. The applier's own fresh read (apply time) does not use it.
+ */
+export class InstallerReadShare {
+  private read: InstallerRead | undefined;
+  private attaches: ReadonlySet<string> | undefined;
+  /** A new plan round (the Cloudflare provider's observe starts): the last round's read and plan are never used again. */
+  begin(): void {
+    this.read = undefined;
+    this.attaches = undefined;
+  }
+  /** The nodes whose installer grant this round's Cloudflare plan attaches (its installerAttach change ops). */
+  planAttach(nodes: Iterable<string>): void {
+    this.attaches = new Set(nodes);
+  }
+  /** This round's planned attaches; undefined when Cloudflare planned none this round. Only a plan's prediction: the
+   * applier's fresh read at apply time decides, never this. */
+  attaching(): ReadonlySet<string> | undefined {
+    return this.attaches;
+  }
+  publish(read: InstallerRead): void {
+    this.read = read;
+  }
+  /** This round's read; undefined when Cloudflare made none (monitoring then reads for itself). */
+  current(): InstallerRead | undefined {
+    return this.read;
+  }
 }
 
 /** Only the fields that decide who matches: read-only metadata (app_count, timestamps) never enters a row, so
@@ -106,7 +149,7 @@ export const RECORD_HOLDS = {
 } as const;
 
 export function installerView(i: InstallerInputs): InstallerView {
-  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map(), revokedKeep: new Map() };
+  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map(), revokedKeep: new Map(), readded: new Set() };
   const principal = i.principalId ? lc(i.principalId) : undefined;
   const byName = new Map(i.droplets.map((d) => [d.name, d]));
   const candidates = principal ? i.policies.filter((p) => installerPolicyShape(p, principal)) : [];
@@ -124,10 +167,23 @@ export function installerView(i: InstallerInputs): InstallerView {
     view.revokedKeep.set(node, { node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal, attached: false,
       approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: accountPolicy(r.policyId, principal), held: true });
   };
+  /** A revoked record whose link is back on the node's one owned app, exactly the installer policy alone (re-added by hand):
+   * the keep row that leaves the link as it is. It never authorizes an attach, a detach, an adoption or any use. */
+  const readdedKeep = (node: string, r: InstallerRecord) => {
+    const host = sshHost(node, i.zoneNames);
+    const apps = host ? hostApps(i.apps, host) : [];
+    if (!host || !principal || apps.length !== 1) return;
+    const link = (apps[0]!.policies ?? []).filter((p) => p?.id === r.policyId);
+    if (link.length !== 1 || !installerPolicyShape(link[0]!, principal)) return;
+    view.readded.add(node);
+    view.revokedKeep.set(node, { node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal, attached: true,
+      approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: core(link[0]!), held: true });
+  };
   for (const [node, r] of i.records) {
     if (r.revoked) {
       view.revoked.add(node);
       absentKeep(node, r);
+      if (!view.revokedKeep.has(node)) readdedKeep(node, r);
       continue;
     }
     const host = sshHost(node, i.zoneNames);
@@ -141,7 +197,7 @@ export function installerView(i: InstallerInputs): InstallerView {
     // The removal's own detach on an opted-out node whose app is gone altogether: no attachment can remain and
     // nothing gates or quarantines the hostname, so the record is not held (its completion deletes it). A re-opt-in
     // still holds it until then.
-    if (!r.attached && !(d?.monitoring || d?.derivedInstaller) && bareHost(i.apps, host, r.appId)) continue;
+    if (!r.attached && optedOut(d) && bareHost(i.apps, host, r.appId)) continue;
     const why = !r.attached ? "detaching" as const
       : r.policyId !== view.policyId || apps.length !== 1 || apps[0]!.id !== r.appId ? "mismatch" as const : undefined;
     // Checked before revocation: a record that does not match is held as it is, never marked revoked.
@@ -221,7 +277,8 @@ export const INSTALLER_HOLDS = {
  * The monitoring module's view of one node's installer access, from the same classification: the access entry
  * (undefined: unknown) and a hold. A held node keeps its existing Worker entry as is (planAgents).
  *
- * `droplets` (the approved head) tells which nodes still want monitoring. Without it every node counts as wanted.
+ * `droplets` (the approved head) tells which nodes still want an agent (not optedOut, the definition monitoring uses
+ * too: an edge-only node no longer wants one). Without it every node counts as wanted.
  * A node that no longer wants it is being removed, and its removal must be able to finish:
  * - a detaching record (the removal's own write-ahead mark): the link still there, exactly the installer policy alone on
  *   the record's app, is derived access, so the removal detaches it again; the link affirmatively gone is no derived
@@ -239,7 +296,11 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   const apps = host ? hostApps(i.apps, host) : [];
   const independent = !!principal && independentOn(apps, principal);
   const d = i.droplets?.find((x) => x.name === node);
-  const wanted = !i.droplets || !!(d?.monitoring || d?.derivedInstaller);
+  // The shared opt-out definition (an edge-only node no longer wants an agent): its removal must be able to finish.
+  const wanted = !i.droplets || !optedOut(d);
+  // The checkout lists the installer token in the node's ssh list: an independent grant the Cloudflare plan counts as
+  // overlapping the attachment (installerDecision), even before it is live.
+  const listed = !!d?.sshTokens?.includes(INSTALLER_TOKEN);
   // No app of any kind on the hostname, in a complete read: nothing can grant access there.
   const bare = !!host && bareHost(i.apps, host);
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
@@ -267,7 +328,10 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
     // A rotated principal, an unreadable app, a link that is not exactly the installer policy, or a recorded
     // attachment that is neither present nor affirmatively gone: unknown, held.
     if (row.principalId !== principal || !ps || (link.length && !derived) || (row.attached && !derived)) return { hold: INSTALLER_HOLDS.unverified };
-    if (derived && independent) return { hold: INSTALLER_HOLDS.overlap };
+    if (derived && (independent || listed)) return { hold: INSTALLER_HOLDS.overlap };
+    // The node's one owned SSH app must be in the shape the plan verifies before it may write it: an app the Cloudflare
+    // plan quarantines (edited by hand, say) is unverified here too.
+    if (!host || apps.length !== 1 || apps[0]!.id !== row.appId || !verifiedInstallerApp(row, node, host, apps[0]!)) return { hold: INSTALLER_HOLDS.unverified };
     return { access: { derived, independent } };
   }
   // No record: no derived grant. Known only for a node with exactly one SSH app.

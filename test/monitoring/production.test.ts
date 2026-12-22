@@ -12,19 +12,21 @@ import type { DesiredState } from "../../src/core/desired.js";
 import type { InfraConfig } from "../../src/core/model.js";
 import { RunResults, type PlanOp, type RunContext, type RunMode } from "../../src/core/plan.js";
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
-import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
+import { CleanupError, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
 import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import {
-  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
-  TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
+  NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
+import { canonicalJson } from "../../src/monitoring/canonical.js";
+import { serviceContent } from "../../src/monitoring/worker-config.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
-import { access, config, desiredOf, enrolled, expected, fixture, now, shop, tokenId, workerName } from "./fake-transport.js";
+import { access, config, desiredOf, enrolled, expected, fixture, now, sha, shop, tokenId, workerName } from "./fake-transport.js";
 import { INSTALLER_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 
 const run = promisify(execFile);
@@ -122,7 +124,34 @@ async function plan(mode: RunMode, files: Record<string, unknown> | undefined, e
 
 const agentRows = (ops: readonly PlanOp[]) => ops.filter((op) => op.module === "monitoring");
 
-describe("production monitoring deps: gate closed", () => {
+describe("production monitoring deps: check with the switch on, over the real read-only state branch", () => {
+  it("plans the approved agent plan from a read-only StateBranch: the journal opens, nothing is written", async () => {
+    // The fixture as loaded (pilot() edits only the desired state, which the intent would refuse as not the head's).
+    const f = fixture();
+    const files = { "README.md": "state\n", [BOOTSTRAP_FILE]: bootstrap,
+      [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
+    const gh = fakeGitHub(files);
+    // Exactly what check.yml gives the plan: the state token and the switch, no monitoring secret.
+    const env = { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" };
+    const ctx: RunContext = { ...ctxOf("check", f.head, gh.fetch, f.observed.review),
+      proposed: { sha: "a".repeat(40), head: f.head, base: f.head } };
+    const deps = createProductionMonitoringDeps(ctx, env);
+    expect(deps.applier).toBeUndefined();
+    expect(deps.changes).toBeTypeOf("function");
+    const provider = createMonitoringProvider(ctx, deps);
+    const observed = await provider.observe(f.desired as DesiredState);
+    expect(observed.held).toBeUndefined();
+    // The gate is the approved plan itself, never a hold from a refused write (StateBranchError "readonly").
+    expect(observed.gate).toBeDefined();
+    expect(JSON.stringify(observed.gate)).not.toMatch(/readonly|could not be built/);
+    expect("held" in observed.gate!).toBe(false);
+    expect(gh.calls.length).toBeGreaterThan(0);
+    expect(gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+    expect(gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
+  });
+});
+
+describe("production monitoring deps: the switch and missing inputs", () => {
   it("check mode builds no applier and opens state read-only", async () => {
     const files = { "README.md": "state\n", [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
     for (const mode of ["check", "drift"] as const) {
@@ -201,19 +230,30 @@ describe("production monitoring deps: gate closed", () => {
     for (const op of agentRows(apply.plan.ops)) expect(op.reason).toBe(`monitoring is not configured: ${BOOTSTRAP_FILE}`);
   });
 
-  it("apply with all inputs still throws AgentTransportDisabledError when given an op", async () => {
+  it("apply with all inputs and the switch off: no change op, and a forged op is held by the applier before any read or write", async () => {
     const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv());
     expect(r.deps.missing).toEqual([]);
+    expect(r.deps.changes).toBeUndefined();
     expect(r.observed.held).toBeUndefined();
     const rows = agentRows(r.plan.ops);
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((op) => op.action === "report")).toBe(true);
     await expect(r.provider.apply([], r.observed)).resolves.toEqual({ module: "monitoring", applied: [], failed: [], skipped: [] });
-    await expect(r.provider.apply([{ ...rows[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
-    // The applier is built (apply, nothing missing) but the gated apply never calls it: no write, no Worker call.
-    expect(r.deps.applier).toBeTypeOf("function");
-    expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
-    expect(r.gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
+    const calls = [...r.gh.calls], cfCalls = [...r.gh.cfCalls];
+    const forged = { ...rows[0]!, action: "create" as const };
+    await expect(r.provider.apply([forged], r.observed)).resolves.toEqual({ module: "monitoring", applied: [], failed: [],
+      skipped: [{ op: forged, reason: APPLIER_HELD.switchOff }] });
+    expect(r.gh.calls).toEqual(calls);
+    expect(r.gh.cfCalls).toEqual(cfCalls);
+  });
+
+  it("apply with an input missing offers no applier: any op still throws AgentTransportDisabledError", async () => {
+    const env: Record<string, string> = { ...allEnv(), MONITORING_AGENTS_ENABLED: "true" };
+    delete env["MONITORING_SSH_KEY"];
+    const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, env);
+    expect(r.deps.applier).toBeUndefined();
+    expect(agentRows(r.plan.ops).every((op) => op.action === "report")).toBe(true);
+    await expect(r.provider.apply([{ ...agentRows(r.plan.ops)[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
   });
 
   it("holds every row, without failing observe, when state cannot be read or a file is malformed, naming only the error class", async () => {
@@ -380,7 +420,9 @@ describe("production monitoring deps: gate closed", () => {
     const SSH = `ssh-${shop}`, POLICY = "00000000-0000-4000-8000-0000000001bb";
     const link = { id: POLICY, name: "shared agent access", decision: "non_identity", reusable: true, include: [{ service_token: { token_id: tokenId } }] };
     const people = { id: "pol-people", name: "infra-sync: ssh-admins", decision: "allow", include: [{ email: { email: "admin@example.com" } }], precedence: 1 };
-    const app = (...policies: unknown[]) => ({ id: "app-shop", name: `infra-sync: ${SSH}`, type: "self_hosted", domain: SSH, policies });
+    // The shape the Cloudflare plan builds and verifies (installer-access.ts verified): an app in any other shape is held.
+    const app = (...policies: unknown[]) => ({ id: "app-shop", name: `infra-sync: ${SSH}`, type: "self_hosted", domain: SSH,
+      app_launcher_visible: false, session_duration: "24h", allow_authenticate_via_warp: true, policies });
     const record = (over: Record<string, unknown> = {}) => ({ v: 1, node: shop, appId: "app-shop", policyId: POLICY, principalId: tokenId, attached: true, revoked: false, ...over });
     const base = { "README.md": "state\n", [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
     const row = (r: Awaited<ReturnType<typeof plan>>) => agentRows(r.plan.ops).find((op) => op.key === shop)!;
@@ -603,6 +645,23 @@ describe("production monitoring deps: applier pieces", () => {
     expect(calls).toEqual(["serving", "fetch", "serving", "fetch", "serving", "fetch"]);
   });
 
+  it("removal cleanup errors keep their class: the step's own cause, or the Monitoring state error's code", async () => {
+    const failing = (e: Error) => removalCleanup({ credentials: { revokeFirst: async () => { throw e; } }, deploy: async () => { throw e; },
+      committed: async () => new Map(), serving: async () => undefined, held: new Set([workerName(1)]),
+      operator: { origin: "https://operator.example.test", readToken: "r", fetch: async () => { throw e; } }, rolloutEnabled: true, transportAvailable: true,
+      installer: { state: { read: async () => { throw e; } } as never, cf: {} as never, principalId: tokenId, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
+    const entry = { managed: true, service: shop, credentialGeneration: 0 } as ApplyEnrollment;
+    const held = failing(new Error("unused")).quiesce(workerName(1), entry);
+    await expect(held).rejects.toBeInstanceOf(CleanupError);
+    await expect(held).rejects.toThrow("cleanup pending: the node or its service is held");
+    const grant = failing(new StateBranchError("conflict", "synthetic conflict")).reconcileDerived(workerName(2), { derived: true, independent: false, revision: "r" }, "revoke");
+    await expect(grant).rejects.toBeInstanceOf(CleanupError);
+    await expect(grant).rejects.toThrow(/^cleanup pending: Monitoring state conflict$/);
+    // Anything else is thrown as it is: the applier reports its generic cleanup cause, never upstream text.
+    const other = new TypeError("synthetic upstream text");
+    await expect(failing(other).reconcileDerived(workerName(2), { derived: true, independent: false, revision: "r" }, "revoke")).rejects.toBe(other);
+  });
+
   it("adapts the credential store's 4-argument enrollment to the transport's 3-argument form", async () => {
     const seen: unknown[][] = [];
     const enrollment = transportEnrollment({ enrollment: async (...args) => { seen.push(args); return undefined; } }, new Map([[shop, "svc.example.com"]]));
@@ -699,7 +758,7 @@ describe("production monitoring deps: the applier", () => {
     expect(gh.calls).toEqual([]);
   });
 
-  it("holds, after reading only, when the planned changes are not the approved plan's, or the operator tokens are not the bootstrap's", async () => {
+  it("holds, after reading only, when the operator tokens are not the bootstrap's; a planned change the approved plan lacks holds only its node", async () => {
     // The bootstrap fixture's digests are not those of allEnv's synthetic tokens.
     const tokens = await built(on());
     expect(tokens.result.held).toBe(APPLIER_HELD.tokens);
@@ -712,9 +771,10 @@ describe("production monitoring deps: the applier", () => {
     f.desired = desiredOf(f.head);
     const gh = fakeGitHub({ [BOOTSTRAP_FILE]: { ...bootstrap, operatorDigests: digests }, [`rollout/${shop}.json`]: rollout({}) });
     const deps = createProductionMonitoringDeps(withResults(ctxOf("apply", f.head, gh.fetch, f.observed.review)), env);
-    // The planned install is not the approved plan's (the fixture's installer access is people-only: no install is approved).
+    // The planned install is not the approved plan's (the fixture's installer access is people-only: no install is
+    // approved). That holds only that node, not the run: the applier goes on (here to the Worker bundle, absent).
     const result = await deps.applier!({ desired: f.desired, ops: [op(shop)] });
-    expect(result.held).toBe(APPLIER_HELD.ops);
+    expect(result.held).toBe("monitoring is not configured: monitoring-worker/dist/worker.js");
     expect(gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
     expect(gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
     expect(JSON.stringify(result.held)).not.toContain(env["MONITORING_OPERATOR_TOKEN"]!);
@@ -954,9 +1014,9 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
     }
   });
 
-  it("carries this build's closed agent transport (AGENT_TRANSPORT_AVAILABLE), whatever the switch says", () => {
+  it("carries this build's open agent transport (AGENT_TRANSPORT_AVAILABLE), whatever the switch says", () => {
     const gh = fakeGitHub({});
-    expect(AGENT_TRANSPORT_AVAILABLE).toBe(false);
+    expect(AGENT_TRANSPORT_AVAILABLE).toBe(true);
     for (const env of [{}, { MONITORING_AGENTS_ENABLED: "true" }, { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" }]) {
       expect(createProductionInstallerDeps(ctx("apply", gh.fetch), env).transportAvailable).toBe(AGENT_TRANSPORT_AVAILABLE);
     }
@@ -973,5 +1033,284 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
     const none = createProductionInstallerDeps(ctx("apply", gh.fetch), {});
     expect(none.missing).toBe("INFRA_GH_TOKEN");
     expect(gh.calls).toEqual([]);
+  });
+});
+
+describe("dueWork: the applier-only work no agent change op triggers (U3)", () => {
+  type Intent = Parameters<typeof dueWork>[0]["intent"];
+  const intent = (o: { ops?: PlanOp[]; held?: string[]; forget?: string[]; wanted?: string[]; inventory?: [string, ApplyEnrollment][];
+    changes?: [string, unknown][] } = {}) => ({
+    ops: o.ops ?? [], heldServices: new Set(o.held ?? []), holds: new Map(),
+    approvedPlan: { sha, oneUptimeObserve: false, forget: new Set(o.forget ?? []), wanted: new Set(o.wanted ?? []), inventory: new Map(o.inventory ?? []),
+      changes: new Map(o.changes ?? []) },
+  }) as unknown as Intent;
+  const head = config(1), off = config(1);
+  delete off.droplets[0]!.file.monitoring;
+  const W = workerName(1);
+  const tomb = { managed: true, service: shop, credentialGeneration: 0, tombstone: true } as const;
+  const op = { module: "monitoring", provider: "monitoring", kind: "agent-installation", key: shop, droplet: shop, action: "create",
+    before: null, after: { service: shop }, reason: "approved agent change" } as PlanOp;
+
+  it("names each kind of due work, and nothing else", () => {
+    const pending = [{ service: "other.example.com", generation: 3, hash: "a".repeat(64), previous: 2, previousHash: "b".repeat(64), approvedSha: sha }];
+    const due = dueWork({ intent: intent({ forget: [W], wanted: [shop], inventory: [[shop, { ...enrolled(), ...tomb }], ["c.example.com", { ...tomb, service: "c.example.com" }]],
+      changes: [["c.example.com", { kind: "remove", held: true }]] }), base: off, head, pending, committed: new Map() });
+    expect(due.worker).toEqual(new Map([["other.example.com", DUE.pending(3)], [shop, DUE.worker]]));
+    expect(due.records).toEqual(new Map([[W, { action: "delete", record: "forget", reason: DUE.forget }], [shop, { action: "update", record: "cancel", reason: DUE.cancel }]]));
+    // A held removal already recording its tombstone is not due again; one with no tombstone yet is.
+    const fresh = dueWork({ intent: intent({ inventory: [["c.example.com", { managed: true, service: "c.example.com", credentialGeneration: 0 }]],
+      changes: [["c.example.com", { kind: "remove", held: true }]] }), head, committed: new Map([[shop, "a".repeat(64)]]), pending: [] });
+    expect(fresh.records).toEqual(new Map([["c.example.com", { action: "update", record: "opt-out", reason: DUE.optOut }]]));
+    // No reviewed base: no base-to-head change is inferred, so no Worker trigger but a pending row or a first deploy.
+    expect(fresh.worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), head, pending: [], committed: new Map() }).worker).toEqual(new Map());
+  });
+
+  it("a service with an agent change op, or a held service, has no Worker trigger: the change carries it, or the hold names it", () => {
+    for (const i of [intent({ ops: [op] }), intent({ held: [shop] })]) {
+      expect(dueWork({ intent: i, base: off, head, pending: [], committed: new Map() }).worker).toEqual(new Map());
+    }
+    // An unchanged agent service with a committed receipt has nothing due. A service gone from head has no trigger: the
+    // Worker pass retires a service only with its agents' removals, which carry it (an edge-only one is not retired).
+    expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
+  });
+
+  it("compares an edge-only service's committed content with what head publishes", () => {
+    const edge = config(1);
+    const file = edge.droplets[0]!.file;
+    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+      checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
+    const content = new Map([[shop, "0".repeat(64)]]);
+    // Published, its content differs: due.
+    expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker)
+      .toEqual(new Map([[shop, DUE.differs]]));
+    // An unpublished service has no desired content (desiredEdgeContent, worker-config.test.ts), so it is never compared.
+  });
+
+  it("never compares the committed content of a service with an agent (its agent changes carry it), nor without a base", () => {
+    const content = new Map([[shop, "0".repeat(64)]]);
+    expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
+  });
+
+  it("names a switch an earlier run left unjournaled (transitions, no pending row), even for its held service", () => {
+    const switching = { ...enrolled(), transition: { generation: 2, startedAt: now, candidate: expected } };
+    const due = dueWork({ intent: intent({ held: [shop], inventory: [[shop, switching]] }), base: head, head, pending: [],
+      committed: new Map([[shop, "a".repeat(64)]]) });
+    expect(due.worker).toEqual(new Map([[shop, DUE.switched(2)]]));
+    // A pending row names itself instead.
+    const pending = [{ service: shop, generation: 2, hash: "a".repeat(64), previous: 1, previousHash: "b".repeat(64), approvedSha: sha }];
+    expect(dueWork({ intent: intent({ held: [shop], inventory: [[shop, switching]] }), base: head, head, pending, committed: new Map() }).worker)
+      .toEqual(new Map([[shop, DUE.pending(2)]]));
+  });
+});
+
+describe("resumeActivations: a landed activation settled on affirmative evidence only", () => {
+  const node = workerName(1);
+  const service = shop;
+  const pair = { version: "1.2.3", configHash: "c".repeat(64) };
+  const slot = { service, generation: 4, mode: "shadow", nodes: [{ node, ...pair }], hosts: [] };
+  const verifiers = [{ service, generation: 4, node, sha256: "d".repeat(64) }];
+  const hash = createHash("sha256").update(canonicalJson({ ...slot, verifiers: { [node]: "d".repeat(64) } })).digest("hex");
+  const serving = { versionId: "v", config: { v: 1, services: [slot], tombstones: [] }, verifiers } as never;
+  const row: PendingActivation = { service, generation: 4, hash, previous: null, previousHash: null, approvedSha: sha };
+  const startedAt = 1_000;
+  const agent = (): ApplyEnrollment => ({ managed: true, service, credentialGeneration: 1,
+    transition: { generation: 4, startedAt, candidate: pair } } as ApplyEnrollment);
+  const status = (over: Record<string, unknown> = {}) => ({ installed: true, generation: 4, highWater: 4, activeHash: hash, candidate: null,
+    heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } }, ...over });
+  const beat = (over: Record<string, unknown> = {}) => ({ node, service, ...pair, bootId: "boot-1", at: 5_001, authenticated: true as const, ...over });
+
+  async function settle(o: { status?: Record<string, unknown> | undefined; beat?: ReturnType<typeof beat> | undefined; held?: string;
+    agents?: Record<string, ApplyEnrollment>; serving?: unknown; result?: string; row?: PendingActivation } = {}) {
+    const settled: unknown[] = [];
+    const { notes: out } = await resumeActivations({
+      pending: [o.row ?? row], serving: ("serving" in o ? o.serving : serving) as never,
+      status: async () => ("status" in o ? o.status : status()),
+      heartbeat: async () => ("beat" in o ? o.beat : beat()) as never,
+      agents: async () => o.agents ?? { [node]: agent() },
+      held: () => o.held, now: () => 5_000, approval: { sha, resendable: () => false },
+      settle: async (input: unknown) => { settled.push(input); return o.result ?? "committed"; },
+    });
+    return { note: out.get(service), settled };
+  }
+
+  it("settles a landed host cohort with each switched member's candidate pair and fresh authenticated heartbeat", async () => {
+    const { note, settled } = await settle();
+    expect(note).toBe("settled");
+    expect(settled).toEqual([{ row, worker: { generation: 4, activeHash: hash, candidate: null }, members: [{ node, expected: agent().transition,
+      entry: { managed: true, service, credentialGeneration: 1, deployed: pair, ready: { ...pair, bootId: "boot-1", active: true },
+        heartbeat: { ...pair, bootId: "boot-1", at: 5_001, authenticated: true } } }] }]);
+  });
+
+  it("hands the journal the Worker's status read again after the evidence, never a readback built from the row", async () => {
+    // The Worker moved on while the members were checked (a later candidate prepared): the journal gets that readback.
+    const reads = [status(), status({ highWater: 5, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 4_000, heartbeats: {} } })];
+    const settled: { worker: unknown }[] = [];
+    const out = await resumeActivations({ pending: [row], serving, status: async () => reads.shift(), heartbeat: async () => beat() as never,
+      agents: async () => ({ [node]: agent() }), held: () => undefined, now: () => 5_000, approval: { sha, resendable: () => false },
+      settle: async (input) => { settled.push(input); return "not-committed"; } });
+    expect(settled.map((x) => x.worker)).toEqual([{ generation: 4, activeHash: hash, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 4_000, heartbeats: {} } }]);
+    expect(out.notes.get(service)).toBe("the journal did not settle it (not-committed)");
+    // No second read: nothing is settled.
+    const none = await resumeActivations({ pending: [row], serving, status: (() => { let n = 0; return async () => (n++ ? undefined : status()); })(),
+      heartbeat: async () => beat() as never, agents: async () => ({ [node]: agent() }), held: () => undefined, now: () => 5_000,
+      approval: { sha, resendable: () => false }, settle: async () => { throw new Error("must not settle"); } });
+    expect(none.notes.get(service)).toBe("the Worker status could not be read");
+  });
+
+  it("settles a landed upgrade over a predecessor slot, its cohort the nodes new since that slot", async () => {
+    const oldPair = { version: "1.2.2", configHash: "b".repeat(64) };
+    const before = { ...slot, generation: 3, nodes: [{ node, ...oldPair }] };
+    const keys = [{ service, generation: 3, node, sha256: "d".repeat(64) }, ...verifiers];
+    const both = { versionId: "v", config: { v: 1, services: [before, slot], tombstones: [] }, verifiers: keys } as never;
+    const upgrade = { ...row, previous: 3, previousHash: "e".repeat(64) };
+    const settled: unknown[] = [];
+    const out = await resumeActivations({ pending: [upgrade], serving: both, status: async () => status(), heartbeat: async () => beat() as never,
+      agents: async () => ({ [node]: { ...agent(), deployed: oldPair } as ApplyEnrollment }), held: () => undefined, now: () => 5_000,
+      settle: async (input) => { settled.push(input); return "committed"; }, approval: { sha, resendable: () => false } });
+    expect(out.notes.get(service)).toBe("settled");
+    expect(settled).toMatchObject([{ row: upgrade, members: [{ node, entry: { deployed: pair, credentialGeneration: 1 } }] }]);
+  });
+
+  it("settles a landed edge row (no versioned node new in the slot) on the Worker's readback alone", async () => {
+    const edge = { ...slot, nodes: [{ node, configHash: pair.configHash }] };
+    const edgeHash = createHash("sha256").update(canonicalJson({ ...edge, verifiers: {} })).digest("hex");
+    const { note, settled } = await settle({ agents: {}, serving: { versionId: "v", config: { v: 1, services: [edge], tombstones: [] }, verifiers: [] },
+      row: { ...row, hash: edgeHash }, status: status({ activeHash: edgeHash }) });
+    expect(note).toBe("settled");
+    expect(settled).toMatchObject([{ members: [] }]);
+  });
+
+  const preparedStatus = (over: Record<string, unknown> = {}) => status({ generation: null, activeHash: null, candidate: { generation: 4, hash, preparedAt: 900,
+    heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } }, heartbeats: {}, ...over });
+  const running = { ...pair, bootId: "boot-1", active: true };
+  async function resume(o: { status?: Record<string, unknown>; agents?: Record<string, ApplyEnrollment>; pending?: PendingActivation[];
+    resendable?: boolean; begin?: string; held?: string; local?: typeof running | undefined } = {}) {
+    const begun: unknown[] = [];
+    const out = await resumeActivations({
+      local: async () => ("local" in o ? o.local : running),
+      pending: o.pending ?? [], serving, status: async () => o.status ?? preparedStatus(), heartbeat: async () => beat() as never,
+      agents: async () => o.agents ?? { [node]: agent() }, held: () => o.held, now: () => 5_000, settle: async () => "committed",
+      approval: { sha: "f".repeat(40), resendable: () => o.resendable ?? true },
+      adopt: { services: [service], begin: async (r, nodes) => { begun.push([r, nodes]); return o.begin ?? "begun"; } },
+    });
+    return { note: out.notes.get(service), proofs: out.proofs.get(service), begun };
+  }
+
+  it("builds activation proofs from fresh evidence for a pending row not landed that journaled none", async () => {
+    const r = await resume({ pending: [row] });
+    expect(r.note).toBe("the activation has not landed: the Worker pass activates it on its members' fresh evidence");
+    expect(r.proofs).toEqual([{ node, bootId: "boot-1", switchedAt: startedAt }]);
+    // Journaled close-out proofs are the Worker pass's own resend.
+    const marked = await resume({ pending: [{ ...row, closeOutProofs: [{ node, bootId: "boot-1", switchedAt: startedAt }] }] });
+    expect(marked).toMatchObject({ note: "the activation has not landed: the Worker pass resends its journaled activation", proofs: undefined });
+    // Another approval's row this commit no longer wants is never sent.
+    expect(await resume({ pending: [{ ...row, approvedSha: "e".repeat(40) }], resendable: false }))
+      .toMatchObject({ note: NOT_WANTED, proofs: undefined });
+    // A switch that predates the candidate's preparation is no proof of running it.
+    expect((await resume({ pending: [row], status: preparedStatus({ candidate: { generation: 4, hash, preparedAt: 1_500,
+      heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } } }) })).proofs).toBeUndefined();
+  });
+
+  it.each([
+    ["no local status", undefined],
+    ["another boot", { ...running, bootId: "boot-2" }],
+    ["another pair", { ...running, configHash: "0".repeat(64) }],
+    ["an inactive agent", { ...running, active: false }],
+  ] as const)("never sends an activation when the member's own transport status shows %s", async (_name, local) => {
+    const why = `${node}'s own status does not show its candidate running on the heartbeat's boot`;
+    const pending = await resume({ pending: [row], local });
+    expect(pending).toMatchObject({ note: why, proofs: undefined });
+    const adopted = await resume({ local });
+    expect(adopted).toMatchObject({ note: `an earlier run's switch is unresolved: ${why}`, proofs: undefined, begun: [] });
+  });
+
+  it("settles a landed row on the heartbeat alone (the journaled transition and a fresh authenticated beat), with no transport read", async () => {
+    let read = 0;
+    const out = await resumeActivations({ pending: [row], serving, status: async () => status(), heartbeat: async () => beat() as never,
+      agents: async () => ({ [node]: agent() }), held: () => undefined, now: () => 5_000, settle: async () => "committed",
+      approval: { sha, resendable: () => false }, local: async () => { read++; return undefined; } });
+    expect(out.notes.get(service)).toBe("settled");
+    expect(read).toBe(0);
+  });
+
+  it("adopts an unjournaled switch this approval desires exactly, as its own pending row, with fresh proofs", async () => {
+    const r = await resume();
+    expect(r.begun).toEqual([[{ service, generation: 4, hash, previous: null, previousHash: null, approvedSha: "f".repeat(40),
+      content: serviceContent(slot) }, [node]]]);
+    expect(r.proofs).toEqual([{ node, bootId: "boot-1", switchedAt: startedAt }]);
+    expect(r.note).toBe("adopted an earlier run's switch: the Worker pass activates it on its members' fresh evidence");
+  });
+
+  it.each([
+    ["this commit does not want the candidate", { resendable: false }, "an earlier run's switch is unresolved: this commit does not want its candidate"],
+    ["the Worker holds no candidate", { status: status({ generation: null, activeHash: null }) }, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared"],
+    ["the candidate is another slot", { status: preparedStatus({ candidate: { generation: 4, hash: "f".repeat(64), preparedAt: 900, heartbeats: {} } }) },
+      "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared"],
+    ["the Worker status cannot be read", { status: { installed: false } }, "an earlier run's switch is unresolved: the Worker status could not be read"],
+    ["a member is held", { held: "frozen" }, `an earlier run's switch is unresolved: ${node} is held (frozen)`],
+    ["the journal refuses", { begin: "not-begun" }, "an earlier run's switch is unresolved: the journal did not adopt it (not-begun)"],
+  ] as const)("never adopts when %s", async (_name, o, why) => {
+    const r = await resume(o as never);
+    expect(r.note).toBe(why);
+    expect(r.proofs).toBeUndefined();
+  });
+
+  it.each([
+    ["a cohort row whose transitions are missing (never settled on the readback alone)", { agents: {} }],
+    ["a switched node outside the slot's cohort", { agents: { [node]: agent(), [workerName(2)]: agent() } }],
+    ["a previous slot missing from the serving bindings", { row: { ...row, previous: 3, previousHash: "e".repeat(64) } }],
+  ] as const)("never settles %s", async (_name, o) => {
+    const { note, settled } = await settle(o as never);
+    expect(note).toBe("the switched members do not match the activation's cohort");
+    expect(settled).toEqual([]);
+  });
+
+  it.each([
+    ["the status is unreadable", { status: undefined }, "the Worker status could not be read"],
+    ["a candidate is still prepared", { status: status({ highWater: 5, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 1, heartbeats: {} } }) }, "the activation has not landed"],
+    ["another generation is active", { status: status({ generation: 3, activeHash: "e".repeat(64) }) }, "the activation has not landed"],
+    ["the active hash differs", { status: status({ activeHash: "f".repeat(64) }) }, "the activation has not landed"],
+    ["the candidate was withdrawn, the previous slot serving", { status: status({ generation: null, activeHash: null }) },
+      "the activation did not land: the Worker withdrew its candidate and serves the previous config, so the Worker pass clears the row"],
+    ["the serving bindings are unknown", { serving: undefined }, "the serving Worker could not be read"],
+    ["the serving slot hashes otherwise", { serving: { ...(serving as object), verifiers: [] } }, "the activation has not landed"],
+    ["a member is held", { held: "frozen" }, `${node} is held (frozen)`],
+    ["a member's last beat is of another pair", { status: status({ heartbeats: { [node]: { ...pair, configHash: "0".repeat(64), bootId: "boot-1", at: 2_000, features: [] } } }) }, `${node} has no heartbeat of its candidate`],
+    ["a member has no fresh heartbeat", { beat: undefined }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is unauthenticated", { beat: beat({ authenticated: false }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is stale", { beat: beat({ at: 5_000 }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is of another boot", { beat: beat({ bootId: "boot-2" }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is of another pair", { beat: beat({ configHash: "0".repeat(64) }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the journal refuses", { result: "not-committed" }, "the journal did not settle it (not-committed)"],
+  ] as const)("never settles when %s", async (_name, o, why) => {
+    const { note, settled } = await settle(o as never);
+    expect(note).toBe(why);
+    if (why.startsWith("the journal")) expect(settled).toHaveLength(1);
+    else expect(settled).toEqual([]);
+  });
+});
+
+describe("reconcileChanges: each planned op not run says why, naming the cause", () => {
+  type Intent = Parameters<typeof reconcileChanges>[1];
+  const W = workerName(1), W2 = workerName(2);
+  const opOf = (key: string) => ({ module: "monitoring", provider: "monitoring", kind: "agent-installation", key, droplet: key, action: "create",
+    before: null, after: { service: shop, step: "install", version: "1.2.3", configHash: "c".repeat(64) }, reason: "approved agent change" }) as PlanOp;
+  const intentOf = (o: { ops?: PlanOp[]; holds?: [string, string][]; held?: string[] }) =>
+    ({ ops: o.ops ?? [], holds: new Map(o.holds ?? []), heldServices: new Set(o.held ?? []), approvedPlan: {} }) as unknown as Intent;
+  const serviceOf = (n: string) => ([shop, W, W2].includes(n) ? shop : undefined);
+
+  it("names a held node of the service that had no planned op as its siblings' cause", () => {
+    const r = reconcileChanges([opOf(shop)], intentOf({ holds: [[W2, "agent is outside the ready, allowed installer scope"]], held: [shop] }), new Map(),
+      () => { throw new Error("no rederive"); }, serviceOf)!;
+    expect(r.skip.get(shop)).toBe(`held: its service's cohort is held at apply time: ${W2} is held (agent is outside the ready, allowed installer scope)`);
+  });
+
+  it("says a planned op the fresh plan no longer needs is not needed, not held", () => {
+    const r = reconcileChanges([opOf(shop), opOf(W)], intentOf({ ops: [opOf(W)] }), new Map(), () => { throw new Error("no rederive"); }, serviceOf)!;
+    expect(r.skip.get(shop)).toBe(NOT_NEEDED);
+    expect(r.skip.has(W)).toBe(false);
   });
 });

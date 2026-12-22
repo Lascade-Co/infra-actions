@@ -1,8 +1,8 @@
 // B1: Cloudflare reconcile (ported from the infra-sync Worker). See README.md in this folder.
 
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
-import type { Diagnostic } from "../core/diagnostics.js";
-import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
+import { DEFERRABLE_CODES, type Diagnostic } from "../core/diagnostics.js";
+import { isChange, type ApplyResult, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunResultsWriter } from "../core/plan.js";
 import { monitoringRelevant, TRANSPORT_CLOSED_HOLD } from "../monitoring/index.js";
 import { installerFile, parseInstallerRecord, putAttachedRecord, putRevokedRecord, readInstallerRecords, type InstallerRecord } from "../monitoring/installer-records.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -10,7 +10,7 @@ import { StateBranchError, type StateBranch } from "../monitoring/state-branch.j
 import { applyOps } from "./apply.js";
 import { CfClient } from "./client.js";
 import { unrecordedKeep, type ReadInstaller } from "./installer-access.js";
-import { attachmentGone, installerView, RECORD_HOLDS } from "./installer-inventory.js";
+import { attachmentGone, installerView, RECORD_HOLDS, type InstallerReadShare } from "./installer-inventory.js";
 import { toOps } from "./ops.js";
 import { PHASE } from "./ops.js";
 import { adaptDroplets, buildPlan, cfgFrom, snapshotFrom, type Cfg } from "./plan.js";
@@ -92,6 +92,8 @@ export interface CloudflareInstallerDeps {
   transportAvailable?: boolean;
   /** An input the state needs is absent (its name, e.g. INFRA_GH_TOKEN): the inventory is unread, never empty. */
   missing?: string;
+  /** Where observe publishes its installer read for the monitoring inventory of the same plan round (registry.ts). */
+  share?: InstallerReadShare;
 }
 
 const stateCode = (e: unknown) => (e instanceof StateBranchError ? e.code : "unexpected error");
@@ -106,7 +108,10 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   if (!monitoringRelevant(desired, ctx.monitoringReview?.())) return undefined;
   const holds: string[] = [];
   const rollout = deps.rolloutEnabled;
-  const held = (why: string) => ({ rollout, hold: [...holds, why].join("; ") });
+  const held = (why: string) => {
+    deps.share?.publish({ unread: why });
+    return { rollout, hold: [...holds, why].join("; ") };
+  };
   if (ctx.mode === "apply" && !ctx.run) holds.push("no approved run (apply was not given the dispatched infra commit)");
   // Without the token the records are unknown, not absent: reading them as none could drop a recorded link.
   if (deps.missing) return held(`Monitoring state could not be read (${deps.missing} is not set)`);
@@ -132,6 +137,7 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   } catch {
     return held("the account's Access policies could not be read");
   }
+  deps.share?.publish({ records, apps, policies });
   const view = installerView({ records, apps, policies, principalId: principalOf(ctx), zoneNames: zones.map((z) => z.name), droplets: desired.droplets });
   // No grant for an agent this build cannot install: the switch alone never widens SSH access. Added only here: an
   // unread inventory (the returns above) holds every attach anyway, and its cause text stays about the read.
@@ -151,9 +157,17 @@ function installerCfg(inst: InstallerObserved | undefined): Partial<Cfg> {
   };
 }
 
-function installerDiagnostics(inst: InstallerObserved | undefined): Diagnostic[] {
+/** The deferred security finding of a revoked installer grant re-added by hand (InstallerView.readded). */
+export const INSTALLER_READDED = "security finding: its revoked installer grant was re-added by hand in Cloudflare Access. Apply leaves the link as it is and never uses it: the node stays revoked (no SSH, no agent changes) and people and group changes on its app proceed. Remove the link in Cloudflare Access, then find out who re-added it";
+export const INSTALLER_READDED_CODE = DEFERRABLE_CODES.installerReadded;
+
+function installerDiagnostics(inst: InstallerObserved | undefined, sourceOf: ReadonlyMap<string, string>): Diagnostic[] {
   if (!inst) return [];
   const out: Diagnostic[] = [];
+  for (const node of [...inst.view?.readded ?? []].sort()) {
+    out.push({ level: "error", deferred: true, code: INSTALLER_READDED_CODE, droplet: node, ...(sourceOf.has(node) ? { file: sourceOf.get(node)! } : {}),
+      message: `${node}: ${INSTALLER_READDED}` });
+  }
   if (!inst.view) {
     out.push({ level: "warning", code: "cloudflare-installer-held", message: `installer inventory unavailable: ${inst.hold ?? "not read"}; every installer grant is held` });
   }
@@ -189,22 +203,25 @@ export function createReadInstaller(
   };
 }
 
-/** Op-free apply failure: an emergency revocation found by the plan could not be recorded. Nothing is applied. */
-export const REVOCATION_UNRECORDED = "an emergency revocation of installer access could not be recorded in Monitoring state; nothing was applied";
+/** The deferred error of a node whose emergency revocation could not be recorded: only that node is held. */
+export const REVOCATION_UNRECORDED = "emergency revocation of installer access not yet recorded in Monitoring state; recorded on the next run";
+export const REVOCATION_UNRECORDED_CODE = DEFERRABLE_CODES.revocationUnrecorded;
 
 /**
  * Marks each attachment the plan found gone as revoked, in one transaction, before any other write. The apps are
  * read again, completely, right before: only a record that is unchanged and whose attachment is still gone is marked.
+ * Returns the nodes it could not record (every one of them when the read or the transaction fails); never throws.
  */
-async function recordRevocations(cf: CfClient, state: StateBranch | undefined, seen: ReadonlyMap<string, InstallerRecord>): Promise<void> {
+async function recordRevocations(cf: CfClient, state: StateBranch | undefined, seen: ReadonlyMap<string, InstallerRecord>): Promise<ReadonlySet<string>> {
   try {
     if (!state?.writable) throw new Error("no writable Monitoring state");
     const apps = await cf.listAccessApps();
     await state.transaction(async (tx) => {
       for (const r of seen.values()) if (attachmentGone(r, apps)) await putRevokedRecord(tx, r);
     });
+    return new Set();
   } catch {
-    throw new Error(REVOCATION_UNRECORDED);
+    return new Set(seen.keys());
   }
 }
 
@@ -258,6 +275,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     level: d.level,
     code: d.code,
     message: d.message,
+    ...(d.deferred ? { deferred: true as const } : {}),
     ...(d.droplet ? { droplet: d.droplet } : {}),
     ...(d.droplet && sourceOf.has(d.droplet) ? { file: sourceOf.get(d.droplet)! } : {}),
   }));
@@ -265,7 +283,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   diagnostics.push(...warp.diagnostics);
   diagnostics.push(...warpSessionReport(observed.apps));
   diagnostics.push(...hostnameTaken(desired, plan.taken));
-  diagnostics.push(...installerDiagnostics(observed.installer));
+  diagnostics.push(...installerDiagnostics(observed.installer, sourceOf));
   return { module: "cloudflare", ops, unchanged, diagnostics };
 }
 
@@ -313,7 +331,8 @@ export interface CloudflareProviderDeps {
  *
  * With installer deps, observe also reads the installer inventory (only when monitoring is on), and apply
  * first records the emergency revocations the plan found, then checks every protected write against a fresh
- * trusted row, and records each attachment it makes right after Cloudflare confirms it.
+ * trusted row, and records each attachment it makes right after Cloudflare confirms it. A revocation it cannot
+ * record holds only its node and is a deferred error (ApplyResult.diagnostics): the rest of the apply proceeds.
  */
 export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProviderDeps = {}): Provider<CloudflareObserved> {
   const { results, installer } = deps;
@@ -322,12 +341,17 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
     module: "cloudflare",
     observe: (desired) => {
       results?.publishCloudflare(undefined);
+      installer?.share?.begin();
       return observeCloudflare(ctx, { desired, ...(installer ? { installer } : {}) });
     },
     diff: (desired, observed) => {
       results?.publishCloudflare(undefined);
       planned = desired;
-      return planCloudflare(desired, observed);
+      const plan = planCloudflare(desired, observed);
+      // The monitoring plan of this round predicts a first install on a node whose grant this plan attaches (U1).
+      installer?.share?.planAttach(plan.ops.flatMap((op) =>
+        isChange(op) && op.ids?.["installerAttach"] !== undefined && op.droplet ? [op.droplet] : []));
+      return plan;
     },
     apply: async (ops, observed) => {
       results?.publishCloudflare(undefined);
@@ -336,12 +360,26 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
       if (!installer || !view || !planned) result = await applyCloudflare(ctx, ops, observed);
       else {
         const cf = cloudflareClient(ctx);
+        // State that cannot be opened here is not contained like a failed record write: with no fresh record read there is
+        // no trusted row for any node (the plan-time rows are never trusted for a protected write), so every protected
+        // write is refused (a blocking failed op) and nothing attaches; the newly revoked nodes are deferred errors as
+        // below. In production this cannot happen once observe opened the branch: the opener returns that same branch.
         const state = await installer.state().catch(() => undefined);
-        if (view.newlyRevoked.size) await recordRevocations(cf, state, view.newlyRevoked);
+        // Q1: a revocation that cannot be recorded holds only its node. None of its installer link or record writes
+        // is made (the plan treats it as revoked already, so none attaches); every other op, people and group
+        // changes on its app included, applies. The next run finds the revocation again and records it.
+        const unrecorded = view.newlyRevoked.size ? await recordRevocations(cf, state, view.newlyRevoked) : new Set<string>();
+        const heldOp = (op: PlanOp) => !!op.droplet && unrecorded.has(op.droplet) && op.ids?.["installerAttach"] !== undefined;
         const read = createReadInstaller(state, cf, { principalId: principalOf(ctx), zoneNames: observed.zones.map((z) => z.name), droplets: planned.droplets });
         const record = state?.writable ? (auth: { node: string; appId: string; policyId: string; principalId: string }) =>
-          state.transaction((tx) => putAttachedRecord(tx, auth)) : undefined;
-        result = await applyOps(cf, ops, read, { ...(record ? { record } : {}) });
+          unrecorded.has(auth.node) ? Promise.reject(new Error(REVOCATION_UNRECORDED)) : state.transaction((tx) => putAttachedRecord(tx, auth)) : undefined;
+        result = await applyOps(cf, ops.filter((op) => !heldOp(op)), read, { ...(record ? { record } : {}) });
+        result.skipped.push(...ops.filter(heldOp).map((op) => ({ op, reason: `held: ${REVOCATION_UNRECORDED}` })));
+        if (unrecorded.size) {
+          const sourceOf = new Map(planned.droplets.map((d) => [d.name, d.source]));
+          result.diagnostics = [...unrecorded].sort().map((node): Diagnostic => ({ level: "error", deferred: true, code: REVOCATION_UNRECORDED_CODE,
+            droplet: node, ...(sourceOf.has(node) ? { file: sourceOf.get(node)! } : {}), message: `${node}: ${REVOCATION_UNRECORDED}` }));
+        }
       }
       if (!result.failed.length) results?.publishCloudflare(observed.zones);
       return result;

@@ -189,6 +189,10 @@ function verified(auth: InstallerAuthority, node: string, host: string, app: Acc
     local.every((p) => p.id !== auth.policyId && knownLocal(p));
 }
 
+/** The plan's own check of a trusted row against the node's one owned SSH app (installerDecision quarantines an app that
+ * fails it). The monitoring inventory holds such a node too, so the two never disagree on it. */
+export const verifiedInstallerApp = (auth: InstallerAuthority, node: string, host: string, app: AccessApp): boolean => verified(auth, node, host, app);
+
 /**
  * The PUT body that removes exactly this recorded attachment from the node's SSH app, for apply's own removal
  * (monitoring cleanup). `auth` is the attached row; the app must be in exactly the shape a recorded attachment
@@ -228,7 +232,13 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   if (cfg.installerRevoked?.has(node) || auth?.revoked) {
     // Never re-added, and never a reason to block people and group changes: they proceed with the link kept absent.
     const keep = cfg.installerRevokedKeep?.get(node);
-    if (keep?.held && !keep.attached && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+    if (keep?.held && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      // A person put the revoked grant back by hand: contained to the node. The link is left exactly as it is (never used,
+      // adopted, recorded or removed), the node stays revoked, and people and group changes on the app proceed.
+      if (keep.attached) {
+        return { binding: binding(keep, apps[0]!, true),
+          note: `${INSTALLER_TOKEN} held: emergency revocation, but its grant was re-added by hand; the link is left as it is and never used, the node stays revoked (pending manual cleanup); people and group changes proceed` };
+      }
       return { binding: binding(keep, apps[0]!, false),
         note: `${INSTALLER_TOKEN} held: emergency revocation; access is not recreated (pending manual cleanup); people and group changes proceed` };
     }

@@ -2,7 +2,7 @@
 // fills it; src/output renders it (PR comment, log line, Telegram, drift report).
 
 import type { MonitoringDelta } from "../monitoring/preview.js";
-import type { Diagnostic } from "./diagnostics.js";
+import { hasBlockingErrors, type Diagnostic } from "./diagnostics.js";
 import type { OneUptimeMode } from "./model.js";
 import type { ApplyResult, ModuleName, ModulePlan, OpCounts, RunMode } from "./plan.js";
 import { countOps } from "./plan.js";
@@ -143,10 +143,24 @@ export function reportCounts(r: RunReport): ReportCounts {
   };
 }
 
-/** Pass: no error diagnostics, no failed or unimplemented stage, no failed apply op. */
+/** Pass: no error diagnostics (deferred ones included), no failed or unimplemented stage, no failed apply op. */
 export function reportPassed(r: RunReport): boolean {
   const c = reportCounts(r);
   return c.errors === 0 && c.failed === 0;
+}
+
+/**
+ * Nothing blocks writes: no error diagnostic other than a deferred one (Diagnostic.deferred), no failed or
+ * unimplemented stage, no failed apply op. The engine's write gates use it; whether the run passed is reportPassed.
+ */
+export function reportUnblocked(r: RunReport): boolean {
+  return !hasBlockingErrors(reportDiagnostics(r)) && !r.stages.some((s) => s.status === "failed" || s.status === "not-implemented") &&
+    r.applied.every((a) => a.failed.length === 0);
+}
+
+/** The run failed only on deferred errors: it would have passed without them, and nothing they name blocked a write. */
+export function onlyDeferredErrors(r: RunReport): boolean {
+  return !reportPassed(r) && reportUnblocked(r);
 }
 
 export function planOf(r: RunReport, module: ModuleName): ModulePlan | undefined {

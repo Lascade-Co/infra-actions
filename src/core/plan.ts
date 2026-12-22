@@ -37,8 +37,11 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
  *  github       ssh-config        "<repo>@<branch>:<file>"
- *  monitoring   agent-installation node name (droplet name); report-only, never applied by this build
- *  monitoring   monitoring-worker  service name (its Worker cohort generation); report-only
+ *  monitoring   agent-installation node name (droplet name); the approved agent plan's own change op, or a held report
+ *  monitoring   monitoring-worker  service name (its Worker cohort generation); a report, or an update when only the
+ *                                  applier's Worker pass has work for it (a pending activation, a Worker-only change)
+ *  monitoring   agent-record      node name; a journal-only change the applier makes with no agent op (forget a
+ *                                  retained marker, cancel a tombstone, record a held removal's opt-out)
  */
 export type ResourceKind =
   | "droplet"
@@ -57,7 +60,8 @@ export type ResourceKind =
   | "on-call-policy"
   | "ssh-config"
   | "agent-installation"
-  | "monitoring-worker";
+  | "monitoring-worker"
+  | "agent-record";
 
 /**
  * - create / update / delete: apply performs it.
@@ -134,6 +138,11 @@ export interface ApplyResult {
   failed: OpFailure[];
   /** Ops not performed: report ops, frozen droplets, steps after a failure... */
   skipped: Array<{ op: PlanOp; reason: string }>;
+  /**
+   * Deferred errors raised during apply (Diagnostic.deferred): the engine adds them to the report, so the run fails,
+   * while the module still counts as applied (no failed op) and the modules after it apply.
+   */
+  diagnostics?: Diagnostic[];
 }
 
 export type RunMode = "check" | "apply" | "drift";
@@ -161,6 +170,12 @@ export interface RunContext {
    * never get it.
    */
   run?: ApprovedRun;
+  /**
+   * check and drift only, and only when the engine was given the run's infra commit (a full 40-hex SHA): that commit
+   * and its checkouts, for read-only planning (the monitoring module plans the agent changes the head would be
+   * approved for). Never an approval: nothing may be written from it. Set like `run`; apply never gets it.
+   */
+  proposed?: ProposedRun;
   /** apply only: what earlier providers verified in their own apply this run. Getters only: the writer
    * (RunResultsWriter) is handed to the Cloudflare and OneUptime providers alone (registry.ts). */
   results?: RunResultsReader;
@@ -176,6 +191,16 @@ export interface ApprovedRun {
   readonly base?: InfraConfig;
   /** Why base is absent: "none" (the run was given no base checkout) or "unloadable" (it failed to load). */
   readonly baseUnavailable?: "none" | "unloadable";
+}
+
+/** The commit a check or drift run was given, and its checkouts (read-only planning only). */
+export interface ProposedRun {
+  /** The infra commit the run is pinned to (EngineOptions.infraCommit). */
+  readonly sha: string;
+  /** That commit's checkout. */
+  readonly head: InfraConfig;
+  /** The base checkout (check's --base), when it loaded. Drift has none. */
+  readonly base?: InfraConfig;
 }
 
 /** The verified OneUptime routing getter after its apply (the Worker config's RoutingSource). */

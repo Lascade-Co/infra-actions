@@ -3,7 +3,7 @@
 
 import type { Diagnostic } from "../core/diagnostics.js";
 import { countOps, isChange, type PlanOp } from "../core/plan.js";
-import { installerReview, PR_COMMENT_MAX, reportCounts, reportPassed, type RunReport } from "../core/report.js";
+import { installerReview, onlyDeferredErrors, PR_COMMENT_MAX, reportCounts, reportPassed, type RunReport } from "../core/report.js";
 import { monitoringDriftLines, monitoringDriftNeedsAttention } from "../monitoring/drift.js";
 import type { MonitoringDelta } from "../monitoring/preview.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -566,6 +566,11 @@ export function renderPrComment(r: RunReport): string {
   let verdict: string;
   if (installerReview(r).omitted) {
     verdict = "**Checks failed. Don't merge:** the installer SSH preview is incomplete. Split this pull request before merging; the review limit is enforced by check only.";
+  } else if (!passed && onlyDeferredErrors(r)) {
+    // Deferred errors are contained to their nodes: the apply still writes everything else, then ends failed.
+    verdict = changes.length
+      ? `❌ **Checks failed:** the errors below are contained to the nodes they name. Merging still applies the ${changes.length} change(s) below; those nodes stay held and the apply ends failed until a person resolves them.`
+      : "❌ **Checks failed:** the errors below are contained to the nodes they name. This PR changes nothing; those nodes stay held and every run ends failed until a person resolves them.";
   } else if (!passed) {
     verdict =
       "❌ **Checks failed. Don't merge this yet:** fix the errors below first. GitHub won't stop the merge. The apply after it repeats these checks and writes nothing while one fails, with one gap: a removed droplet file whose droplet still exists is caught only on the merge that removes the file.";
@@ -633,6 +638,7 @@ export function renderApplySummary(r: RunReport): string {
   let status: string;
   if (stop?.partial) status = "❌ stopped part-way";
   else if (stop) status = "⛔ blocked: nothing was applied";
+  else if (!reportPassed(r) && onlyDeferredErrors(r)) status = "❌ applied, with errors that need a person";
   else if (!reportPassed(r)) status = applied.length ? "❌ partly applied, with failures" : "❌ failed";
   else if (applied.length) status = "✅ applied";
   else if (r.monitoring?.length) status = "monitoring preview; no provider operations applied";

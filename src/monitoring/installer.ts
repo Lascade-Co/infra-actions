@@ -53,8 +53,15 @@ export interface Remote {
 
 /** Trusted SSH readiness deadline. */
 export const SSH_READY_MS = 180_000;
-/** A fresh matching heartbeat must arrive within this long after the switch. */
+/** A fresh matching heartbeat must arrive within this long after the switch. Also the longest the deployer waits at
+ * activation for an unchanged member's beat. Depends on the agent's heartbeat interval, which the agent defines:
+ * infra-agent v0.1.1 beats once at start and then every minute (the heartbeat ticker at cmd/infra-agent/main.go:191 in
+ * the infra-agent repository). So
+ * 150 s is one interval and a margin. If a later agent release beats less often, raise this and ACTIVATION_WINDOW_MS
+ * (a beat older than that is never fresh) together. */
 export const HEARTBEAT_DEADLINE_MS = 150_000;
+/** The operator status is polled this often while waiting for a heartbeat. */
+export const HEARTBEAT_POLL_MS = 5_000;
 /** One canary host first, then batches of at most this many. */
 export const BATCH_MAX = 5;
 

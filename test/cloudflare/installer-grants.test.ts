@@ -4,9 +4,9 @@
 import { describe, expect, it } from "vitest";
 import { ATTACH_UNCONFIRMED, ATTACH_UNRECORDED } from "../../src/cloudflare/apply.js";
 import { cloudflareClient, createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
-import { INSTALLER_HOLDS, installerAccess, installerView, RECORD_HOLDS } from "../../src/cloudflare/installer-inventory.js";
+import { INSTALLER_HOLDS, installerAccess, InstallerReadShare, installerView, RECORD_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
-import type { DesiredState } from "../../src/core/desired.js";
+import { optedOut, type DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, InfraConfig } from "../../src/core/model.js";
 import { isChange, type ModulePlan, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { freezeOps } from "../../src/engine.js";
@@ -14,7 +14,7 @@ import { deleteInstallerRecord, installerFile, putDetachingRecord, readInstaller
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { AGENT_TRANSPORT_AVAILABLE, TRANSPORT_CLOSED_HOLD } from "../../src/monitoring/index.js";
 import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
-import { freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
+import { createProductionMonitoringDeps, freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
 import { StateBranchError, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
 import { apiPolicyDefaults, desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
@@ -106,6 +106,12 @@ interface Opts {
   missing?: string;
   /** A check run (read-only, no writes) instead of an apply. */
   check?: boolean;
+  /** Edge-only nodes: monitoring on, no agent (so no derived grant). */
+  edge?: string[];
+  /** The run's installer read, shared with the monitoring inventory (CloudflareInstallerDeps.share). */
+  share?: InstallerReadShare;
+  /** Monitoring state opens for observe, then rejects from the given call on (a reader that fails at apply time). */
+  stateRejectsFrom?: number;
 }
 
 /** Observe, plan (frozen as the engine does) and, on request, apply through the production provider. */
@@ -113,14 +119,23 @@ async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {})
   const acct = account(o.fleet ?? true);
   const desired: DesiredState = desiredFor(f, acct);
   for (const d of desired.droplets) {
+    if (o.edge?.includes(d.name)) {
+      d.derivedInstaller = false;
+      d.monitoring = { needsAgent: false } as NonNullable<typeof d.monitoring>;
+      continue;
+    }
     if (!(o.want ?? [A]).includes(d.name)) continue;
     d.derivedInstaller = true;
     d.monitoring = {} as NonNullable<typeof d.monitoring>;
   }
   const ctx: RunContext = { ...testContext(f, acct, !o.check), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.run ?? true ? { run: approvedRun } : {}) };
   let stateCalls = 0;
-  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, transportAvailable: o.transport ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; },
-    ...(o.missing ? { missing: o.missing } : {}) };
+  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, transportAvailable: o.transport ?? true, state: async () => {
+    stateCalls++;
+    if (o.stateRejectsFrom !== undefined && stateCalls >= o.stateRejectsFrom) throw new StateBranchError("unknown", "synthetic: the branch could not be read");
+    return "state" in o ? o.state : state;
+  },
+    ...(o.missing ? { missing: o.missing } : {}), ...(o.share ? { share: o.share } : {}) };
   const provider = createCloudflareProvider(ctx, o.deps === false ? {} : { installer: deps });
   const observed: CloudflareObserved = await provider.observe(desired);
   const plan = freezeOps(provider.diff(desired, observed), new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name)));
@@ -151,8 +166,9 @@ describe("installer grants: the rollout switch", () => {
     expect(state.files.size).toBe(0);
   });
 
-  it("switch on but the agent transport closed (this build): no attach, no record write, the grant held with the cause named", async () => {
-    expect(AGENT_TRANSPORT_AVAILABLE).toBe(false);
+  it("switch on but the agent transport closed (a build without it): no attach, no record write, the grant held with the cause named", async () => {
+    // This build has the transport (PR 2); the closed branch stays, reached through CloudflareInstallerDeps.transportAvailable.
+    expect(AGENT_TRANSPORT_AVAILABLE).toBe(true);
     for (const check of [false, true]) {
       const f = fake();
       const state = new MemState();
@@ -168,6 +184,25 @@ describe("installer grants: the rollout switch", () => {
       expect(state.commits).toBe(before);
       expect(state.files.size).toBe(0);
     }
+  });
+
+  it("shares the installer attaches it plans with the monitoring plan of the same round, in apply and check", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    for (const check of [false, true]) {
+      const share = new InstallerReadShare();
+      const r = await run(f, state, { share, check });
+      expect(r.plan.ops.filter((op) => op.ids?.["installerAttach"] !== undefined).map((op) => op.droplet)).toEqual([A]);
+      expect([...share.attaching() ?? []]).toEqual([A]);
+      // A new round starts empty: last round's plan is never used again.
+      share.begin();
+      expect(share.attaching()).toBeUndefined();
+    }
+    // Nothing attaches with the switch off, so nothing is shared as attaching.
+    const off = new InstallerReadShare();
+    await run(f, state, { share: off, rollout: false });
+    expect([...off.attaching() ?? []]).toEqual([]);
   });
 
   it("the transport closed never blocks people changes or a recorded attachment: they proceed as with it open", async () => {
@@ -411,23 +446,90 @@ describe("installer grants: emergency revocation", () => {
     expect(installerAccess(view, { apps: [], principalId: undefined, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.noPrincipal });
   });
 
-  it("marks only what a fresh, complete read right before the write still shows gone, and applies nothing when it cannot record the revocation", async () => {
+  it("marks only what a fresh, complete read right before the write still shows gone", async () => {
     const { f, state } = await attached();
     const app = live(f);
     const link = app.policies!.find((p) => p.id === POLICY)!;
     app.policies = app.policies!.filter((p) => p.id !== POLICY);
     const r = await run(f, state);
     app.policies.push(link); // back before the apply: not marked
-    expect((await r.apply()).failed).toEqual([]);
+    const res = await r.apply();
+    expect(res.failed).toEqual([]);
+    expect(res.diagnostics).toBeUndefined();
     expect(state.record(A)).toMatchObject({ revoked: false });
+  });
 
-    app.policies = app.policies.filter((p) => p.id !== POLICY);
-    const s = await run(f, state);
-    state.failPut = () => true;
+  it.each([
+    ["the state write fails", (s: MemState) => { s.failPut = () => true; }],
+    ["the state is read-only", (s: MemState) => { s.writable = false; }],
+  ] as const)("a revocation that cannot be recorded (%s) holds only that node: the rest applies, nothing attaches, a deferred error names it; the next run records it", async (_, breakState) => {
+    const { f, state } = await attached(B);
+    // A and B are attached and recorded; only A's link is removed in the dashboard (an emergency revocation).
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    f.ssh[A] = ["dev@example.com"]; // a people revocation on A's own app
+    f.ssh[B] = ["dev@example.com"]; // and on another node's app
+    const r = await run(f, state);
+    expect([...r.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+    expect(ssh(r.ready)).toHaveLength(1);
+    expect(ssh(r.ready, SSH_B)).toHaveLength(1);
+    // The plan never attaches a revoked node; a forged attach for it is held, never sent.
+    const [people] = ssh(r.ready);
+    const forged = { ...structuredClone(people!), ids: { ...people!.ids, installerAttach: POLICY } };
+    r.ready.push(forged);
+    breakState(state);
     const writes = f.writes().length;
-    await expect(s.apply()).rejects.toThrow(REVOCATION_UNRECORDED);
-    expect(f.writes().length).toBe(writes);
-    expect(state.record(A)).toMatchObject({ revoked: false });
+    const res = await r.apply();
+    expect(res.failed).toEqual([]);
+    expect(res.applied).toEqual(expect.arrayContaining([people, ssh(r.ready, SSH_B)[0]]));
+    expect(res.skipped).toContainEqual({ op: forged, reason: `held: ${REVOCATION_UNRECORDED}` });
+    expect(res.diagnostics).toEqual([expect.objectContaining({ level: "error", deferred: true, code: "cloudflare-revocation-unrecorded", droplet: A,
+      message: `${A}: ${REVOCATION_UNRECORDED}` })]);
+    expect(f.writes().length).toBeGreaterThan(writes);
+    for (const host of [SSH_A, SSH_B]) {
+      const policies = JSON.stringify(live(f, host).policies);
+      expect(policies).toContain("dev@example.com");
+      expect(policies).not.toContain("admin@example.com");
+    }
+    expect(linked(f)).toBe(false);
+    expect(linked(f, SSH_B)).toBe(true);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+
+    // The next run, with writable state, re-detects the revocation before any attach and records it.
+    state.failPut = undefined;
+    state.writable = true;
+    const next = await run(f, state);
+    expect([...next.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    const done = await next.apply();
+    expect(done.failed).toEqual([]);
+    expect(done.diagnostics).toBeUndefined();
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    expect(linked(f)).toBe(false);
+  });
+
+  it("Monitoring state that opens for the plan but not at apply time: nothing attaches, the revocation is a deferred error, and protected writes are refused (blocking)", async () => {
+    // Not contained like a failed record write, by design: with no fresh record read there is no trusted row for any
+    // node, and the plan-time rows are never trusted for a protected write. The production opener caches the branch
+    // observe opened (stateOpener), so apply's state() returns that same branch: this path needs a reader that fails
+    // only after succeeding, which production does not have.
+    const { f, state } = await attached(B);
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    f.ssh[A] = ["dev@example.com"];
+    f.ssh[B] = ["dev@example.com"];
+    const r = await run(f, state, { want: [A, B], stateRejectsFrom: 2 });
+    expect([...r.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    const files = structuredClone([...state.files]);
+    const before = { a: structuredClone(live(f)), b: structuredClone(live(f, SSH_B)) };
+    const res = await r.apply();
+    expect(r.stateCalls()).toBe(2);
+    // The revocation is contained as Q1 says (a deferred error naming A).
+    expect(res.diagnostics).toEqual([expect.objectContaining({ deferred: true, code: "cloudflare-revocation-unrecorded", droplet: A })]);
+    // Both protected people writes are refused: no trusted row without the records. A failed op stops the modules after it.
+    expect(res.failed.map((x) => x.error)).toEqual([expect.stringMatching(/^monitoring installer write held/), expect.stringMatching(/^monitoring installer write held/)]);
+    expect(live(f)).toEqual(before.a);
+    expect(live(f, SSH_B)).toEqual(before.b);
+    expect(linked(f, SSH_B)).toBe(true);
+    expect([...state.files]).toEqual(files);
   });
 
   it("apply's own detach (a detaching record) is never an emergency revocation; removal completes by deleting the record, and a re-opt-in attaches afresh", async () => {
@@ -534,6 +636,98 @@ describe("installer grants: an unrecorded link never blocks people changes", () 
     expect((await r.apply()).failed).toEqual([]);
     expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
     expect(state.files.size).toBe(0);
+  });
+});
+
+describe("installer grants: one opted-out definition (an agent node switched to edge-only)", () => {
+  /** A's installer access as the monitoring module reads it, for A opted out entirely and for A switched to edge-only. */
+  async function both(f: FakeCloudflare, state: MemState) {
+    const out: unknown[] = [];
+    for (const o of [{ want: [] }, { want: [], edge: [A] }] as Opts[]) {
+      const r = await run(f, state, o);
+      const view = r.observed.installer!.view!;
+      expect(optedOut(r.desired.droplets.find((d) => d.name === A))).toBe(true);
+      out.push({ held: view.heldRecords.has(A), access: installerAccess(view, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"], droplets: r.desired.droplets }, A) });
+    }
+    expect(out[1]).toEqual(out[0]);
+    return out[0];
+  }
+
+  it("an edge-only node no longer wants an agent: its removal can detach, complete and release its record like any opt-out", async () => {
+    const { f, state } = await attached();
+    // The removal's write-ahead mark, link still there: derived access, so the removal detaches it again.
+    await state.transaction((tx) => putDetachingRecord(tx, A));
+    expect(await both(f, state)).toEqual({ held: true, access: { access: { derived: true, independent: false } } });
+    // The detach landed: no derived access, so the removal completes.
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    expect(await both(f, state)).toEqual({ held: true, access: { access: { derived: false, independent: false } } });
+    // The app is gone altogether: the detaching record is released, nothing is held.
+    f.apps = f.apps.filter((a) => a.domain !== SSH_A);
+    expect(await both(f, state)).toEqual({ held: false, access: { access: { derived: false, independent: false } } });
+  });
+
+  it("the definition: a node opts out when it has no monitoring or monitoring without an agent", () => {
+    expect(optedOut(undefined)).toBe(true);
+    expect(optedOut({ name: A } as DesiredState["droplets"][number])).toBe(true);
+    expect(optedOut({ name: A, monitoring: { needsAgent: false }, derivedInstaller: false } as unknown as DesiredState["droplets"][number])).toBe(true);
+    expect(optedOut({ name: A, monitoring: { needsAgent: true }, derivedInstaller: true } as unknown as DesiredState["droplets"][number])).toBe(false);
+  });
+});
+
+describe("installer grants: monitoring and the Cloudflare plan agree on a node's installer access", () => {
+  type Says = "trusted" | "revoked" | "held" | "unknown" | "none";
+  /** What the Cloudflare plan itself decided for A (installerDecision, written apart from installerAccess): its installer
+   * notes and quarantine for A, or the run-wide unread warning. */
+  const planSays = (p: ModulePlan): Says => {
+    const n = p.diagnostics.filter((d) => d.code.startsWith("cloudflare-installer") && (d.droplet === A || d.message.startsWith(`${SSH_A}:`) || !d.droplet))
+      .map((d) => d.message).join("\n");
+    return /installer inventory unavailable/.test(n) ? "unknown" : /emergency revocation/.test(n) ? "revoked" : /held/.test(n) ? "held" : "trusted";
+  };
+  /** The monitoring inventory's view of A: its access entry and hold. */
+  const monSays = (access: { derived: boolean; block?: string } | undefined, hold: string | undefined): Says =>
+    hold === INSTALLER_HOLDS.unreadable ? "unknown" : access?.block === "revoked" ? "revoked" : hold ? "held" : access?.derived ? "trusted" : "none";
+
+  /** One plan round as the engine runs it: Cloudflare observes (and shares its read), then the monitoring inventory reads. */
+  async function round(f: FakeCloudflare, state: MemState, between?: () => void) {
+    const share = new InstallerReadShare();
+    const r = await run(f, state, { share });
+    between?.();
+    const ctx = testContext(f, account(), false);
+    const deps = createProductionMonitoringDeps(ctx, { INFRA_GH_TOKEN: "synthetic-infra-gh-token" }, { state: async () => state, cf: cloudflareClient(ctx), installerReads: share });
+    // A rejected inventory read holds every monitoring row (the provider's stateUnreadable): unknown access.
+    const inv = await deps.inventory!([A], r.desired).catch(() => undefined);
+    return [planSays(r.plan), inv ? monSays(inv.access.get(A), inv.holds?.get(A)) : "unknown"];
+  }
+
+  const removeLink = (f: FakeCloudflare) => { live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 })); };
+  const putLink = (f: FakeCloudflare) => {
+    const app = live(f);
+    app.policies = [...app.policies!, { ...apiPolicyDefaults(), ...structuredClone(f.reusablePolicies[POLICY]), precedence: app.policies!.length + 1 }];
+  };
+  const cases: Array<[string, Says, (w: { f: FakeCloudflare; state: MemState }) => Promise<void> | void, ((w: { f: FakeCloudflare; state: MemState }) => void)?]> = [
+    ["a recorded attachment", "trusted", () => {}],
+    ["a newly revoked attachment", "revoked", ({ f }) => removeLink(f)],
+    ["a recorded revocation", "revoked", async ({ f, state }) => { removeLink(f); expect((await (await run(f, state)).apply()).failed).toEqual([]); }],
+    ["a revoked grant re-added by hand", "revoked", async ({ f, state }) => { removeLink(f); await (await run(f, state)).apply(); putLink(f); }],
+    ["an unrecorded link", "held", async ({ state }) => { await state.transaction((tx) => deleteInstallerRecord(tx, A)); }],
+    ["a record that does not match", "held", ({ state }) => { state.files.set(installerFile(A), { ...state.record(A)!, policyId: OTHER }); }],
+    ["a detaching record", "held", async ({ state }) => { await state.transaction((tx) => putDetachingRecord(tx, A)); }],
+    ["unreadable records", "unknown", ({ state }) => { state.failList = true; }],
+    ["unreadable policies", "unknown", ({ f }) => { f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined)); }],
+    // Two separate reads could disagree here; the shared one cannot.
+    ["a policies read that fails for Cloudflare only", "unknown", ({ f }) => {
+      f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined));
+    }, ({ f }) => { f.failers.length = 0; }],
+    ["a link removed between the two modules' reads", "trusted", () => {}, ({ f }) => removeLink(f)],
+    // The plan decides overlap from the checkout's ssh list; the live app does not list the token yet.
+    ["an independent grant added in the checkout next to the attachment", "held", ({ f }) => { f.ssh[A] = ["admins", `token:${INSTALLER_TOKEN}`]; }],
+    // The plan verifies the whole app before it may write it; the link alone is still the installer policy.
+    ["an app edited by hand out of the recorded shape", "held", ({ f }) => { live(f).session_duration = "12h"; }],
+  ];
+  it.each(cases)("%s: both say %s", async (_, says, setup, between) => {
+    const w = await attached();
+    await setup(w);
+    expect(await round(w.f, w.state, between && (() => between(w)))).toEqual([says, says]);
   });
 });
 
@@ -840,6 +1034,73 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     const back = await run(f, state);
     expect((await back.apply()).failed).toEqual([]);
     expect(linked(f)).toBe(false);
+  });
+
+  /** A revoked record for A whose installer link a person then put back by hand (the link last, as apply attaches it). */
+  async function readded() {
+    const { f, state } = await attached(B);
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    expect((await (await run(f, state, { want: [A, B] })).apply()).failed).toEqual([]);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    const app = live(f);
+    app.policies = [...app.policies!, { ...apiPolicyDefaults(), ...structuredClone(f.reusablePolicies[POLICY]), precedence: app.policies!.length + 1 }];
+    expect(linked(f)).toBe(true);
+    return { f, state };
+  }
+
+  it("a revoked grant re-added by hand is contained to its node: people changes on its app apply, the link is left alone and never used, a deferred security finding names it", async () => {
+    const { f, state } = await readded();
+    const link = structuredClone(live(f).policies!.find((p) => p.id === POLICY));
+    const files = structuredClone([...state.files]);
+    f.ssh[A] = ["dev@example.com"]; // admins removed on the re-added node's app
+    f.ssh[B] = ["dev@example.com"]; // and on another node's app
+    for (const check of [true, false]) {
+      const r = await run(f, state, { check });
+      const errs = errors(r.plan);
+      expect(errs).toEqual([expect.objectContaining({ level: "error", deferred: true, code: "cloudflare-installer-readded", droplet: A, message: expect.stringContaining(A) })]);
+      expect(errs[0]!.message).toMatch(/re-added by hand/);
+      expect(r.plan.diagnostics.some((d) => d.code === "cloudflare-installer-unprotected")).toBe(false);
+      expect(r.observed.installer?.view?.revoked.has(A)).toBe(true);
+      expect(installerAccess(r.observed.installer!.view!, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A))
+        .toEqual({ access: { derived: false, independent: false, block: "revoked" }, hold: INSTALLER_HOLDS.revoked });
+      expect(ssh(r.ready)).toHaveLength(1);
+      expect(ssh(r.ready, SSH_B)).toHaveLength(1);
+      expect(r.ready.filter((op) => op.ids?.["installerAttach"])).toEqual([]);
+      if (check) continue;
+      // The keep row never authorizes an attach (which would record the link): the same write turned into one is refused.
+      const forged = await run(f, state);
+      const [attach] = ssh(forged.ready);
+      attach!.ids = { ...attach!.ids, installerAttach: POLICY };
+      forged.ready.splice(0, forged.ready.length, attach!);
+      expect((await forged.apply()).failed.map((x) => x.op)).toEqual([attach]);
+      const res = await r.apply();
+      expect(res.failed).toEqual([]);
+    }
+    for (const host of [SSH_A, SSH_B]) {
+      const policies = JSON.stringify(live(f, host).policies);
+      expect(policies).toContain("dev@example.com");
+      expect(policies).not.toContain("admin@example.com");
+    }
+    // The link itself is left exactly as the person put it: never adopted, used, recorded or removed.
+    expect(live(f).policies!.filter((p) => p.id === POLICY)).toEqual([link]);
+    expect([...state.files]).toEqual(files);
+    // The next run converges: nothing left to change on the app, the finding stays until a person removes the link.
+    const again = await run(f, state);
+    expect(ssh(again.ready)).toEqual([]);
+    expect(errors(again.plan).map((d) => [d.code, d.deferred])).toEqual([["cloudflare-installer-readded", true]]);
+    // Once the link is removed, the node is an ordinary emergency revocation again: no error.
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY);
+    expect(errors((await run(f, state)).plan)).toEqual([]);
+  });
+
+  it("a re-added link that is not verifiably the installer policy alone keeps the blocking unprotected error", async () => {
+    const { f, state } = await readded();
+    // The account policy the link points at now also admits another token: not the installer policy alone.
+    f.reusablePolicies[POLICY] = { ...reusable(), include: [token(INSTALLER), token(OTHER)] };
+    const app = live(f);
+    app.policies = app.policies!.map((p) => (p.id === POLICY ? { ...p, include: [token(INSTALLER), token(OTHER)] } : p));
+    const r = await run(f, state);
+    expect(errors(r.plan).map((d) => [d.code, d.deferred])).toEqual([["cloudflare-installer-unprotected", undefined]]);
   });
 
   /** The planned people write on A's SSH app, applied; then the same write turned into an attach, which is refused. */

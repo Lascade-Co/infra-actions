@@ -1,8 +1,10 @@
-// Pure agent planning from read-only controller inventory. Never a grant or a remote operation:
-// this build has no agent transport, so every change is a held report op (heldAction set), and
-// everything that must not proceed is a plain report op. Ops carry public identities only.
+// Pure agent planning from read-only controller inventory. Never a grant or a remote operation.
+// Without an open gate (AgentObserved.gate: the agent transport and MONITORING_AGENTS_ENABLED), every change
+// is a held report op (heldAction set). With it, an actionable node's row is the approved agent plan's own
+// change op (reconstructAgentIntent's), and every other row stays a report. Everything that must not proceed
+// is a plain report op. Ops carry public identities only.
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
-import type { Action, Json, ModulePlan } from "../core/plan.js";
+import type { Action, Json, ModulePlan, PlanOp } from "../core/plan.js";
 import { configHash } from "./canonical.js";
 import type { MonitoringDelta } from "./preview.js";
 import type { EffectiveNode } from "./resolve.js";
@@ -50,6 +52,12 @@ export interface Enrollment {
  * are revoked, and only recordings and state remain for a person to delete. Information, never pending work. */
 export const retainedOnly = (e: Pick<Enrollment, "cleanup" | "retained"> | undefined): boolean =>
   e?.cleanup === "retained" && e.retained === true;
+/** A recorded removal already under way (a cleanup stage is set) and not finished. When its node is opted in again,
+ * apply finishes it first, as any removal; the apply after that installs the agent fresh. */
+export const removalUnderWay = (e: Pick<Enrollment, "tombstone" | "cleanup" | "retained"> | undefined): boolean =>
+  !!e?.tombstone && !!e.cleanup && !retainedOnly(e);
+/** The reason of such a node's change op, and the start of its row while it is held. */
+export const FINISH_REMOVAL = "finishing the removal before reinstalling";
 /** Shown wherever a retained-data removal is reported. */
 export const RETAINED_DATA_NOTE = "agent removed and node access revoked; its recordings and state were kept on the node: delete them by hand";
 /**
@@ -84,14 +92,75 @@ export interface AgentObserved {
   /** Every service each node is enrolled in, from all the rollout journals read, when that is more than its
    * inventory entry shows (a node enrolled in two services). A hold covers each of them. */
   enrolledIn?: ReadonlyMap<string, readonly string[]>;
+  /** The open agent gate of this run, when the transport is available and MONITORING_AGENTS_ENABLED is "true".
+   * Absent: every change is held behind AGENT_GUARD_REASON (TRANSPORT_CLOSED_HOLD when transportClosed). */
+  gate?: AgentGate;
+  /** This build has no agent transport (AGENT_TRANSPORT_AVAILABLE false, or the seam says so). */
+  transportClosed?: true;
 }
+
+/**
+ * The approved agent plan of this run (reconstructAgentIntent over the run's inputs; in check and drift, the head as
+ * the would-be approved commit), or why it is held as a whole. The plan's change ops must be exactly `ops`: apply
+ * re-derives the plan and holds every agent change when they differ (sameChanges).
+ */
+export type AgentGate =
+  | { held: string }
+  | {
+    /** The applier's own change op per node, by node. */
+    ops: ReadonlyMap<string, PlanOp>;
+    /** Why the approved plan holds a node. */
+    holds: ReadonlyMap<string, string>;
+    /** Services whose cohort the approved plan holds as a whole. */
+    heldServices: ReadonlySet<string>;
+    /** Work only the applier's run performs, outside these ops: each becomes a change op that triggers it. */
+    due?: AgentDue;
+  };
+
+/** The start of a Worker trigger op's reason when it resumes an earlier run's pending activation. */
+export const PENDING_DUE = "resume the Worker activation an earlier run left pending";
+export const SWITCHED_DUE = "resume the cohort switch an earlier run left unjournaled";
+
+/** Work only the applier's run performs that no agent change op triggers (production dueWork). */
+export interface AgentDue {
+  /** Service -> why the Worker pass has work for it (a pending activation, a Worker-only change). */
+  worker: ReadonlyMap<string, string>;
+  /** Node -> the journal-only change applyAgents makes for it with no op. */
+  records: ReadonlyMap<string, { action: "update" | "delete"; record: AgentRecordWork; reason: string }>;
+}
+/** A journal-only change: forget a retained-data marker, cancel a tombstone, record a held removal's opt-out. */
+export type AgentRecordWork = "forget" | "cancel" | "opt-out";
+
+/** The due work as change ops: a monitoring-worker update per service (replacing its report row), an agent-record op
+ * per node. Applying one builds the applier, whose run does the work; apply reports each from that run's result. */
+function withDue(plan: ModulePlan, due: AgentDue | undefined): ModulePlan {
+  if (!due || (!due.worker.size && !due.records.size)) return plan;
+  const ops = plan.ops.filter((op) => !(op.kind === "monitoring-worker" && due.worker.has(op.key)));
+  const base = { provider: "monitoring", module: "monitoring", before: null, after: null } as const;
+  for (const [service, reason] of due.worker) ops.push({ ...base, kind: "monitoring-worker", key: service, action: "update", reason });
+  for (const [node, { action, record, reason }] of due.records) {
+    ops.push({ ...base, kind: "agent-record", key: node, droplet: node, action, after: { record }, reason });
+  }
+  return { ...plan, ops };
+}
+
+/** Every agent row while the approved agent plan's change ops differ from the ones this plan would make. */
+export const PLAN_MISMATCH = "held: the planned agent changes do not match the approved agent plan";
+/** Added to the hold of a node with no installer grant yet: its install is planned in the round whose Cloudflare plan
+ * attaches the grant (a held attach, or one another hold blocks, plans no install). */
+const GRANT_PENDING = "no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant";
 
 export type AgentStep = "install" | "upgrade" | "config";
 
 /** A heartbeat older than this is stale, never evidence of anything else. */
 export const HEARTBEAT_FRESH_MS = 5 * 60_000;
-/** Prefix of every held agent change: the production rollout guard has no switch. */
-export const AGENT_GUARD_REASON = "held: the agent transport is not available in this build (rollout guard closed)";
+/** Prefix of every held agent change while the rollout guard is closed: the MONITORING_AGENTS_ENABLED switch (read once
+ * per run) is not "true". The Cloudflare plan holds a new installer grant with it too. A build without the agent
+ * transport says TRANSPORT_CLOSED_HOLD instead. */
+export const AGENT_GUARD_REASON = "held: rollout guard closed: MONITORING_AGENTS_ENABLED is not \"true\"";
+/** Why every new installer grant and agent change is held while AGENT_TRANSPORT_AVAILABLE is false. Names the cause, never a value. */
+export const TRANSPORT_CLOSED_HOLD =
+  "the agent transport is not available in this build (MONITORING_AGENTS_ENABLED has no effect on installer grants until it ships)";
 
 const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
   !!a && !!b && a.version === b.version && a.configHash === b.configHash;
@@ -115,8 +184,54 @@ const RESTORE_ROUTE = "a person must restore its SSH access or delete the drople
 /** Said only once the removal's cut-off (counter bump, generation without the node) has completed. */
 const CUT_OFF = "its token is revoked and the Worker no longer accepts it";
 
+/** A planned or approved agent change in words: its action and step ("create (install 1.2.3)"). */
+export function describeOp(op: PlanOp | undefined): string {
+  if (!op) return "no change";
+  const after = op.after as { step?: unknown; version?: unknown } | null;
+  return typeof after?.step === "string" ? `${op.action} (${after.step}${typeof after.version === "string" ? ` ${after.version}` : ""})` : op.action;
+}
+/** The service an agent change op is for (after for an install or update, before for a removal). */
+export const serviceOfOp = (op: PlanOp): string | undefined => {
+  const service = (op.after as { service?: unknown } | null)?.service ?? (op.before as { service?: unknown } | null)?.service;
+  return typeof service === "string" ? service : undefined;
+};
+
 export function planAgents(desired: DesiredState, observed: AgentObserved): ModulePlan {
+  const plan = planRows(desired, observed);
+  const gate = observed.gate;
+  if (!gate || "held" in gate) return plan;
+  // The change ops must be exactly the approved plan's. An approved change this plan cannot act on (its row is
+  // blocked here) would be refused at apply time, and a held node holds its whole service: so hold that service's
+  // approved changes here, naming the node and op, and plan every other service's. Every change op planRows emits is
+  // one of gate.ops (never another), so the missing ones are exactly the approved changes not emitted.
+  const emitted = new Set(plan.ops.filter((op) => op.action !== "report").map((op) => op.key));
+  const missing = [...gate.ops.values()].filter((op) => !emitted.has(op.key));
+  if (!missing.length) return withDue(plan, gate.due);
+  const services = new Set(missing.map(serviceOfOp));
+  if (services.has(undefined)) return planRows(desired, { ...observed, gate: { held: PLAN_MISMATCH } });
+  const holds = new Map(gate.holds);
+  const skipped = new Set(missing.map((op) => op.key));
+  const cause = (service: string | undefined) => `its service's cohort is held: ${missing.filter((m) => serviceOfOp(m) === service)
+    .map((m) => `the approved ${describeOp(m)} of ${m.key}`).join(", ")} cannot be planned here`;
+  // Every other node of those services says why (an approved change of theirs, or none): never a generic hold.
+  for (const op of gate.ops.values()) if (services.has(serviceOfOp(op)) && !skipped.has(op.key)) holds.set(op.key, cause(serviceOfOp(op)));
+  for (const d of desired.droplets) {
+    const service = d.monitoring?.service;
+    if (services.has(service) && !skipped.has(d.name) && !holds.has(d.name)) holds.set(d.name, cause(service));
+  }
+  const narrowed: AgentGate = { ops: new Map([...gate.ops].filter(([, op]) => !services.has(serviceOfOp(op)))), holds,
+    heldServices: new Set([...gate.heldServices, ...services as Set<string>]) };
+  const again = planRows(desired, { ...observed, gate: narrowed });
+  // Fail-safe: should the narrowed plan still not match, hold every agent change.
+  if (again.ops.filter((op) => op.action !== "report").length !== narrowed.ops.size) {
+    return planRows(desired, { ...observed, gate: { held: PLAN_MISMATCH } });
+  }
+  return withDue(again, gate.due);
+}
+
+function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
   const plan: ModulePlan = { module: "monitoring", ops: [], unchanged: 0, diagnostics: [] };
+  const gate = observed.gate;
   const byName = new Map(desired.droplets.map((d) => [d.name, d]));
   const wanted = (d: DesiredDroplet | undefined) => (d?.monitoring?.needsAgent && d.monitoring.version ? d.monitoring : undefined);
   const { inventory, access, review } = observed;
@@ -126,18 +241,44 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
   const names = new Set(desired.droplets.filter((d) => wanted(d)).map((d) => d.name));
   for (const name of inventory?.keys() ?? []) names.add(name);
   const observe = desired.account.oneuptime?.mode === "observe";
-  const guard = observe ? `${AGENT_GUARD_REASON}; oneuptime.mode observe` : AGENT_GUARD_REASON;
+  const closed = observed.transportClosed ? `held: ${TRANSPORT_CLOSED_HOLD}` : AGENT_GUARD_REASON;
+  const guard = observe ? `${closed}; oneuptime.mode observe` : closed;
   const delta = new Map(review?.map((d) => [d.node, d]));
   const cohorts = new Map<string, string[]>();
 
+  /** Nodes whose row is the approved plan's change op (an open gate only). */
+  const changed = new Set<string>();
+  /** Why an actionable node is held by the gate; undefined: it is not held there (no gate, or its change op). */
+  const gateHold = (name: string, after: Json | null): string | undefined => {
+    if (!gate) return undefined;
+    if ("held" in gate) return gate.held;
+    if (gate.ops.has(name)) return undefined;
+    const service = byName.get(name)?.monitoring?.service ?? inventory?.get(name)?.service;
+    // A sibling names each held node of its service (with its reason), even one with no change of its own.
+    const by = service ? [...gate.holds].filter(([n]) => n !== name &&
+      (byName.get(n)?.monitoring?.service ?? inventory?.get(n)?.service) === service).map(([n, w]) => `${n} is held (${w})`) : [];
+    const why = gate.holds.get(name) ?? (service && gate.heldServices.has(service)
+      ? `its service's cohort is held by the approved agent plan${by.length ? `: ${by.join("; ")}` : ""}` : "not a change in the approved agent plan");
+    const pending = (after as { grant?: unknown } | null)?.grant === true;
+    return `held: ${why}${pending ? `; ${GRANT_PENDING}` : ""}`;
+  };
   const push = (name: string, before: Json | null, after: Json | null, would: string, held: Exclude<Action, "report"> | undefined, blocked?: string) => {
     const frozen = !!byName.get(name)?.frozen;
-    const reason = frozen ? `frozen droplet, would ${would}: held` : blocked ? `${blocked}; would ${would}` : `${guard}: would ${would}`;
+    const open = !frozen && !blocked;
+    const change = open && held && gate && !("held" in gate) ? gate.ops.get(name) : undefined;
+    if (change) {
+      changed.add(name);
+      plan.ops.push(change);
+      return true;
+    }
+    const gated = open && held ? gateHold(name, after) : undefined;
+    const reason = frozen ? `frozen droplet, would ${would}: held` : blocked ? `${blocked}; would ${would}` : `${gated ?? guard}: would ${would}`;
     plan.ops.push({
       provider: "monitoring", module: "monitoring", kind: "agent-installation", key: name, droplet: name,
-      action: "report", before, after, reason, ...(held && !frozen && !blocked ? { heldAction: held } : {}),
+      action: "report", before, after, reason, ...(held && open ? { heldAction: held } : {}),
     });
-    return !frozen && !blocked;
+    // With an approved plan, only a node it changes joins a Worker cohort or retirement.
+    return open && !(gate && !("held" in gate));
   };
   // A removal's counter bump and Worker cut-off need no SSH route and go ahead after an emergency revocation; only
   // the SSH remove of a present instance (stage "quiesced") needs the route, or a person after a revocation. A removal
@@ -165,7 +306,7 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     : a?.block === "revoked" ? MANUAL_REMOVAL : a && !a.derived && !a.independent ? RESTORE_ROUTE : undefined;
   // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing
   // entry is kept as is; see heldBy).
-  const members = new Set(desired.droplets.flatMap((d) => (wanted(d) ? [wanted(d)!.service] : [])));
+  const members = new Set(desired.droplets.flatMap((d) => (wanted(d) && !removalUnderWay(inventory?.get(d.name)) ? [wanted(d)!.service] : [])));
   const retired = new Map<string, string[]>();
   const retire = (service: string, name: string) => retired.set(service, [...(retired.get(service) ?? []), name]);
 
@@ -185,7 +326,8 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
         if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
       }
     }
-    if (node) {
+    const finishing = !!node && !!e?.managed && removalUnderWay(e);
+    if (node && !finishing) {
       const target = targetOf(node, e);
       if (e && !e.managed) {
         push(name, null, null, `install agent ${target.version}`, undefined, "an agent this tool did not install is present: ownership ambiguous");
@@ -220,7 +362,7 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       plan.diagnostics.push({ level: "info", code: "monitoring-retained-data", droplet: name, message: RETAINED_DATA_NOTE });
       continue;
     }
-    const would = `remove agent${e.deployed ? ` ${e.deployed.version}` : ""}`;
+    const would = `remove agent${e.deployed ? ` ${e.deployed.version}` : ""}${finishing ? `, ${FINISH_REMOVAL}` : ""}`;
     const d0 = delta.get(name);
     // A reviewed removal is recorded as a cleanup tombstone when apply starts (also while frozen
     // or blocked), so a later commit that no longer names the node still retries it.
@@ -254,11 +396,20 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       plan.ops.push({ ...base, after: { ...after, steps: [] }, reason: `held: ${keptAsIs}` });
       continue;
     }
+    const steps = keep ? ["prepare", "activate"] : ["retire"];
+    if ([...nodes, ...removed].some((n) => changed.has(n))) {
+      // The approved agent changes carry this Worker step: the applier makes it (never an op of its own).
+      const reason = keep
+        ? "the agent changes prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat"
+        : "the agent changes retire the service's generation after cleanup, so the Worker stops expecting heartbeats";
+      plan.ops.push({ ...base, after: { ...after, steps }, reason: held.length ? `${reason}; ${keptAsIs}` : reason });
+      continue;
+    }
+    const why = gate && "held" in gate ? gate.held : guard;
     const reason = keep
-      ? `${guard}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
-      : `${guard}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`;
-    plan.ops.push({ ...base, heldAction: "update", after: { ...after, steps: keep ? ["prepare", "activate"] : ["retire"] },
-      reason: held.length ? `${reason}; ${keptAsIs}` : reason });
+      ? `${why}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
+      : `${why}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`;
+    plan.ops.push({ ...base, heldAction: "update", after: { ...after, steps }, reason: held.length ? `${reason}; ${keptAsIs}` : reason });
   }
   return plan;
 }

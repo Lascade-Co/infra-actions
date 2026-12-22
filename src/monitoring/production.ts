@@ -1,11 +1,12 @@
 // Production dependencies of the monitoring provider. Built once per run with no I/O: Monitoring
-// state is opened on first use, read-only. The agent gate stays closed in this build: the applier
-// is built (applier below) but the provider's apply still refuses every agent op (index.ts), so
-// nothing calls it outside tests until the gate opens.
+// state is opened on first use, read-only. While MONITORING_AGENTS_ENABLED is "true" (read once here),
+// `changes` derives the approved agent plan from the same read-only inputs the applier uses (approvedIntent),
+// so the plan's change ops are the applier's own. The provider's apply builds the applier (applier below)
+// only for planned change ops, and the applier re-derives that plan from fresh reads before any write.
 //
-// Check and drift get a read-only inventory and nothing else: no monitoring secret is read. Apply
-// also names every absent input (names only, never values); while any is absent, every agent row is
-// held with that list and no applier is offered.
+// Check and drift get a read-only inventory and `changes` (the head as the would-be approved commit) and
+// nothing else: no monitoring secret is read. Apply also names every absent input (names only, never
+// values); while any is absent, every agent row is held with that list and no applier is offered.
 //
 // The helpers below are the pieces of the applier's dependencies: heartbeat polling, the approval
 // recheck, bump-first revocation and retirement, the transport's enrollment adapter, the credential
@@ -17,34 +18,38 @@ import { isOwnedApp, lc } from "../cloudflare/bodies.js";
 import type { CfClient } from "../cloudflare/client.js";
 import { cloudflareClient, type CloudflareInstallerDeps } from "../cloudflare/index.js";
 import { detachedAppBody, installerPolicyShape } from "../cloudflare/installer-access.js";
-import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost } from "../cloudflare/installer-inventory.js";
+import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost, type InstallerRead, type InstallerReadShare } from "../cloudflare/installer-inventory.js";
 import type { AccessApp } from "../cloudflare/types.js";
-import type { DesiredDroplet, DesiredState } from "../core/desired.js";
+import { optedOut, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
+import type { AccountConfig, InfraConfig } from "../core/model.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
-import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
-import type { AgentApplyDeps, ApplyEnrollment, ApprovedAgentPlan, FreshAgentAccess } from "./apply-agents.js";
+import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
+import { CleanupError, type AgentApplyDeps, type ApplyEnrollment, type ApprovedAgentPlan, type FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
+import { CLEAR_REFUSED, resetMonitoredService, type ClearOutcome } from "./clear-switch.js";
 import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
 import { withVerifiedAgent } from "./download.js";
-import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type MonitoringDeps, type MonitoringInventory } from "./index.js";
-import { HEARTBEAT_DEADLINE_MS, type Remote } from "./installer.js";
+import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type ApplierRun, type BuiltApplier, type MonitoringDeps,
+  type MonitoringInventory } from "./index.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS, type RemoteStatus } from "./installer.js";
+export { HEARTBEAT_POLL_MS };
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { retainedOnly, type AgentAccess } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, removalUnderWay, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
-import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
+import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
-import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
+import { desiredEdgeContent, serviceContent, workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
-  ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
-import { MAX_CLOCK_SKEW_MS, trust } from "./worker-contract.js";
+import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
 import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
@@ -57,8 +62,6 @@ export type MonitoringEnvName = (typeof MONITORING_ENV)[number];
 
 /** The account file entry naming the Worker's Custom Domain. */
 export const WORKER_ACCOUNT_ENTRY = "account.monitoring.worker";
-/** The operator status is polled this often while waiting for a heartbeat. */
-export const HEARTBEAT_POLL_MS = 5_000;
 export const MALFORMED_CREDENTIALS = "held: Monitoring state is malformed: the node is enrolled but has no valid credential record";
 export const TRACES_HELD = "held: traces are not supported yet (no receiver token): turn diagnostics.traces off for this node";
 export const MULTIPLE_SERVICES = "held: Monitoring state is malformed: the node is enrolled in more than one service";
@@ -83,27 +86,9 @@ const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 
 const exactKeys = (x: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(x).length === keys.length && keys.every((k) => Object.hasOwn(x, k));
 
-/** What the applier is built for: the engine's full, unfiltered desired state of this run and the module's planned ops. */
-export interface ApplierRun {
-  desired: DesiredState;
-  ops: readonly PlanOp[];
-}
-/** The applier's dependencies and transport for one run (createAgentApplier(deps).applyAgents(ops, remote)). */
-export interface BuiltApplier {
-  deps: AgentApplyDeps;
-  remote: Remote;
-  /**
-   * Set when this run may change nothing, with the reason (names and classes only, never a value). Then no Worker,
-   * state or Access write and no SSH connection was made: deps yield no approved plan (applyAgents skips every op),
-   * the Worker result is inert and the remote refuses every operation.
-   */
-  held?: string;
-}
+export type { ApplierRun, BuiltApplier } from "./index.js";
 
 export type ProductionMonitoringDeps = MonitoringDeps & {
-  /** The agent applier, offered in apply only and only while nothing is missing. Calling it may write (the run's
-   * own Worker pass, credential records): only the gated apply path may call it, and today none does (index.ts). */
-  applier?: (run: ApplierRun) => Promise<BuiltApplier>;
   /** Absent apply inputs, by name. Empty in check and drift. */
   missing: readonly string[];
 };
@@ -125,6 +110,9 @@ export interface ApplierSeams {
   transportAvailable?: boolean;
   /** Where the default uploader reads the built Worker module (default: WORKER_BUNDLE_PATH). */
   bundlePath?: string;
+  /** The Cloudflare provider's installer read of the same plan round (registry.ts): the observe-time inventory
+   * classifies that read instead of making its own, so both modules agree on every node's installer access. */
+  installerReads?: InstallerReadShare;
 }
 
 /**
@@ -143,11 +131,22 @@ export function releaseArch(releases: Readonly<Record<string, ReleaseManifest>>)
   };
 }
 
+/**
+ * The droplets as the installer classification must see them: a node opted in again while its removal is under way
+ * counts as opted out until that removal finishes, so its recorded grant (a detaching one too) stays usable and is then
+ * released, exactly as for any removal. Its next install attaches a new grant. An emergency revocation still holds it.
+ */
+export function releasingDroplets(droplets: readonly DesiredDroplet[], entries: ReadonlyMap<string, ApplyEnrollment>): DesiredDroplet[] {
+  return droplets.map((d) => !optedOut(d) && removalUnderWay(entries.get(d.name))
+    ? { ...d, derivedInstaller: false, ...(d.monitoring ? { monitoring: { ...d.monitoring, needsAgent: false } } : {}) } : d);
+}
+
 /** The applier's hold reasons, value-free. */
 export const APPLIER_HELD = {
   switchOff: "held: the agent rollout switch is off (MONITORING_AGENTS_ENABLED is not \"true\")",
+  observe: "held: oneuptime.mode is observe: agent changes need the OneUptime routes that only mode apply verifies",
   results: "held: the Cloudflare zones or OneUptime routes this run verified are unavailable",
-  ops: "held: the planned agent changes do not match the approved agent plan",
+  ops: PLAN_MISMATCH,
   tokens: "held: the operator tokens do not match the Worker bootstrap record",
   roster: "held: Monitoring state is malformed: the rollout journals do not open for this roster",
   config: "held: the Worker configuration could not be built from desired state",
@@ -287,6 +286,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (!monitoringWorkerOrigin(ctx.account)) missing.push(WORKER_ACCOUNT_ENTRY);
   }
   if (!token) return { missing };
+  // Read once per run (the job env): anything but exactly "true" offers no `changes`, so every agent change is held.
+  const switchOn = env["MONITORING_AGENTS_ENABLED"] === "true";
+  const transport = seams.transportAvailable !== undefined ? { transportAvailable: seams.transportAvailable } : {};
 
   // Opened on first use, read-only in every mode: observing never writes. A failed open is retried by a later read.
   const state = seams.state ?? stateOpener(ctx, token, false);
@@ -297,7 +299,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   // Reads the rollout journal of every service in Monitoring state (rolloutServices), so a tombstone in a
   // service named by neither checkout is found too. Only called when monitoring is on either side
   // (index.ts): a legacy run lists and reads nothing.
-  async function inventory(asked: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
+  /** fresh: read installer access anew (the applier, at apply time), never the plan round's shared read. */
+  async function inventory(asked: readonly string[], desired: DesiredState, fresh = false): Promise<MonitoringInventory> {
     const found = new Map<string, ApplyEnrollment>();
     /** node -> every service whose journal enrolls it (a hold must cover each). */
     const services = new Map<string, string[]>();
@@ -322,7 +325,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     for (const d of desired.droplets) {
       if (d.monitoring?.needsAgent && d.monitoring.settings.diagnostics.traces?.enabled && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
     }
-    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, holds);
+    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, releasingDroplets(desired.droplets, found), holds,
+      fresh ? undefined : seams.installerReads?.current());
     const enrolledIn = new Map([...services].filter(([, list]) => list.length > 1));
     return { inventory: found, access, ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}),
       ...(enrolledIn.size ? { enrolledIn } : {}) };
@@ -333,38 +337,76 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
    * Access apps and reusable policies (installer-inventory.ts, the classification the Cloudflare plan uses).
    * Every node with a record is included. A node held here keeps its existing Worker entry as is; a hold already
    * set for a node stays. Any failed read: every node held, no access known. Never throws.
+   * `shared`: the Cloudflare provider's read of this plan round, classified here instead of a read of its own (an
+   * unread one holds every node as unreadable, as Cloudflare holds every installer change).
+   * `droplets`: the desired droplets as releasingDroplets gives them.
    */
-  async function installerAccessMap(s: StateBranch | undefined, asked: readonly string[], desired: DesiredState,
-    holds: Map<string, string>): Promise<Map<string, AgentAccess>> {
+  async function installerAccessMap(s: StateBranch | undefined, asked: readonly string[], desired: DesiredState, droplets: readonly DesiredDroplet[],
+    holds: Map<string, string>, shared?: InstallerRead): Promise<Map<string, AgentAccess>> {
     const access = new Map<string, AgentAccess>();
     const hold = (node: string, why: string) => { if (!holds.has(node)) holds.set(node, why); };
     let records: ReadonlyMap<string, InstallerRecord> = new Map();
     let apps, policies;
     try {
-      if (s) records = (await readInstallerRecords(s)).records;
-      const cf = cfAccount();
-      if (!cf) throw new Error("no Cloudflare token");
-      apps = await cf.listAccessApps();
-      policies = await cf.listAccessPolicies();
+      if (shared && "unread" in shared) throw new Error("installer read failed");
+      if (shared) ({ records, apps, policies } = shared);
+      else {
+        if (s) records = (await readInstallerRecords(s)).records;
+        const cf = cfAccount();
+        if (!cf) throw new Error("no Cloudflare token");
+        apps = await cf.listAccessApps();
+        policies = await cf.listAccessPolicies();
+      }
     } catch {
       for (const node of new Set([...asked, ...records.keys()])) hold(node, INSTALLER_HOLDS.unreadable);
       return access;
     }
     const zoneNames = desired.account.cloudflare.zones;
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
-    const view = installerView({ records, apps, policies, principalId, zoneNames, droplets: desired.droplets });
+    const view = installerView({ records, apps, policies, principalId, zoneNames, droplets });
     for (const node of [...new Set([...asked, ...records.keys()])].sort()) {
-      const a = installerAccess(view, { apps, principalId, zoneNames, droplets: desired.droplets }, node);
+      const a = installerAccess(view, { apps, principalId, zoneNames, droplets }, node);
       if (a.access) access.set(node, a.access);
       // An emergency revocation on an opted-out node is not a hold: its removal is cut off at the Worker (no route
       // needed), then stops for a person (its access block says so). On an opted-in node it holds as before.
-      const optedOut = !desired.droplets.find((d) => d.name === node)?.monitoring?.needsAgent;
-      if (a.hold && !(a.access?.block === "revoked" && optedOut)) hold(node, a.hold);
+      if (a.hold && !(a.access?.block === "revoked" && optedOut(desired.droplets.find((d) => d.name === node)))) hold(node, a.hold);
     }
     return access;
   }
 
-  if (!apply || missing.length) return { missing, inventory };
+  /**
+   * The approved agent plan of this run, read-only, over what observe read: in apply the dispatched commit and its
+   * checkouts (ctx.run), in check and drift the head as the would-be approved commit (ctx.proposed). The same
+   * computation as the applier's (approvedIntent), so its change ops are exactly the ones the applier will accept,
+   * unless a fresh read at apply time differs (then the applier holds every agent change).
+   */
+  async function changes(desired: DesiredState, read: MonitoringInventory): Promise<AgentGate> {
+    const source = ctx.mode === "apply"
+      ? ctx.run && { sha: ctx.run.approvedSha, head: ctx.run.head, ...(ctx.run.base ? { base: ctx.run.base } : {}) }
+      : ctx.proposed;
+    if (!source) return { held: ctx.mode === "apply" ? NO_APPROVED_RUN : NO_PROPOSED_COMMIT };
+    // As the applier: in observe mode OneUptime publishes no verified routes, so no agent change can run.
+    if (ctx.account.oneuptime?.mode === "observe") return { held: APPLIER_HELD.observe };
+    const s = await state();
+    if (!s || !(await readBootstrap(s))) return { held: `held: ${notConfigured([BOOTSTRAP_FILE])}` };
+    // A first install in the apply that attaches the grant: a node whose installer grant this round's Cloudflare plan
+    // attaches (and no block) is planned as if derived. Only the plan predicts: the applier reads access afresh, and a
+    // node whose attach did not happen is then held with its service (reconcileChanges).
+    const access = new Map(read.access);
+    for (const node of seams.installerReads?.attaching() ?? []) {
+      const a = access.get(node);
+      if (a && a.block === undefined && !a.derived) access.set(node, { ...a, derived: true });
+    }
+    const r = await approvedIntent({ state: s, storage: (service) => rolloutStorage(s, service), desired, access,
+      holds: read.holds ?? new Map(), approvedSha: source.sha, head: source.head, ...(source.base ? { base: source.base } : {}),
+      roster: "plan" });
+    if (r.status === "held") return { held: r.reason };
+    return { ops: new Map(r.intent.ops.map((op) => [op.key, op])), holds: r.intent.holds, heldServices: r.intent.heldServices,
+      due: r.due(r.intent) };
+  }
+  const gate = switchOn ? { changes } : {};
+
+  if (!apply || missing.length) return { missing, inventory, ...gate, ...transport };
 
   // ---------- the applier (apply only, nothing missing) ----------
   // Writable Monitoring state, opened on the applier's first call only.
@@ -382,6 +424,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (env["MONITORING_AGENTS_ENABLED"] !== "true") return hold(APPLIER_HELD.switchOff);
     if (!approvedRun.base) return hold(`held: ${BASE_UNKNOWN[approvedRun.baseUnavailable ?? "none"]}`);
     const refs = ctx.results?.oneuptimeRefs(), zones = ctx.results?.cloudflareZones();
+    if (ctx.account.oneuptime?.mode === "observe") return hold(APPLIER_HELD.observe);
     if (!refs || !zones) return hold(APPLIER_HELD.results);
     const absent: string[] = [];
     // The agent appends /otlp itself: its OTLP origin is the OneUptime instance's origin.
@@ -414,34 +457,52 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (sha256(readToken) !== bootstrap.operatorDigests.read || sha256(writeToken) !== bootstrap.operatorDigests.write) return hold(APPLIER_HELD.tokens);
 
     // The observe-time reader again, fresh: per-node holds (malformed state, traces, installer) and installer access.
-    const read = await inventory(desired.droplets.filter((d) => d.monitoring).map((d) => d.name).sort(), desired);
+    const read = await inventory(desired.droplets.filter((d) => d.monitoring).map((d) => d.name).sort(), desired, true);
     if (read.missing?.length) return hold(notConfigured(read.missing));
-    const holds = read.holds ?? new Map<string, string>();
+    const holds = new Map<string, string>(read.holds ?? []);
 
-    // One rollout journal session over the complete roster: every rollout/<service>.json service (so pending() covers
-    // services gone from both checkouts) plus every desired agent service, with removalStorage.
-    const roster = await journalRoster(s, desired);
-    if (!roster) return hold(APPLIER_HELD.roster);
-    let session: Awaited<ReturnType<typeof openRolloutJournal>>;
-    try {
-      session = await openRolloutJournal(approvedSha, roster.map((r) => ({ ...r, storage: removalStorage(s, r.service) })));
-    } catch {
-      return hold(APPLIER_HELD.roster);
-    }
-    const pendingServices = new Set((await session.journal.pending()).map((p) => p.service));
-
-    // The single credentialGenerations map: the Worker config, the intent and the credential store all use it.
-    const inputs = rolloutInputs(desired, { inventory: session.observed });
+    // The plan's own computation (approvedIntent) over these fresh reads, with the journal session writable (removalStorage).
+    const r = await approvedIntent({ state: s, storage: (service) => removalStorage(s, service), desired, access: read.access, holds,
+      approvedSha, head: i.head, base: i.base, roster: "apply" });
+    if (r.status === "held") return hold(r.reason);
+    const { inputs, roster } = r;
+    const session = r.session!;
     const { credentialGenerations } = inputs;
-    const allowlist = trustedAllowlist({ desired, entries: session.observed, instanceIds: session.instanceIds, credentialGenerations,
-      access: read.access, arch: releaseArch(i.head.agentReleases) });
-    // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
-    const intent = reconstructAgentIntent({ approvedSha, base: i.base, head: { sha: approvedSha, config: i.head }, desired,
-      inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist, credentialGenerations,
-      frozen: new Set(holds.keys()), pendingServices });
-    if (intent.status !== "ready") return hold(`held: ${intent.reason}`);
-    if (!sameChanges(run.ops, intent.ops)) return hold(APPLIER_HELD.ops);
+    // Node by node: a planned change that differs from the fresh derivation holds that node (and its service's cohort);
+    // the rest of the run proceeds. Holding everything stays the fail-safe when it cannot be settled per node.
+    const settled = reconcileChanges(run.ops, r.intent, holds, r.rederive,
+      (node) => desired.droplets.find((d) => d.name === node)?.monitoring?.service);
+    if (!settled) return hold(APPLIER_HELD.ops);
+    const { intent, skip } = settled;
     const approved = intent.approvedPlan;
+    // The applier-only work still due over these fresh reads: a planned trigger op no longer in it is skipped as done.
+    const still = r.due(intent);
+    const due = new Set([...[...still.worker.keys()].map((k) => `monitoring-worker:${k}`), ...[...still.records.keys()].map((k) => `agent-record:${k}`)]);
+    // A planned trigger op no longer due because its service or node is held at apply time says so, never "done".
+    const heldTriggers = new Map<string, string>();
+    for (const op of run.ops) {
+      const key = `${op.kind}:${op.key}`;
+      if (op.kind === "agent-installation" || due.has(key)) continue;
+      if (op.kind === "agent-record" && intent.holds.has(op.key)) heldTriggers.set(key, `held at apply time: ${intent.holds.get(op.key)}`);
+      if (op.kind === "monitoring-worker" && intent.heldServices.has(op.key)) {
+        const node = desired.droplets.find((d) => d.monitoring?.service === op.key && intent.holds.has(d.name))?.name;
+        heldTriggers.set(key, `held: its service is held at apply time${node ? ` (${node}: ${intent.holds.get(node)})` : ""}`);
+      }
+    }
+    // The journal as this run left it: affirmative evidence for each trigger op's outcome, read afresh.
+    const after = async () => {
+      const pending = new Set<string>(), switched = new Set<string>(), agents = new Map<string, ApplyEnrollment>();
+      for (const { service } of roster) {
+        const raw = await s.read(rolloutFile(service)) as { agents?: Record<string, ApplyEnrollment>; pending?: unknown } | undefined;
+        if (raw?.pending) pending.add(service);
+        for (const [node, entry] of Object.entries(raw?.agents ?? {})) {
+          agents.set(node, entry);
+          // A switch still unjournaled after the run is as unresolved as a pending row (an unknown entry has its own row).
+          if (entry.transition && entry.managed && !entry.unknown) switched.add(service);
+        }
+      }
+      return { pending, switched, agents };
+    };
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
     // removal is never held here (a gone droplet's or an emergency-revoked node's cut-off needs no route).
@@ -456,8 +517,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
 
     let uploader = seams.uploader;
     if (!uploader) {
-      // Read only here, on an approved apply with every other input: no other run reads it, and apply.yml does not build
-      // it. Absent, it is a named missing input that holds every agent change, never a failure.
+      // Read only here, on an approved apply with every other input: no other run reads it. apply.yml builds it (the
+      // "Bundle the monitoring Worker" step). Absent, it is a named missing input that holds every agent change, never a failure.
       const bundle = await workerBundle(env, seams.bundlePath);
       if (!bundle) return hold(notConfigured([WORKER_BUNDLE_INPUT]));
       try {
@@ -482,13 +543,20 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // The run's own Worker pass: approved deploys only; every other agent entry, a held node's or a not yet quiesced
     // removal's, carried from the active slot as it is; retirement only with every node's counter bump committed first.
     const operator = { origin, readToken, fetch: ctx.fetch };
-    const serving = await uploader.serving().catch(() => undefined);
+    let serving = await uploader.serving().catch(() => undefined);
+    const heartbeat = operatorHeartbeat({ ...operator, now, sleep: ctx.sleep });
     const slots = await readWorkerSlots(serving, operatorStatus(operator));
     let config: WorkerConfigV1;
     try {
       const generations = new Map([...new Set(desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : [])))]
         .map((service) => [service, slots.get(service)?.active ?? 1]));
       config = workerConfig(desired, i.refs, { zones: i.zones, generations, credentialGenerations });
+      // A service whose every agent node, its root included, is finishing a removal retires as for an opt-out (a root
+      // leaves the Worker only with its service); the next apply's install deploys it again.
+      config = { ...config, services: config.services.filter((x) => {
+        const agents = x.nodes.filter((n) => n.version).map((n) => n.node);
+        return !agents.includes(x.service) || !agents.every((n) => removing.has(n));
+      }) };
     } catch (e) {
       if (e instanceof WorkerConfigError) return hold(APPLIER_HELD.config);
       throw e;
@@ -505,20 +573,70 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
       approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
+    const resumable = (why: string | undefined) => why === ACTIVATION_PENDING || why === SWITCH_UNJOURNALED;
+    // The deployer's hold-out, minus a node held only because its service's activation is pending or its switch unjournaled (the intent gives that
+    // reason only to a node in the full installer scope, and never over another): the pass may resend that activation
+    // (the same slot this approval desires), and the service itself is left out of the proposal.
+    const deployHoldOut = new Set([...inputs.holdOut, ...holds.keys(),
+      ...[...intent.holds].filter(([, why]) => !resumable(why)).map(([node]) => node)].filter((n) => !removing.has(n)));
+    const resendable = (service: string, entry: ServiceConfig) => {
+      const want = config.services.find((x) => x.service === service);
+      return !!want && sameContent(entry, want);
+    };
     const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>, journal = session.journal) =>
       createWorkerDeployer({ ...deployDeps, journal, committed, holdOut }).deployWorker(i.source, desiredConfig);
+    const deployMain = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>) =>
+      createWorkerDeployer({ ...deployDeps, journal: fence.journal, committed, holdOut: deployHoldOut, resendable, recovered: first.proofs })
+        .deployWorker(i.source, desiredConfig);
+    // Resume every activation an earlier run (of any approval) left unresolved, from verified evidence only (U3): settle a
+    // landed one, build fresh proofs for one not landed, adopt an unjournaled switch this commit wants. Before the Worker
+    // pass, so the pass sees it committed or sends its activation; after it again, for one the pass resent.
+    const resume = async (current: ServingWorker | undefined, only?: ReadonlySet<string>) => resumeActivations({
+      pending: (await session.journal.pending()).filter((p) => !only || only.has(p.service)), serving: current,
+      status: operatorStatus(operator), heartbeat, now,
+      agents: async (service) => ((await s.read(rolloutFile(service))) as { agents?: Record<string, ApplyEnrollment> } | undefined)?.agents ?? {},
+      held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined) ??
+        (resumable(intent.holds.get(node)) ? undefined : intent.holds.get(node)),
+      settle: (input) => session.settleLanded(input),
+      approval: { sha: approvedSha, resendable },
+      local: async (node) => {
+        const r = await remote.run(node, "status", {});
+        return r.ok ? r.current : undefined;
+      },
+      ...(only ? {} : { adopt: { services: roster.map((r) => r.service),
+        begin: (row: PendingActivation, nodes: string[]) => session.adoptSwitched(row, nodes) } }),
+    });
+    const first = await resume(serving);
+    const notes = first.notes;
+    // Receipts read afresh: a row settled above is committed now.
+    const receipts = await committedReceipts(s).catch(() => session.committed);
     const worker = fence.worker(retiring.size
-      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deploy({ ...proposal,
+      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deployMain({ ...proposal,
         tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) },
-        session.committed, fence.journal))
-      : await deploy(proposal, session.committed, fence.journal));
+        receipts))
+      : await deployMain(proposal, receipts));
+    // A row the pass resent and the Worker now reads back active: settle it the same way (only those: a row that did not
+    // land before the pass is not waited on twice).
+    // A row the evidence check already refused before the pass (landed, members unproven) is not waited on twice.
+    const sent = (note: string | undefined) => note === undefined || note.startsWith("the activation has not landed") || note.startsWith("adopted");
+    const resent = new Set([...worker.services].flatMap(([service, r]) => (r.state === "activated" && sent(first.notes.get(service)) ? [service] : [])));
+    if (resent.size && (await session.journal.pending().catch(() => [])).some((p) => resent.has(p.service))) {
+      serving = await uploader.serving().catch(() => undefined);
+      // The pass has already written: a state read that fails here is a note on those rows, never a throw that would
+      // report the whole run as held with nothing written. The next apply settles them.
+      const settled = await resume(serving, resent).catch(() => ({ notes: new Map([...resent].map((x) => [x, "Monitoring state could not be read"] as const)) }));
+      for (const [service, note] of settled.notes) notes.set(service, note);
+    }
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
     // Frozen: every outstanding activation except exactly those the main pass's worker.activate began in this run (each
     // cleared by its cohort commit; the recheck between the two must see the cohort as it is). See activationFence.
+    const released = freshInstallerAccess({ state: s, cf, principalId, zoneNames, droplets: releasingDroplets(desired.droplets, session.observed) });
     const fresh = productionRecheck({ env, head: mainHead, pending: fence.pending,
       roster: new Map(roster.map((r) => [r.service, r.nodes])),
-      access: freshInstallerAccess({ state: s, cf, principalId, zoneNames, droplets: desired.droplets }) });
+      // An emergency revocation holds a node that is opted in, so also one whose earlier removal is being finished.
+      access: async (nodes) => new Map([...await released(nodes)].filter(([node, a]) =>
+        a.block !== "revoked" || optedOut(desired.droplets.find((d) => d.name === node)))) });
     const heldNodes = [...holds.keys()];
     const deps: AgentApplyDeps = {
       mode: ctx.mode,
@@ -530,17 +648,19 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       },
       now,
       transportEvidence: (reply) => remote.transportEvidence(reply),
-      heartbeat: operatorHeartbeat({ ...operator, now, sleep: ctx.sleep }),
+      heartbeat,
       worker,
       inventory: session.inventory,
       cleanup: removalCleanup({ credentials: store, deploy, committed: () => committedReceipts(s), held: holdOut,
         serving: () => uploader.serving(), operator, rolloutEnabled: true, transportAvailable: seams.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE,
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
-    return { deps, remote };
+    return { deps, remote, triggers: { due, held: heldTriggers, after },
+      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services, notes },
+      ...(skip.size ? { skip } : {}) };
   }
 
-  return { missing, inventory, applier };
+  return { missing, inventory, applier, ...gate, ...transport };
 }
 
 /**
@@ -583,6 +703,411 @@ export function activationFence(inner: ActivationJournal): {
     }),
     pending: async () => (await inner.pending()).filter((p) => !own.has(keyOf(p))),
   };
+}
+
+/** Every agent row of a check or drift run given no full --commit: there is no commit to plan agent changes for. */
+export const NO_PROPOSED_COMMIT = "held: no commit to plan agent changes for: the run was given no full --commit";
+
+type ReadyIntent = Extract<ReturnType<typeof reconstructAgentIntent>, { status: "ready" }>;
+
+/**
+ * The approved agent plan over one set of reads: the rollout journal session over the complete roster (every
+ * rollout/<service>.json service, so pending() covers services gone from both checkouts, plus every desired agent
+ * service), the single credentialGenerations map (the Worker config, the intent and the credential store all use it),
+ * the trusted allowlist and reconstructAgentIntent. The plan (`roster: "plan"`, read-only storage) and the applier
+ * (`"apply"`, its writable removalStorage) both call it, so the plan's change ops are the ones the applier accepts.
+ * An empty roster (no journal and no provisioned agent node) has no session: the plan derives over an empty
+ * inventory, the applier holds (it needs a session, and nothing can change then).
+ */
+async function approvedIntent(o: {
+  state: StateBranch; storage: (service: string) => RolloutStorage; desired: DesiredState;
+  access: ReadonlyMap<string, AgentAccess>; holds: ReadonlyMap<string, string>;
+  approvedSha: string; head: InfraConfig; base?: InfraConfig; roster: "plan" | "apply";
+}): Promise<{ status: "held"; reason: string } | {
+  status: "ready"; intent: ReadyIntent; inputs: ReturnType<typeof rolloutInputs>;
+  roster: Omit<RolloutService, "storage">[]; session?: Awaited<ReturnType<typeof openRolloutJournal>>;
+  /** The same derivation over the same reads, with more nodes held (frozen). Never reopens the journal. */
+  rederive(holds: ReadonlyMap<string, string>): { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent };
+  /** The work only the applier's run performs for this derivation, outside its agent change ops. */
+  due(intent: ReadyIntent): AgentDue;
+}> {
+  const { desired, approvedSha } = o;
+  const roster = await journalRoster(o.state, desired);
+  if (!roster || (!roster.length && o.roster === "apply")) return { status: "held", reason: APPLIER_HELD.roster };
+  let session: Awaited<ReturnType<typeof openRolloutJournal>> | undefined;
+  if (roster.length) {
+    try {
+      session = await openRolloutJournal(approvedSha, roster.map((r) => ({ ...r, storage: o.storage(r.service) })));
+    } catch {
+      return { status: "held", reason: APPLIER_HELD.roster };
+    }
+  }
+  const entries = session?.observed ?? new Map<string, ApplyEnrollment>();
+  const instanceIds = session?.instanceIds ?? new Map<string, number>();
+  const pendingRows = session ? await session.journal.pending() : [];
+  const pendingServices = new Set(pendingRows.map((p) => p.service));
+  const inputs = rolloutInputs(desired, { inventory: entries });
+  const { credentialGenerations } = inputs;
+  const allowlist = trustedAllowlist({ desired, entries, instanceIds, credentialGenerations, access: o.access, arch: releaseArch(o.head.agentReleases) });
+  // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
+  const derive = (holds: ReadonlyMap<string, string>) => {
+    const intent = reconstructAgentIntent({ approvedSha, ...(o.base ? { base: o.base } : {}), head: { sha: approvedSha, config: o.head }, desired,
+      inventory: { complete: true, entries, instanceIds }, allowlist, credentialGenerations, frozen: new Set(holds.keys()), pendingServices });
+    return intent.status === "ready" ? { status: "ready" as const, intent } : { status: "held" as const, reason: `held: ${intent.reason}` };
+  };
+  const first = derive(o.holds);
+  if (first.status === "held") return first;
+  const due = (intent: ReadyIntent) => dueWork({ intent, ...(o.base ? { base: o.base } : {}), head: o.head, pending: pendingRows,
+    committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map() });
+  return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, due, ...(session ? { session } : {}) };
+}
+
+/** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
+export const DUE = {
+  pending: (generation: number) => `${PENDING_DUE} (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
+  switched: (generation: number) => `${SWITCHED_DUE} (generation ${generation}): the Worker pass ` +
+    "adopts and activates it on its members' evidence, or reports why not",
+  worker: "deploy the reviewed Worker change: no agent change in this service",
+  differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
+  first: "deploy the service's first Worker generation: it has no agent",
+  forget: "forget the retained-data marker: the instance it was kept on is gone",
+  cancel: "cancel the pending removal: the node is opted in again",
+  optOut: "record the reviewed opt-out: its removal is held (see its row)",
+} as const;
+
+/**
+ * The work only the applier's run performs that no agent change op triggers: the Worker pass for a service with a
+ * pending activation (recovery and resend), a reviewed Worker change with no agent change in its service (in practice an
+ * edge-only service: an agent node's setting change is an agent change), and an edge-only service never committed yet; and the journal-only
+ * changes applyAgents makes with no op (forget a retained marker, cancel a re-opted-in node's tombstone, record a held
+ * removal's opt-out). Readable in check: journal rows, committed receipts and the two checkouts, no Worker read.
+ */
+export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: InfraConfig; pending: readonly PendingActivation[];
+  committed: ReadonlyMap<string, string>; content?: ReadonlyMap<string, string> }): AgentDue {
+  const { intent } = o;
+  const worker = new Map<string, string>();
+  for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
+  // A switch an earlier run started and never journaled: the Worker pass adopts it, or reports why it cannot.
+  for (const entry of intent.approvedPlan.inventory.values()) {
+    // An unknown entry (an unverified rollback) is not adoptable: its own row says to check the node by hand.
+    if (entry.transition && entry.managed && !entry.unknown && !worker.has(entry.service)) {
+      worker.set(entry.service, DUE.switched(entry.transition.generation));
+    }
+  }
+  // A service with an agent change op has its Worker step carried by that change.
+  const carried = new Set(intent.ops.map(serviceOfOp));
+  const byService = (config: InfraConfig | undefined) => {
+    const out = new Map<string, { nodes: unknown[]; agents: boolean }>();
+    for (const n of config ? resolveMonitoring(config).nodes.values() : []) {
+      const x = out.get(n.service) ?? out.set(n.service, { nodes: [], agents: false }).get(n.service)!;
+      x.nodes.push(n);
+      x.agents ||= n.needsAgent;
+    }
+    return out;
+  };
+  // No reviewed base (never a ready intent in production): no base-to-head change, so no change-derived trigger.
+  const before = byService(o.base), after = byService(o.head);
+  for (const service of [...new Set([...before.keys(), ...after.keys()])].sort(byCodePoint)) {
+    if (worker.has(service) || carried.has(service) || intent.heldServices.has(service)) continue;
+    const b = before.get(service), a = after.get(service);
+    const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
+    // A service gone from head has no trigger: retiringServices retires only a service whose agent nodes are all being
+    // removed (their delete ops carry it), so the Worker pass would not retire an edge-only one; a trigger would claim it.
+    if (o.base && a && key(b) !== key(a)) worker.set(service, DUE.worker);
+    else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
+    // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
+    // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
+    else if (o.base && a && !a.agents && o.content?.has(service)) {
+      const want = desiredEdgeContent(service, a.nodes as EffectiveNode[]);
+      // Only a service head publishes: one it does not (say set to off) is not compared, so it never triggers forever.
+      if (want !== undefined && want !== o.content.get(service)) worker.set(service, DUE.differs);
+    }
+  }
+  const records = new Map<string, AgentDue["records"] extends ReadonlyMap<string, infer V> ? V : never>();
+  const plan = intent.approvedPlan, changed = new Set(intent.ops.map((op) => op.key));
+  for (const node of plan.forget ?? []) if (!changed.has(node)) records.set(node, { action: "delete", record: "forget", reason: DUE.forget });
+  for (const node of plan.wanted) {
+    if (!changed.has(node) && !records.has(node) && plan.inventory.get(node)?.tombstone) records.set(node, { action: "update", record: "cancel", reason: DUE.cancel });
+  }
+  for (const [node, c] of plan.changes) {
+    if (c.kind === "remove" && c.held && !plan.inventory.get(node)?.tombstone) records.set(node, { action: "update", record: "opt-out", reason: DUE.optOut });
+  }
+  return { worker, records };
+}
+
+/** A planned agent change the approved plan derived at apply time no longer has (and holds nothing for): not run. */
+export const NOT_NEEDED = "no longer needed at apply time: the approved agent plan derived afresh has no change for this node";
+
+/**
+ * Reconciles the planned agent change ops with the approved agent plan re-derived at apply time, node by node.
+ * A node whose fresh change differs from its planned one (or that has a fresh change the plan did not show) is held
+ * (frozen) and the plan derived again, until every fresh change is exactly a planned one. A held node holds its
+ * service's cohort (the carried ruling), so that service's planned changes are skipped; every other service proceeds.
+ * Returns the final derivation and, per planned op it does not run, why (naming the node and the op). undefined: the
+ * divergence could not be settled node by node (the derivation itself became held), so the caller holds everything.
+ */
+export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent, holds: Map<string, string>,
+  rederive: (holds: ReadonlyMap<string, string>) => { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent },
+  /** The service each desired node belongs to: names a held node with no planned op as its siblings' cause. */
+  serviceOf: (node: string) => string | undefined = () => undefined,
+): { intent: ReadyIntent; skip: Map<string, string> } | undefined {
+  const plan = new Map(planned.filter((op) => op.kind === "agent-installation" && op.action !== "report").map((op) => [op.key, op]));
+  const differs = new Map<string, string>();
+  let intent = first;
+  for (;;) {
+    const bad = intent.ops.filter((op) => { const p = plan.get(op.key); return !p || !sameChanges([p], [op]); });
+    if (!bad.length) break;
+    for (const op of bad) {
+      const why = `the planned ${describeOp(plan.get(op.key))} of ${op.key} differs at apply time from the approved agent plan's ${describeOp(op)}`;
+      differs.set(op.key, why);
+      holds.set(op.key, why);
+    }
+    const next = rederive(holds);
+    if (next.status === "held") return undefined;
+    intent = next.intent;
+  }
+  const applied = new Set(intent.ops.map((op) => op.key));
+  const own = new Map<string, string>();
+  for (const [node, op] of plan) {
+    if (applied.has(node) || differs.has(node)) continue;
+    const reason = intent.holds.get(node);
+    if (reason) own.set(node, `the planned ${describeOp(op)} of ${node} is not in the approved agent plan at apply time: ${reason}`);
+  }
+  const causes = new Map([...differs, ...own]);
+  const skip = new Map<string, string>();
+  for (const [node, op] of plan) {
+    if (applied.has(node)) continue;
+    const cause = causes.get(node);
+    if (cause) { skip.set(node, `held: ${cause}`); continue; }
+    const service = serviceOfOp(op);
+    const by = [...causes.keys()].filter((n) => n !== node && plan.get(n) && serviceOfOp(plan.get(n)!) === service);
+    // A node of the service held at apply time with no planned op of its own is a cause too, named with its reason.
+    const heldHere = [...intent.holds].filter(([n]) => n !== node && !plan.has(n) && service !== undefined && serviceOf(n) === service)
+      .map(([n, why]) => `${n} is held (${why})`);
+    if (!by.length && !heldHere.length && (service === undefined || !intent.heldServices.has(service))) {
+      skip.set(node, NOT_NEEDED);
+      continue;
+    }
+    const parts = [...(by.length ? [`${by.join(", ")} changed between the plan and the apply`] : []), ...heldHere];
+    skip.set(node, `held: its service's cohort is held at apply time${parts.length ? `: ${parts.join("; ")}` : ""}`);
+  }
+  return { intent, skip };
+}
+
+type Member = { node: string; expected: NonNullable<ApplyEnrollment["transition"]>; entry: ApplyEnrollment };
+/** A not-landed activation this commit's desired Worker config no longer matches: never sent for another slot. */
+export const NOT_WANTED = "the activation has not landed, and this commit no longer wants its slot: it is resent once a commit wants exactly that slot again";
+
+/**
+ * Resumes, from verified evidence only, every activation an earlier run (of any approval) left unresolved, failing closed:
+ * - a pending row that landed (the Worker's own status shows exactly its slot active, no candidate) is settled: each
+ *   member it switched beats now with its candidate pair, an authenticated heartbeat after this check began;
+ * - a pending row not landed (its slot still the prepared candidate over the journaled predecessor) with no journaled
+ *   close-out proofs gets activation proofs built from the same evidence, for the Worker pass to send;
+ * - a switch an earlier run started and never journaled (transitions, no pending row) whose candidate this approval
+ *   desires exactly is adopted as this approval's pending activation, then proven the same way.
+ * The members are always the slot's own cohort (its versioned nodes new since the previous slot), every one free of any
+ * hold; the serving bindings must hash to the journaled slot. Returns, per service, "settled" or what it did or why not.
+ */
+export async function resumeActivations(o: {
+  pending: readonly PendingActivation[];
+  serving: ServingWorker | undefined;
+  status: (service: string) => Promise<Record<string, unknown> | undefined>;
+  heartbeat: AgentApplyDeps["heartbeat"];
+  agents: (service: string) => Promise<Readonly<Record<string, ApplyEnrollment>>>;
+  held: (node: string) => string | undefined;
+  /** worker: the Worker's own status, read again after the members' evidence; the journal checks it is exactly the row's slot. */
+  settle: (input: { row: PendingActivation; worker: { generation: number | null; activeHash: string | null; candidate: unknown }; members: Member[] }) => Promise<string>;
+  now: () => number;
+  /** This approval, and whether it desires exactly a given slot: only then is a not-landed activation sent or adopted. */
+  approval: { sha: string; resendable: (service: string, entry: ServiceConfig) => boolean };
+  /** Services to look at for an unjournaled switch (adopt). */
+  adopt?: { services: readonly string[]; begin: (row: PendingActivation, nodes: string[]) => Promise<string> };
+  /** A member's own read-only local status over the transport. Required, with the heartbeat, before any activation is
+   * sent: the pair and the boot must agree from both sources. */
+  local?: (node: string) => Promise<{ version: string; configHash: string; bootId: string; active: boolean } | undefined>;
+}): Promise<{ notes: Map<string, string>; proofs: Map<string, ActivationProof[]> }> {
+  const notes = new Map<string, string>(), proofs = new Map<string, ActivationProof[]>();
+  const slotOf = (service: string, generation: number | null) =>
+    generation === null ? undefined : o.serving?.config.services.find((x) => x.service === service && x.generation === generation);
+  /** The slot's cohort switched to it, each member proven now; or why not. */
+  const prove = async (service: string, slot: ServiceConfig, previous: number | null, beats: unknown, generation: number, activate = false):
+    Promise<Member[] | string> => {
+    const agents = await o.agents(service).catch(() => undefined);
+    if (!agents) return "Monitoring state could not be read";
+    const switched = Object.entries(agents).filter(([, e]) => e.transition);
+    const predecessor = slotOf(service, previous);
+    const cohort = previous !== null && !predecessor ? undefined : cohortOf(slot, predecessor);
+    if (!cohort || cohort.length !== switched.length ||
+        !switched.every(([node, e]) => cohort.includes(node) && e.transition!.generation === generation)) {
+      return "the switched members do not match the activation's cohort";
+    }
+    const members: Member[] = [];
+    for (const [node, e] of switched) {
+      const held = o.held(node);
+      if (held) return `${node} is held (${held})`;
+      const { candidate, startedAt } = e.transition!;
+      const want = slot.nodes.find((n) => n.node === node);
+      if (!want || want.version !== candidate.version || want.configHash !== candidate.configHash) return "the switched members do not match the activation's cohort";
+      const seen = beats && typeof beats === "object" ? (beats as Record<string, unknown>)[node] : undefined;
+      const bootId = seen && typeof seen === "object" && (seen as Record<string, unknown>)["version"] === candidate.version &&
+        (seen as Record<string, unknown>)["configHash"] === candidate.configHash ? (seen as Record<string, unknown>)["bootId"] : undefined;
+      if (typeof bootId !== "string") return `${node} has no heartbeat of its candidate`;
+      const ready = { version: candidate.version, configHash: candidate.configHash, bootId, active: true };
+      const after = o.now();
+      const hb = await o.heartbeat({ node, service, ready, after, deadline: after + HEARTBEAT_DEADLINE_MS }).catch(() => undefined);
+      if (!hb || hb.authenticated !== true || hb.node !== node || hb.service !== service || hb.bootId !== bootId ||
+          hb.version !== candidate.version || hb.configHash !== candidate.configHash || !(hb.at > after) || !(hb.at > startedAt)) {
+        return `${node} has no fresh authenticated heartbeat of its candidate`;
+      }
+      members.push({ node, expected: e.transition!, entry: { managed: true, service, credentialGeneration: e.credentialGeneration,
+        deployed: { version: candidate.version, configHash: candidate.configHash }, ready,
+        heartbeat: { version: candidate.version, configHash: candidate.configHash, bootId, at: hb.at, authenticated: true } } });
+    }
+    // An activation is sent only on two sources: each node's own transport status must show the same pair and boot.
+    for (const { node, entry } of activate ? members : []) {
+      const local = await o.local?.(node).catch(() => undefined);
+      if (!local || local.active !== true || local.version !== entry.deployed!.version || local.configHash !== entry.deployed!.configHash ||
+          local.bootId !== entry.ready!.bootId) return `${node}'s own status does not show its candidate running on the heartbeat's boot`;
+    }
+    return members;
+  };
+  /** Proofs for the Worker's own check: this boot runs the candidate, switched no earlier than its preparation. */
+  const proofsOf = (members: Member[], preparedAt: number) => members.every((m) => m.expected.startedAt >= preparedAt)
+    ? members.map((m) => ({ node: m.node, bootId: m.entry.ready!.bootId, switchedAt: m.expected.startedAt })) : undefined;
+
+  for (const row of o.pending) {
+    const { service } = row;
+    const raw = await o.status(service).catch(() => undefined);
+    const st = parseStatus(raw);
+    if (!st) { notes.set(service, "the Worker status could not be read"); continue; }
+    const slot = slotOf(service, row.generation);
+    if (!o.serving) { notes.set(service, "the serving Worker could not be read"); continue; }
+    if (!slot || slotHash(o.serving, slot) !== row.hash) { notes.set(service, "the activation has not landed"); continue; }
+    const landed = st.generation === row.generation && st.activeHash === row.hash && st.candidate === null;
+    const prepared = st.candidate?.generation === row.generation && st.candidate.hash === row.hash &&
+      st.generation === row.previous && st.activeHash === row.previousHash;
+    const withdrawn = st.candidate === null && st.generation === row.previous && st.activeHash === row.previousHash;
+    if (withdrawn) { notes.set(service, "the activation did not land: the Worker withdrew its candidate and serves the previous config, so the Worker pass clears the row"); continue; }
+    if (!landed && !prepared) { notes.set(service, "the activation has not landed"); continue; }
+    if (prepared && row.approvedSha !== o.approval.sha && !o.approval.resendable(service, slot)) {
+      notes.set(service, NOT_WANTED);
+      continue;
+    }
+    if (prepared && row.closeOutProofs) { notes.set(service, "the activation has not landed: the Worker pass resends its journaled activation"); continue; }
+    const members = await prove(service, slot, row.previous, landed ? raw?.["heartbeats"] : st.candidate!.heartbeats, row.generation, !landed);
+    if (typeof members === "string") { notes.set(service, members); continue; }
+    if (landed) {
+      // The evidence took time: read the Worker again, and let the journal check that very readback.
+      const again = parseStatus(await o.status(service).catch(() => undefined));
+      if (!again) { notes.set(service, "the Worker status could not be read"); continue; }
+      const worker = { generation: again.generation, activeHash: again.activeHash, candidate: again.candidate };
+      const result = await o.settle({ row, worker, members }).catch(() => "unknown");
+      notes.set(service, result === "committed" ? "settled" : `the journal did not settle it (${result})`);
+      continue;
+    }
+    const built = proofsOf(members, st.candidate!.preparedAt);
+    if (!built) { notes.set(service, "the activation has not landed: a member's switch predates its candidate"); continue; }
+    proofs.set(service, built);
+    notes.set(service, "the activation has not landed: the Worker pass activates it on its members' fresh evidence");
+  }
+
+  const pendingServices = new Set(o.pending.map((p) => p.service));
+  for (const service of o.adopt?.services ?? []) {
+    if (pendingServices.has(service)) continue;
+    const agents = await o.agents(service).catch(() => undefined);
+    const generations = new Set(Object.values(agents ?? {}).flatMap((e) => (e.transition ? [e.transition.generation] : [])));
+    if (!agents || !generations.size) continue;
+    const raw = await o.status(service).catch(() => undefined);
+    const st = parseStatus(raw);
+    const generation = [...generations][0]!;
+    const slot = slotOf(service, generation), active = slotOf(service, st?.generation ?? null);
+    if (!st || !o.serving) {
+      notes.set(service, `an earlier run's switch is unresolved: ${!st ? "the Worker status" : "the serving Worker"} could not be read`);
+      continue;
+    }
+    if (generations.size !== 1 || !o.serving || !slot || st.candidate?.generation !== generation ||
+        st.candidate.hash !== slotHash(o.serving, slot) || (st.generation !== null && (!active || slotHash(o.serving, active) !== st.activeHash))) {
+      notes.set(service, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared");
+      continue;
+    }
+    if (!o.approval.resendable(service, slot)) {
+      notes.set(service, "an earlier run's switch is unresolved: this commit does not want its candidate");
+      continue;
+    }
+    const members = await prove(service, slot, st.generation, st.candidate.heartbeats, generation, true);
+    if (typeof members === "string") { notes.set(service, `an earlier run's switch is unresolved: ${members}`); continue; }
+    const built = proofsOf(members, st.candidate.preparedAt);
+    if (!built) { notes.set(service, "an earlier run's switch is unresolved: a member's switch predates its candidate"); continue; }
+    const row: PendingActivation = { service, generation, hash: st.candidate.hash, previous: st.generation, previousHash: st.activeHash,
+      approvedSha: o.approval.sha, content: serviceContent(slot) };
+    const begun = await o.adopt!.begin(row, members.map((m) => m.node)).catch(() => "unknown");
+    if (begun !== "begun") { notes.set(service, `an earlier run's switch is unresolved: the journal did not adopt it (${begun})`); continue; }
+    proofs.set(service, built);
+    notes.set(service, "adopted an earlier run's switch: the Worker pass activates it on its members' fresh evidence");
+  }
+  return { notes, proofs };
+}
+
+export const CLEAR_SETUP = {
+  roster: "Monitoring state could not be opened (malformed, or a node enrolled in more than one service)",
+} as const;
+
+/**
+ * infra monitoring-clear-switch, after its inputs are loaded: a person-run reset of one whole service (clear-switch.ts).
+ * Opens the journals alone (no droplet read), reads the service's nodes over the installer's SSH transport and the
+ * Worker's operator status where their values are given (reported; the Worker's read also decides what becomes of a
+ * pending activation, see rollout-journal.ts resetService), then writes that service's journal in one CAS.
+ * Never the Worker, never another service, never a node.
+ */
+export async function runServiceReset(o: { service: string; account: AccountConfig; state: StateBranch; fetch: FetchFn; secrets: Secrets;
+  applyState: () => Promise<"idle" | "running" | "unreadable">; remote?: (options: SshRemoteOptions) => SshRemote; cloudflaredPath?: string }):
+  Promise<ClearOutcome> {
+  // Another service's journal never stops this one's reset: an unreadable one is read as empty for the roster (its
+  // nodes then only miss the one-service-per-node cross-check), and only this service's journal is opened and validated.
+  let own: string;
+  try { own = rolloutFile(o.service); } catch { return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" }; }
+  // Only read and list are used for the roster; the write goes through the session's own storage below.
+  const lenient: StateBranch = {
+    writable: false,
+    list: (prefix) => o.state.list(prefix),
+    read: (path) => (path === own ? o.state.read(path) : o.state.read(path).catch(() => undefined)),
+    transaction: () => Promise.reject(new Error("read only")),
+  };
+  const roster = await journalRoster(lenient, { droplets: [] } as unknown as DesiredState).catch(() => undefined);
+  if (roster && !roster.some((r) => r.service === o.service)) return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" };
+  let session: Awaited<ReturnType<typeof openRolloutJournal>>;
+  try {
+    if (!roster) throw new Error("roster");
+    session = await openRolloutJournal(READ_ONLY_APPROVAL, roster.filter((r) => r.service === o.service)
+      .map((r) => ({ ...r, storage: rolloutStorage(o.state, r.service) })));
+  } catch {
+    return { outcome: "refused", reason: CLEAR_SETUP.roster, observed: "nothing read" };
+  }
+  const has = (n: string) => o.secrets.has(n as Parameters<Secrets["has"]>[0]);
+  let local: ((node: string) => Promise<RemoteStatus>) | undefined;
+  if (["MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET"].every(has)) {
+    const targets = new Map<string, string>();
+    for (const [node, e] of session.observed) {
+      const host = e.service === o.service ? sshHost(node, o.account.cloudflare.zones) : undefined;
+      if (host) targets.set(node, host);
+    }
+    try {
+      const remote = (o.remote ?? createSshRemote)({ targets, knownHosts: o.secrets.require("MONITORING_KNOWN_HOSTS"),
+        sshKey: o.secrets.require("MONITORING_SSH_KEY"), accessClientId: o.secrets.require("MONITORING_ACCESS_ID"),
+        accessClientSecret: o.secrets.require("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent,
+        ...(o.cloudflaredPath ? { cloudflaredPath: o.cloudflaredPath } : {}) });
+      local = (node) => remote.run(node, "status", {});
+    } catch { /* report the nodes as not read */ }
+  }
+  let status: ((service: string) => Promise<unknown>) | undefined;
+  const origin = monitoringWorkerOrigin(o.account);
+  if (origin && has("MONITORING_OPERATOR_READ_TOKEN")) {
+    const readToken = o.secrets.require("MONITORING_OPERATOR_READ_TOKEN");
+    const bootstrap = await readBootstrap(o.state).catch(() => undefined);
+    if (bootstrap && sha256(readToken) === bootstrap.operatorDigests.read) status = operatorStatus({ origin, readToken, fetch: o.fetch });
+  }
+  return resetMonitoredService({ service: o.service, session, applyState: o.applyState, ...(local ? { local } : {}), ...(status ? { status } : {}) });
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */
@@ -682,7 +1207,10 @@ async function journalRoster(state: StateBranch, desired: DesiredState): Promise
       ids.set(node, f.ids[node]);
     }
   }
-  return [...new Set([...files.keys(), ...owner.values()])].sort(byCodePoint).map((service) => {
+  // Every desired monitored service has a journal, an edge-only one (no agent node) too: its zero-cohort activation is
+  // journaled write-ahead and settled there (commitEdge), like any other.
+  const monitored = desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : []));
+  return [...new Set([...files.keys(), ...owner.values(), ...monitored])].sort(byCodePoint).map((service) => {
     const nodes = [...owner].filter(([, s]) => s === service).map(([node]) => node).sort(byCodePoint);
     return { service, nodes, instanceIds: new Map(nodes.map((node) => [node, ids.get(node) as number])) };
   });
@@ -997,6 +1525,8 @@ export async function bumpBeforeRetire<T>(
 export const QUIESCE_WAIT_MS = HEARTBEAT_DEADLINE_MS;
 /** At most this many deployer passes per quiesce, whatever the clock does. */
 const QUIESCE_PASSES = 16;
+/** Quiesce's cause when the remaining agents beat with the right pair but lack the features their settings require. */
+export const QUIESCE_FEATURES = "the generation without the node did not activate: a remaining agent does not report the features its settings require";
 
 export interface RemovalCleanupOptions {
   /** The run's credential store: quiesce commits the node's counter bump before any Worker change. */
@@ -1066,50 +1596,69 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
   async function slots(service: string) {
     const serving = await o.serving().catch(() => undefined);
     const st = slotStatus(await status(service));
-    if (!serving || !st) throw new Error("the Worker could not be read");
+    if (!serving || !st) throw new CleanupError("the Worker could not be read");
     const find = (g: number) => serving.config.services.find((x) => x.service === service && x.generation === g);
     const active = st.generation === null ? undefined : find(st.generation);
     const candidate = st.candidate ? find(st.candidate.generation) : undefined;
     if ((st.generation !== null && (!active || slotHash(serving, active) !== st.activeHash)) ||
-        (st.candidate && (!candidate || slotHash(serving, candidate) !== st.candidate.hash))) throw new Error("the serving Worker does not match its slots");
+        (st.candidate && (!candidate || slotHash(serving, candidate) !== st.candidate.hash))) throw new CleanupError("the serving Worker does not match its slots");
     return { serving, active, candidate };
   }
 
-  /** Until every remaining agent has a matching beat in the prepared generation (or it is gone), bounded by deadline. */
-  async function waitForBeats(service: string, proposal: ServiceConfig, deadline: number) {
+  /**
+   * Whether every remaining agent has what the deployer's activation needs in the prepared generation: a matching beat
+   * since the prepare and within its window ("beats" when one has none), reporting the features its settings require
+   * ("features" when every beat matches but one lacks them: waiting longer is not what holds it up).
+   */
+  function beatsReady(c: NonNullable<SlotStatus["candidate"]>, proposal: ServiceConfig): "ready" | "beats" | "features" {
+    let features = true;
+    for (const n of proposal.nodes) {
+      if (!n.version) continue;
+      const b = c.heartbeats[n.node];
+      if (!(plain(b) && typeof b["at"] === "number" && b["at"] >= c.preparedAt && o.now() - b["at"] <= ACTIVATION_WINDOW_MS &&
+        b["version"] === n.version && b["configHash"] === n.configHash)) return "beats";
+      const reported = b["features"];
+      if (!Array.isArray(reported) || !reported.every((f) => typeof f === "string") || !readyFeatures(n.settings.diagnostics, reported)) features = false;
+    }
+    return features ? "ready" : "features";
+  }
+
+  /** Until every remaining agent is ready in the prepared generation (or it is gone), bounded by deadline. Returns what
+   * still held it up when the wait ended ("ready" when nothing did). */
+  async function waitForBeats(service: string, proposal: ServiceConfig, deadline: number): Promise<"ready" | "beats" | "features"> {
     for (;;) {
       const c = slotStatus(await status(service))?.candidate;
-      if (!c || proposal.nodes.every((n) => {
-        const b = c.heartbeats[n.node];
-        // What the deployer's activation needs: a matching beat since the prepare and within its window.
-        return !n.version || (plain(b) && typeof b["at"] === "number" && b["at"] >= c.preparedAt && o.now() - b["at"] <= ACTIVATION_WINDOW_MS &&
-          b["version"] === n.version && b["configHash"] === n.configHash);
-      })) return;
+      const ready = c ? beatsReady(c, proposal) : "ready";
+      if (ready === "ready") return ready;
       const left = deadline - o.now();
-      if (left <= 0) return;
+      if (left <= 0) return ready;
       await o.sleep(Math.min(HEARTBEAT_POLL_MS, left));
     }
   }
 
   async function quiesce(node: string, entry: ApplyEnrollment) {
     const { service } = entry;
-    if (o.held.has(node) || o.held.has(service)) throw new Error("the node or its service is held");
+    if (o.held.has(node) || o.held.has(service)) throw new CleanupError("the node or its service is held");
     // The root leaves only with its service (retirement, bump-first at service scope). Once retired, no slot holds it
     // and its removal goes on like any other node's.
     const first = await slots(service);
     if (node === service && (holdsNode(first.serving, first.active, node) || holdsNode(first.serving, first.candidate, node))) {
-      throw new Error("the service root's removal retires the service");
+      throw new CleanupError("the service root's removal retires the service");
     }
     // 1. The counter bump commits before any Worker change: once it has, no later derivation re-issues the token,
     // even if this run dies here. A retry bumps again (the counter only ever grows).
     await o.credentials.revokeFirst(node);
     const deadline = o.now() + QUIESCE_WAIT_MS;
     let stalled = false;
+    /** What held the prepared generation up at the last wait: its real cause when quiesce gives up. */
+    let waited: "ready" | "beats" | "features" = "ready";
     for (let pass = 0; ; pass++) {
       const { serving, active, candidate } = await slots(service);
       if (!holdsNode(serving, active, node) && !holdsNode(serving, candidate, node)) return;
-      if (!active) throw new Error("a prepared generation names the node and none is active");
-      if (pass >= QUIESCE_PASSES || o.now() >= deadline) throw new Error("the generation without the node did not activate in time");
+      if (!active) throw new CleanupError("a prepared generation names the node and none is active");
+      if (pass >= QUIESCE_PASSES || o.now() >= deadline) {
+        throw new CleanupError(waited === "features" ? QUIESCE_FEATURES : "the generation without the node did not activate in time");
+      }
       // 2. Removal only: the active slot as it is, without the node. Every other entry, a held node's included, is carried
       // unchanged with its bound verifier (the deployer looks up no credential for it). The deployer picks the generation.
       // A stale prepared generation that still names the node is withdrawn by the same pass.
@@ -1118,14 +1667,14 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       const result = await o.deploy({ v: 1, services: [proposal], tombstones: [] }, await o.committed());
       const r = result.services.get(service);
       if (result.outcome === "failed" || result.outcome === "refused" || !r || !["prepared", "activated", "unchanged"].includes(r.state)) {
-        throw new Error("the Worker did not take the generation without the node");
+        throw new CleanupError("the Worker did not take the generation without the node");
       }
       // A prepared generation with no switched node activates once every remaining agent has beaten into it: wait,
       // then pass again (the deployer replays the same candidate and activates it).
       if (r.state === "prepared") {
         // A pass that stayed prepared although the beats looked ready waits one poll, never spinning through passes.
         if (stalled) await o.sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - o.now())));
-        await waitForBeats(service, proposal, deadline);
+        waited = await waitForBeats(service, proposal, deadline);
         stalled = true;
       }
     }
@@ -1134,23 +1683,23 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
   async function revokeNode(node: string, entry: ApplyEnrollment) {
     // 4. No new Worker verb: a fresh read proves neither the active nor a prepared generation still accepts the node.
     const { serving, active, candidate } = await slots(entry.service);
-    if (holdsNode(serving, active, node) || holdsNode(serving, candidate, node)) throw new Error("the Worker still holds a verifier for the node");
+    if (holdsNode(serving, active, node) || holdsNode(serving, candidate, node)) throw new CleanupError("the Worker still holds a verifier for the node");
   }
 
   async function reconcileDerived(node: string, observed: FreshAgentAccess, operation: "detach" | "revoke") {
     // 5. Only the derived grant, and only alone: next to an independent grant it is never touched (held as an overlap).
-    if (operation !== "revoke") throw new Error("an independent grant overlaps the derived grant");
-    if (!o.rolloutEnabled) throw new Error("the rollout switch is off");
-    if (o.transportAvailable !== true) throw new Error("the agent transport is not available in this build");
+    if (operation !== "revoke") throw new CleanupError("an independent grant overlaps the derived grant");
+    if (!o.rolloutEnabled) throw new CleanupError("the rollout switch is off");
+    if (o.transportAvailable !== true) throw new CleanupError("the agent transport is not available in this build");
     const { state, cf, zoneNames } = o.installer;
     const principal = o.installer.principalId ? lc(o.installer.principalId) : undefined;
     const record = parseInstallerRecord(await state.read(installerFile(node)), node);
-    if (!record || record.revoked) throw new Error("no recorded derived grant to revoke");
+    if (!record || record.revoked) throw new CleanupError("no recorded derived grant to revoke");
     const apps = await cf.listAccessApps();
     // Compare and swap: exactly the access the applier's fresh recheck saw, record and apps both.
-    if (installerRevision(node, record, apps, zoneNames) !== observed.revision) throw new Error("installer access changed since the recheck");
+    if (installerRevision(node, record, apps, zoneNames) !== observed.revision) throw new CleanupError("installer access changed since the recheck");
     const host = sshHost(node, zoneNames);
-    if (!host) throw new Error("the node has no SSH hostname");
+    if (!host) throw new CleanupError("the node has no SSH hostname");
     const covering = apps.filter((a) => namesHost(a, host));
     const mark = async () => { if (record.attached) await state.transaction((tx) => putDetachingRecord(tx, node)); };
     if (!covering.length && !apps.some((a) => a.id === record.appId)) {
@@ -1159,34 +1708,43 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       return;
     }
     const app = covering.length === 1 && isOwnedApp(covering[0]!) && covering[0]!.id === record.appId ? covering[0]! : undefined;
-    if (!app) throw new Error("the node's SSH app is ambiguous");
+    if (!app) throw new CleanupError("the node's SSH app is ambiguous");
     if (!(app.policies ?? []).some((p) => p?.id === record.policyId)) {
       // Our own earlier detach landed (the record is already marked). An attached record whose link is gone is an
       // emergency revocation instead: the Cloudflare step records it; this never does.
       if (!record.attached && attachmentGone(record, apps)) return;
-      throw new Error("the recorded attachment is not on the app");
+      throw new CleanupError("the recorded attachment is not on the app");
     }
     const policies = await cf.listAccessPolicies();
     const found = policies.filter((p) => p?.id === record.policyId);
     if (!principal || record.principalId !== principal || found.length !== 1 || !installerPolicyShape(found[0]!, principal)) {
-      throw new Error("the recorded account policy is not the installer policy");
+      throw new CleanupError("the recorded account policy is not the installer policy");
     }
     const auth = { node, host, appId: app.id, policyId: record.policyId, principalId: principal, attached: true, approved: true,
       revoked: false, frozen: false, policy: found[0]! };
     const body = detachedAppBody(auth, node, host, app);
-    if (!body) throw new Error("the node's SSH app is not in the shape a recorded attachment leaves");
+    if (!body) throw new CleanupError("the node's SSH app is not in the shape a recorded attachment leaves");
     // Write-ahead, in the same run as the detach: from here a missing link is this removal's own work, never an
     // emergency revocation, and a crash before the write resumes here (the detaching record keeps derived access).
     await mark();
     const again = await cf.listAccessApps();
-    if (canonicalJson(appView(again, app.id)) !== canonicalJson(appView(apps, app.id))) throw new Error("the node's SSH app changed during the removal");
+    if (canonicalJson(appView(again, app.id)) !== canonicalJson(appView(apps, app.id))) throw new CleanupError("the node's SSH app changed during the removal");
     const res: AccessApp | undefined = await cf.updateApp(app.id, body);
     if (!res || res.id !== app.id || !Array.isArray(res.policies) || res.policies.some((p) => p?.id === record.policyId)) {
-      throw new Error("Cloudflare answered without confirming the detach");
+      throw new CleanupError("Cloudflare answered without confirming the detach");
     }
   }
 
-  return { quiesce, revokeNode, reconcileDerived };
+  /** Each step's failure keeps its class: its own cause, or a Monitoring state error's code. Anything else, as thrown. */
+  const step = <A extends unknown[]>(fn: (...args: A) => Promise<void>) => async (...args: A): Promise<void> => {
+    try {
+      await fn(...args);
+    } catch (e) {
+      if (e instanceof StateBranchError) throw new CleanupError(`Monitoring state ${e.code}`);
+      throw e;
+    }
+  };
+  return { quiesce: step(quiesce), revokeNode: step(revokeNode), reconcileDerived: step(reconcileDerived) };
 }
 
 /** The app with this id as read, reduced to what a write would replace (for a compare right before it). */

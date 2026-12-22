@@ -38,8 +38,9 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "ssh-config": "ssh config",
   firewall: "Firewalls",
   "firewall-rule": "Firewall rules",
-  "agent-installation": "Monitoring agents (held, not installed)",
-  "monitoring-worker": "Monitoring Worker cohorts (held)",
+  "agent-installation": "Monitoring agents",
+  "monitoring-worker": "Monitoring Worker cohorts",
+  "agent-record": "Monitoring agent records",
 };
 const KIND_ORDER = Object.keys(KIND_LABEL) as ResourceKind[];
 

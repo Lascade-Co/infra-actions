@@ -97,6 +97,20 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
+      # The Worker module the monitoring applier uploads (monitoring-worker/dist/worker.js; without it every agent
+      # change is held). Only esbuild runs: the deploy uses this repo's own uploader, never wrangler, so the
+      # Worker's packages are installed without running any install script. No secret here. A failure is only a warning:
+      # the DNS, Access and people changes below never wait for the Worker, and the missing module holds the agent changes.
+      - name: Bundle the monitoring Worker
+        run: |
+          if ! {
+            npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund &&
+            npm --prefix monitoring-worker run bundle
+          }; then
+            rm -f monitoring-worker/dist/worker.js
+            echo "::warning::The monitoring Worker could not be bundled: every agent change is held in this run. Everything else applies."
+          fi
+
       - name: The commit must be the head of infra's main
         env:
           GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}

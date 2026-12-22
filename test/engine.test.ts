@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../src/core/constants.js";
 import * as loader from "../src/core/loader.js";
+import { DEFERRABLE_CODES, hasBlockingErrors } from "../src/core/diagnostics.js";
 import { reportPassed } from "../src/core/report.js";
 import { RunResults, type ModulePlan, type PlanOp, type Provider } from "../src/core/plan.js";
 import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
 import { observeDrift, type MonitoringDrift } from "../src/monitoring/drift.js";
 import { createMonitoringProvider } from "../src/monitoring/index.js";
 import { renderLogLine, renderTelegram } from "../src/output/index.js";
-import { renderDriftReport } from "../src/output/markdown.js";
+import { renderApplySummary, renderDriftReport, renderPrComment } from "../src/output/markdown.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
 import { EXAMPLE_DIR, observedDroplet } from "./helpers.js";
 import { config as monitoringConfig, shop } from "./monitoring/fake-transport.js";
@@ -261,6 +262,65 @@ describe("engine: apply", () => {
     expect(report.stages.find((s) => s.stage === "apply")!.error).toMatch(/^the plan made again/);
   });
 
+  it("a deferred plan error blocks no write: every module applies, and the run fails", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
+    const { report, calls, telegram } = await run("apply", { cloudflareDiagnostics: [deferred] }, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
+    expect(report.stages.some((s) => s.stage === "apply")).toBe(false);
+    expect(report.plans.find((p) => p.module === "cloudflare")!.diagnostics).toContainEqual(deferred);
+    expect(reportPassed(report)).toBe(false);
+    expect(telegram).toEqual([["summary"]]);
+  });
+
+  it("a deferred error next to a blocking one still applies nothing", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
+    const { report, calls } = await run("apply", {
+      cloudflareDiagnostics: [deferred, { level: "error", code: "cloudflare-dependent", message: "a DNS-only record depends on it" }],
+    });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual([]);
+    expect(report.applied).toEqual([]);
+    expect(reportPassed(report)).toBe(false);
+  });
+
+  it("a deferred error in the plan made again after the droplet changes blocks nothing (a blocking one still stops: see above)", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-revocation-unrecorded", message: "contained" };
+    const soft = await run("apply", { desiredDiagnostics: (n) => (n === 1 ? [] : [deferred]) });
+    expect(soft.calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
+    expect(reportPassed(soft.report)).toBe(false);
+  });
+
+  it("a deferred error raised during apply: the modules after it still apply, the error is in the report and the run fails", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-revocation-unrecorded", droplet: "shop.example.com", message: "shop.example.com: not yet recorded" };
+    const { report, calls } = await run("apply", { applyDiagnostics: { cloudflare: [deferred] } }, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
+    expect(applyStages(report)).toEqual([["apply droplets", "ok"], ["apply cloudflare", "ok"], ["apply firewall", "ok"], ["apply sshconfig", "ok"]]);
+    expect(report.diagnostics).toContainEqual(deferred);
+    expect(report.applied.find((a) => a.module === "cloudflare")!.failed).toEqual([]);
+    expect(reportPassed(report)).toBe(false);
+  });
+
+  it("only the two contained codes may be deferred: a deferred error with any other code blocks like any error", async () => {
+    const stray = { level: "error" as const, deferred: true as const, code: "cloudflare-dependent", message: "not a contained failure" };
+    const planned = await run("apply", { cloudflareDiagnostics: [stray] });
+    expect(planned.calls.filter((c) => c.startsWith("apply"))).toEqual([]);
+    expect(planned.report.stages.find((s) => s.stage === "apply")!.error).toMatch(/^the plan has errors/);
+    const raised = await run("apply", { applyDiagnostics: { cloudflare: [stray] } });
+    expect(raised.calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5"]);
+    expect(hasBlockingErrors([stray])).toBe(true);
+    expect(hasBlockingErrors([{ ...stray, code: DEFERRABLE_CODES.revocationUnrecorded }])).toBe(false);
+    expect(hasBlockingErrors([{ ...stray, code: DEFERRABLE_CODES.installerReadded }])).toBe(false);
+    // A warning is never an error, deferred or not.
+    expect(hasBlockingErrors([{ ...stray, level: "warning" }])).toBe(false);
+  });
+
+  it("a blocking error a module raises during apply (with nothing failed) still stops the modules after it", async () => {
+    const blocking = { level: "error" as const, code: "cloudflare-synthetic", message: "shop.example.com: synthetic blocking error" };
+    const { report, calls } = await run("apply", { applyDiagnostics: { cloudflare: [blocking] } });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5"]);
+    expect(report.diagnostics).toContainEqual(blocking);
+    expect(reportPassed(report)).toBe(false);
+  });
+
   it("never applies in drift mode, and sends the drift summary to Telegram", async () => {
     const { report, calls, contexts, telegram } = await run("drift", {}, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
     expect(contexts[0]!.allowWrites).toBe(false);
@@ -312,6 +372,17 @@ describe("engine: droplet snapshot", () => {
     const { report, calls } = await run("apply", { checkErrors: [{ level: "error", code: "x", message: "bad reference" }] });
     expect(calls).not.toContain("write snapshot");
     expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "the apply did not pass: snapshot not written" }]);
+  });
+
+  it("a deferred error blocks no snapshot: an apply that failed only on one still writes it, and the run fails", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
+    for (const opts of [{ cloudflareDiagnostics: [deferred] }, { applyDiagnostics: { cloudflare: [deferred] } }]) {
+      const { report, calls } = await run("apply", opts);
+      expect(calls).toContain("apply sshconfig 0");
+      expect(calls).toContain("write snapshot");
+      expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "ok" }]);
+      expect(reportPassed(report)).toBe(false);
+    }
   });
 
   it("a failed snapshot write is a warning and the run still passes", async () => {
@@ -447,6 +518,36 @@ describe("engine: monitoring agents (offline, report-only)", () => {
     expect(reportPassed(report)).toBe(false);
   });
 
+  it("applies a monitoring plan whose only change ops are trigger ops (U3), including a record op for a droplet no longer desired, and renders them", async () => {
+    const f = fakeModules({ droplets: EXISTING });
+    const base = { provider: "monitoring", module: "monitoring", before: null } as const;
+    const worker: PlanOp = { ...base, kind: "monitoring-worker", key: "service-a.example.net", action: "update", after: null,
+      reason: "deploy the reviewed Worker change: no agent change in this service" };
+    const record: PlanOp = { ...base, kind: "agent-record", key: "gone.example.net", droplet: "gone.example.net", action: "delete",
+      after: { record: "forget" }, reason: "forget the retained-data marker: the instance it was kept on is gone" };
+    const got: PlanOp[][] = [];
+    const report = await runEngine({
+      mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      modules: (ctx) => {
+        const m = withMonitoring(f, [])!(ctx);
+        const monitoring = m.providers.at(-1)!;
+        m.providers[m.providers.length - 1] = { ...monitoring, module: "monitoring",
+          diff: () => ({ module: "monitoring", ops: [worker, record], unchanged: 0, diagnostics: [] }),
+          apply: async (ops: PlanOp[]) => { got.push(ops); return { module: "monitoring", applied: ops, failed: [], skipped: [] }; } };
+        return m;
+      },
+    });
+    // The engine's monitoring skip is kind-agnostic: a trigger op is a change op, so the module's apply runs with both.
+    expect(got).toEqual([[worker, record]]);
+    expect(report.stages.find((s) => s.stage === "apply monitoring")?.status).toBe("ok");
+    expect(reportPassed(report)).toBe(true);
+    for (const text of [renderApplySummary(report), renderTelegram(report).join("\n"), renderPrComment({ ...report, mode: "check", applied: [] })]) {
+      expect(text).toContain("service-a.example.net");
+      expect(text).toContain("gone.example.net");
+    }
+    expect(renderApplySummary(report)).toContain("**update** Monitoring monitoring-worker `service-a.example.net`: deploy the reviewed Worker change");
+  });
+
   it.each([
     ["apply", "base", "create"],
     ["check", "base", "create"],
@@ -470,7 +571,7 @@ describe("engine: monitoring agents (offline, report-only)", () => {
       expect(report.applied.flatMap((a) => a.applied)).not.toContainEqual(expect.objectContaining({ provider: "monitoring" }));
       if (mode === "apply") {
         expect(reportPassed(report)).toBe(true);
-        expect(report.stages.find((s) => s.stage === "apply monitoring")).toEqual({ stage: "apply monitoring", status: "skipped", error: "monitoring agent changes are held: this build has no agent transport" });
+        expect(report.stages.find((s) => s.stage === "apply monitoring")).toEqual({ stage: "apply monitoring", status: "skipped", error: "no monitoring agent change to apply: every agent row is held or a report" });
       } else expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
       expect(report.applied.some((a) => a.module === "monitoring")).toBe(false);
     } finally {
@@ -541,6 +642,20 @@ describe("engine: run inputs for the monitoring module", () => {
     expect(r.ctx.results).toBeUndefined();
     expect(r.seen.map((x) => x.at)).toEqual(["observe"]);
     expect(r.seen[0]).toEqual({ at: "observe", run: undefined, results: undefined });
+  });
+
+  it.each(["check", "drift"] as const)("%s gets the proposed commit and its checkouts (read-only planning) only with a full commit SHA", async (mode) => {
+    const r = await runWith(mode, { infraCommit: SHA, ...(mode === "check" ? { baseDir: EXAMPLE_DIR } : {}) });
+    const proposed = r.ctx.proposed!;
+    expect(proposed.sha).toBe(SHA);
+    expect(proposed.head.droplets).toHaveLength(r.report.dropletFiles!);
+    expect(proposed.base === undefined).toBe(mode === "drift");
+    expect(Object.isFrozen(proposed)).toBe(true);
+    for (const infraCommit of [undefined, "abc1234", "A".repeat(40)]) {
+      expect((await runWith(mode, infraCommit === undefined ? {} : { infraCommit })).ctx.proposed).toBeUndefined();
+    }
+    // apply never gets it: its commit is the approval (ctx.run).
+    expect((await runWith("apply", { infraCommit: SHA })).ctx.proposed).toBeUndefined();
   });
 });
 

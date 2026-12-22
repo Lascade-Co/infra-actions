@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildDesired } from "../../src/core/desired.js";
-import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { planAgents } from "../../src/monitoring/plan.js";
@@ -626,7 +626,13 @@ describe("approved agent intent", () => {
     record(f, shop, { ...enrolled(), tombstone: true });
     if (id === undefined) f.inventory.instanceIds.delete(shop);
     else f.inventory.instanceIds.set(shop, id);
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
+    // Held per service: the node waits with its service, out of wanted and with no change, so nothing cancels it.
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(approvedPlan.changes.has(shop)).toBe(false);
+    expect(heldServices.has(shop)).toBe(true);
+    expect(holds.get(shop)).toBeDefined();
+    expect(ops).toEqual([]);
   });
 
   it("does not admit apply from a snapshot lacking an enrollment ID journal", () => {
@@ -653,15 +659,39 @@ describe("approved agent intent", () => {
     expect(result.heldServices.size).toBe(0);
   });
 
-  it("never passes an unsafe re-opt-in to the applier, which would otherwise write inventory for wanted nodes", () => {
+  it("cancels a re-opted-in node's tombstone only when its removal has not started", () => {
     const f = fixture();
-    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
-    delete f.inventory.entries.get(shop)!.cleanup;
+    record(f, shop, { ...enrolled(), tombstone: true });
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.wanted.has(shop)).toBe(true);
     expect(approvedPlan.changes.has(shop)).toBe(false);
     expect(ops).toEqual([]);
+  });
+
+  const bare = { managed: true, service: shop, credentialGeneration: 0, tombstone: true };
+  const underWay: [string, ApplyEnrollment][] = [
+    ["quiescing", { ...enrolled(), tombstone: true, cleanup: "quiescing" }], ["quiesced", { ...enrolled(), tombstone: true, cleanup: "quiesced" }],
+    ["removed", { ...bare, cleanup: "removed" }], ["node-revoked", { ...bare, cleanup: "node-revoked" }]];
+  it.each(underWay)("finishes a re-opted-in node's removal that is under way (%s): the removal's own op, never wanted, never cancelled", (_stage, entry) => {
+    const f = fixture();
+    record(f, shop, entry);
+    const { approvedPlan, ops, heldServices } = ready(f);
+    expect(ops).toMatchObject([{ key: shop, action: "delete", reason: "finishing the removal before reinstalling" }]);
+    expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove" });
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(heldServices.size).toBe(0);
+  });
+
+  it.each(["frozen", "denied", "revoked", "unknown"])("holds a removal under way on a re-opted-in node: %s", (why) => {
+    const f = fixture();
+    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiesced", ...(why === "unknown" ? { unknown: true } : {}) });
+    if (why === "frozen") f.frozen.add(shop);
+    if (why === "denied" || why === "revoked") f.allowlist.get(shop)!.set(shop, { ...target, access: access[why] });
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(ops).toEqual([]);
+    expect(holds.get(shop)).toBeDefined();
+    expect(heldServices.has(shop)).toBe(true);
+    expect(approvedPlan.changes.get(shop) ?? { held: true }).toMatchObject({ held: true });
   });
 });
 
@@ -729,13 +759,57 @@ describe("buildAgentAllowlist", () => {
     it.each([
       // The frozen fence is recorded first, then the installer-scope hold reports it for the node.
       ["frozen", (f: Input) => { f.frozen.add(shop); }, "agent is outside the ready, allowed installer scope"],
-      ["pending", (f: Input) => { f.pendingServices.add(shop); }, "agent is outside the ready, allowed installer scope"],
+      // A service with an unresolved Worker activation names that cause, not a scope problem.
+      ["pending", (f: Input) => { f.pendingServices.add(shop); }, ACTIVATION_PENDING],
+      // Frozen and pending: held for its scope (the pending reason never hides it).
+      ["frozen and pending", (f: Input) => { f.frozen.add(shop); f.pendingServices.add(shop); }, "agent is outside the ready, allowed installer scope"],
     ] as const)("keeps its own reason for a %s node on its recorded instance", (_name, mutate, reason) => {
       const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
       mutate(f);
       const result = ready(f);
       expect(result.holds.get(shop)).toBe(reason);
       expect(result.ops).toEqual([]);
+    });
+
+    it("names the pending activation for a member its pending activation switched, so the Worker pass may resend and settle it", () => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.pendingServices.add(shop);
+      expect(ready(f).holds.get(shop)).toBe(ACTIVATION_PENDING);
+      // Without a pending activation, the switch an earlier run never journaled names that (the Worker pass adopts it).
+      f.pendingServices.delete(shop);
+      expect(ready(f).holds.get(shop)).toBe(SWITCH_UNJOURNALED);
+      // An unknown entry (an unverified rollback) stays an unresolved recovery.
+      f.inventory.entries.get(shop)!.unknown = true;
+      expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
+    });
+
+    const SCOPE = "agent is outside the ready, allowed installer scope";
+    const scopes = [
+      ["frozen", (f: Input) => { f.frozen.add(shop); }],
+      ["revoked", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: { ...access.both, block: "revoked" } }); }],
+      ["denied", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: access.denied }); }],
+      ["no grant", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: access.none }); }],
+      ["unknown access", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: undefined }); }],
+      ["missing from scope", (f: Input) => { f.allowlist.get(shop)!.delete(shop); }],
+    ] as const;
+    describe.each([["switched", true], ["unswitched", false]] as const)("a %s member of a pending service", (_kind, switched) => {
+      it.each(scopes)("is held for its scope, never for the pending activation alone, when %s", (_name, mutate) => {
+        const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+        if (switched) f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+        f.pendingServices.add(shop);
+        mutate(f);
+        const reason = ready(f).holds.get(shop);
+        expect(reason).toBe(_name === "missing from scope" ? "durable agent enrollment does not match the trusted instance scope" : SCOPE);
+        expect(reason).not.toBe(ACTIVATION_PENDING);
+      });
+    });
+    it("keeps an unowned switched member's own reason", () => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.inventory.entries.get(shop)!.managed = false;
+      f.pendingServices.add(shop);
+      expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
     });
 
     describe("a retained-data marker re-opted in behind a new instance", () => {

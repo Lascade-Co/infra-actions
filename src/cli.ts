@@ -13,6 +13,9 @@
 //   infra monitoring-bootstrap <infra-dir> [--dry-run] [--resume]   one-time, by a person on an operator machine,
 //                                           never CI: creates the monitoring Worker, its secrets and
 //                                           the start of Monitoring state (src/monitoring/bootstrap.ts)
+//   infra monitoring-clear-switch <infra-dir> --service <name> [--cloudflared <path>]   by a person on an operator
+//                                           machine, never CI: resets one service so the next apply reinstalls
+//                                           every agent node of it (src/monitoring/clear-switch-cli.ts)
 //
 // Options:
 //   --out <file>   the detail report (markdown): the PR comment for check, the apply summary,
@@ -49,6 +52,7 @@ import { reportPassed } from "./core/report.js";
 import { runOwners } from "./export/owners.js";
 import { runExport } from "./export/run.js";
 import { runBootstrapCli } from "./monitoring/bootstrap.js";
+import { runClearSwitchCli } from "./monitoring/clear-switch-cli.js";
 
 export const USAGE =
   "usage: infra <validate|check|apply|drift> <infra-dir> [--out <file>] [--json <file>] [--commit <sha>] [--base <dir>] [--notify <apply|drift>]";
@@ -116,6 +120,7 @@ export async function main(argv: readonly string[], io: CliIO): Promise<number> 
   if (argv[0] === "export") return runExport(argv.slice(1), io);
   if (argv[0] === "owners") return runOwners(argv.slice(1), io);
   if (argv[0] === "monitoring-bootstrap") return runBootstrapCli(argv.slice(1), io);
+  if (argv[0] === "monitoring-clear-switch") return runClearSwitchCli(argv.slice(1), io);
   const args = parseArgs(argv);
   if ("error" in args) {
     io.stderr(args.error);

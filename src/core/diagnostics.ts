@@ -18,10 +18,31 @@ export interface Diagnostic {
   line?: number;
   /** Droplet name this is about, when there is one. */
   droplet?: string;
+  /**
+   * A deferred error (level "error" only): it fails the run like any error (the CLI exits 1, the PR check is red,
+   * the Telegram summary shows it) but blocks no write. Only a failure contained to one node may be deferred: an
+   * emergency revocation that could not be recorded, and a revoked installer grant re-added by hand. Every other
+   * error keeps the all-or-nothing rule (decision 16). Only DEFERRABLE_CODES may be deferred: the flag on any other
+   * code is ignored, so that error blocks like any other.
+   */
+  deferred?: true;
 }
+
+/** The only codes a deferred error may carry (each a failure contained to one node). Any other deferred error blocks. */
+export const DEFERRABLE_CODES = {
+  /** An emergency revocation of installer access that could not be recorded in Monitoring state. */
+  revocationUnrecorded: "cloudflare-revocation-unrecorded",
+  /** A revoked installer grant re-added by hand in Cloudflare Access (a security finding). */
+  installerReadded: "cloudflare-installer-readded",
+} as const;
+const deferrable = new Set<string>(Object.values(DEFERRABLE_CODES));
+/** A deferred error that may stay deferred: level error, the flag set, and one of DEFERRABLE_CODES. */
+export const isDeferred = (d: Diagnostic): boolean => d.level === "error" && d.deferred === true && deferrable.has(d.code);
 
 export const errorsIn = (ds: readonly Diagnostic[]): Diagnostic[] => ds.filter((d) => d.level === "error");
 export const hasErrors = (ds: readonly Diagnostic[]): boolean => ds.some((d) => d.level === "error");
+/** Errors that block writes: every error except a deferred one with an allowed code (isDeferred). */
+export const hasBlockingErrors = (ds: readonly Diagnostic[]): boolean => ds.some((d) => d.level === "error" && !isDeferred(d));
 
 /** "droplets/x.yaml:12 web.origin: message" */
 export function formatDiagnostic(d: Diagnostic): string {
