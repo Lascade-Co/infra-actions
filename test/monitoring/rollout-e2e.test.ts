@@ -19,7 +19,7 @@ import { installerFile, readInstallerRecords, type InstallerRecord } from "../..
 import { resolveMonitoring } from "../../src/monitoring/resolve.js";
 import {
   APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
-  runSwitchClearance, WORKER_BUNDLE_INPUT, type ApplierSeams,
+  CLEAR_SETUP, runSwitchClearance, WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
 import { createMonitoringProvider, notConfigured, RESTORED } from "../../src/monitoring/index.js";
@@ -1521,10 +1521,10 @@ describe("the production applier", () => {
       for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
     };
     /** A person's monitoring-clear-switch run for one node, over these same edges (the operator's own machine). */
-    const clear = async (node: string, infra = head()) => {
+    const clear = async (node: string, infra = head(), vars: Record<string, string> = {}) => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
-      return runSwitchClearance({ node, account, state, fetch, secrets: new Secrets(env()), remote });
+      return runSwitchClearance({ node, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote });
     };
     return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear };
   }
@@ -2424,6 +2424,25 @@ describe("the production applier", () => {
         expect(again.result!.applied.map((op) => op.key)).toEqual([shop, W1]);
         expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
         expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("refuses on a wrong operator read token, an unknown node or a node with no SSH hostname before any SSH or journal write", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const infra = head([W1]);
+        h.control.cancelInstallOf = shop;
+        await h.planApply(sha, infra, head([shop, W1]));
+        h.control.dead = false;
+        h.control.cancelInstallOf = "";
+        const files = structuredClone([...h.state.files]);
+        h.events.length = 0;
+        expect(await h.clear(shop, infra, { MONITORING_OPERATOR_READ_TOKEN: "synthetic-other-read-token" }))
+          .toEqual({ outcome: "refused", reason: CLEAR_SETUP.token });
+        expect(await h.clear("worker-9.example.com", infra)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.noSwitch });
+        expect(await h.clear("localhost", infra)).toEqual({ outcome: "refused", reason: CLEAR_SETUP.host });
+        expect(h.events).toEqual([]);
+        expect([...h.state.files]).toEqual(files);
       });
     });
 

@@ -1,4 +1,6 @@
+import { readdir, readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
+import { main } from "../../src/cli.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { clearStuckSwitch, CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
 import type { RemoteStatus } from "../../src/monitoring/installer.js";
@@ -88,5 +90,53 @@ describe("clearStuckSwitch: a person-run clearance, on the node's own status and
   it("reads nothing over SSH or from the Worker before the journal shows a switch to clear", async () => {
     const { reads } = await run({ entries: {} });
     expect(reads).toEqual([]);
+  });
+});
+
+describe("infra monitoring-clear-switch: only a person's explicit request runs it", () => {
+  const io = () => {
+    const out: string[] = [], err: string[] = [];
+    return { out, err, io: { stdout: (l: string) => out.push(l), stderr: (l: string) => err.push(l), env: {} as Record<string, string | undefined>,
+      fetch: async () => { throw new Error("no network in this test"); } } };
+  };
+
+  it.each([
+    ["no node named", ["infra-dir"]],
+    ["no infra checkout", ["--node", node]],
+    ["an unknown option", ["infra-dir", "--node", node, "--all"]],
+    ["a node option with no value", ["infra-dir", "--node"]],
+  ])("refuses to run with %s: usage, exit 2, nothing read", async (_name, argv) => {
+    const x = io();
+    expect(await main(["monitoring-clear-switch", ...argv], x.io)).toBe(2);
+    expect(x.err.join("\n")).toContain("usage: infra monitoring-clear-switch <infra-dir> --node <name>");
+    expect(x.out).toEqual([]);
+  });
+
+  it("names a missing input by its variable name only, before reading anything, and never echoes the node", async () => {
+    const x = io();
+    x.io.env = { MONITORING_SSH_KEY: "synthetic-secret-value" };
+    expect(await main(["monitoring-clear-switch", "/nonexistent-infra-dir", "--node", node], x.io)).toBe(2);
+    const text = [...x.out, ...x.err].join("\n");
+    expect(text).toContain("INFRA_GH_TOKEN");
+    expect(text).toContain("MONITORING_OPERATOR_READ_TOKEN");
+    expect(text).not.toContain("synthetic-secret-value");
+    expect(text).not.toContain(node);
+  });
+
+  it("is reached only from its own subcommand: apply, check and drift never call it, and no workflow runs it", async () => {
+    const src = (path: string) => readFile(new URL(`../../${path}`, import.meta.url), "utf8");
+    const files = (await readdir(new URL("../../src/", import.meta.url), { recursive: true })).filter((f) => f.endsWith(".ts"));
+    const callers = async (name: RegExp) => {
+      const out: string[] = [];
+      for (const f of files) if (name.test(await src(`src/${f}`))) out.push(f.replaceAll("\\", "/"));
+      return out.sort();
+    };
+    expect(await callers(/runClearSwitchCli\(/)).toEqual(["cli.ts", "monitoring/clear-switch-cli.ts"]);
+    expect(await callers(/runSwitchClearance\(/)).toEqual(["monitoring/clear-switch-cli.ts", "monitoring/production.ts"]);
+    expect(await callers(/clearStuckSwitch\(/)).toEqual(["monitoring/clear-switch.ts", "monitoring/production.ts"]);
+    expect(await callers(/\.clearSwitch\(/)).toEqual(["monitoring/clear-switch.ts"]);
+    for (const wf of await readdir(new URL("../../.github/workflows/", import.meta.url))) {
+      expect(await src(`.github/workflows/${wf}`)).not.toContain("monitoring-clear-switch");
+    }
   });
 });
