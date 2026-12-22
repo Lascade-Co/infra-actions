@@ -25,7 +25,7 @@ import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
 import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
-import type { AgentApplyDeps, ApplyEnrollment, ApprovedAgentPlan, FreshAgentAccess } from "./apply-agents.js";
+import { CleanupError, type AgentApplyDeps, type ApplyEnrollment, type ApprovedAgentPlan, type FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
 import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
@@ -44,7 +44,7 @@ import {
   ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
-import { MAX_CLOCK_SKEW_MS, trust } from "./worker-contract.js";
+import { MAX_CLOCK_SKEW_MS, readyFeatures, trust } from "./worker-contract.js";
 import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
@@ -1006,6 +1006,8 @@ export async function bumpBeforeRetire<T>(
 export const QUIESCE_WAIT_MS = HEARTBEAT_DEADLINE_MS;
 /** At most this many deployer passes per quiesce, whatever the clock does. */
 const QUIESCE_PASSES = 16;
+/** Quiesce's cause when the remaining agents beat with the right pair but lack the features their settings require. */
+export const QUIESCE_FEATURES = "the generation without the node did not activate: a remaining agent does not report the features its settings require";
 
 export interface RemovalCleanupOptions {
   /** The run's credential store: quiesce commits the node's counter bump before any Worker change. */
@@ -1075,50 +1077,69 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
   async function slots(service: string) {
     const serving = await o.serving().catch(() => undefined);
     const st = slotStatus(await status(service));
-    if (!serving || !st) throw new Error("the Worker could not be read");
+    if (!serving || !st) throw new CleanupError("the Worker could not be read");
     const find = (g: number) => serving.config.services.find((x) => x.service === service && x.generation === g);
     const active = st.generation === null ? undefined : find(st.generation);
     const candidate = st.candidate ? find(st.candidate.generation) : undefined;
     if ((st.generation !== null && (!active || slotHash(serving, active) !== st.activeHash)) ||
-        (st.candidate && (!candidate || slotHash(serving, candidate) !== st.candidate.hash))) throw new Error("the serving Worker does not match its slots");
+        (st.candidate && (!candidate || slotHash(serving, candidate) !== st.candidate.hash))) throw new CleanupError("the serving Worker does not match its slots");
     return { serving, active, candidate };
   }
 
-  /** Until every remaining agent has a matching beat in the prepared generation (or it is gone), bounded by deadline. */
-  async function waitForBeats(service: string, proposal: ServiceConfig, deadline: number) {
+  /**
+   * Whether every remaining agent has what the deployer's activation needs in the prepared generation: a matching beat
+   * since the prepare and within its window ("beats" when one has none), reporting the features its settings require
+   * ("features" when every beat matches but one lacks them: waiting longer is not what holds it up).
+   */
+  function beatsReady(c: NonNullable<SlotStatus["candidate"]>, proposal: ServiceConfig): "ready" | "beats" | "features" {
+    let features = true;
+    for (const n of proposal.nodes) {
+      if (!n.version) continue;
+      const b = c.heartbeats[n.node];
+      if (!(plain(b) && typeof b["at"] === "number" && b["at"] >= c.preparedAt && o.now() - b["at"] <= ACTIVATION_WINDOW_MS &&
+        b["version"] === n.version && b["configHash"] === n.configHash)) return "beats";
+      const reported = b["features"];
+      if (!Array.isArray(reported) || !reported.every((f) => typeof f === "string") || !readyFeatures(n.settings.diagnostics, reported)) features = false;
+    }
+    return features ? "ready" : "features";
+  }
+
+  /** Until every remaining agent is ready in the prepared generation (or it is gone), bounded by deadline. Returns what
+   * still held it up when the wait ended ("ready" when nothing did). */
+  async function waitForBeats(service: string, proposal: ServiceConfig, deadline: number): Promise<"ready" | "beats" | "features"> {
     for (;;) {
       const c = slotStatus(await status(service))?.candidate;
-      if (!c || proposal.nodes.every((n) => {
-        const b = c.heartbeats[n.node];
-        // What the deployer's activation needs: a matching beat since the prepare and within its window.
-        return !n.version || (plain(b) && typeof b["at"] === "number" && b["at"] >= c.preparedAt && o.now() - b["at"] <= ACTIVATION_WINDOW_MS &&
-          b["version"] === n.version && b["configHash"] === n.configHash);
-      })) return;
+      const ready = c ? beatsReady(c, proposal) : "ready";
+      if (ready === "ready") return ready;
       const left = deadline - o.now();
-      if (left <= 0) return;
+      if (left <= 0) return ready;
       await o.sleep(Math.min(HEARTBEAT_POLL_MS, left));
     }
   }
 
   async function quiesce(node: string, entry: ApplyEnrollment) {
     const { service } = entry;
-    if (o.held.has(node) || o.held.has(service)) throw new Error("the node or its service is held");
+    if (o.held.has(node) || o.held.has(service)) throw new CleanupError("the node or its service is held");
     // The root leaves only with its service (retirement, bump-first at service scope). Once retired, no slot holds it
     // and its removal goes on like any other node's.
     const first = await slots(service);
     if (node === service && (holdsNode(first.serving, first.active, node) || holdsNode(first.serving, first.candidate, node))) {
-      throw new Error("the service root's removal retires the service");
+      throw new CleanupError("the service root's removal retires the service");
     }
     // 1. The counter bump commits before any Worker change: once it has, no later derivation re-issues the token,
     // even if this run dies here. A retry bumps again (the counter only ever grows).
     await o.credentials.revokeFirst(node);
     const deadline = o.now() + QUIESCE_WAIT_MS;
     let stalled = false;
+    /** What held the prepared generation up at the last wait: its real cause when quiesce gives up. */
+    let waited: "ready" | "beats" | "features" = "ready";
     for (let pass = 0; ; pass++) {
       const { serving, active, candidate } = await slots(service);
       if (!holdsNode(serving, active, node) && !holdsNode(serving, candidate, node)) return;
-      if (!active) throw new Error("a prepared generation names the node and none is active");
-      if (pass >= QUIESCE_PASSES || o.now() >= deadline) throw new Error("the generation without the node did not activate in time");
+      if (!active) throw new CleanupError("a prepared generation names the node and none is active");
+      if (pass >= QUIESCE_PASSES || o.now() >= deadline) {
+        throw new CleanupError(waited === "features" ? QUIESCE_FEATURES : "the generation without the node did not activate in time");
+      }
       // 2. Removal only: the active slot as it is, without the node. Every other entry, a held node's included, is carried
       // unchanged with its bound verifier (the deployer looks up no credential for it). The deployer picks the generation.
       // A stale prepared generation that still names the node is withdrawn by the same pass.
@@ -1127,14 +1148,14 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       const result = await o.deploy({ v: 1, services: [proposal], tombstones: [] }, await o.committed());
       const r = result.services.get(service);
       if (result.outcome === "failed" || result.outcome === "refused" || !r || !["prepared", "activated", "unchanged"].includes(r.state)) {
-        throw new Error("the Worker did not take the generation without the node");
+        throw new CleanupError("the Worker did not take the generation without the node");
       }
       // A prepared generation with no switched node activates once every remaining agent has beaten into it: wait,
       // then pass again (the deployer replays the same candidate and activates it).
       if (r.state === "prepared") {
         // A pass that stayed prepared although the beats looked ready waits one poll, never spinning through passes.
         if (stalled) await o.sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - o.now())));
-        await waitForBeats(service, proposal, deadline);
+        waited = await waitForBeats(service, proposal, deadline);
         stalled = true;
       }
     }
@@ -1143,23 +1164,23 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
   async function revokeNode(node: string, entry: ApplyEnrollment) {
     // 4. No new Worker verb: a fresh read proves neither the active nor a prepared generation still accepts the node.
     const { serving, active, candidate } = await slots(entry.service);
-    if (holdsNode(serving, active, node) || holdsNode(serving, candidate, node)) throw new Error("the Worker still holds a verifier for the node");
+    if (holdsNode(serving, active, node) || holdsNode(serving, candidate, node)) throw new CleanupError("the Worker still holds a verifier for the node");
   }
 
   async function reconcileDerived(node: string, observed: FreshAgentAccess, operation: "detach" | "revoke") {
     // 5. Only the derived grant, and only alone: next to an independent grant it is never touched (held as an overlap).
-    if (operation !== "revoke") throw new Error("an independent grant overlaps the derived grant");
-    if (!o.rolloutEnabled) throw new Error("the rollout switch is off");
-    if (o.transportAvailable !== true) throw new Error("the agent transport is not available in this build");
+    if (operation !== "revoke") throw new CleanupError("an independent grant overlaps the derived grant");
+    if (!o.rolloutEnabled) throw new CleanupError("the rollout switch is off");
+    if (o.transportAvailable !== true) throw new CleanupError("the agent transport is not available in this build");
     const { state, cf, zoneNames } = o.installer;
     const principal = o.installer.principalId ? lc(o.installer.principalId) : undefined;
     const record = parseInstallerRecord(await state.read(installerFile(node)), node);
-    if (!record || record.revoked) throw new Error("no recorded derived grant to revoke");
+    if (!record || record.revoked) throw new CleanupError("no recorded derived grant to revoke");
     const apps = await cf.listAccessApps();
     // Compare and swap: exactly the access the applier's fresh recheck saw, record and apps both.
-    if (installerRevision(node, record, apps, zoneNames) !== observed.revision) throw new Error("installer access changed since the recheck");
+    if (installerRevision(node, record, apps, zoneNames) !== observed.revision) throw new CleanupError("installer access changed since the recheck");
     const host = sshHost(node, zoneNames);
-    if (!host) throw new Error("the node has no SSH hostname");
+    if (!host) throw new CleanupError("the node has no SSH hostname");
     const covering = apps.filter((a) => namesHost(a, host));
     const mark = async () => { if (record.attached) await state.transaction((tx) => putDetachingRecord(tx, node)); };
     if (!covering.length && !apps.some((a) => a.id === record.appId)) {
@@ -1168,34 +1189,43 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
       return;
     }
     const app = covering.length === 1 && isOwnedApp(covering[0]!) && covering[0]!.id === record.appId ? covering[0]! : undefined;
-    if (!app) throw new Error("the node's SSH app is ambiguous");
+    if (!app) throw new CleanupError("the node's SSH app is ambiguous");
     if (!(app.policies ?? []).some((p) => p?.id === record.policyId)) {
       // Our own earlier detach landed (the record is already marked). An attached record whose link is gone is an
       // emergency revocation instead: the Cloudflare step records it; this never does.
       if (!record.attached && attachmentGone(record, apps)) return;
-      throw new Error("the recorded attachment is not on the app");
+      throw new CleanupError("the recorded attachment is not on the app");
     }
     const policies = await cf.listAccessPolicies();
     const found = policies.filter((p) => p?.id === record.policyId);
     if (!principal || record.principalId !== principal || found.length !== 1 || !installerPolicyShape(found[0]!, principal)) {
-      throw new Error("the recorded account policy is not the installer policy");
+      throw new CleanupError("the recorded account policy is not the installer policy");
     }
     const auth = { node, host, appId: app.id, policyId: record.policyId, principalId: principal, attached: true, approved: true,
       revoked: false, frozen: false, policy: found[0]! };
     const body = detachedAppBody(auth, node, host, app);
-    if (!body) throw new Error("the node's SSH app is not in the shape a recorded attachment leaves");
+    if (!body) throw new CleanupError("the node's SSH app is not in the shape a recorded attachment leaves");
     // Write-ahead, in the same run as the detach: from here a missing link is this removal's own work, never an
     // emergency revocation, and a crash before the write resumes here (the detaching record keeps derived access).
     await mark();
     const again = await cf.listAccessApps();
-    if (canonicalJson(appView(again, app.id)) !== canonicalJson(appView(apps, app.id))) throw new Error("the node's SSH app changed during the removal");
+    if (canonicalJson(appView(again, app.id)) !== canonicalJson(appView(apps, app.id))) throw new CleanupError("the node's SSH app changed during the removal");
     const res: AccessApp | undefined = await cf.updateApp(app.id, body);
     if (!res || res.id !== app.id || !Array.isArray(res.policies) || res.policies.some((p) => p?.id === record.policyId)) {
-      throw new Error("Cloudflare answered without confirming the detach");
+      throw new CleanupError("Cloudflare answered without confirming the detach");
     }
   }
 
-  return { quiesce, revokeNode, reconcileDerived };
+  /** Each step's failure keeps its class: its own cause, or a Monitoring state error's code. Anything else, as thrown. */
+  const step = <A extends unknown[]>(fn: (...args: A) => Promise<void>) => async (...args: A): Promise<void> => {
+    try {
+      await fn(...args);
+    } catch (e) {
+      if (e instanceof StateBranchError) throw new CleanupError(`Monitoring state ${e.code}`);
+      throw e;
+    }
+  };
+  return { quiesce: step(quiesce), revokeNode: step(revokeNode), reconcileDerived: step(reconcileDerived) };
 }
 
 /** The app with this id as read, reduced to what a write would replace (for a compare right before it). */

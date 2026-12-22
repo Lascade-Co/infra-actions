@@ -801,11 +801,11 @@ async function removalHarness(c: Client, world: ReturnType<typeof removalWorld>)
       pinnedOrigin: origin, operator: { origin, readToken: read, writeToken: write, fetch }, journal: session.journal, committed,
       preflight: (encoded) => !!trust(encoded), credentials: { verifier: forbid("unexpected verifier lookup") }, uploader, holdOut });
   /** One authenticated heartbeat as the node's agent sends it (its pair and boot), with the given token. */
-  const beat = async (node: string, token: string) => {
+  const beat = async (node: string, token: string, features: string[] = ["host_metrics"]) => {
     await advance();
     const n = gen1.nodes.find((x) => x.node === node)!;
     return c.event({ v: 1, id: `beat:${node}:${now}`, service: shop, node, at: now, kind: "heartbeat",
-      payload: { version: n.version, configHash: n.configHash, bootId: `boot:${node}`, features: ["host_metrics"], telemetryDrops: 0, recordingBytes: 0 } }, token);
+      payload: { version: n.version, configHash: n.configHash, bootId: `boot:${node}`, features, telemetryDrops: 0, recordingBytes: 0 } }, token);
   };
 
   // Phase 1: the reviewed install of all three, committed at generation 1 (as the first scenario above).
@@ -1124,6 +1124,8 @@ it("a quiesce that times out leaves the node quiescing with no SSH remove; the n
     // No agent beats into the prepared generation: the wait runs out.
     const first = await removalRun(c, world, h, [W1], { remote: removalRemote(world, h), sleep: async (ms) => h.tick(ms) });
     expect(first.result.failed.map((f) => f.op.key)).toEqual([W1]);
+    // The cleanup step's own cause, not the applier's generic fallback.
+    expect(first.result.failed[0]!.error).toContain("cleanup pending: the generation without the node did not activate in time");
     expect(h.events).toEqual([`commit credentials/${W1}.json`, `bump ${W1}`, "worker upload", "worker promote", "worker prepare"]);
     expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ tombstone: true, cleanup: "quiescing" });
     expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: { generation: 2 } });
@@ -1142,6 +1144,25 @@ it("a quiesce that times out leaves the node quiescing with no SSH remove; the n
     ]);
     expect(await c.status(shop)).toMatchObject({ generation: 3, candidate: null });
     expect(await h.state.read(`credentials/${W1}.json`)).toMatchObject({ issue: 2 });
+    expect(h.unexpected).toEqual([]);
+  });
+});
+
+it("a quiesce held up by remaining agents that lack the features their settings require says so, not that it timed out", async () => {
+  const world = removalWorld();
+  await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+    const h = await removalHarness(c, world);
+    // The remaining agents beat into the prepared generation with the right pair, but without host metrics: the
+    // deployer's activation needs them, so the generation without W1 never activates.
+    const first = await removalRun(c, world, h, [W1], { remote: removalRemote(world, h), sleep: async (ms) => {
+      for (const node of world.names.filter((n) => n !== W1)) expect((await h.beat(node, world.tokenOf(node, 0), [])).status).toBe(200);
+      h.tick(ms);
+    } });
+    expect(first.result.failed).toEqual([{ op: expect.objectContaining({ key: W1 }),
+      error: expect.stringContaining("cleanup pending: the generation without the node did not activate: a remaining agent does not report the features its settings require") }]);
+    expect(first.result.failed[0]!.error).not.toMatch(/in time/);
+    expect(h.events).toEqual([`commit credentials/${W1}.json`, `bump ${W1}`, "worker upload", "worker promote", "worker prepare"]);
+    expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ tombstone: true, cleanup: "quiescing" });
     expect(h.unexpected).toEqual([]);
   });
 });

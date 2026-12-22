@@ -146,6 +146,16 @@ const retentionPending = (reply: RemoteStatus) => "retention" in reply && reply.
 const activationPending = (state: string | undefined) => state === "activation-pending";
 
 class Stop extends Error {}
+/**
+ * A cleanup step's own failure (the production removalCleanup): a fixed, value-free cause. The applier reports it as
+ * it is ("cleanup pending: <cause>"), never as the generic cleanup fallback, so the failure keeps its class.
+ */
+export class CleanupError extends Stop {
+  constructor(cause: string) {
+    super(`cleanup pending: ${cause}`);
+    this.name = "CleanupError";
+  }
+}
 const requireCondition: (ok: unknown, reason: string) => asserts ok = (ok, reason) => {
   if (!ok) throw new Stop(reason);
 };

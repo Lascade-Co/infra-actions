@@ -12,7 +12,7 @@ import type { DesiredState } from "../../src/core/desired.js";
 import type { InfraConfig } from "../../src/core/model.js";
 import { RunResults, type PlanOp, type RunContext, type RunMode } from "../../src/core/plan.js";
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
-import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
+import { CleanupError, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
 import { planAgents } from "../../src/monitoring/plan.js";
@@ -601,6 +601,23 @@ describe("production monitoring deps: applier pieces", () => {
     await expect(cleanup([]).quiesce(workerName(1), entry)).rejects.toThrow(/could not be read/);
     await expect(cleanup([]).quiesce(shop, entry)).rejects.toThrow(/could not be read/);
     expect(calls).toEqual(["serving", "fetch", "serving", "fetch", "serving", "fetch"]);
+  });
+
+  it("removal cleanup errors keep their class: the step's own cause, or the Monitoring state error's code", async () => {
+    const failing = (e: Error) => removalCleanup({ credentials: { revokeFirst: async () => { throw e; } }, deploy: async () => { throw e; },
+      committed: async () => new Map(), serving: async () => undefined, held: new Set([workerName(1)]),
+      operator: { origin: "https://operator.example.test", readToken: "r", fetch: async () => { throw e; } }, rolloutEnabled: true, transportAvailable: true,
+      installer: { state: { read: async () => { throw e; } } as never, cf: {} as never, principalId: tokenId, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
+    const entry = { managed: true, service: shop, credentialGeneration: 0 } as ApplyEnrollment;
+    const held = failing(new Error("unused")).quiesce(workerName(1), entry);
+    await expect(held).rejects.toBeInstanceOf(CleanupError);
+    await expect(held).rejects.toThrow("cleanup pending: the node or its service is held");
+    const grant = failing(new StateBranchError("conflict", "synthetic conflict")).reconcileDerived(workerName(2), { derived: true, independent: false, revision: "r" }, "revoke");
+    await expect(grant).rejects.toBeInstanceOf(CleanupError);
+    await expect(grant).rejects.toThrow(/^cleanup pending: Monitoring state conflict$/);
+    // Anything else is thrown as it is: the applier reports its generic cleanup cause, never upstream text.
+    const other = new TypeError("synthetic upstream text");
+    await expect(failing(other).reconcileDerived(workerName(2), { derived: true, independent: false, revision: "r" }, "revoke")).rejects.toBe(other);
   });
 
   it("adapts the credential store's 4-argument enrollment to the transport's 3-argument form", async () => {
