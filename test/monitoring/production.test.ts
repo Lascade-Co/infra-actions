@@ -15,12 +15,12 @@ import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import { CleanupError, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
-import { planAgents, RETIRE_DUE, WITHDRAW_DUE } from "../../src/monitoring/plan.js";
+import { planAgents, RETIRE_DUE, RETIRED_NOTE, WITHDRAW_DUE } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import type { ServiceConfig } from "../../src/monitoring/worker-contract.js";
 import {
-  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
+  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, recordRetirement, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
   NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
@@ -667,6 +667,30 @@ describe("production monitoring deps: applier pieces", () => {
     // An earlier retirement's tombstone, below the active generation of a re-added service, holds nothing up.
     await expect(cleanup(0).quiesce(W, entry)).rejects.toThrow("deploy");
     expect(calls).toEqual(["bump", "deploy"]);
+  });
+
+  it("records a retirement on the Worker's readback; with no provable tombstone, once nothing of the service is served", async () => {
+    const slot = { service: shop, generation: 3, mode: "shadow", nodes: [], hosts: [] } as unknown as ServiceConfig;
+    const worker = (services: ServiceConfig[], tombstones: { service: string; generation: number }[]) =>
+      ({ config: { v: 1, services, tombstones }, verifiers: [] }) as never;
+    const status = (generation: number | null, highWater: number) => async () =>
+      ({ installed: true, generation, highWater, revision: 1, activeHash: generation === null ? null : "a".repeat(64), candidate: null });
+    const recorded: unknown[] = [];
+    const record = async (input: unknown) => { recorded.push(input); return "retired"; };
+    const run = (serving: never, st: ReturnType<typeof status>) => recordRetirement({ service: shop, serving, status: st, record });
+    // The tombstone's own readback.
+    expect(await run(worker([], [{ service: shop, generation: 5 }]), status(null, 5))).toBe(RETIRED_NOTE);
+    // No tombstone (a re-bootstrapped Worker, or a version made by hand), or a high-water mark past it: nothing serves it.
+    expect(await run(worker([], []), status(null, 0))).toBe(RETIRED_NOTE);
+    expect(await run(worker([], [{ service: shop, generation: 5 }]), status(null, 8))).toBe(RETIRED_NOTE);
+    expect(recorded).toEqual([
+      { service: shop, tombstone: 5, worker: { generation: null, highWater: 5, candidate: null } },
+      { service: shop, tombstone: null, worker: { generation: null, highWater: 0, candidate: null } },
+      { service: shop, tombstone: null, worker: { generation: null, highWater: 8, candidate: null } }]);
+    // Still served, or a status naming a slot no version serves: never recorded.
+    expect(await run(worker([slot], []), status(3, 3))).toBe("the Worker still serves it");
+    expect(await run(worker([], []), status(3, 3))).toBe("the Worker's status names a slot the serving version does not serve");
+    expect(recorded).toHaveLength(3);
   });
 
   it("removal cleanup errors keep their class: the step's own cause, or the Monitoring state error's code", async () => {

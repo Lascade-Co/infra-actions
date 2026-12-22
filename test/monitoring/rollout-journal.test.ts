@@ -528,11 +528,14 @@ describe("service rollout journal", () => {
     }
     expect(await later.recordRetired({ service, tombstone: 7, worker: { ...gone, highWater: 7 } })).toBe("not-retired");
     expect(await later.recordRetired({ service: retired, tombstone: 9, worker: gone })).toBe("unknown");
+    // No provable tombstone: only a readback that nothing of it is served (no active slot, no candidate).
+    expect(await later.recordRetired({ service, tombstone: null, worker: { ...gone, generation: 7 } })).toBe("unknown");
     expect((await open(storage)).committed.get(service)).toBe(activation.hash);
     expect(await later.recordRetired({ service, tombstone: 9, worker: gone })).toBe("retired");
     const after = await open(storage);
     expect(after.committed.has(service)).toBe(false);
-    // Once recorded, nothing is left to record.
+    // Once recorded, nothing is left to record, with or without a tombstone.
+    expect(await after.recordRetired({ service, tombstone: null, worker: { ...gone, highWater: 0 } })).toBe("not-retired");
     expect(await after.recordRetired({ service, tombstone: 9, worker: gone })).toBe("not-retired");
     // Re-added later: its first activation has no predecessor, as for a service never deployed.
     const readd = { ...activation, generation: 10, hash: next.hash };
@@ -578,6 +581,15 @@ describe("service rollout journal", () => {
       });
       await expect(open(storage)).rejects.toThrow();
     }
+  });
+
+  it("records a retirement with no provable tombstone once the Worker serves nothing of the service", async () => {
+    const storage = local(), session = await open(storage);
+    await session.journal.begin(activation);
+    expect(await session.commitEdge(activation)).toBe("committed");
+    const later = await open(storage, otherSha);
+    expect(await later.recordRetired({ service, tombstone: null, worker: { generation: null, highWater: 0, candidate: null } })).toBe("retired");
+    expect((await open(storage)).committed.has(service)).toBe(false);
   });
 
   it("never records a retirement over a pending activation or a live enrollment", async () => {

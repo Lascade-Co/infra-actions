@@ -1446,9 +1446,10 @@ export function retiringServices(o: {
 }
 
 /**
- * A planned retirement read back from the Worker and recorded: its status shows no active slot and no candidate, its
- * high-water mark at the service's highest tombstone in the serving version, which serves no slot of it; then the journal
- * records it (recordRetired, which checks the same readback). Returns RETIRED_NOTE, or why not: the readback's own cause
+ * A planned retirement read back from the Worker and recorded: its status shows no active slot and no candidate, and the
+ * serving version serves no slot of it; then the journal records it (recordRetired, which checks the same readback),
+ * against the service's highest tombstone when the high-water mark reads it back, else as "nothing of it is served"
+ * (no provable tombstone), so a receipt the Worker can no longer prove never fails its row on every apply. Returns RETIRED_NOTE, or why not: the readback's own cause
  * first, else the retiring pass's failure. Makes no Worker write.
  */
 export async function recordRetirement(o: {
@@ -1457,7 +1458,7 @@ export async function recordRetirement(o: {
   status: (service: string) => Promise<Record<string, unknown> | undefined>;
   /** Why this run's retiring pass did not retire it, when it failed or refused. */
   failed?: string;
-  record(input: { service: string; tombstone: number; worker: { generation: number | null; highWater: number; candidate: unknown } }): Promise<string>;
+  record(input: { service: string; tombstone: number | null; worker: { generation: number | null; highWater: number; candidate: unknown } }): Promise<string>;
 }): Promise<string> {
   const { service } = o;
   const st = parseStatus(await o.status(service).catch(() => undefined));
@@ -1465,10 +1466,11 @@ export async function recordRetirement(o: {
   const why = (cause: string) => o.failed ?? cause;
   if (!o.serving) return why("the serving Worker could not be read");
   if (o.serving.config.services.some((x) => x.service === service)) return why("the Worker still serves it");
+  if (st.generation !== null || st.candidate !== null) return why("the Worker's status names a slot the serving version does not serve");
+  // The tombstone's own readback, else (no tombstone, say a re-bootstrapped Worker, or a high-water mark past it) only
+  // the fact that nothing of the service is served: nothing is left to retire, so the receipt can go.
   const tombstones = o.serving.config.tombstones.filter((t) => t.service === service).map((t) => t.generation);
-  if (!tombstones.length) return why("the serving Worker has no tombstone for it");
-  const tombstone = Math.max(...tombstones);
-  if (st.generation !== null || st.candidate !== null || st.highWater !== tombstone) return why("the Worker's status does not read back its tombstone");
+  const tombstone = tombstones.length && st.highWater === Math.max(...tombstones) ? st.highWater : null;
   const result = await o.record({ service, tombstone, worker: { generation: st.generation, highWater: st.highWater, candidate: st.candidate } })
     .catch(() => "unknown");
   return result === "retired" ? RETIRED_NOTE : `the journal did not record it (${result})`;
