@@ -17,8 +17,9 @@ import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
 import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
+import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import {
-  APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
   TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
@@ -746,6 +747,74 @@ describe("production monitoring deps: the applier", () => {
     expect(sameChanges([{ ...a, after: { ...(a.after as object), version: "1.2.4" } }], [a])).toBe(false);
     expect(sameChanges([{ ...a, heldAction: "create" }], [a])).toBe(false);
     expect(sameChanges([], [])).toBe(true);
+  });
+});
+
+describe("production monitoring deps: the applier's activation fence", () => {
+  const row = (service: string, approvedSha = "a".repeat(40), generation = 2): PendingActivation =>
+    ({ service, generation, hash: createHash("sha256").update(`${service}:${generation}`).digest("hex"), previous: 1, previousHash: "1".repeat(64), approvedSha });
+  /** An in-memory journal (begin refuses a second outstanding record per service) and a deploy result whose activate()
+   * begins `begins` through the deployer's journal. */
+  function world(before: PendingActivation[]) {
+    const rows = [...before];
+    const inner: ActivationJournal = {
+      pending: async () => structuredClone(rows),
+      begin: async (r) => { if (rows.some((x) => x.service === r.service)) throw new Error("outstanding"); rows.push(structuredClone(r)); },
+      clear: async (r) => { rows.splice(rows.findIndex((x) => x.service === r.service && x.hash === r.hash), 1); },
+      commitEdge: async () => "committed", markClosingOut: async () => {},
+    };
+    const fence = activationFence(inner);
+    let begins: PendingActivation[] = [];
+    const result = { outcome: "deployed", version: "b".repeat(40), services: new Map(), prepared: () => true, restore: async () => {},
+      activate: async () => { for (const r of begins) await fence.journal.begin(r); } } as DeployResult;
+    return { inner, fence, worker: fence.worker(result), result, rows, setBegins: (r: PendingActivation[]) => { begins = r; } };
+  }
+
+  it("ignores exactly the cohort activation this run's worker.activate began, and freezes every other outstanding one", async () => {
+    const sha = "a".repeat(40), other = "e".repeat(40);
+    const atBuildSame = row("built.example.com", sha), previousRun = row("previous.example.com", other, 5);
+    const w = world([atBuildSame, previousRun]);
+    const own = row(shop, sha);
+    w.setBegins([own]);
+    await w.worker.activate(shop, { bootId: "boot-1", switchedAt: 1 });
+    expect(w.rows).toContainEqual(own);
+    // Mid-run: another approval begins one, a removal pass of this run leaves one stuck (through the journal itself),
+    // and the main pass's deployer begins one outside activate() (as an edge-only activation in its own run()).
+    const anotherApproval = row("another.example.com", other);
+    const stuckRemoval = row(workerName(1), sha, 3);
+    const edge = row("edge.example.com", sha);
+    await w.inner.begin(anotherApproval);
+    await w.inner.begin(stuckRemoval);
+    await w.fence.journal.begin(edge);
+    expect(await w.fence.pending()).toEqual([atBuildSame, previousRun, anotherApproval, stuckRemoval, edge]);
+    // The same service at another generation or hash, or under another approval, is not the record activate() began.
+    await w.inner.clear(own);
+    for (const lookalike of [{ ...own, generation: 3 }, { ...own, hash: "f".repeat(64) }, { ...own, approvedSha: other }]) {
+      await w.inner.begin(lookalike);
+      expect(await w.fence.pending()).toContainEqual(lookalike);
+      await w.inner.clear(lookalike);
+    }
+    // The recheck freezes every kept service's roster and nothing of the ignored one.
+    await w.inner.begin(own);
+    const recheck = productionRecheck({ env: { MONITORING_AGENTS_ENABLED: "true" }, head: async () => sha, pending: w.fence.pending,
+      roster: new Map([[shop, [shop, workerName(2)]], [workerName(1), [workerName(1)]]]), access: async () => new Map() });
+    const { frozen } = await recheck([shop]);
+    expect(frozen.has(shop)).toBe(false);
+    expect(frozen.has(workerName(2))).toBe(false);
+    expect(frozen.has(workerName(1))).toBe(true);
+    expect([...frozen]).toEqual(expect.arrayContaining(["built.example.com", "previous.example.com", "another.example.com", "edge.example.com"]));
+  });
+
+  it("does not count a begin that fails, and passes the rest of the deploy result through unchanged", async () => {
+    const sha = "a".repeat(40);
+    const w = world([row(shop, "e".repeat(40))]);
+    w.setBegins([row(shop, sha)]);
+    await expect(w.worker.activate(shop)).rejects.toThrow("outstanding");
+    expect(await w.fence.pending()).toEqual([row(shop, "e".repeat(40))]);
+    expect(w.worker.services).toBe(w.result.services);
+    expect(w.worker.outcome).toBe("deployed");
+    (w.result as { outcome: DeployResult["outcome"] }).outcome = "failed";
+    expect(w.worker.outcome).toBe("failed");
   });
 });
 

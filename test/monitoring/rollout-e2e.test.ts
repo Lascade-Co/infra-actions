@@ -1448,7 +1448,7 @@ describe("the production applier", () => {
       expect(intent.ops.map((op) => [op.key, op.action])).toEqual(names.map((n) => [n, "create"]));
       expect(built.held).toBeUndefined();
       expect(await built.deps.approvedPlan()).toEqual(intent.approvedPlan);
-      expect(h.given()).toMatchObject({ user: "ubuntu", targets: new Map(names.map((n) => [n, desired.droplets.find((d) => d.name === n)!.sshHostname])) });
+      expect(h.given()).toMatchObject({ user: "ubuntu", knownHosts: env()["MONITORING_KNOWN_HOSTS"], targets: new Map(names.map((n) => [n, desired.droplets.find((d) => d.name === n)!.sshHostname])) });
       // The run's own pass prepared exactly the approved cohort, after one upload and promote carrying the new verifiers.
       expect(built.deps.worker.services.get(shop)).toMatchObject({ state: "prepared", generation: 1, cohort: names });
       expect(h.serving().verifiers.map((v) => v.node)).toEqual(names);
@@ -1466,6 +1466,30 @@ describe("the production applier", () => {
       const { MONITORING_AGENTS_ENABLED: _switch, GITHUB_SHA: _source, ...secretValues } = env();
       for (const value of Object.values(secretValues)) expect(text).not.toContain(value);
       expect(h.github.every((g) => g.startsWith("GET "))).toBe(true);
+    });
+  });
+
+  it("never issues a credential for a held node through applier(): its enrollment is refused and its record never written", async () => {
+    await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+      const h = await harness(c);
+      const first = await h.run(sha, head(), head([shop, W1]));
+      expect((await createAgentApplier(first.built.deps).applyAgents(first.intent.ops, first.built.remote)).failed).toEqual([]);
+      const installed = new Map([...h.running].map(([node, r]) => [node, r.state.configHash]));
+      // W1's credential record is lost: observe holds it as malformed state.
+      await h.state.transaction(async (tx) => tx.delete(`credentials/${W1}.json`));
+      const gen1 = structuredClone(h.serving());
+      h.events.length = 0;
+      const { built } = await h.run(sha2, head(), head());
+      expect(built.held).toBeUndefined();
+      const plan = await built.deps.approvedPlan();
+      expect(plan?.changes.size).toBe(0);
+      // The transport's enrollment derives the unheld node's credentials and refuses the held one's.
+      const enrollment = h.given()!.enrollment!;
+      expect(await enrollment(W1, 0, installed.get(W1)!)).toBeUndefined();
+      expect(await enrollment(shop, 0, installed.get(shop)!)).toMatchObject({ credentialGeneration: 0 });
+      expect(h.events).toEqual([]);
+      expect(await h.state.read(`credentials/${W1}.json`)).toBeUndefined();
+      expect(h.serving()).toEqual(gen1);
     });
   });
 

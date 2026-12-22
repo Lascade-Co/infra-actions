@@ -41,7 +41,7 @@ import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBran
 import type { AgentArch, ReleaseManifest } from "./types.js";
 import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
-  ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, trust } from "./worker-contract.js";
@@ -121,8 +121,6 @@ export interface ApplierSeams {
   uploader?: WorkerUploader;
   /** The SSH transport (default: createSshRemote). Given exactly the options production would use. */
   remote?: (options: SshRemoteOptions) => SshRemote;
-  /** Each agent node's CPU architecture (default: releaseArch over the approved checkout's release manifests). */
-  arch?: (droplet: DesiredDroplet) => AgentArch | undefined;
 }
 
 /**
@@ -430,7 +428,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const inputs = rolloutInputs(desired, { inventory: session.observed });
     const { credentialGenerations } = inputs;
     const allowlist = trustedAllowlist({ desired, entries: session.observed, instanceIds: session.instanceIds, credentialGenerations,
-      access: read.access, arch: seams.arch ?? releaseArch(i.head.agentReleases) });
+      access: read.access, arch: releaseArch(i.head.agentReleases) });
     // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
     const intent = reconstructAgentIntent({ approvedSha, base: i.base, head: { sha: approvedSha, config: i.head }, desired,
       inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist, credentialGenerations,
@@ -492,22 +490,24 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       heldServices: intent.heldServices, holdOut, enrolled: session.observed });
 
     const mainHead = infraMainHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch });
+    // The main pass's deployer journals through the fence, so the recheck can tell the activations its worker.activate
+    // begins in this run from every other outstanding one. Removal passes use the journal itself.
+    const fence = activationFence(session.journal);
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
       approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
-    const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>) =>
-      createWorkerDeployer({ ...deployDeps, committed, holdOut }).deployWorker(i.source, desiredConfig);
-    const worker = retiring.size
+    const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>, journal = session.journal) =>
+      createWorkerDeployer({ ...deployDeps, journal, committed, holdOut }).deployWorker(i.source, desiredConfig);
+    const worker = fence.worker(retiring.size
       ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deploy({ ...proposal,
-        tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) }, session.committed))
-      : await deploy(proposal, session.committed);
+        tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) },
+        session.committed, fence.journal))
+      : await deploy(proposal, session.committed, fence.journal));
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
-    // Frozen: a service with an activation outstanding from before this run (the intent already holds it), or one a
-    // different approval began since. This run's own activation (begun by worker.activate, cleared by the cohort
-    // commit) is not a freeze: the recheck between the two must see the cohort as it is.
-    const ownActivation = (p: PendingActivation) => p.approvedSha === approvedSha && !pendingServices.has(p.service);
-    const fresh = productionRecheck({ env, head: mainHead, pending: async () => (await session.journal.pending()).filter((p) => !ownActivation(p)),
+    // Frozen: every outstanding activation except exactly those the main pass's worker.activate began in this run (each
+    // cleared by its cohort commit; the recheck between the two must see the cohort as it is). See activationFence.
+    const fresh = productionRecheck({ env, head: mainHead, pending: fence.pending,
       roster: new Map(roster.map((r) => [r.service, r.nodes])),
       access: freshInstallerAccess({ state: s, cf, principalId, zoneNames, droplets: desired.droplets }) });
     const heldNodes = [...holds.keys()];
@@ -532,6 +532,48 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   }
 
   return { missing, inventory, applier };
+}
+
+/**
+ * Tells the activations a deploy result's activate() begins from every other outstanding one. Give `journal` to the
+ * deployer that made the result and wrap the result with `worker`: a record begun through the journal while that
+ * activate() runs is this run's own cohort activation. `pending` is the journal's outstanding records without exactly
+ * those (service, generation, hash, approval). Anything else outstanding is kept, and so freezes its service: a
+ * record pending before the run, one another approval began, and one this run began elsewhere (a removal pass's,
+ * through the journal itself) or left behind outside an activate() call.
+ */
+export function activationFence(inner: ActivationJournal): {
+  journal: ActivationJournal;
+  worker(result: DeployResult): DeployResult;
+  pending(): Promise<readonly PendingActivation[]>;
+} {
+  const own = new Set<string>();
+  let activating = 0;
+  const keyOf = (r: PendingActivation) => canonicalJson([r.service, r.generation, r.hash, r.approvedSha]);
+  const journal: ActivationJournal = {
+    pending: () => inner.pending(),
+    begin: async (record) => {
+      const mine = activating > 0;
+      await inner.begin(record);
+      if (mine) own.add(keyOf(record));
+    },
+    clear: (record) => inner.clear(record),
+    commitEdge: (record) => inner.commitEdge(record),
+    markClosingOut: (record, proofs) => inner.markClosingOut(record, proofs),
+  };
+  return {
+    journal,
+    worker: (result) => new Proxy(result, {
+      get(target, prop, receiver) {
+        if (prop !== "activate") return Reflect.get(target, prop, receiver);
+        return async (node: string, proof?: Parameters<DeployResult["activate"]>[1]) => {
+          activating++;
+          try { await target.activate(node, proof); } finally { activating--; }
+        };
+      },
+    }),
+    pending: async () => (await inner.pending()).filter((p) => !own.has(keyOf(p))),
+  };
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */
