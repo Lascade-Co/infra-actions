@@ -5,7 +5,8 @@
 import { formatDiagnostic } from "../core/diagnostics.js";
 import { isChange, type PlanOp, type RunContext } from "../core/plan.js";
 import { PublicCodeError, reportCounts, reportPassed, type RunReport } from "../core/report.js";
-import { allDiagnostics, allOps, applyStopped, brokenStages, byKind, credentialChecks, isInvite, isObserveHeld, KIND_LABEL, opLabel, reportTime, WORKER_GROUP } from "./common.js";
+import { monitoringDriftLines, monitoringDriftNeedsAttention } from "../monitoring/drift.js";
+import { allDiagnostics, allOps, applyStopped, shownSkip, brokenStages, byKind, credentialChecks, isInvite, isObserveHeld, KIND_LABEL, monitoringSummary, opLabel, reportTime, WORKER_GROUP } from "./common.js";
 
 export const MESSAGE_MAX = 3800; // Telegram allows 4096; leaves room for the "(1/3) " prefix
 const BLOCK_MAX = 3400;
@@ -108,15 +109,18 @@ export function telegramBlocks(r: RunReport): string[] {
   const creds = credentialChecks(r).filter((x) => x.level === "error" || x.level === "warning");
   const applied = r.applied.flatMap((a) => a.applied);
   const failed = r.applied.flatMap((a) => a.failed);
-  const skipped = r.applied.flatMap((a) => a.skipped).filter((s) => s.op.action !== "report");
+  const skipped = r.applied.flatMap((a) => a.skipped).filter(shownSkip);
   // Invites are sent by the PR check only: never a hand-made change or something the apply does.
   const changes = ops.filter((op) => isChange(op) && !isInvite(op));
   const invitesLeft = ops.filter((op) => isInvite(op) && op.action === "create").length;
   const observeHeld = ops.filter(isObserveHeld).length;
   const drift = r.mode === "drift";
+  const runtime = drift ? r.plans.find((p) => p.module === "monitoring")?.monitoringDrift : undefined;
+  const showRuntime = drift && (!!runtime || !!r.monitoring?.length);
 
   const hasErrors = !reportPassed(r) || !!stop || creds.some((x) => x.level === "error");
-  const hasWarn = c.warnings > 0 || creds.length > 0 || (drift && (changes.length > 0 || c.unmanaged > 0));
+  const hasWarn = c.warnings > 0 || creds.length > 0 || (drift && (changes.length > 0 || c.unmanaged > 0)) ||
+    (showRuntime && (!runtime || monitoringDriftNeedsAttention(runtime)));
   const status = hasErrors ? "❌" : hasWarn ? "⚠️" : (r.mode === "apply" && applied.length) || drift ? "✅" : "ℹ️";
 
   const title = drift ? "infra drift report" : `infra ${r.mode}`;
@@ -141,10 +145,12 @@ export function telegramBlocks(r: RunReport): string[] {
     if (stop?.notApplied.length) counts.push(`⏸ ${stop.notApplied.length} not applied`);
   }
   if (c.report) counts.push(`📋 ${c.report} report-only`);
+  const monitoring = monitoringSummary(r);
+  if (monitoring) counts.push(esc(`${monitoring} (intent only)`));
   if (r.oneuptime?.mode === "observe") counts.push(`👁 OneUptime observe mode: ${plural(observeHeld, "change")} not written`);
   if (invitesLeft) counts.push(`✉️ ${invitesLeft} OneUptime invite(s) left for the next PR check`);
   const nothing = drift ? "No drift: the live accounts match the droplet files." : "No changes, nothing to report.";
-  head.push("", counts.length ? counts.join("   ") : nothing);
+  if (counts.length || !showRuntime) head.push("", counts.length ? counts.join("   ") : nothing);
 
   const blocks = [head.join("\n")];
 
@@ -167,6 +173,7 @@ export function telegramBlocks(r: RunReport): string[] {
   if (warnings.length) blocks.push(...listBlocks(`⚠️ <b>Warnings</b> (${warnings.length})`, warnings, false));
 
   if (drift) {
+    if (showRuntime) blocks.push(...listBlocks("<b>Monitoring runtime</b>", monitoringDriftLines(runtime).map((line) => `• ${esc(line)}`), false));
     if (changes.length) {
       blocks.push(...listBlocks(`✏️ <b>Hand-made changes</b> (${changes.length})`, changes.map((op) => `• ${esc(op.action)} ${esc(op.kind)} ${item(op)}`), true));
     }

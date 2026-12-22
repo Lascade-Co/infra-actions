@@ -63,7 +63,7 @@ function helpTexts(node: unknown, out: string[] = []): string[] {
 }
 
 describe("schema help", () => {
-  it.each(["droplet", "profile", "account", "worker"] as const)("every %s property has help", (kind) => {
+  it.each(["droplet", "profile", "account", "worker", "monitoring", "agent-release", "monitoring-event"] as const)("every %s property has help", (kind) => {
     expect(missingHelp(readSchema(kind))).toEqual([]);
   });
 
@@ -86,7 +86,7 @@ describe("schema help", () => {
     // example.com/.org/.net, plus the placeholder team name in a Cloudflare Access URL.
     const allowed = /(^|\.)example\.(com|org|net)$|^example\.cloudflareaccess\.com$/i;
     const found: string[] = [];
-    for (const kind of ["droplet", "profile", "account", "worker"] as SchemaKind[]) {
+    for (const kind of ["droplet", "profile", "account", "worker", "monitoring", "agent-release", "monitoring-event"] as SchemaKind[]) {
       for (const text of helpTexts(readSchema(kind))) {
         for (const token of text.match(tokenRe) ?? []) {
           const tld = token.split(".").pop()!.toLowerCase();

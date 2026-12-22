@@ -1,7 +1,7 @@
 // Pure helpers for the form: which row shows a diagnostic, which who-list rules apply where,
 // port text, the starting value of a field the person adds, and whether the file loads.
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
-import { ACCOUNT_FILE } from "../../../src/core/loader.js";
+import { ACCOUNT_FILE, DROPLETS_DIR, MONITORING_DIR, PROFILES_DIR } from "../../../src/core/loader.js";
 import { dottedPath, type SchemaKind } from "../../../src/core/schema.js";
 import { normPath } from "../../../src/core/values.js";
 import droplet from "../../../schema/droplet.schema.json";
@@ -60,9 +60,11 @@ export function accessPathProblem(path: string, existing: readonly string[]): st
 
 const isWebAccess = (path: Path) => path.length === 2 && path[0] === "web" && path[1] === "access";
 
-/** The file a form edits: droplets/<name>.yaml, profiles/<name>.yaml or account.yaml. */
-export const fileOf = (kind: SchemaKind, name: string): string =>
-  kind === "account" ? ACCOUNT_FILE : `${kind === "droplet" ? "droplets" : "profiles"}/${name}.yaml`;
+/** Only these schemas have editors. In particular, a release manifest is read-only. */
+export const sectionOf = { droplet: DROPLETS_DIR, profile: PROFILES_DIR, monitoring: MONITORING_DIR } as const;
+export type EditorKind = keyof typeof sectionOf | "account";
+export const fileOf = (kind: EditorKind, name: string): string =>
+  kind === "account" ? ACCOUNT_FILE : `${sectionOf[kind]}/${name}.yaml`;
 
 /**
  * The value a newly added field starts with: the schema default, else an empty value of the right

@@ -3,8 +3,10 @@ import { loadInfraFiles } from "../../src/core/loader.js";
 import type { PlanOp, RunContext } from "../../src/core/plan.js";
 import { PublicCodeError } from "../../src/core/report.js";
 import { MissingSecretError, Secrets } from "../../src/core/secrets.js";
+import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { MESSAGE_MAX, packMessages, renderLogLine, renderTelegram, sendTelegram, stripHtml } from "../../src/output/index.js";
 import { exampleFiles } from "../helpers.js";
+import { config as monitoringConfig } from "../monitoring/fake-transport.js";
 import { applyReport, checkReport, cleanReport, driftReport, op, stoppedReport } from "./fixtures.js";
 
 const TOKEN = "tg-secret-value-0007";
@@ -101,8 +103,19 @@ describe("renderTelegram", () => {
     expect(msg).not.toContain("fw-db"); // report-only diffs are counted, not listed
   });
 
-  it("drift with nothing to report says so", () => {
-    expect(renderTelegram(cleanReport("drift"))[0]).toContain("No drift: the live accounts match the droplet files.");
+  it("drift with nothing to report says so without adding monitoring noise", () => {
+    const text = renderTelegram(cleanReport("drift")).join("\n");
+    expect(text).toContain("No drift: the live accounts match the droplet files.");
+    expect(text).not.toContain("Monitoring runtime");
+  });
+
+  it("warns on clean provider drift when opted-in monitoring has no runtime reader", () => {
+    const report = cleanReport("drift");
+    report.monitoring = previewMonitoring(undefined, monitoringConfig());
+    const text = renderTelegram(report).join("\n");
+    expect(text).toMatch(/^⚠️/);
+    expect(text).toContain("Monitoring runtime: unavailable (no status read)");
+    expect(text).not.toContain("No drift:");
   });
 
   it("splits long reports into messages under the limit, without breaking tags", () => {

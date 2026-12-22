@@ -1,0 +1,378 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json",
+  "title": "Monitoring profile",
+  "description": "Complete reusable data-only settings in monitoring/<name>.yaml. No inheritance, credentials, destinations or release pins.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "checks", "diagnostics", "incident"],
+  "properties": {
+    "name": {"$ref": "#/definitions/slug", "description": "Must equal this profile filename without .yaml."},
+    "description": {"type": "string", "maxLength": 500, "description": "Short explanation of what this profile monitors."},
+    "checks": {"$ref": "#/definitions/checks", "description": "Checks to evaluate for the service."},
+    "diagnostics": {"$ref": "#/definitions/diagnostics", "description": "Evidence to collect on the node."},
+    "incident": {"$ref": "#/definitions/incident", "description": "Grouped incident recovery policy."}
+  },
+  "definitions": {
+    "slug": {
+      "description": "Lowercase filename stem, letters, digits and dashes; not a reserved object key.",
+      "type": "string",
+      "pattern": "^(?!(?:constructor|prototype)$)[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "domain": {
+      "description": "The canonical lowercase site name, e.g. shop.example.com. No URL or IP address.",
+      "type": "string",
+      "pattern": "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "workload": {
+      "description": "Exact stack/service pair, e.g. shop/web. No wildcards or paths.",
+      "type": "string",
+      "pattern": "^(?!(?:constructor|prototype)(?:/|$))[a-z0-9][a-z0-9_-]{0,62}/(?!(?:constructor|prototype)(?:/|$))[a-z0-9][a-z0-9_-]{0,62}$"
+    },
+    "severity": {
+      "description": "Severity of this check.",
+      "enum": ["minor", "major", "critical"],
+      "x-enum-descriptions": {
+        "minor": "Telegram only.",
+        "major": "Telegram now; call if still active and unacknowledged after 15 minutes.",
+        "critical": "Telegram and phone immediately."
+      }
+    },
+    "minutes": {"description": "Minutes, from 1 to 1440.", "type": "integer", "minimum": 1, "maximum": 1440},
+    "count": {"description": "Positive failure threshold, up to 120.", "type": "integer", "minimum": 1, "maximum": 120},
+    "unavailableCheckOverride": {
+      "description": "Partial service-wide HTTP unavailability.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "duration_minutes": {"$ref": "#/definitions/minutes", "description": "Consecutive unavailable minutes required."}
+      }
+    },
+    "unavailableCheck": {
+      "description": "Service-wide HTTP unavailability.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity", "duration_minutes"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "duration_minutes": {"$ref": "#/definitions/minutes", "description": "Consecutive unavailable minutes required."}
+      }
+    },
+    "http5xxCheckOverride": {
+      "description": "Partial increased HTTP 5xx failures.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Lookback window in minutes."},
+        "min_ratio": {
+          "description": "Minimum failed fraction of qualifying responses, greater than zero and at most one.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "min_errors": {"description": "Minimum qualifying errors within the window.", "type": "integer", "minimum": 1, "maximum": 1000000}
+      }
+    },
+    "http5xxCheck": {
+      "description": "Increased HTTP 5xx failures.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity", "window_minutes", "min_ratio", "min_errors"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Lookback window in minutes."},
+        "min_ratio": {
+          "description": "Minimum failed fraction of qualifying responses, greater than zero and at most one.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "min_errors": {"description": "Minimum qualifying errors within the window.", "type": "integer", "minimum": 1, "maximum": 1000000}
+      }
+    },
+    "basicCheckOverride": {
+      "description": "Partial a check without configurable numeric thresholds.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."}
+      }
+    },
+    "basicCheck": {
+      "description": "A check without configurable numeric thresholds.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."}
+      }
+    },
+    "restartLoopCheckOverride": {
+      "description": "Partial repeated failed tasks.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "restarts": {"$ref": "#/definitions/count", "description": "Minimum number of distinct failed tasks."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Minutes over which to count failures."}
+      }
+    },
+    "restartLoopCheck": {
+      "description": "Repeated failed tasks.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity", "restarts", "window_minutes"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "restarts": {"$ref": "#/definitions/count", "description": "Minimum number of distinct failed tasks."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Minutes over which to count failures."}
+      }
+    },
+    "agentSilentCheckOverride": {
+      "description": "Partial missing heartbeat from a confirmed agent.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "minutes": {"$ref": "#/definitions/minutes", "description": "Minutes without a heartbeat before the agent is silent."}
+      }
+    },
+    "agentSilentCheck": {
+      "description": "Missing heartbeat from a confirmed agent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity", "minutes"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "minutes": {"$ref": "#/definitions/minutes", "description": "Minutes without a heartbeat before the agent is silent."}
+      }
+    },
+    "flappingCheckOverride": {
+      "description": "Partial repeated failure starts separated by recovery.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "failures": {"$ref": "#/definitions/count", "description": "Number of distinct failure starts required."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Minutes in which to count failure starts."}
+      }
+    },
+    "flappingCheck": {
+      "description": "Repeated failure starts separated by recovery.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity", "failures", "window_minutes"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "failures": {"$ref": "#/definitions/count", "description": "Number of distinct failure starts required."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Minutes in which to count failure starts."}
+      }
+    },
+    "checks": {
+      "description": "Complete settings of each configured check.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "http_unavailable": {"$ref": "#/definitions/unavailableCheck", "description": "Service-wide HTTP unavailability."},
+        "http_5xx": {"$ref": "#/definitions/http5xxCheck", "description": "Increased HTTP 5xx failures."},
+        "brand_unreachable": {"$ref": "#/definitions/basicCheck", "description": "One hostname failing while the service is healthy elsewhere."},
+        "http_4xx_spike": {"$ref": "#/definitions/basicCheck", "description": "A spike in application 4xx, excluding blocks and rate limits."},
+        "container_restart": {"$ref": "#/definitions/basicCheck", "description": "An unplanned restart or failed task."},
+        "restart_loop": {"$ref": "#/definitions/restartLoopCheck", "description": "Repeated failed tasks."},
+        "memory_high": {"$ref": "#/definitions/basicCheck", "description": "High memory on the host or an approved workload."},
+        "agent_silent": {"$ref": "#/definitions/agentSilentCheck", "description": "Missing heartbeat from a confirmed agent."},
+        "flapping": {"$ref": "#/definitions/flappingCheck", "description": "Repeated failure starts separated by recovery."}
+      }
+    },
+    "checksOverride": {
+      "description": "Partial settings of each overridden check.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "http_unavailable": {"$ref": "#/definitions/unavailableCheckOverride", "description": "Service-wide HTTP unavailability."},
+        "http_5xx": {"$ref": "#/definitions/http5xxCheckOverride", "description": "Increased HTTP 5xx failures."},
+        "brand_unreachable": {
+          "$ref": "#/definitions/basicCheckOverride",
+          "description": "One hostname failing while the service is healthy elsewhere."
+        },
+        "http_4xx_spike": {
+          "$ref": "#/definitions/basicCheckOverride",
+          "description": "A spike in application 4xx, excluding blocks and rate limits."
+        },
+        "container_restart": {"$ref": "#/definitions/basicCheckOverride", "description": "An unplanned restart or failed task."},
+        "restart_loop": {"$ref": "#/definitions/restartLoopCheckOverride", "description": "Repeated failed tasks."},
+        "memory_high": {"$ref": "#/definitions/basicCheckOverride", "description": "High memory on the host or an approved workload."},
+        "agent_silent": {"$ref": "#/definitions/agentSilentCheckOverride", "description": "Missing heartbeat from a confirmed agent."},
+        "flapping": {"$ref": "#/definitions/flappingCheckOverride", "description": "Repeated failure starts separated by recovery."}
+      }
+    },
+    "tracesOverride": {
+      "description": "Partial application trace settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to collect selected redacted traces.", "type": "boolean"},
+        "slow_request_seconds": {
+          "description": "Threshold in seconds for a slow request.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 3600
+        }
+      }
+    },
+    "traces": {
+      "description": "Application trace settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "slow_request_seconds"],
+      "properties": {
+        "enabled": {"description": "Whether to collect selected redacted traces.", "type": "boolean"},
+        "slow_request_seconds": {
+          "description": "Threshold in seconds for a slow request.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 3600
+        }
+      }
+    },
+    "localRecordingOverride": {
+      "description": "Partial local recording settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to keep local redacted recording.", "type": "boolean"},
+        "max_mb": {"description": "Recording budget in decimal MB, at most 500 MB.", "type": "integer", "minimum": 1, "maximum": 500}
+      }
+    },
+    "localRecording": {
+      "description": "Local recording settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "max_mb"],
+      "properties": {
+        "enabled": {"description": "Whether to keep local redacted recording.", "type": "boolean"},
+        "max_mb": {"description": "Recording budget in decimal MB, at most 500 MB.", "type": "integer", "minimum": 1, "maximum": 500}
+      }
+    },
+    "incidentOverride": {
+      "description": "Partial grouped incident policy.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "recovery_minutes": {"$ref": "#/definitions/minutes", "description": "Healthy minutes before closing the grouped incident."}
+      }
+    },
+    "incident": {
+      "description": "Grouped incident policy.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recovery_minutes"],
+      "properties": {
+        "recovery_minutes": {"$ref": "#/definitions/minutes", "description": "Healthy minutes before closing the grouped incident."}
+      }
+    },
+    "diagnostics": {
+      "description": "Diagnostic sources for this node.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host_metrics": {"description": "Collect host metrics, including host memory.", "type": "boolean"},
+        "docker_events": {"description": "Collect lifecycle events for approved Docker workloads.", "type": "boolean"},
+        "container_logs": {"description": "Collect selected redacted container logs.", "type": "boolean"},
+        "gunicorn_logs": {"description": "Collect selected redacted Gunicorn logs.", "type": "boolean"},
+        "traces": {"$ref": "#/definitions/traces", "description": "Application traces and route statistics."},
+        "local_recording": {"$ref": "#/definitions/localRecording", "description": "Bounded redacted recording on the node."}
+      }
+    },
+    "diagnosticsOverride": {
+      "description": "Diagnostic sources for this node.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host_metrics": {"description": "Collect host metrics, including host memory.", "type": "boolean"},
+        "docker_events": {"description": "Collect lifecycle events for approved Docker workloads.", "type": "boolean"},
+        "container_logs": {"description": "Collect selected redacted container logs.", "type": "boolean"},
+        "gunicorn_logs": {"description": "Collect selected redacted Gunicorn logs.", "type": "boolean"},
+        "traces": {"$ref": "#/definitions/tracesOverride", "description": "Application traces and route statistics."},
+        "local_recording": {"$ref": "#/definitions/localRecordingOverride", "description": "Bounded redacted recording on the node."}
+      }
+    },
+    "settings": {
+      "description": "Complete effective monitoring settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checks", "diagnostics", "incident"],
+      "properties": {
+        "checks": {"$ref": "#/definitions/checks", "description": "Checks to evaluate for the service."},
+        "diagnostics": {"$ref": "#/definitions/diagnostics", "description": "Evidence to collect on the node."},
+        "incident": {"$ref": "#/definitions/incident", "description": "Grouped incident recovery policy."}
+      }
+    },
+    "agent": {
+      "description": "Exact reviewed agent release.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version"],
+      "properties": {
+        "version": {
+          "$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/agent-release.schema.json#/definitions/version",
+          "description": "Exact version X.Y.Z from agent-releases/."
+        }
+      }
+    },
+    "accountBlock": {
+      "description": "Fleet settings for opted-in monitoring.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent"],
+      "properties": {"agent": {"$ref": "#/definitions/agent", "description": "Fleet-wide exact release pin."}}
+    },
+    "dropletBlock": {
+      "description": "Opt in using a profile name or a map with partial overrides.",
+      "type": ["string", "object"],
+      "additionalProperties": false,
+      "properties": {
+        "profile": {"$ref": "#/definitions/slug", "description": "Reusable monitoring profile. Not the droplet creation profile."},
+        "mode": {
+          "description": "Rollout mode for new monitoring.",
+          "enum": ["shadow", "live"],
+          "x-enum-descriptions": {
+            "shadow": "Evaluate without incident notifications.",
+            "live": "Allow incident handling after approval and enrollment."
+          }
+        },
+        "service": {
+          "$ref": "#/definitions/domain",
+          "description": "Canonical service this node joins, subject to cluster, environment and owner checks."
+        },
+        "agent": {"$ref": "#/definitions/agent", "description": "Override the reviewed agent pin on this droplet."},
+        "workloads": {
+          "description": "Exact approved stack/service pairs on this node. A supplied list replaces the previous list.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/workload", "description": "One exact workload selector."},
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "checks": {"$ref": "#/definitions/checksOverride", "description": "Checks to evaluate for the service."},
+        "diagnostics": {"$ref": "#/definitions/diagnosticsOverride", "description": "Evidence to collect on the node."},
+        "incident": {"$ref": "#/definitions/incidentOverride", "description": "Grouped incident recovery policy."}
+      },
+      "if": {"type": "string"},
+      "then": {"$ref": "#/definitions/slug"}
+    }
+  }
+}

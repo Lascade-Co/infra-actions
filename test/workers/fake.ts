@@ -238,7 +238,7 @@ const entries = (files: WorkerFile[]): WorkerEntry[] => files.map((file) => ({ f
 
 /** The desired state of a checkout with only these Worker files; `base` as the engine sets it from --base. */
 export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig }): DesiredState {
-  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, droplets: [], workers: entries(opts.workers) }, []);
+  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: entries(opts.workers) }, []);
   if (opts.base) desired.baseWorkers = entries(opts.base);
   return desired;
 }

@@ -99,7 +99,7 @@ describe("which Worker hostnames are in the rule", () => {
   });
   const entries = (files: WorkerFile[]) => files.map((file) => ({ file, source: `workers/${file.name}.yaml` }));
   const desiredFor = (files: WorkerFile[], base?: WorkerFile[]) => {
-    const desired = buildDesired({ account: testAccount(), profiles: {}, droplets: [], workers: entries(files) }, []);
+    const desired = buildDesired({ account: testAccount(), profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: entries(files) }, []);
     if (base) desired.baseWorkers = entries(base);
     return desired;
   };

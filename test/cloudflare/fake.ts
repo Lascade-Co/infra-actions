@@ -68,6 +68,22 @@ export interface Call {
 
 type Failer = (c: Call) => { status: number; body?: unknown } | undefined;
 
+/**
+ * What a stored Access policy carries besides the request body, as Cloudflare's public OpenAPI
+ * schema for an app's `policies[]` describes it (read-only timestamps, the documented `[]` defaults
+ * of exclude/require, and the approval/isolation/justification flags at their no-op values).
+ * Synthetic constants only.
+ */
+export const apiPolicyDefaults = () => ({
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+  approval_required: false,
+  isolation_required: false,
+  purpose_justification_required: false,
+  exclude: [] as unknown[],
+  require: [] as unknown[],
+});
+
 let idSeq = 0;
 export const newId = (p: string) => `${p}-${(++idSeq).toString().padStart(4, "0")}`;
 
@@ -169,7 +185,7 @@ export class FakeCloudflare {
   }
 
   private appPolicies(ps: any[] | undefined, keepIds: boolean): any[] {
-    return expandPolicies(ps, this.reusablePolicies, (x) => (keepIds ? (x.id ?? newId("pol")) : newId("pol")));
+    return expandPolicies(ps, this.reusablePolicies, (x) => (keepIds ? (x.id ?? newId("pol")) : newId("pol"))).map((p) => ({ ...apiPolicyDefaults(), ...p }));
   }
 
   writes(): Call[] {
@@ -449,7 +465,7 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
   for (const name of f.missing) files.push({ file: fileFor(f, name, ["env-prod"]), source: `droplets/${name}.yaml` });
   files.sort((a, b) => a.file.name.localeCompare(b.file.name));
   const profiles = { "ubuntu-6": { name: "ubuntu-6", size: "s-1vcpu-1gb", image: "ubuntu-26-04-x64", user_data: "x.yaml", userDataText: "", source: "profiles/ubuntu-6.yaml" } };
-  const config: InfraConfig = { account, profiles, droplets: files, workers: [] };
+  const config: InfraConfig = { account, profiles, monitoringProfiles: {}, agentReleases: {}, droplets: files, workers: [] };
   const observed: ObservedDroplet[] = f.droplets.map((d) => ({
     id: d.id,
     name: d.name,

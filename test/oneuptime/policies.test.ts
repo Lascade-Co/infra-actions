@@ -9,6 +9,7 @@ import {
   applyPolicies,
   buildRefs,
   ESCALATE_AFTER_MINUTES,
+  monitoringPolicySet,
   observePolicies,
   ownedSetId,
   planPolicies,
@@ -18,7 +19,9 @@ import {
   REPEAT_TIMES,
   wantedSets,
 } from "../../src/oneuptime/policies.js";
+import { NO_REFS, refsFrom } from "../../src/oneuptime/refs.js";
 import { exampleWith, observedDroplet } from "../helpers.js";
+import { desiredService } from "./fake-all.js";
 import { SECRETS_ENV } from "./fake-oneuptime.js";
 import { fakeId, fakePeople, type FakePeople, TEAM_OWNERS } from "./fake-policies-members.js";
 
@@ -94,6 +97,110 @@ describe("on-call policies: ownership", () => {
     const monitored = d.droplets.filter((x) => x.monitors.length || x.healthMonitor);
     expect(sets.size).toBe(new Set(monitored.map((x) => x.ownerSetId)).size);
     expect(sets.get(setOf(d, "shop.example.com"))?.owners).toEqual(["dev@example.com"]);
+  });
+});
+
+describe("monitoring policies", () => {
+  it("records all three successful creates in refs and never substitutes a missing route", async () => {
+    const d = await desiredService();
+    const node = d.droplets[0]!.monitoring!;
+    const keys = monitoringPolicySet(node);
+    const fake = fakeWith(EVERYONE);
+    const p = await plan(d, fake);
+    const severities = ["Critical", "Major", "Minor"].map((name, order) => ({ name, id: `s${order}`, order }));
+    const alerts = ["Minor", "Major", "Critical"].map((name, order) => ({ name, id: `a${order}` }));
+    const refs = buildRefs(p.members, p.policies, severities, alerts);
+    expect(NO_REFS.monitoringIds(node.ownerSetId)).toBeUndefined();
+    expect(refs.monitoringIds(node.ownerSetId)).toBeUndefined();
+    await applyPolicies(ctxFor(d, fake), p.plan.ops, { refs });
+    const ids = {
+      critical: { severityId: "s0", alertSeverityId: "a2", policyId: stored(fake, keys.critical).policy._id },
+      major: { severityId: "s1", alertSeverityId: "a1", policyId: stored(fake, keys.major).policy._id },
+      minor: { severityId: "s2", alertSeverityId: "a0", policyId: stored(fake, keys.minor).policy._id },
+    };
+    expect(refs.monitoringIds(node.ownerSetId)).toEqual(ids);
+    expect(refs.policyIdForSet(node.ownerSetId)).toBe(ids.critical.policyId);
+    const map = { [keys.critical]: ids.critical.policyId, [keys.major]: ids.major.policyId };
+    expect(refsFrom(map, {}, severities, alerts).monitoringIds(node.ownerSetId)).toBeUndefined();
+    const complete = { ...map, [keys.minor]: ids.minor.policyId };
+    expect(refsFrom(complete, {}, severities, alerts).monitoringIds(node.ownerSetId)).toEqual(ids);
+    expect(refsFrom(complete, {}, severities).monitoringIds(node.ownerSetId)).toBeUndefined();
+    expect(refsFrom(complete, {}, severities, severities).monitoringIds(node.ownerSetId)).toBeUndefined();
+    expect(refsFrom({ ...map, [keys.minor]: "../unsafe" }, {}, severities, alerts).monitoringIds(node.ownerSetId)).toBeUndefined();
+    expect(refsFrom({ ...map, [keys.minor]: "a0" }, {}, severities, alerts).monitoringIds(node.ownerSetId)).toBeUndefined();
+  });
+
+  it("minor_does_not_escalate", async () => {
+    const d = await desiredService();
+    const fake = fakeWith(EVERYONE);
+    const keys = monitoringPolicySet(d.droplets[0]!.monitoring!);
+    const { plan } = await converge(d, fake);
+    expect(plan.ops.find((op) => op.key === keys.minor)?.after).toMatchObject({ repeat: false, repeatTimes: 0 });
+    const minor = stored(fake, keys.minor);
+    expect(minor.rules).toEqual([expect.objectContaining({ name: "Owners", users: ["dev@example.com"] })]);
+    expect(minor.policy).toMatchObject({ repeatPolicyIfNoOneAcknowledges: false, repeatPolicyIfNoOneAcknowledgesNoOfTimes: 0 });
+  });
+
+  it("major_defers_admins", async () => {
+    const d = await desiredService();
+    const fake = fakeWith(EVERYONE);
+    const keys = monitoringPolicySet(d.droplets[0]!.monitoring!);
+    await converge(d, fake);
+    const major = stored(fake, keys.major);
+    expect(major.rules).toEqual([
+      { order: 1, name: "Owners", after: 30, users: ["dev@example.com"] },
+      expect.objectContaining({ order: 2, name: "Admins", users: ADMINS }),
+    ]);
+    expect(major.policy).toMatchObject({ repeatPolicyIfNoOneAcknowledges: false, repeatPolicyIfNoOneAcknowledgesNoOfTimes: 0 });
+    major.policy.repeatPolicyIfNoOneAcknowledges = true;
+    major.policy.repeatPolicyIfNoOneAcknowledgesNoOfTimes = 3;
+    expect((await converge(d, fake)).plan.ops.map((o) => [o.key, o.action])).toEqual([[keys.major, "update"]]);
+    expect((await plan(d, fake)).plan.ops).toEqual([]);
+  });
+
+  it("owner_is_admin", async () => {
+    const d = await desiredService();
+    d.account.groups.admins = ["dev@example.com"];
+    const fake = fakeWith(EVERYONE);
+    await converge(d, fake);
+    expect(fake.policies).toHaveLength(3);
+    for (const p of fake.policies) {
+      expect(fake.rules.filter((r) => r.onCallDutyPolicyId === p._id)).toEqual([expect.objectContaining({ name: "Owners" })]);
+    }
+  });
+
+  it("Major escalates to the remaining admins without changing Critical's existing admin rule", async () => {
+    const d = await desiredService();
+    d.account.groups.admins = ["dev@example.com", "ops@example.com"];
+    const fake = fakeWith(EVERYONE);
+    await converge(d, fake);
+    const keys = monitoringPolicySet(d.droplets[0]!.monitoring!);
+    expect(stored(fake, keys.major).rules[1]!.users).toEqual(["ops@example.com"]);
+    expect(stored(fake, keys.critical).rules[1]!.users).toEqual(["dev@example.com", "ops@example.com"]);
+  });
+
+  it("shares the legacy Critical policy without modifying it, reports only the variants on opt-out", async () => {
+    const d = await desiredService("shadow", true);
+    const legacy = structuredClone(d);
+    for (const droplet of legacy.droplets) delete droplet.monitoring;
+    const fake = fakeWith(EVERYONE);
+    await converge(legacy, fake);
+    const setId = setOf(d, "shop.example.com");
+    const critical = structuredClone(stored(fake, setId));
+    const keys = monitoringPolicySet(d.droplets[0]!.monitoring!);
+    expect(keys.critical).toBe(setId);
+    expect(monitoringPolicySet(d.droplets[1]!.monitoring!)).toEqual(keys);
+    fake.calls.length = 0;
+    const added = await converge(d, fake);
+    expect(added.plan.ops.map((op) => [op.action, op.key])).toEqual([["create", keys.major], ["create", keys.minor]]);
+    expect(new Set(fake.policies.map((p) => p.description.split(" ")[0])).size).toBe(3);
+    expect(stored(fake, setId)).toEqual(critical);
+    expect(fake.writes().every((c) => c.method === "POST")).toBe(true);
+    expect((await plan(d, fake)).plan.ops).toEqual([]);
+    fake.calls.length = 0;
+    const removed = await converge(legacy, fake);
+    expect(removed.plan.ops.map((op) => [op.action, op.key])).toEqual([["report", keys.major], ["report", keys.minor]]);
+    expect(fake.writes()).toEqual([]);
   });
 });
 

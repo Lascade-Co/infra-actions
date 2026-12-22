@@ -65,6 +65,7 @@
 import { ApiClient, type FetchFn } from "../core/http.js";
 import type { Json } from "../core/plan.js";
 import type { Secrets } from "../core/secrets.js";
+import { distinctRoutingIds } from "./refs.js";
 
 // ---------- endpoints and headers ----------
 
@@ -77,6 +78,7 @@ export const PATHS = {
   monitorDelete: (id: string): string => `/monitor/${enc(id)}`,
   monitorStatusList: "/monitor-status/get-list",
   incidentSeverityList: "/incident-severity/get-list",
+  alertSeverityList: "/alert-severity/get-list",
   onCallPolicyList: "/on-call-duty-policy/get-list",
   monitorOwnerUserList: "/monitor-owner-user/get-list",
   monitorOwnerUserCreate: "/monitor-owner-user",
@@ -108,7 +110,13 @@ export function oneUptimeClient(opts: { url: string; projectId: string; secrets:
 
 interface ListPage {
   count?: number;
+  skip?: number;
   data?: unknown[];
+}
+
+interface ListedRows {
+  rows: Record<string, unknown>[];
+  complete: boolean;
 }
 
 /** Every row of a list endpoint (POST get-list is a read), page by page; `query` filters (e.g. { monitorId }). */
@@ -118,7 +126,17 @@ export async function listAll(
   select: Record<string, boolean>,
   query: Record<string, Json> = {},
 ): Promise<Record<string, unknown>[]> {
+  return (await listPages(client, path, select, query)).rows;
+}
+
+/** Keep the legacy list view even when a catalog is incomplete for routing. */
+async function listPages(
+  client: ApiClient, path: string, select: Record<string, boolean>, query: Record<string, Json> = {},
+  acceptCompletePage?: (rows: Record<string, unknown>[]) => boolean,
+): Promise<ListedRows> {
   const out: Record<string, unknown>[] = [];
+  let expected: number | undefined;
+  let complete = true;
   for (let skip = 0; skip < MAX_ROWS; skip += PAGE_SIZE) {
     const page = await client.request<ListPage>("POST", path, {
       query: { skip, limit: PAGE_SIZE },
@@ -131,9 +149,17 @@ export async function listAll(
     const rows = Array.isArray(page.data) ? page.data : [];
     for (const r of rows) if (r && typeof r === "object") out.push(r as Record<string, unknown>);
     const count = typeof page.count === "number" ? page.count : undefined;
+    if (skip === 0) expected = count;
+    if (!Number.isSafeInteger(count) || count !== expected || (page.skip !== undefined && page.skip !== skip)
+      || !Array.isArray(page.data) || rows.length > PAGE_SIZE || out.length !== skip + rows.length) complete = false;
+    // Alerts have no legacy consumer for a partial list. Once completeness is
+    // impossible, discard the prefix instead of reading up to MAX_ROWS.
+    if (acceptCompletePage && (!complete || count === undefined || count > MAX_ROWS || count < out.length || !acceptCompletePage(out.slice(skip)))) {
+      return { rows: [], complete: false };
+    }
     if (rows.length < PAGE_SIZE || (count !== undefined && out.length >= count)) break;
   }
-  return out;
+  return { rows: out, complete: complete && out.length === expected };
 }
 
 // ---------- reading rows ----------
@@ -181,9 +207,11 @@ export interface MonitorStatusRef {
   offline: boolean;
   priority: number;
 }
-export interface SeverityRef {
+export interface NamedSeverity {
   id: string;
   name: string;
+}
+export interface SeverityRef extends NamedSeverity {
   order: number;
 }
 /** A /monitor-owner-user row: one user owning one monitor. */
@@ -222,6 +250,50 @@ export function readSeverity(r: Record<string, unknown>): SeverityRef | undefine
   const id = rowId(r);
   if (!id) return undefined;
   return { id, name: str(r["name"]) ?? id, order: typeof r["order"] === "number" ? r["order"] : Number.MAX_SAFE_INTEGER };
+}
+
+/** Never authorize routing from a truncated catalog, coerced ids, fallback
+ * names or a list that drops unreadable rows (possibly duplicate labels). */
+function routingCatalog({ rows, complete }: ListedRows): NamedSeverity[] {
+  if (!complete) return [];
+  const out: NamedSeverity[] = [];
+  for (const row of rows) {
+    const id = unwrap(row["_id"]);
+    const name = unwrap(row["name"]);
+    if (typeof id !== "string" || typeof name !== "string" || !name.trim()) return [];
+    out.push({ id, name });
+  }
+  return out;
+}
+
+export async function listAlertSeverities(client: ApiClient): Promise<NamedSeverity[]> {
+  const catalog: NamedSeverity[] = [];
+  const seenIds = new Set<string>();
+  const seenLevels = new Set<string>();
+  const { complete } = await listPages(client, PATHS.alertSeverityList, { _id: true, name: true }, {}, (rows) => {
+    const page = routingCatalog({ rows, complete: true });
+    if (page.length !== rows.length || !distinctRoutingIds(page.map((row) => row.id))) return false;
+    for (const row of page) {
+      const id = row.id.toLowerCase();
+      // Only labels used by refs.ts are ambiguous across pages; unrelated
+      // labels may repeat. Whole-catalog routing validation still runs there.
+      const level = /^(critical|major|minor)(?: alert)?$/.exec(row.name.trim().toLowerCase())?.[1];
+      if (seenIds.has(id) || (level && seenLevels.has(level))) return false;
+      seenIds.add(id);
+      if (level) seenLevels.add(level);
+    }
+    catalog.push(...page);
+    return true;
+  });
+  return complete ? catalog : [];
+}
+
+/** One read supplies both the strict paging catalog and the legacy monitor view. */
+export async function listIncidentSeverities(client: ApiClient, forRouting: boolean) {
+  const listed = await listPages(client, PATHS.incidentSeverityList, SEVERITY_SELECT);
+  const routingSeverities = forRouting ? routingCatalog(listed) : undefined;
+  const severities = listed.rows.map(readSeverity).filter((s): s is SeverityRef => !!s);
+  return { severities, ...(routingSeverities ? { routingSeverities } : {}) };
 }
 
 export function readOwnerUser(r: Record<string, unknown>): OwnerUserRow | undefined {

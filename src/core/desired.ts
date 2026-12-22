@@ -11,6 +11,7 @@ import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntr
 import { flattenName, peopleSetId } from "./naming.js";
 import type { ObservedDroplet } from "./observed.js";
 import { desiredAccess, normPath, parseWhoList, resolvePeople } from "./values.js";
+import { resolveMonitoring, type EffectiveNode } from "../monitoring/resolve.js";
 import { desiredWorkers, type DesiredWorker } from "../workers/desired.js";
 
 export { desiredAccess, resolvePeople };
@@ -134,6 +135,10 @@ export interface DesiredDroplet {
   sshStaff: boolean;
   /** Service-token names in the ssh list (`token:<name>`), deduplicated, sorted: Service Auth on the ssh- app only. */
   sshTokens: string[];
+  /** Opt-in service settings. Legacy monitors and explicit SSH grants are independent. */
+  monitoring?: EffectiveNode;
+  /** Proposed installer access only, including on frozen nodes. Not part of sshTokens. */
+  derivedInstaller?: boolean;
   web?: DesiredWeb;
   /** Site monitors (web only): the defaults, or the explicit monitors: list; [] for none. */
   monitors: DesiredMonitor[];
@@ -292,8 +297,11 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
   const byName = new Map<string, ObservedDroplet[]>();
   for (const d of observed) byName.set(d.name, [...(byName.get(d.name) ?? []), d]);
   const fileNames = new Set(config.droplets.map((d) => d.file.name));
+  // checkConfig reports resolution diagnostics once, even before observation.
+  const { nodes } = resolveMonitoring(config);
 
   const droplets: DesiredDroplet[] = config.droplets.map(({ file: spec, source }) => {
+    const monitoring = nodes.get(spec.name);
     const matches = byName.get(spec.name) ?? [];
     let status: DropletStatus;
     if (matches.length > 1) {
@@ -347,6 +355,7 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
       sshEmails: resolveSshAccess(account, spec.ssh),
       sshStaff: sshWho.some((w) => w.kind === "staff"),
       sshTokens: tokenNames(sshWho),
+      ...(monitoring ? { monitoring, derivedInstaller: monitoring.needsAgent } : {}),
       ...(web ? { web } : {}),
       monitors: desiredMonitors(spec, web),
       ...(healthMonitor ? { healthMonitor } : {}),

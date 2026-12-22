@@ -8,6 +8,8 @@
 // (ports parsed, CIDRs normalised). Defaults that depend on other fields (origin,
 // protected paths, health path) are applied later, in core/desired.ts.
 
+import type { AccountMonitoring, MonitoringInput, MonitoringProfile, ReleaseManifest } from "../monitoring/types.js";
+
 /**
  * prod, staging or internal. Picks the region a droplet the tool creates goes to, and the old firewall
  * tag it is created with (decision 20). Optional otherwise; never written as a tag.
@@ -84,6 +86,8 @@ export interface AccountConfig {
   telegram?: {
     chat_id: string;
   };
+  /** Fleet pin for the new opt-in monitoring path only. */
+  monitoring?: AccountMonitoring;
   /** The only email domain allowed in who-lists and in groups (lowercase, e.g. example.com). */
   email_domain: string;
   /**
@@ -261,6 +265,8 @@ export interface DropletFile {
   web?: WebSpec;
   /** undefined: default site monitors (the droplet's own name and each web.hostnames entry, when web is set). [] : none. */
   monitors?: MonitorSpec[];
+  /** Raw opt-in monitoring settings. Independent of `profile`, `monitors` and `health`. */
+  monitoring?: MonitoringInput;
   /** A droplet without web gets a monitor only from this. Not allowed together with web (the loader). */
   health?: HealthSpec;
   allow: AllowSpec;
@@ -321,6 +327,8 @@ export interface WorkerEntry {
 export interface InfraConfig {
   account: AccountConfig;
   profiles: Record<string, Profile>;
+  monitoringProfiles: Record<string, MonitoringProfile>;
+  agentReleases: Record<string, ReleaseManifest>;
   droplets: DropletEntry[];
   workers: WorkerEntry[];
 }

@@ -1,0 +1,402 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import fixture from "../../test/fixtures/monitoring/v1.json" with { type: "json" };
+import { acknowledge, dismiss, enroll, initialState, reconcileClosedNote, reduce, sequenceOf, type Effect, type ServiceState } from "../src/episodes.js";
+import type { ObservationV1, Settings } from "../src/types.js";
+
+const service = "shop.example.test";
+const minute = 60_000;
+const at = (m: number) => Date.UTC(2026, 0, 12, 10) + m * minute;
+const time = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+const defaults = fixture.settings as Settings;
+const settings: Settings = { ...defaults, checks: { ...defaults.checks, memory_high: { enabled: true, severity: "major" } } };
+
+beforeEach(() => { vi.stubGlobal("fetch", () => { throw new Error("unexpected network"); }); });
+afterEach(() => { vi.unstubAllGlobals(); });
+
+function memory(m: number, active: boolean, node = service): ObservationV1 {
+  return { v: 1, service, node, kind: "host", id: `memory:${at(m)}:${Number(active)}`, at: at(m),
+    payload: { signal: "memory_high", workload: "host", active } };
+}
+
+function tick(m: number, generation = 1, deadline = at(m)): ObservationV1 {
+  return { v: 1, service, node: service, kind: "tick", at: at(m), id: `tick:${at(m)}`, payload: { generation, deadline } };
+}
+
+function replay(inputs: ObservationV1[], from = initialState(service, "live"), using = settings) {
+  const effects: Effect[] = [];
+  const states: ServiceState[] = [];
+  let state = from;
+  for (const input of inputs) {
+    const next = reduce(state, input, using);
+    effects.push(...next.effects);
+    states.push(next.state);
+    state = next.state;
+  }
+  const opened = () => effects.filter((e) => e.kind === "open");
+  const criticalPages = () => effects.filter((e) => e.kind === "page" && e.severity === "critical").map((e) => time(e.at));
+  // OneUptime owns this policy clock. No Worker +15 timer or second notification.
+  const callsAt = (clock: string) => states.filter((s, i) => time(inputs[i]!.at) === clock && s.pending?.callAt === inputs[i]!.at);
+  const resolvedAt = () => effects.filter((e) => e.kind === "resolve").map((e) => time(e.at))[0];
+  return { effects, states, state, opened, criticalPages, callsAt, resolvedAt };
+}
+
+// The announcing sequence of an effect: the third field of its stable ID.
+const seq = (e: Effect) => Number(e.id.split(":").at(-2));
+const web = (m: number, active: boolean, signal: "memory_high" | "request_stalled" = "memory_high"): ObservationV1 => ({
+  v: 1, service, node: service, kind: "host", at: at(m), id: `${signal}:web:${m}:${Number(active)}`, payload: { signal, workload: "shop/web", active } });
+const beat = (m: number): ObservationV1 => ({ v: 1, service, node: "other.example.test", kind: "heartbeat", id: `beat:${m}`, at: at(m),
+  payload: { version: "1.2.3", configHash: "a".repeat(64), bootId: "boot", features: [], telemetryDrops: 0, recordingBytes: 0 } });
+const flapping: Settings = { ...settings, checks: { ...settings.checks,
+  flapping: { enabled: true, severity: "critical", failures: 3, window_minutes: 30 } } };
+
+it("keeps flapping starts across a human closure", () => {
+  const first = replay([memory(0, true)], undefined, flapping);
+  const closed = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1 }, flapping).state;
+  const r = replay([memory(2, false), memory(5, true), memory(6, false), memory(10, true)], closed, flapping);
+  expect(r.opened().map((e) => e.generation)).toEqual([2]);
+  expect(r.effects.filter((e) => e.kind === "page").map((e) => [time(e.at), e.severity])).toEqual([["10:05", "major"], ["10:10", "critical"]]);
+});
+
+it.each([true, false])("counts a pressure-dropped recurrence once, even if reported again before recovery=%s", (repeat) => {
+  const recovered = replay([memory(0, true), memory(1, false)], undefined, flapping);
+  const recurrence = memory(5, true);
+  const failed = reduce(recovered.state, recurrence, flapping);
+  const closed = dismiss(failed.state, { generation: 1, at: at(5), confirmed: recovered.state.sequence, dropUnseen: true }, flapping);
+  expect(closed.effects).toEqual([]);
+  const quiet = replay([recurrence, beat(6)], closed.state, flapping);
+  expect(quiet.effects).toEqual([]);
+  const inputs = repeat ? [memory(6, true), memory(6, true), memory(6.5, true)] : [];
+  const r = replay([...inputs, memory(7, false), memory(8, true)], quiet.state, flapping);
+  expect(r.effects.filter((e) => e.kind === "page").map((e) => [time(e.at), e.severity])).toEqual(
+    repeat ? [["10:06", "major"], ["10:08", "critical"]] : [["10:08", "critical"]]);
+  expect(r.state.starts).toEqual([at(0), at(5), at(8)]);
+});
+
+it("expires a pressure-dropped flapping promotion before a much later report", () => {
+  const recovered = replay([memory(0, true), memory(1, false), memory(5, true), memory(6, false)], undefined, flapping);
+  const failed = reduce(recovered.state, memory(10, true), flapping);
+  const closed = dismiss(failed.state, { generation: 1, at: at(10), confirmed: recovered.state.sequence, dropUnseen: true }, flapping);
+  const r = replay([memory(60, true)], closed.state, flapping);
+  expect(r.effects.filter((e) => e.kind === "page")).toMatchObject([{ severity: "major", callAt: at(75) }]);
+  expect(r.state.starts).toEqual([]);
+});
+
+const crash = (m: number, taskId: string, active = true): ObservationV1 => ({
+  v: 1, service, node: service, kind: "host", at: at(m), id: `loss:${taskId}:${m}:${Number(active)}`,
+  payload: { signal: "container_restart", workload: "shop/web", active, taskId, exitCode: 137 },
+});
+
+it("does not let idle web traffic forget a deferred host loss or suppress its later announcement", () => {
+  const using: Settings = { ...defaults, checks: { ...defaults.checks, container_restart: { enabled: true, severity: "major" } } };
+  const idle = (m: number): ObservationV1 => ({ v: 1, kind: "edge", node: service, service, id: `idle:${m}`, at: at(m),
+    payload: { minute: at(m - 1), quality: "idle", hosts: [] } });
+  const first = replay([crash(0, "A"), crash(1, "B")], initialState(service, "live", true), using);
+  const deferred = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1, dropUnseen: true }, using).state;
+  // A separate Minor opens and clears. Thirty full idle minutes cannot clear B on its behalf.
+  const other = [memory(2, true), memory(3, false), ...Array.from({ length: 30 }, (_, i) => idle(i + 4))];
+  const quiet = replay(other, deferred, using);
+  const retry = replay([crash(34, "B"), crash(35, "B"), crash(36, "B", false)], quiet.state, using);
+  expect(retry.effects.filter((e) => e.kind === "page")).toMatchObject([{ generation: 2, severity: "major", at: at(34) }]);
+  expect(quiet.resolvedAt()).toBeUndefined();
+  expect(retry.state.active).toEqual({});
+  expect(retry.state.losses).toEqual([{ task: "A", at: at(0) }, { task: "B", at: at(1) }]);
+  // An explicit paired clear, even before B is announced, restores ordinary idle resolution.
+  const cleared = replay([crash(1.5, "B", false), ...other], deferred, using);
+  expect(cleared.effects.filter((e) => e.kind === "resolve")).toMatchObject([{ at: at(33), reason: "recovery_unconfirmed" }]);
+});
+
+it.each(["no retry", "fresh report", "paired clear"])("counts a pressure-dropped loss exactly once toward restart_loop: %s", (retry) => {
+  const first = replay([crash(0, "A"), crash(1, "B")]);
+  const closed = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1, dropUnseen: true }, settings);
+  const quiet = replay([crash(1, "B"), beat(2)], closed.state);
+  expect(quiet.effects).toEqual([]);
+  const inputs = retry === "no retry" ? [] : [crash(2, "B", retry === "fresh report")];
+  const r = replay([...inputs, crash(3, "C"), crash(3, "C"), crash(4, "C")], quiet.state);
+  expect(r.effects.filter((e) => e.kind === "page").map((e) => [time(e.at), e.severity])).toEqual(
+    retry === "fresh report" ? [["10:02", "minor"], ["10:03", "major"]] : [["10:03", "major"]]);
+  expect(r.state.losses).toEqual([{ task: "A", at: at(0) }, { task: "B", at: at(1) }, { task: "C", at: at(3) }]);
+});
+
+it.each(["memory_high", "request_stalled"] as const)("lets a late one-shot clear of a muted %s through the closure fence", (signal) => {
+  const first = replay([web(0, true, signal), beat(3)]);
+  const closed = dismiss(first.state, { generation: 1, at: at(4), confirmed: 1 }, settings).state;
+  // Generated before the closure settled, delivered afterwards.
+  const r = replay([web(2, false, signal), web(5, true, signal)], closed);
+  expect(r.opened().map((e) => e.generation)).toEqual([2]);
+  expect(r.effects.filter((e) => e.kind === "page")).toHaveLength(1);
+});
+
+it.each(["current", "missing clock", "superseded", "unrelated"])("checks the carried stream's own clock for a pre-closure clear: %s", (scenario) => {
+  const first = replay([memory(0, true), web(1 / 60, true), beat(20 / 60)]);
+  const closed = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1, pendingSequence: 3 }, settings);
+  const carried = reconcileClosedNote(closed.state, 1, false, at(2), settings, false);
+  expect(carried.state.pending?.severity).toBe("major");
+  let state = carried.state;
+  if (scenario === "missing clock") state = { ...state, hostTimes: {} };
+  if (scenario === "superseded") state = reduce(state, web(3, true), settings).state;
+  const input = scenario === "unrelated" ? crash(10 / 60, "unrelated", false) : web(10 / 60, false);
+  const next = reduce(state, input, settings);
+  if (scenario === "current") {
+    expect(next.effects).toMatchObject([{ kind: "cancel", notificationId: carried.state.pending!.id }, { kind: "note", reason: "recovered" }]);
+    expect(next.state).toMatchObject({ generation: 2, pending: null, recoveredAt: at(2) });
+    expect(reduce(next.state, input, settings).effects).toEqual([]);
+  } else {
+    expect(next.state.pending).toEqual(carried.state.pending);
+    expect(next.state.hostTimes).toEqual(state.hostTimes);
+    expect(next.state.losses).toEqual(state.losses);
+    expect(next.effects).toEqual([]);
+  }
+});
+
+it("judges what the person saw by announcement order, not by event or settlement clocks", () => {
+  // Both failures share an event time; only the open was confirmed before the closure.
+  const first = replay([memory(0, true), web(0, true)]);
+  const announcing = first.effects.filter((e) => e.kind === "open" || e.kind === "note").map(seq);
+  expect(announcing).toEqual([1, 3]);
+  const closed = dismiss(first.state, { generation: 1, at: at(2), confirmed: 1 }, settings);
+  expect(closed.effects.map((e) => [e.generation, e.kind])).toEqual([[2, "open"], [2, "page"]]);
+  expect(Object.keys(closed.state.active)).toEqual([`memory_high:${service}:shop/web`]);
+  expect(Object.keys(closed.state.dismissed)).toEqual([`memory_high:${service}:host`]);
+});
+
+it("does not mute an unseen symptom that was in an evidence gap at the closure", () => {
+  const using: Settings = { ...settings, checks: { memory_high: { enabled: true, severity: "major" },
+    http_unavailable: { enabled: true, severity: "critical", duration_minutes: 1 } } };
+  const minute = (m: number, failed: number): ObservationV1 => ({ v: 1, service, node: service, kind: "edge", id: `edge:${at(m - 1)}`,
+    at: at(m), payload: { minute: at(m - 1), quality: failed < 0 ? "unknown" : "complete", hosts: failed < 0 ? [] :
+      [{ name: service, ok: 0, failed, app4xx: 0, blocked: 0, rateLimited: 0, aborted: 0, topRoutes: [] }] } });
+  const first = replay([memory(0, true), minute(1, 4), minute(2, -1)], initialState(service, "live", true), using);
+  expect(first.state.active["http_unavailable"]).toMatchObject({ uncertain: true });
+  const opened = seq(first.opened()[0]!);
+  const closed = dismiss(first.state, { generation: 1, at: at(2), confirmed: opened }, using).state;
+  expect(Object.keys(closed.dismissed)).toEqual([`memory_high:${service}:host`]);
+  const r = replay([minute(3, 4)], closed, using);
+  expect(r.opened().map((e) => [e.generation, e.severity])).toEqual([[2, "critical"]]);
+  // A symptom shown before the gap remains muted; stale evidence only stops blocking other starts.
+  const seen = dismiss(first.state, { generation: 1, at: at(2), confirmed: first.state.sequence }, using).state;
+  expect(replay([minute(40, 4)], seen, using).opened()).toEqual([]);
+});
+
+it("does not count a start after a closure while a muted symptom is still failing", () => {
+  // 10:00 two symptoms; the person closes; the second clears; it then fails and recovers twice.
+  const first = replay([memory(0, true), web(0, true), web(4, false)], undefined, flapping);
+  const shown = Math.max(...first.effects.filter((e) => e.kind === "open" || e.kind === "note").map(seq));
+  const closed = dismiss(first.state, { generation: 1, at: at(4), confirmed: shown }, flapping).state;
+  const r = replay([web(5, true), web(6, false), web(8, true)], closed, flapping);
+  expect(r.opened().map((e) => e.generation)).toEqual([2]);
+  expect(r.effects.filter((e) => e.kind === "page").map((e) => [time(e.at), e.severity])).toEqual([["10:05", "major"], ["10:08", "major"]]);
+  expect(r.state.starts).toEqual([at(0)]);
+});
+
+it("keeps a muted symptom fenced when its stream clock was evicted", () => {
+  const first = replay([memory(0, true), beat(3)]);
+  const closed = dismiss(first.state, { generation: 1, at: at(4), confirmed: 1 }, settings).state;
+  const r = replay([memory(2, false), memory(5, true)], { ...closed, hostTimes: {} });
+  expect(r.opened()).toEqual([]);
+  expect(Object.keys(r.state.dismissed)).toEqual([`memory_high:${service}:host`]);
+});
+
+it("expires the 10:08 flapping Critical before a Minor at 14:00, even with a freshly failing mute", () => {
+  const using = { ...flapping, checks: { ...flapping.checks, memory_high: { enabled: true, severity: "minor" as const } } };
+  const first = replay([memory(0, true), memory(1, false), memory(4, true), memory(5, false), memory(8, true), web(9, true)], undefined, using);
+  expect(first.criticalPages()).toEqual(["10:08"]);
+  const closed = dismiss(first.state, { generation: 1, at: at(12), confirmed: first.state.sequence }, using).state;
+  const r = replay([memory(13, false), web(239, true), memory(240, true, "third.example.test")], closed, using);
+  expect(r.effects.filter((e) => e.kind === "page")).toMatchObject([{ severity: "minor", callAt: null }]);
+  expect(r.state.starts).toEqual([]);
+});
+
+it("allows three new starts after a stale mute without unmuting the original failure", () => {
+  const first = replay([memory(0, true)], undefined, flapping);
+  const closed = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1 }, flapping).state;
+  const r = replay([web(40, true), web(41, false), web(44, true), web(45, false), web(48, true)], closed, flapping);
+  expect(r.criticalPages()).toEqual(["10:48"]);
+  expect(r.state.starts).toEqual([at(40), at(44), at(48)]);
+  expect(Object.keys(r.state.dismissed)).toEqual([`memory_high:${service}:host`]);
+});
+
+it("an uncleared one-shot mute blocks flapping only while its node is reporting", () => {
+  const other = "other.example.test";
+  const initial = enroll(initialState(service, "live"), other, at(0), flapping).state;
+  const first = replay([memory(0, true, other)], initial, flapping);
+  const closed = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1 }, flapping).state;
+  const r = replay([...Array.from({ length: 40 }, (_, i) => beat(i + 1)), web(41, true), web(42, false)], closed, flapping);
+  expect(r.state.starts).toEqual([]);
+  // A missing stream clock is not fresh evidence, even while its node is still reporting.
+  const afterEviction = replay([web(43, true)], { ...r.state, hostTimes: {} }, flapping);
+  expect(afterEviction.state.starts).toEqual([at(43)]);
+});
+
+it("uses heartbeat freshness for an uncleared one-shot mute even without an agent_silent alert", () => {
+  const other = "other.example.test";
+  const passive = { ...flapping, checks: { ...flapping.checks, agent_silent: { enabled: false, minutes: 5, severity: "major" as const } } };
+  const initial = enroll(initialState(service, "live"), other, at(0), passive).state;
+  const first = replay([memory(0, true, other)], initial, passive);
+  const closed = dismiss(first.state, { generation: 1, at: at(1), confirmed: 1 }, passive).state;
+  const r = replay([beat(40), web(41, true), web(42, false), web(48, true)], closed, passive);
+  expect(r.states[1]!.starts).toEqual([]);
+  expect(r.state.starts).toEqual([at(48)]);
+});
+
+it("rejects an invalid announcement sequence rather than marking every symptom unseen", () => {
+  const effect = replay([memory(0, true)]).opened()[0]!;
+  expect(sequenceOf(effect)).toBe(1);
+  expect(() => sequenceOf({ ...effect, id: `${service}:1:not-a-number:open` })).toThrow();
+});
+
+it("recovery_clock", () => {
+  const { callsAt, opened, resolvedAt, effects, states } = replay([
+    memory(0, true), memory(3, false), memory(10, true), tick(15), tick(25), memory(28, false), tick(33), tick(58),
+  ]);
+  expect(callsAt('10:15')).toHaveLength(0);
+  expect(callsAt('10:25')).toHaveLength(1);
+  expect(resolvedAt()).toBe('10:58');
+  expect(opened()).toHaveLength(1);
+  const pages = effects.filter((e) => e.kind === "page");
+  expect(pages.map((e) => [time(e.at), e.severity, e.callAt])).toEqual([["10:00", "major", at(15)], ["10:10", "major", at(25)]]);
+  expect(effects.filter((e) => e.kind === "cancel").map((e) => [time(e.at), e.notificationId])).toEqual([
+    ["10:03", pages[0]!.id], ["10:28", pages[1]!.id],
+  ]);
+  expect(states[1]).toMatchObject({ recoveredAt: at(3), pending: null });
+  expect(states[6]).toMatchObject({ recoveredAt: at(28), peak: "major" });
+  expect(states[7]!.peak).toBeNull();
+});
+
+it("flap_once", () => {
+  const { criticalPages, opened, state, effects } = replay([
+    memory(0, true), memory(3, false), memory(10, true), memory(12, false), memory(20, true),
+    memory(20, true), memory(21, true), tick(25), tick(25), memory(22, false),
+  ]);
+  expect(criticalPages()).toEqual(['10:20']);
+  expect(opened()).toHaveLength(1);
+  expect(effects.filter((e) => e.kind === "page").map((e) => e.severity)).toEqual(["major", "major", "critical"]);
+  expect(state).toMatchObject({ peak: "critical", activeSeverity: null, recoveredAt: at(22), pending: null,
+    starts: [at(0), at(10), at(20)] });
+});
+
+it("resumes a Major ladder once when Major returns over a still-active Minor", () => {
+  const minor: ObservationV1 = { ...memory(1, true), kind: "host", id: "restart", payload: {
+    signal: "container_restart", active: true, workload: "shop/web", taskId: "one" } };
+  const r = replay([memory(0, true), minor, memory(2, false), memory(3, true), memory(4, true), tick(18)]);
+  expect(r.effects.filter((e) => e.kind === "page").map((e) => e.callAt)).toEqual([at(15), at(18)]);
+  expect(r.effects.filter((e) => e.kind === "cancel")).toHaveLength(1);
+  expect(r.state.pending?.callAt).toBe(at(18));
+  expect(r.state.starts).toEqual([at(0)]);
+});
+
+it.each(["minor", "major"] as const)("accepts delayed %s ACK by page ID after recovery and covers recurrence", (severity) => {
+  const using = severity === "minor" ? defaults : settings;
+  const recovered = replay([memory(0, true), memory(3, false)], initialState(service), using);
+  const notificationId = recovered.effects.find((e) => e.kind === "page")!.id;
+  const acked = acknowledge(recovered.state, { at: at(2), generation: 1, severity, notificationId });
+  expect(acked.state.ack).toBe(severity);
+  expect(acked.effects).toEqual([]);
+  expect(replay([memory(10, true)], acked.state, using).effects.some((e) => e.kind === "page")).toBe(false);
+});
+
+it("an older Major ACK cannot claim a Critical promotion or cancel its notification", () => {
+  const r = replay([memory(0, true), { ...memory(3, true), kind: "host", id: "stall", payload: {
+    signal: "request_stalled", workload: "shop/web", active: true } }]);
+  const notificationId = r.states[0]!.pending!.id;
+  const ack = { generation: 1, notificationId, at: at(2) };
+  expect(acknowledge(r.state, { ...ack, severity: "critical" }).state.ack).toBeNull();
+  const accepted = acknowledge(r.state, { ...ack, severity: "major" });
+  expect(accepted.state.ack).toBe("major");
+  expect(accepted.state.pending).toEqual(r.state.pending);
+  expect(accepted.effects).toEqual([]);
+});
+
+it("never promotes on a pre-recovery stall from an unseen stream after recurrence", () => {
+  const delayed: ObservationV1 = { ...memory(0.5, true), kind: "host", id: "delayed", payload: {
+    signal: "request_stalled", workload: "shop/old", active: true } };
+  const recovering = replay([memory(0, true), memory(1, false)]).state;
+  const recurring = reduce(recovering, memory(3, true), settings).state;
+  for (const before of [recovering, recurring]) {
+    const after = reduce(before, delayed, settings);
+    expect(after.effects).toMatchObject([{ kind: "note", reason: "late" }]);
+    expect(after.state.active).toEqual(before.active);
+    expect(after.state.pending).toEqual(before.pending);
+  }
+  const concurrent = reduce(recurring, { ...delayed, at: at(2), id: "current" }, settings);
+  expect(concurrent.state.activeSeverity).toBe("critical");
+});
+
+it("excludes a start exactly 30 minutes ago, but not one millisecond later", () => {
+  const inputs = [memory(0, true), memory(3, false), memory(10, true), memory(12, false), memory(30, true)];
+  expect(replay(inputs).criticalPages()).toEqual([]);
+  expect(replay(inputs).state.starts).toEqual([at(10), at(30)]);
+  expect(replay([{ ...inputs[0]!, at: at(0) + 1 }, ...inputs.slice(1)]).criticalPages()).toEqual(["10:30"]);
+});
+
+it("ACK at 14:59 cancels only the covered policy and survives recurrence; a promotion still pages", () => {
+  const first = reduce(initialState(service), memory(0, true), settings);
+  expect(first.wakeAt).toBeNull();
+  const ack = { generation: 1, at: at(15) - 1000, severity: "major" as const, notificationId: first.state.pending!.id };
+  const accepted = acknowledge(first.state, ack);
+  expect(accepted.effects).toMatchObject([{ kind: "cancel", notificationId: ack.notificationId }]);
+  expect(acknowledge(accepted.state, ack).effects).toEqual([]);
+  const next = replay([tick(15), memory(16, false), memory(17, true), memory(18, false), memory(19, true)], accepted.state);
+  expect(next.callsAt("10:15")).toHaveLength(0);
+  expect(next.effects.filter((e) => e.kind === "page")).toMatchObject([{ at: at(19), severity: "critical", callAt: at(19) }]);
+  expect(next.state.ack).toBe("major");
+  expect(acknowledge(next.state, { ...ack, at: at(20), severity: "critical" }).state.pending).not.toBeNull();
+});
+
+it("cancels a Major policy on promotion without counting an additional episode or repaging on demotion", () => {
+  const stall = (m: number, active: boolean): ObservationV1 => ({ ...memory(m, active), kind: "host", id: `stall:${m}`,
+    payload: { signal: "request_stalled", workload: "shop/web", active } });
+  const r = replay([memory(0, true), stall(2, true), stall(3, false), memory(4, true), tick(15)]);
+  expect(r.effects.filter((e) => e.kind === "page")).toMatchObject([{ severity: "major" }, { severity: "critical" }]);
+  expect(r.effects.filter((e) => e.kind === "cancel").map((e) => e.notificationId)).toEqual([r.states[0]!.pending!.id, r.states[1]!.pending!.id]);
+  expect(r.state).toMatchObject({ peak: "critical", activeSeverity: "major", starts: [at(0)], recoveredAt: null });
+});
+
+it("ignores stale/early alarms and fences delayed evidence and ACKs across generations", () => {
+  const open = replay([memory(0, true), memory(1, false)]).state;
+  for (const timer of [tick(30, 1, at(31)), tick(31, 0), tick(32, 1, at(30))]) {
+    expect(reduce(open, timer, settings)).toEqual({ state: open, effects: [], wakeAt: at(31) });
+  }
+  const closed = reduce(open, tick(31), settings);
+  expect(reduce(closed.state, tick(31), settings).effects).toEqual([]);
+  expect(reduce(closed.state, memory(29, true, "other.example.test"), settings).effects).toEqual([]);
+  const fresh = reduce(closed.state, memory(32, true), settings);
+  expect(fresh.effects).toMatchObject([{ kind: "open", generation: 2 }, { kind: "page", generation: 2 }]);
+  expect(acknowledge(fresh.state, { generation: 1, severity: "major", at: at(33) }).state).toEqual(fresh.state);
+  expect(reduce(fresh.state, memory(30, false), settings).state.activeSeverity).toBe("major");
+});
+
+it("resolves an elapsed host recovery before opening a new generation at the exact boundary", () => {
+  const r = replay([memory(0, true), memory(1, false), memory(31, true)]);
+  expect(r.opened().map((e) => e.generation)).toEqual([1, 2]);
+  expect(r.resolvedAt()).toBe("10:31");
+  expect(r.state.starts).toEqual([at(31)]);
+});
+
+it("produces stable, distinct, JSON-safe would-be operations in shadow using the same clock", () => {
+  const input = [memory(0, true), memory(1, false), memory(2, true), memory(4, false), tick(34)];
+  const state = initialState(service);
+  const original = structuredClone(state);
+  const shadow = replay(input, state);
+  expect(state).toEqual(original);
+  expect(shadow.effects.every((e) => e.mode === "shadow" && e.service === service && e.generation === 1)).toBe(true);
+  expect(new Set(shadow.effects.map((e) => e.id)).size).toBe(shadow.effects.length);
+  expect(shadow.effects).toEqual(replay(input).effects.map((e) => ({ ...e, mode: "shadow" })));
+  const persisted: ServiceState = JSON.parse(JSON.stringify(shadow.states[1]));
+  expect(replay(input.slice(2), persisted).effects).toEqual(shadow.effects.filter((e) => e.at >= at(2)));
+  expect(() => reduce(state, { ...input[0]!, service: "other.example.test" }, settings)).toThrow();
+});
+
+it("fences a deferred edge episode's quiet close at the edge minute, not the wall clock agents advanced", () => {
+  const using: Settings = { ...settings, checks: { ...settings.checks,
+    http_unavailable: { enabled: true, severity: "critical", duration_minutes: 1 } } };
+  const edge = (m: number, ok: number, failed: number): ObservationV1 => ({ v: 1, kind: "edge", service, node: service, id: `edge:${m}`,
+    at: at(m), payload: { minute: at(m - 1), quality: "complete", hosts: [
+      { name: service, ok, failed, app4xx: 0, blocked: 0, rateLimited: 0, aborted: 0, topRoutes: [] }] } });
+  const first = replay([edge(1, 0, 10)], initialState(service, "live", true), using);
+  expect(first.opened()).toHaveLength(1);
+  const deferred = dismiss(first.state, { generation: 1, at: at(1), confirmed: 0, dropUnseen: true }, using).state;
+  expect(deferred).toMatchObject({ peak: null, episodeOpen: true });
+  // An agent report moves the wall clock ahead of the settled edge minutes; the next one closes the deferred episode.
+  const r = replay([memory(3.5, false), edge(2, 10, 0), edge(3, 0, 10)], deferred, using);
+  expect(r.opened().map((e) => e.generation)).toEqual([2]);
+});

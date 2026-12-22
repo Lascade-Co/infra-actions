@@ -21,7 +21,7 @@ describe("schemas", () => {
   it("droplet file keys match the TypeScript model", () => {
     const s = readSchema("droplet") as { properties: Record<string, unknown>; definitions: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(
-      ["allow", "description", "env", "firewall", "frozen", "health", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
+      ["allow", "description", "env", "firewall", "frozen", "health", "monitoring", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
     );
     expect(s.definitions.firewall).toMatchObject({ enum: ["enforce"] });
     expect(s.definitions.firewall!.properties).toBeUndefined();
@@ -51,7 +51,7 @@ describe("schemas", () => {
 
   it("account keys match the TypeScript model", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
-    expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "oneuptime", "ssh_config", "telegram"]);
+    expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "monitoring", "oneuptime", "ssh_config", "telegram"]);
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
       ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
     );
@@ -61,6 +61,42 @@ describe("schemas", () => {
   it("Worker file keys match the TypeScript model", () => {
     const s = readSchema("worker") as { properties: Record<string, unknown> };
     expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "name", "owners"]);
+  });
+
+  it("monitoring profiles, releases and events expose only the v1 data keys", () => {
+    const keysOf = (schema: unknown) => Object.keys((schema as { properties: object }).properties).sort();
+    const monitoring = readSchema("monitoring");
+    const defs = monitoring.definitions as Record<string, unknown>;
+    expect(keysOf(monitoring)).toEqual(["checks", "description", "diagnostics", "incident", "name"]);
+    expect(keysOf(defs.settings)).toEqual(["checks", "diagnostics", "incident"]);
+    expect(keysOf(defs.dropletBlock)).toEqual(["agent", "checks", "diagnostics", "incident", "mode", "profile", "service", "workloads"]);
+    expect(keysOf(defs.checks)).toEqual(
+      ["agent_silent", "brand_unreachable", "container_restart", "flapping", "http_4xx_spike", "http_5xx", "http_unavailable", "memory_high", "restart_loop"],
+    );
+    expect(keysOf(defs.diagnostics)).toEqual(["container_logs", "docker_events", "gunicorn_logs", "host_metrics", "local_recording", "traces"]);
+    expect(keysOf(defs.traces)).toEqual(["enabled", "slow_request_seconds"]);
+    expect(keysOf(defs.localRecording)).toEqual(["enabled", "max_mb"]);
+    expect(keysOf(defs.incident)).toEqual(["recovery_minutes"]);
+    expect(keysOf(defs.agent)).toEqual(["version"]);
+    expect(keysOf(defs.basicCheck)).toEqual(["enabled", "severity"]);
+    expect(keysOf(defs.unavailableCheck)).toEqual(["duration_minutes", "enabled", "severity"]);
+    expect(keysOf(defs.http5xxCheck)).toEqual(["enabled", "min_errors", "min_ratio", "severity", "window_minutes"]);
+    expect(keysOf(defs.restartLoopCheck)).toEqual(["enabled", "restarts", "severity", "window_minutes"]);
+    expect(keysOf(defs.agentSilentCheck)).toEqual(["enabled", "minutes", "severity"]);
+    expect(keysOf(defs.flappingCheck)).toEqual(["enabled", "failures", "severity", "window_minutes"]);
+
+    const release = readSchema("agent-release") as { properties: { sha256: unknown } };
+    expect(keysOf(release)).toEqual(["sha256", "version"]);
+    expect(keysOf(release.properties.sha256)).toEqual(["linux-amd64", "linux-arm64"]);
+
+    const event = readSchema("monitoring-event");
+    const payloads = event.definitions as Record<string, unknown>;
+    expect(keysOf(event)).toEqual(["at", "id", "kind", "node", "payload", "service", "v"]);
+    expect(keysOf(payloads.heartbeat)).toEqual(["bootId", "configHash", "features", "recordingBytes", "telemetryDrops", "version"]);
+    expect(keysOf(payloads.host)).toEqual(["active", "cpuPct", "exitCode", "memoryPct", "oom", "release", "route", "signal", "taskId", "traceIds", "workload"]);
+    expect(keysOf(payloads.edge)).toEqual(["hosts", "minute", "quality"]);
+    expect(keysOf(payloads.edgeHost)).toEqual(["aborted", "app4xx", "blocked", "failed", "name", "ok", "rateLimited", "topRoutes"]);
+    expect(keysOf(payloads.tick)).toEqual(["deadline", "generation"]);
   });
 
   it("rejects unknown keys at every level", () => {

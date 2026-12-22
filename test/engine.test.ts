@@ -1,14 +1,19 @@
 import { cp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../src/core/constants.js";
+import * as loader from "../src/core/loader.js";
 import { planOf, reportPassed } from "../src/core/report.js";
 import type { DesiredState } from "../src/core/desired.js";
 import type { ModulePlan, PlanOp, Provider } from "../src/core/plan.js";
 import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
-import { renderLogLine } from "../src/output/index.js";
+import { observeDrift, type MonitoringDrift } from "../src/monitoring/drift.js";
+import { createMonitoringProvider } from "../src/monitoring/index.js";
+import { renderLogLine, renderTelegram } from "../src/output/index.js";
+import { renderDriftReport } from "../src/output/markdown.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
 import { EXAMPLE_DIR, observedDroplet, tempDir } from "./helpers.js";
+import { config as monitoringConfig, shop } from "./monitoring/fake-transport.js";
 
 const EXISTING = [
   observedDroplet("shop.example.com", { id: 1, privateIpv4: "10.0.0.11" }),
@@ -337,6 +342,127 @@ describe("engine: droplet snapshot", () => {
   });
 });
 
+it.each([true, false, "uninstalled", undefined])("engine includes monitoring runtime status in drift output (available: %s)", async (available) => {
+  const load = vi.spyOn(loader, "loadInfraDir").mockResolvedValue({ config: monitoringConfig(), diagnostics: [] });
+  try {
+    const f = fakeModules({ droplets: [observedDroplet(shop)] });
+    const fetch = vi.fn<EngineOptions["fetch"]>(async (url, init) => {
+      expect(url).toBe(`https://operator.example.test/v1/status?service=${shop}`);
+      expect(init?.method).toBe("GET");
+      expect(init?.redirect).toBe("manual");
+      return available ? Response.json({ generation: 7, highWater: 7, installed: available === true, activeHash: "a".repeat(64),
+        revision: 1, mode: "live", heartbeats: {}, candidate: null,
+        queued: 2, suspended: false, skippedReopens: 3, pipeline: null, lastProcessedMinute: null }, {
+        headers: { "cache-control": "no-store" },
+      }) : new Response(null, { status: 503 });
+    });
+    const report = await runEngine({ mode: "drift", infraDir: "head", fetch,
+      env: { MONITORING_DRIFT_ORIGIN: "https://operator.example.test", MONITORING_DRIFT_READ_TOKEN: "synthetic-operator-read-token-0000" },
+      modules: (ctx) => {
+        const m = f.modules(ctx);
+        if (available === undefined) return { ...m, snapshot: undefined, providers: [...m.providers, createMonitoringProvider(ctx) as Provider<unknown>] };
+        // The production registry remains unwired. Use a synthetic-only adapter to exercise
+        // the engine/report boundary, keeping the real read and projection logic under test.
+        const provider: Provider<MonitoringDrift | undefined> = {
+          module: "monitoring",
+          observe: (desired) => observeDrift(ctx, desired, { at: ctx.now().getTime(), access: new Map() }, "https://operator.example.test"),
+          diff: (_, measured) => ({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [], ...(measured ? { monitoringDrift: measured } : {}) }),
+          apply: async () => { throw new Error("drift must not reach apply"); },
+        };
+        return { ...m, snapshot: undefined, providers: [...m.providers, provider as Provider<unknown>] };
+      }, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+    });
+    expect(fetch).toHaveBeenCalledTimes(available === undefined ? 0 : 1);
+    expect(report.applied).toEqual([]);
+    if (available === undefined) {
+      expect(renderTelegram(report)[0]).toMatch(/^⚠️/);
+      for (const output of [renderDriftReport(report), renderTelegram(report).join("\n")]) {
+        expect(output).toContain("Monitoring runtime: unavailable (no status read)");
+      }
+      return;
+    }
+    expect(report.monitoring).toBeUndefined();
+    const plan = report.plans.find((p) => p.module === "monitoring")!;
+    expect(plan.ops).toEqual([]);
+    expect(JSON.stringify(plan)).not.toMatch(/example\.|synthetic-operator/);
+    for (const output of [renderDriftReport(report), renderTelegram(report).join("\n")]) {
+      expect(output).toContain("Monitoring runtime");
+      expect(output).toContain(available === true ? "Mode mismatches: 1" : "Monitoring runtime: unavailable");
+      if (available === "uninstalled") expect(output).toContain("Uninstalled deployments: 1");
+      expect(output).toContain("Shadow comparison: unavailable");
+    }
+  } finally {
+    load.mockRestore();
+  }
+});
+
+describe("engine: monitoring agents (offline, report-only)", () => {
+  const withMonitoring = (f: ReturnType<typeof fakeModules>, reads: string[]): EngineOptions["modules"] => (ctx) => {
+    const m = f.modules(ctx);
+    const provider = createMonitoringProvider(ctx, {
+      // One entry per inventory call, so a legacy run proves that no call happened at all.
+      inventory: async (nodes) => { reads.push(nodes.join(" ")); return { inventory: new Map(), access: new Map(nodes.map((n) => [n, { derived: false, independent: false }])) }; },
+    });
+    return { ...m, providers: [...m.providers, provider as Provider<unknown>] };
+  };
+
+  it("keeps a legacy apply unchanged: no monitoring op, nothing read for opted-out nodes, no apply stage or result", async () => {
+    const f = fakeModules({ droplets: EXISTING });
+    const reads: string[] = [];
+    const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+    expect(reportPassed(report)).toBe(true);
+    expect(reads).toEqual([]);
+    expect(report.plans.find((p) => p.module === "monitoring")).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
+    expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
+    expect(report.applied.map((a) => a.module)).toEqual(["droplets", "cloudflare", "firewall", "sshconfig"]);
+  });
+
+  it("stops at a forged monitoring change: the module's apply refuses it", async () => {
+    const f = fakeModules({ droplets: EXISTING });
+    const forged: PlanOp = { provider: "monitoring", module: "monitoring", kind: "agent-installation", key: shop, action: "create", before: null, after: {}, reason: "forged" };
+    const report = await runEngine({
+      mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      modules: (ctx) => {
+        const m = withMonitoring(f, [])!(ctx);
+        const monitoring = m.providers.at(-1)!;
+        m.providers[m.providers.length - 1] = { ...monitoring, module: "monitoring", diff: () => ({ module: "monitoring", ops: [forged], unchanged: 0, diagnostics: [] }) };
+        return m;
+      },
+    });
+    expect(report.stages.find((s) => s.stage === "apply monitoring")).toMatchObject({ status: "failed", error: expect.stringMatching(/disabled/) });
+    expect(reportPassed(report)).toBe(false);
+  });
+
+  it.each([
+    ["apply", "base", "create"],
+    ["check", "base", "create"],
+    ["drift", undefined, undefined],
+  ] as const)("plans agents from the reviewed base in %s and never applies them", async (mode, baseDir, heldAction) => {
+    const load = vi.spyOn(loader, "loadInfraDir").mockImplementation(async (path) => {
+      const c = monitoringConfig();
+      if (path === "base") for (const { file } of c.droplets) delete file.monitoring;
+      return { config: c, diagnostics: [] };
+    });
+    try {
+      const f = fakeModules({ droplets: [observedDroplet(shop)] });
+      const reads: string[] = [];
+      const report = await runEngine({ mode, infraDir: "head", ...(baseDir ? { baseDir } : {}), env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+      const plan = report.plans.find((p) => p.module === "monitoring")!;
+      expect([plan.ops[0]!.key, plan.ops[0]!.action, plan.ops[0]!.heldAction]).toEqual([shop, "report", heldAction]);
+      if (!heldAction) expect(plan.ops[0]!.reason).toMatch(/base unknown/);
+      expect(reads).toEqual([shop]);
+      expect(report.applied.flatMap((a) => a.applied)).not.toContainEqual(expect.objectContaining({ provider: "monitoring" }));
+      if (mode === "apply") {
+        expect(reportPassed(report)).toBe(true);
+        expect(report.stages.find((s) => s.stage === "apply monitoring")).toEqual({ stage: "apply monitoring", status: "skipped", error: "monitoring agent changes are held: this build has no agent transport" });
+      } else expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
+      expect(report.applied.some((a) => a.module === "monitoring")).toBe(false);
+    } finally {
+      load.mockRestore();
+    }
+  });
+});
+
 describe("engine: real registry without credentials", () => {
   it("fails the read-only run safely instead of crashing, and the log line has counts only", async () => {
     const report = await runEngine({ mode: "check", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch });
@@ -452,5 +578,19 @@ describe("engine: Workers", () => {
   ])("freezes a Worker %s by what its file says now", async (_name, baseFile, headFile, action) => {
     const { op } = await runWorkers(baseFile, headFile);
     expect(op.action).toBe(action);
+  });
+});
+
+describe("engine: monitoring review seam", () => {
+  it("a module may ask for the reviewed monitoring intent while it is created, before the base loads", async () => {
+    let seen: unknown = "not called";
+    const f = fakeModules({ droplets: EXISTING });
+    const report = await runEngine({ mode: "check", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch,
+      modules: (ctx) => {
+        seen = ctx.monitoringReview?.();
+        return f.modules(ctx);
+      }, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+    expect(seen).toBeUndefined();
+    expect(report.stages.some((s) => s.status === "failed")).toBe(false);
   });
 });

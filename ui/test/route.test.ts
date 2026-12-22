@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { fileRoute, parseRoute, toHash, type Route } from "../src/route";
+import { fileOf } from "../src/editor/fields";
+import { sectionNames } from "../src/editor/FileList";
 
 // Every hash route in the plan's Global Constraints, with the route it stands for.
 const ROUTES: Array<[string, Route]> = [
@@ -11,6 +13,9 @@ const ROUTES: Array<[string, Route]> = [
   ["#profiles", { view: "list", section: "profiles" }],
   ["#profiles/ubuntu-4", { view: "edit", section: "profiles", name: "ubuntu-4", isNew: false }],
   ["#profiles/new", { view: "edit", section: "profiles", isNew: true }],
+  ["#monitoring", { view: "list", section: "monitoring" }],
+  ["#monitoring/django", { view: "edit", section: "monitoring", name: "django", isNew: false }],
+  ["#monitoring/new", { view: "edit", section: "monitoring", isNew: true }],
   ["#account", { view: "edit", section: "account", isNew: false }],
 ];
 
@@ -50,6 +55,26 @@ describe("fileRoute", () => {
     expect(fileRoute("droplets/db.example.com.yaml")).toEqual({ view: "edit", section: "droplets", name: "db.example.com", isNew: false });
     expect(fileRoute("profiles/ubuntu-6.yaml")).toEqual({ view: "edit", section: "profiles", name: "ubuntu-6", isNew: false });
     expect(fileRoute("account.yaml")).toEqual({ view: "edit", section: "account", isNew: false });
+  });
+
+  it("keeps monitoring names and files separate from creation profiles", () => {
+    expect(fileOf("monitoring", "django")).toBe("monitoring/django.yaml");
+    expect(fileOf("profile", "django")).toBe("profiles/django.yaml");
+    expect(fileRoute("monitoring/django.yaml")).toEqual({ view: "edit", section: "monitoring", name: "django", isNew: false });
+    const files = { "profiles/base.yaml": "", "monitoring/django.yaml": "", "agent-releases/1.0.0.yaml": "", "monitoring/extra/bad.yaml": "" };
+    expect(sectionNames(files, "monitoring")).toEqual(["django"]);
+    expect(sectionNames(files, "profiles")).toEqual(["base"]);
+  });
+
+  it("can open an existing profile named new without starting a new file", () => {
+    const route = fileRoute("monitoring/new.yaml")!;
+    expect(parseRoute(toHash(route))).toEqual({ view: "edit", section: "monitoring", name: "new", isNew: false });
+  });
+
+  it("never opens a release manifest or nested file for editing", () => {
+    expect(fileRoute("agent-releases/1.0.0.yaml")).toBeUndefined();
+    expect(parseRoute("#agent-releases/1.0.0")).toEqual({ view: "map" });
+    expect(parseRoute("#monitoring/extra%2Fbad")).toEqual({ view: "map" });
   });
 
   it("has no editor for other files", () => {

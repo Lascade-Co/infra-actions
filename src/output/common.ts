@@ -1,10 +1,13 @@
 // Shared pieces of the B7 renderers: how ops are grouped, labelled and summarised.
 // Nothing here renders op.ids (they carry provider ids and the ssh config text).
 
+import monitoringSchema from "../../schema/monitoring.schema.json" with { type: "json" };
 import { KNOWN_AFTER_CREATE } from "../core/constants.js";
 import { formatDiagnostic, type Diagnostic } from "../core/diagnostics.js";
 import type { Json, PlanOp, ProviderName, ResourceKind } from "../core/plan.js";
-import type { CredentialStatus, RunReport, StageResult } from "../core/report.js";
+import { reportDiagnostics, type CredentialStatus, type RunReport, type StageResult } from "../core/report.js";
+import { RETAINED_MARKER_CLEARED } from "../monitoring/apply-agents.js";
+import { RETAINED_DATA_NOTE } from "../monitoring/plan.js";
 
 /** The drift report and Telegram warn when a credential expires within this many days. */
 export const EXPIRY_WARN_DAYS = 30;
@@ -14,8 +17,9 @@ export const PROVIDER_LABEL: Record<ProviderName, string> = {
   cloudflare: "Cloudflare",
   oneuptime: "OneUptime",
   github: "GitHub",
+  monitoring: "Monitoring",
 };
-export const PROVIDER_ORDER: ProviderName[] = ["digitalocean", "cloudflare", "oneuptime", "github"];
+export const PROVIDER_ORDER: ProviderName[] = ["digitalocean", "cloudflare", "oneuptime", "github", "monitoring"];
 
 /** Readable names per kind, in the order groups are shown. */
 export const KIND_LABEL: Record<ResourceKind, string> = {
@@ -35,11 +39,93 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "ssh-config": "ssh config",
   firewall: "Firewalls",
   "firewall-rule": "Firewall rules",
+  "agent-installation": "Monitoring agents (held, not installed)",
+  "monitoring-worker": "Monitoring Worker cohorts (held)",
 };
 const KIND_ORDER = Object.keys(KIND_LABEL) as ResourceKind[];
 
 export const allOps = (r: RunReport): PlanOp[] => r.plans.flatMap((p) => p.ops);
-export const allDiagnostics = (r: RunReport): Diagnostic[] => [...r.diagnostics, ...r.plans.flatMap((p) => p.diagnostics)];
+// Schema errors can quote arbitrary input (including an invalid pin or unknown key),
+// and runtime diagnostics may contain evidence. Keep locations and remediation, not payloads.
+const monitoringFields = new Set([
+  "monitoring", "owners", "web", "hostnames", "sha256", "linux-amd64", "linux-arm64",
+  ...Object.keys(monitoringSchema.properties),
+  ...Object.values(monitoringSchema.definitions).flatMap((def) => "properties" in def ? Object.keys(def.properties) : []),
+]);
+const monitoringNotices: Record<string, string> = {
+  "monitoring-profile": "Expected a complete profile in monitoring/<profile>.yaml",
+  "monitoring-audience": "Review the service and owner-set change in the monitoring preview",
+  "monitoring-domain": "Use a canonical domain for the node and its hostnames",
+  "monitoring-host-limit": "Too many edge hostnames including the service root",
+  "monitoring-mode": "Match the service root's monitoring mode",
+  "monitoring-service": "Link a non-web node directly to an opted-in web root in the same cluster and environment",
+  "monitoring-recovery": "Match the service root's recovery policy",
+  "monitoring-flapping": "Configure service-wide flapping on the root",
+  "monitoring-owners": "Set internal owners on the root; linked owners must resolve to the same audience",
+  "monitoring-edge": "Edge checks require web on the service root",
+  "monitoring-host-memory": "Host memory evaluation is inactive; selected workload memory remains enabled",
+  "monitoring-token": "Declare infra-monitoring in account.yaml cloudflare.service_tokens",
+  "monitoring-release": "Host monitoring requires an exact reviewed pin in agent-releases/",
+  "agent-release-immutable": "Reviewed agent releases cannot be removed or changed; add a new version",
+  schema: "Check the monitoring schema at this location",
+};
+const LEGACY_YAML_TEXT = /^(?:file is empty|file has \d+ YAML documents; exactly one is allowed)$/;
+function summaryDiagnostic(d: Diagnostic): Diagnostic {
+  const folder = d.file?.match(/^(monitoring|agent-releases)(?:\/|$)/)?.[1];
+  // Conversion errors (no line; new with monitoring) have no path and can echo the entire alias or
+  // tag. Withhold them and everything in monitoring files; legacy files keep the parse errors and
+  // fixed texts they always showed.
+  if (d.code === "yaml" && (folder || (!d.line && !LEGACY_YAML_TEXT.test(d.message)))) {
+    return { ...d, path: undefined, message: "Invalid YAML: check syntax, tags and aliases" };
+  }
+  if (d.code === "schema" && /^cloudflare\.service_tokens(?:\.|\[|$)/.test(d.path ?? "")) {
+    const path = d.path === "cloudflare.service_tokens.infra-monitoring" ? d.path : "cloudflare.service_tokens";
+    return { ...d, path, message: "Expected service token names mapped to lowercase UUIDs, not client secrets" };
+  }
+  if (!folder && !/^monitoring(?:\.|\[|$)/.test(d.path ?? "") && !/^(monitoring|agent-release)-/.test(d.code)) return d;
+  const file = folder && !/^(monitoring\/[a-z0-9-]{1,63}|agent-releases\/\d+\.\d+\.\d+)\.yaml$/.test(d.file!) ? folder : d.file;
+  const fields: string[] = [];
+  for (const key of d.path?.split("[", 1)[0]?.split(".") ?? []) {
+    if (!monitoringFields.has(key)) break;
+    fields.push(key);
+  }
+  const path = fields.join(".") || undefined;
+  let message = Object.hasOwn(monitoringNotices, d.code) ? monitoringNotices[d.code]! : "Check the monitoring configuration (diagnostic details withheld)";
+  const missing = /^missing required key "([a-z_-]+)"$/.exec(d.message)?.[1];
+  if (missing && monitoringFields.has(missing)) message = `missing required key "${missing}"`;
+  if (d.code === "monitoring-workloads") {
+    const sources = ["docker_events", "container_logs", "gunicorn_logs", "traces"].filter((s) => d.message.includes(s));
+    message = sources.length ? `Inactive without exact stack/service selectors: ${sources.join(", ")}` : "Exact stack/service selectors are required";
+  }
+  if (d.code === "monitoring-dependency") {
+    const check = d.path?.split(".").at(-1);
+    message = check === "memory_high" ? "memory_high is inactive: enable host_metrics or select exact workloads"
+      : `${check === "restart_loop" ? "restart_loop" : "container_restart"} is inactive: enable docker_events and select exact workloads`;
+  }
+  return { ...d, file, path, message };
+}
+
+export const allDiagnostics = (r: RunReport): Diagnostic[] => reportDiagnostics(r).map(summaryDiagnostic);
+
+/** Counts of intent, separate from applied operations and hand-made drift. */
+export function monitoringSummary(r: RunReport): string | undefined {
+  const rows = r.monitoring;
+  if (!rows?.length) return undefined;
+  const unknown = rows.filter((d) => d.kind === "unknown").length;
+  const exempt = rows.filter((d) => d.kind === "exempt").length;
+  const add = rows.filter((d) => d.installer === "add").length;
+  const remove = rows.filter((d) => d.installer === "remove").length;
+  const replace = rows.filter((d) => d.installer === "replace").length;
+  const frozen = rows.filter((d) => d.frozen).length;
+  const pending = rows.filter((d) => d.pending).length;
+  const changed = rows.length - unknown - exempt;
+  return [
+    `Monitoring: ${rows.length} node(s)`, changed && `${changed} with configuration changes`,
+    unknown && `${unknown} base unknown`, exempt && `${exempt} exempt`,
+    add && `${add} SSH additions proposed`, replace && `${replace} SSH replacements proposed`, remove && `${remove} SSH removals proposed`,
+    frozen && `${frozen} frozen`, pending && `${pending} tracing pending`,
+  ].filter(Boolean).join(" · ");
+}
 
 /**
  * A OneUptime invite (team-member). Only the PR check sends invites (decision 23): the apply skips
@@ -199,3 +285,11 @@ export function checkCredential(c: CredentialStatus, now: Date, warnDays = EXPIR
 export const credentialChecks = (r: RunReport): CredentialCheck[] => r.credentials.map((c) => checkCredential(c, reportTime(r)));
 
 export { formatDiagnostic };
+
+/** Skipped entries shown in an apply report. Report-only skips are hidden because the plan's own
+ * report-only sections already list them. The monitoring applier also records two operator notes
+ * the same way (recordings kept on a node to delete by hand, retained marker cleared); those have
+ * no other home, so they are kept. Only these two exact notes pass; everything else stays hidden. */
+export const shownSkip = (s: { op: PlanOp; reason: string }): boolean =>
+  s.op.action !== "report" || (s.op.module === "monitoring" &&
+    (s.reason === RETAINED_DATA_NOTE || s.reason === RETAINED_MARKER_CLEARED));

@@ -14,16 +14,96 @@ interface Step {
   run?: string;
   env?: Record<string, string>;
   with?: Record<string, string>;
+  shell?: string;
   "continue-on-error"?: boolean;
 }
 
-async function steps(file: string): Promise<Step[]> {
+interface Workflow {
+  on: Record<string, unknown>;
+  defaults?: { run?: { shell?: string } };
+  permissions?: Record<string, string>;
+  jobs: Record<string, {
+    steps: Step[];
+    defaults?: { run?: { shell?: string } };
+    environment?: unknown;
+    permissions?: Record<string, string>;
+  }>;
+}
+
+async function workflow(file: string): Promise<Workflow> {
   const path = fileURLToPath(new URL(`../.github/workflows/${file}`, import.meta.url));
-  const wf = parse(await readFile(path, "utf8")) as { jobs: Record<string, { steps: Step[] }> };
-  return Object.values(wf.jobs)[0]!.steps;
+  return parse(await readFile(path, "utf8")) as Workflow;
+}
+
+async function steps(file: string): Promise<Step[]> {
+  return Object.values((await workflow(file)).jobs)[0]!.steps;
 }
 
 const secretsOf = (s: Step) => Object.values(s.env ?? {}).filter((v) => v.includes("secrets."));
+
+// The transport may eventually be wired on Apply, but never in checkout, validation, a
+// different step/job, or a workflow/job-wide env. Walk the whole workflow, not just step env.
+const monitoringApplyInputs = [
+  "MONITORING_SSH_KEY", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_KNOWN_HOSTS",
+];
+it.each(["apply.yml", "check.yml", "drift.yml", "test.yml"])("%s keeps SSH inputs exclusive to sealed Apply step env", async (file) => {
+  const wf = await workflow(file);
+  if (file === "apply.yml") {
+    const apply = wf.jobs.apply!.steps.find((s) => s.name === "Apply" && s.id === "apply")!;
+    for (const input of monitoringApplyInputs) {
+      if (apply.env?.[input] === `\${{ secrets.${input} }}`) delete apply.env[input];
+    }
+  }
+  expect(JSON.stringify(wf)).not.toMatch(new RegExp(`\\b(?:${monitoringApplyInputs.join("|")})\\b`, "i"));
+});
+
+it.each(["apply.yml", "check.yml", "drift.yml", "test.yml"])("%s does not provision unapproved operator-read routing", async (file) => {
+  const wf = await workflow(file);
+  expect(JSON.stringify(wf)).not.toMatch(/\bMONITORING_DRIFT_(?:ORIGIN|READ_TOKEN)\b/i);
+});
+
+describe("test.yml", () => {
+  it("installs the Worker package before A can import it, then typechecks and tests the Worker", async () => {
+    const all = await steps("test.yml");
+    const commands = all.map((s) => s.run);
+    const installWorker = commands.indexOf("npm ci --prefix monitoring-worker");
+    const typecheckWorker = commands.indexOf("npm --prefix monitoring-worker run typecheck");
+    const testWorker = commands.indexOf("npm --prefix monitoring-worker test");
+    expect([installWorker, typecheckWorker, testWorker]).not.toContain(-1);
+    expect(installWorker).toBeLessThan(commands.indexOf("npm run typecheck"));
+    expect(installWorker).toBeLessThan(commands.indexOf("npm test"));
+    expect(installWorker).toBeLessThan(typecheckWorker);
+    expect(typecheckWorker).toBeLessThan(testWorker);
+    for (const index of [installWorker, typecheckWorker, testWorker]) {
+      expect(all[index]!.if).toBeUndefined();
+      expect(all[index]!["continue-on-error"]).toBeUndefined();
+    }
+  });
+
+  it("runs synthetic tests on push and PR with read-only permissions and sealed output", async () => {
+    const wf = await workflow("test.yml");
+    const job = wf.jobs.test!;
+    const first = job.steps[0]!;
+    const ref = /^Lascade-Co\/actions\/actions\/seal@([0-9a-f]{40})$/.exec(first.uses ?? "")?.[1];
+    expect(Object.keys(wf.on).sort()).toEqual(["pull_request", "push"]);
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(job.permissions).toBeUndefined();
+    expect(job.environment).toBeUndefined();
+    expect(JSON.stringify(wf)).not.toMatch(/\$\{\{[^}]*\bsecrets\b/i);
+    expect(ref).toBeDefined();
+    expect(first.if).toBeUndefined();
+    expect(first.with).toBeUndefined();
+    expect(first.env).toBeUndefined();
+    expect(job.steps.at(-1)).toEqual({ if: "always()", uses: `Lascade-Co/actions/actions/seal-upload@${ref}` });
+    for (const step of job.steps) {
+      if (step.uses) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
+      if (step.run) expect(step.shell ?? job.defaults?.run?.shell ?? wf.defaults?.run?.shell).toMatch(/^seal-bash(?:-e)? \{0\}$/);
+    }
+    expect(job.steps.filter((s) => s.uses?.startsWith("actions/checkout@"))).toEqual([
+      { uses: expect.stringMatching(/^actions\/checkout@/), with: { "persist-credentials": false } },
+    ]);
+  });
+});
 
 describe("apply.yml", () => {
   it("first (after the seal step) refuses unless INFRA_APPLY_ENABLED is true, before any checkout or secret", async () => {

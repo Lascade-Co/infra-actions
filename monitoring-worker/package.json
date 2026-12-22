@@ -1,0 +1,23 @@
+{
+  "name": "monitoring-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "types": "WRANGLER_SEND_METRICS=false WRANGLER_LOG=error wrangler types --strict-vars=false",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "ajv": "8.20.0",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261123.1-beta",
+    "typescript": "5.9.3",
+    "vitest": "5.1.1",
+    "wrangler": "4.168.0"
+  }
+}

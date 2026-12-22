@@ -1,7 +1,7 @@
-// The app shell: the top bar (Map / Droplets / Profiles / Account, the data source and commit)
+// The app shell: the top bar (sections, data source and commit)
 // and the view for the current hash route.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { data } from "./data";
+import { builtConfig, data } from "./data";
 import { EditorPage } from "./editor/EditorPage";
 import { FileList } from "./editor/FileList";
 import { MapView } from "./map/MapView";
@@ -12,6 +12,7 @@ const NAV: Array<{ label: string; route: Route; active(r: Route): boolean }> = [
   { label: "Map", route: { view: "map" }, active: (r) => r.view === "map" },
   { label: "Droplets", route: { view: "list", section: "droplets" }, active: (r) => r.view !== "map" && r.section === "droplets" },
   { label: "Profiles", route: { view: "list", section: "profiles" }, active: (r) => r.view !== "map" && r.section === "profiles" },
+  { label: "Monitoring", route: { view: "list", section: "monitoring" }, active: (r) => r.view !== "map" && r.section === "monitoring" },
   { label: "Account", route: { view: "edit", section: "account", isNew: false }, active: (r) => r.view === "edit" && r.section === "account" },
 ];
 
@@ -87,7 +88,7 @@ export function App() {
             onAdopt={(name) => navigate({ view: "edit", section: "droplets", isNew: true, adopt: name })}
           />
         ) : route.view === "list" ? (
-          <FileList key={route.section} section={route.section} files={data.files} />
+          <FileList key={route.section} section={route.section} files={data.files} releases={route.section === "monitoring" ? builtConfig()?.agentReleases : undefined} />
         ) : (
           <EditorPage key={page} section={route.section} name={route.name} isNew={route.isNew} adopt={route.adopt} />
         )}

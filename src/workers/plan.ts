@@ -28,7 +28,7 @@ const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
  */
 function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   const base = (desired.baseWorkers ?? []).filter((w) => !w.file.frozen);
-  const before = loginPlaces(desiredWorkers({ account: desired.account, profiles: {}, droplets: [], workers: base }));
+  const before = loginPlaces(desiredWorkers({ account: desired.account, profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: base }));
   const now = loginPlaces(desired.workers);
   const inHead = new Set(desired.workers.map((w) => w.name));
   const removed = new Set(base.map((w) => w.file.name).filter((name) => !inHead.has(name)));
