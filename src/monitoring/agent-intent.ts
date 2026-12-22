@@ -184,8 +184,11 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
   const heldServices = new Set(pendingServices);
   const retainedData = new Set<string>();
   const forget = new Set<string>();
+  // The pending-activation reason never replaces another one: a node held only for it is one the apply's Worker pass may
+  // resend and settle (production's deployer hold-out leaves exactly those out), so it must never hide a freeze or any
+  // other cause.
   const hold = (node: string, reason: string, ...services: (string | undefined)[]) => {
-    holds.set(node, reason);
+    if (reason !== ACTIVATION_PENDING || !holds.has(node)) holds.set(node, reason);
     for (const s of services) if (s) heldServices.add(s);
   };
   const frozen = (node: string) => input.frozen.has(node) || (files.get(node)?.frozen ?? oldFiles.get(node)?.frozen) === true;
@@ -260,7 +263,10 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
       // A finished retained-data removal is the only cleanup state a first install may go over.
       if (enrolled && (!enrolled.managed || enrolled.service !== service || enrolled.unknown || enrolled.transition ||
           (enrolled.cleanup && !retainedOnly(enrolled)))) {
-        hold(node, "agent ownership, service or recovery is unresolved", service, enrolled.service);
+        // A member its service's pending activation switched: that activation is the cause, settled by the Worker pass.
+        const switched = enrolled.managed && enrolled.service === service && !enrolled.unknown && !enrolled.cleanup &&
+          enrolled.transition && pendingServices.has(service);
+        hold(node, switched ? ACTIVATION_PENDING : "agent ownership, service or recovery is unresolved", service, enrolled.service);
         continue;
       }
       if (pendingServices.has(service)) {
@@ -323,7 +329,9 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     const revokedOk = beforeCutOff(enrolled) || gone || cleanupComplete(enrolled);
     const blocked = pendingServices.has(service) || frozen(node) || !verified ||
       enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute && !beforeCutOff(enrolled), revokedOk);
-    if (blocked) hold(node, pendingServices.has(service) ? ACTIVATION_PENDING : "reviewed cleanup awaits independent reconciliation or access", service);
+    const onlyPending = pendingServices.has(service) && !frozen(node) && verified && !enrolled.unknown && !enrolled.transition &&
+      !isBlocked(allowed.access, needsRoute && !beforeCutOff(enrolled), revokedOk);
+    if (blocked) hold(node, onlyPending ? ACTIVATION_PENDING : "reviewed cleanup awaits independent reconciliation or access", service);
     changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove", ...(gone ? { gone: true } : {}) });
     if (!blocked) ops.push(opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null));
   }

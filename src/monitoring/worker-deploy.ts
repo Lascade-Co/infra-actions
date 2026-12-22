@@ -157,7 +157,7 @@ const isDigest = (x: unknown): x is string => typeof x === "string" && digest.te
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const byService = (a: Tombstone, b: Tombstone) => compare(a.service, b.service) || a.generation - b.generation;
 const sameSlot = (a: Tombstone, b: Tombstone) => a.service === b.service && a.generation === b.generation;
-const sameContent = (a: ServiceConfig, b: ServiceConfig) => canonicalJson({ ...a, generation: b.generation }) === canonicalJson(b);
+export const sameContent = (a: ServiceConfig, b: ServiceConfig) => canonicalJson({ ...a, generation: b.generation }) === canonicalJson(b);
 const sameAgent = (a: WorkerNode, b: WorkerNode) => a.node === b.node && a.version === b.version && a.configHash === b.configHash;
 /** Versioned nodes the installer must switch: absent from, or changed since, the predecessor slot. */
 const cohortOf = (entry: ServiceConfig, previous?: ServiceConfig) =>
@@ -186,7 +186,7 @@ interface Status {
   activeHash: string | null;
   candidate: { generation: number; hash: string; preparedAt: number; heartbeats: Record<string, Beat> } | null;
 }
-function parseStatus(x: unknown): Status | undefined {
+export function parseStatus(x: unknown): Status | undefined {
   if (!object(x) || x.installed !== true || !integer(x.highWater)) return;
   if (x.generation === null ? x.activeHash !== null : !generation(x.generation) || x.generation > x.highWater || !isDigest(x.activeHash)) return;
   const c = x.candidate;
@@ -257,7 +257,7 @@ function operatorClient(deps: DeployDeps, desired: WorkerConfigV1) {
 
 // Identity of a durable slot includes its exact verifier map, not just its generation or public config.
 type Bindings = Pick<ServingWorker, "config" | "verifiers">;
-function slotHash(w: Bindings, service: string, generation: number | null) {
+export function slotHash(w: Bindings, service: string, generation: number | null) {
   if (generation === null) return null;
   const entry = w.config.services.find((s) => s.service === service && s.generation === generation);
   if (!entry) return undefined;

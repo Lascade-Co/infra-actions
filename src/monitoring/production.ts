@@ -26,7 +26,7 @@ import type { InfraConfig } from "../core/model.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
-import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
+import { ACTIVATION_PENDING, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
 import { CleanupError, type AgentApplyDeps, type ApplyEnrollment, type ApprovedAgentPlan, type FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
@@ -44,7 +44,7 @@ import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBran
 import type { AgentArch, ReleaseManifest } from "./types.js";
 import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
-  ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, trust } from "./worker-contract.js";
@@ -522,7 +522,18 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // The run's own Worker pass: approved deploys only; every other agent entry, a held node's or a not yet quiesced
     // removal's, carried from the active slot as it is; retirement only with every node's counter bump committed first.
     const operator = { origin, readToken, fetch: ctx.fetch };
-    const serving = await uploader.serving().catch(() => undefined);
+    let serving = await uploader.serving().catch(() => undefined);
+    // Settle every pending activation that landed, whichever run or approval began it (U3): an edge one on the Worker's
+    // readback, a host cohort also on each switched member's fresh authenticated heartbeat. Before the Worker pass, so
+    // the pass sees it committed; after it again, for one the pass resent. Anything unproven stays pending, fails its row.
+    const heartbeat = operatorHeartbeat({ ...operator, now, sleep: ctx.sleep });
+    const settle = async (current: ServingWorker | undefined) => settleLandedActivations({
+      pending: await session.journal.pending(), serving: current, status: operatorStatus(operator), heartbeat, now,
+      agents: async (service) => ((await s.read(rolloutFile(service))) as { agents?: Record<string, ApplyEnrollment> } | undefined)?.agents ?? {},
+      held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined),
+      settle: (input) => session.settleLanded(input),
+    });
+    const notes = new Map(await settle(serving));
     const slots = await readWorkerSlots(serving, operatorStatus(operator));
     let config: WorkerConfigV1;
     try {
@@ -545,13 +556,30 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
       approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
+    // The deployer's hold-out, minus a node held only because its service's activation is pending: the pass may resend
+    // that activation (the same slot this approval desires), and the service itself is left out of the proposal.
+    const deployHoldOut = new Set([...inputs.holdOut, ...holds.keys(),
+      ...[...intent.holds].filter(([, why]) => why !== ACTIVATION_PENDING).map(([node]) => node)].filter((n) => !removing.has(n)));
+    const resendable = (service: string, entry: ServiceConfig) => {
+      const want = config.services.find((x) => x.service === service);
+      return !!want && sameContent(entry, want);
+    };
     const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>, journal = session.journal) =>
       createWorkerDeployer({ ...deployDeps, journal, committed, holdOut }).deployWorker(i.source, desiredConfig);
+    const deployMain = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>) =>
+      createWorkerDeployer({ ...deployDeps, journal: fence.journal, committed, holdOut: deployHoldOut, resendable }).deployWorker(i.source, desiredConfig);
+    // Receipts read afresh: a row settled above is committed now.
+    const receipts = await committedReceipts(s).catch(() => session.committed);
     const worker = fence.worker(retiring.size
-      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deploy({ ...proposal,
+      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deployMain({ ...proposal,
         tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) },
-        session.committed, fence.journal))
-      : await deploy(proposal, session.committed, fence.journal));
+        receipts))
+      : await deployMain(proposal, receipts));
+    // A row the pass resent and the Worker now reads back active: settle it the same way.
+    if ((await session.journal.pending().catch(() => [])).length) {
+      serving = await uploader.serving().catch(() => undefined);
+      for (const [service, note] of await settle(serving)) notes.set(service, note);
+    }
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
     // Frozen: every outstanding activation except exactly those the main pass's worker.activate began in this run (each
@@ -570,7 +598,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       },
       now,
       transportEvidence: (reply) => remote.transportEvidence(reply),
-      heartbeat: operatorHeartbeat({ ...operator, now, sleep: ctx.sleep }),
+      heartbeat,
       worker,
       inventory: session.inventory,
       cleanup: removalCleanup({ credentials: store, deploy, committed: () => committedReceipts(s), held: holdOut,
@@ -578,7 +606,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
     return { deps, remote, triggers: { due, held: heldTriggers, after },
-      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services }, ...(skip.size ? { skip } : {}) };
+      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services, notes },
+      ...(skip.size ? { skip } : {}) };
   }
 
   return { missing, inventory, applier, ...gate, ...transport };
@@ -784,6 +813,70 @@ export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent,
     skip.set(node, `held: its service's cohort is held at apply time${by.length ? `: ${by.join(", ")} changed between the plan and the apply` : ""}`);
   }
   return { intent, skip };
+}
+
+/**
+ * Settles each pending activation that landed, whichever run or approval journaled it (a cancelled run, a timed-out
+ * close-out resent since). Affirmative evidence only, failing closed: the Worker's own status shows exactly the row's
+ * slot active with no candidate, and that slot's hash is the serving bindings' (slotHash); then each member the row
+ * switched (a journal entry with its transition) is free of any hold, and beats now with its candidate pair, an
+ * authenticated heartbeat after this check began and after its switch started. An edge row has no member. The journal
+ * (settleLanded) checks the exact pending row and cohort again. Returns, per pending service, "settled" or why not.
+ */
+export async function settleLandedActivations(o: {
+  pending: readonly PendingActivation[];
+  serving: ServingWorker | undefined;
+  status: (service: string) => Promise<Record<string, unknown> | undefined>;
+  heartbeat: AgentApplyDeps["heartbeat"];
+  agents: (service: string) => Promise<Readonly<Record<string, ApplyEnrollment>>>;
+  held: (node: string) => string | undefined;
+  settle: (input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: null };
+    members: { node: string; expected: NonNullable<ApplyEnrollment["transition"]>; entry: ApplyEnrollment }[] }) => Promise<string>;
+  now: () => number;
+}): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const row of o.pending) {
+    const { service } = row;
+    const raw = await o.status(service).catch(() => undefined);
+    const st = parseStatus(raw);
+    if (!st) { out.set(service, "the Worker status could not be read"); continue; }
+    const slot = o.serving?.config.services.find((x) => x.service === service && x.generation === row.generation);
+    if (st.generation !== row.generation || st.activeHash !== row.hash || st.candidate !== null || !o.serving || !slot ||
+        slotHash(o.serving, slot) !== row.hash) {
+      out.set(service, "the activation has not landed");
+      continue;
+    }
+    const agents = await o.agents(service).catch(() => undefined);
+    if (!agents) { out.set(service, "Monitoring state could not be read"); continue; }
+    const switched = Object.entries(agents).filter(([, e]) => e.transition?.generation === row.generation);
+    const beats = raw?.["heartbeats"];
+    const members: Parameters<typeof o.settle>[0]["members"] = [];
+    let why: string | undefined;
+    for (const [node, e] of switched) {
+      const held = o.held(node);
+      if (held) { why = `${node} is held (${held})`; break; }
+      const { candidate, startedAt } = e.transition!;
+      const seen = beats && typeof beats === "object" ? (beats as Record<string, unknown>)[node] : undefined;
+      const bootId = seen && typeof seen === "object" && (seen as Record<string, unknown>)["version"] === candidate.version &&
+        (seen as Record<string, unknown>)["configHash"] === candidate.configHash ? (seen as Record<string, unknown>)["bootId"] : undefined;
+      if (typeof bootId !== "string") { why = `${node} has no heartbeat of its candidate`; break; }
+      const ready = { version: candidate.version, configHash: candidate.configHash, bootId, active: true };
+      const after = o.now();
+      const hb = await o.heartbeat({ node, service, ready, after, deadline: after + HEARTBEAT_DEADLINE_MS }).catch(() => undefined);
+      if (!hb || hb.authenticated !== true || hb.node !== node || hb.service !== service || hb.bootId !== bootId ||
+          hb.version !== candidate.version || hb.configHash !== candidate.configHash || !(hb.at > after) || !(hb.at > startedAt)) {
+        why = `${node} has no fresh authenticated heartbeat of its candidate`;
+        break;
+      }
+      members.push({ node, expected: e.transition!, entry: { managed: true, service, credentialGeneration: e.credentialGeneration,
+        deployed: { version: candidate.version, configHash: candidate.configHash }, ready,
+        heartbeat: { version: candidate.version, configHash: candidate.configHash, bootId, at: hb.at, authenticated: true } } });
+    }
+    if (why) { out.set(service, why); continue; }
+    const result = await o.settle({ row, worker: { generation: row.generation, activeHash: row.hash, candidate: null }, members }).catch(() => "unknown");
+    out.set(service, result === "committed" ? "settled" : `the journal did not settle it (${result})`);
+  }
+  return out;
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */

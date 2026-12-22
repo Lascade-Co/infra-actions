@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { ACTIVATION_PENDING, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { buildDesired } from "../../src/core/desired.js";
 import type { InfraConfig } from "../../src/core/model.js";
@@ -1929,31 +1929,66 @@ describe("the production applier", () => {
         const cancelled = await h.planApply(sha, infra, base);
         expect(cancelled.result!.applied).toEqual([]);
         expect(cancelled.result!.failed.map((f) => [f.op.kind, f.error])).toEqual([["monitoring-worker",
-          `activation pending: still unresolved after this run (journal); see the runbook's "If an agent rollout stops midway"`]]);
+          `activation pending: still unresolved after this run (the journal did not settle it (unknown)); see the runbook's "If an agent rollout stops midway"`]]);
         expect(await journalOf(h)).toMatchObject({ pending: { generation: 1 } });
         delete h.state.beforeCommit;
-        // A later commit's apply cannot commit another approval's activation: its row fails, naming it, the journal
-        // keeps the row and nothing is written.
+        // main has moved on: a later commit's apply (the only kind apply.yml runs) names the activation it resumes and
+        // settles it from the Worker's own readback: no second upload or activation.
         h.events.length = 0;
         const later = await h.planApply(sha2, infra, infra);
         expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
-        expect(later.result!.applied).toEqual([]);
-        expect(later.result!.failed.map((f) => f.error)).toEqual([`activation pending: still unresolved after this run (activated); see the runbook's "If an agent rollout stops midway"`]);
-        expect(await journalOf(h)).toMatchObject({ pending: { generation: 1, approvedSha: sha } });
-        expect(h.events).toEqual([]);
-        // The re-run of the same approval: no agent op, and the plan names the activation it resumes.
-        h.events.length = 0;
-        const resumed = await h.planApply(sha, infra, base);
-        expect(triggers(resumed.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
-        expect(resumed.result!.failed).toEqual([]);
-        expect(resumed.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
-        // Settled from the Worker's own readback: no second upload or activation.
+        expect(later.result!.failed).toEqual([]);
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
         expect(h.events.filter((e) => e.startsWith("worker"))).toEqual([]);
         const j = await journalOf(h);
-        expect(j).toMatchObject({ committed: { generation: 1 } });
+        expect(j).toMatchObject({ committed: { generation: 1, approvedSha: sha } });
         expect(j!.pending).toBeUndefined();
-        // Settled: the next plan has nothing to do.
-        expect(triggers((await h.planApply(sha, infra, infra, { mode: "check" })).plan.ops)).toEqual([]);
+        // Settled: the next plan has nothing to do, and nothing is held.
+        const after = await h.planApply(sha2, infra, infra, { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(after.plan.ops.some((op) => /activation pending/.test(op.reason))).toBe(false);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    /** The cohort commit's write is dropped, as when the runner is cancelled after the Worker activated the cohort. */
+    const cancelCommit = (h: Awaited<ReturnType<typeof harness>>) => {
+      h.state.beforeCommit = (staged) => {
+        const t = staged.get(`rollout/${shop}.json`);
+        if (t && JSON.parse(t).committed) throw new Error("cancelled");
+      };
+    };
+    const held = (ops: readonly PlanOp[]) => ops.filter((op) => op.kind === "agent-installation" && /^held: /.test(op.reason)).map((op) => op.key);
+    const heldFor = (ops: readonly PlanOp[]) => ops.filter((op) => op.kind === "agent-installation").map((op) => [op.key, op.reason]);
+
+    it("a service with agents cancelled after its activation landed: a later commit's apply settles the cohort on its agents' evidence", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        cancelCommit(h);
+        const cancelled = await h.planApply(sha, head(), head(names));
+        expect(cancelled.result!.applied).toEqual([]);
+        expect(await journalOf(h)).toMatchObject({ pending: { generation: 1, approvedSha: sha } });
+        expect(Object.values((await journalOf(h))!.agents).every((e) => e.transition)).toBe(true);
+        delete h.state.beforeCommit;
+        // The next commit: the service's agents are held for the pending activation, and its Worker row resumes it.
+        h.events.length = 0;
+        const later = await h.planApply(sha2, head(), head());
+        expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
+        expect(heldFor(later.plan.ops)).toEqual(names.map((n) => [n, expect.stringContaining(`held: ${ACTIVATION_PENDING}`)]));
+        expect(later.result!.failed).toEqual([]);
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        // No SSH and no Worker write: the Worker's readback and each agent's fresh authenticated heartbeat settle it.
+        expect(h.events.filter((e) => e.startsWith("ssh") || (e.startsWith("worker") && e !== "worker upload" && e !== "worker promote"))).toEqual([]);
+        const j = (await journalOf(h))!;
+        expect(j.pending).toBeUndefined();
+        expect(j).toMatchObject({ committed: { generation: 1, approvedSha: sha } });
+        for (const n of names) expect(j.agents[n]).toMatchObject({ deployed: { version: "1.2.3" }, ready: { active: true }, heartbeat: { authenticated: true } });
+        for (const n of names) expect(j.agents[n]!.transition).toBeUndefined();
+        // Green from here: nothing held, nothing to do.
+        const after = await h.planApply(sha2, head(), head(), { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);
       });
     });

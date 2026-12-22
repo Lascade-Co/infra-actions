@@ -21,8 +21,9 @@ import type { ActivationJournal, DeployResult, PendingActivation } from "../../s
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
-  TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
+  settleLandedActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
+import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, sha, shop, tokenId, workerName } from "./fake-transport.js";
 import { INSTALLER_HOLDS } from "../../src/cloudflare/installer-inventory.js";
@@ -1072,5 +1073,72 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     // Worker pass retires a service only with its agents' removals, which carry it (an edge-only one is not retired).
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
+  });
+});
+
+describe("settleLandedActivations: a landed activation settled on affirmative evidence only", () => {
+  const node = workerName(1);
+  const service = shop;
+  const pair = { version: "1.2.3", configHash: "c".repeat(64) };
+  const slot = { service, generation: 4, mode: "shadow", nodes: [{ node, ...pair }] };
+  const verifiers = [{ service, generation: 4, node, sha256: "d".repeat(64) }];
+  const hash = createHash("sha256").update(canonicalJson({ ...slot, verifiers: { [node]: "d".repeat(64) } })).digest("hex");
+  const serving = { versionId: "v", config: { v: 1, services: [slot], tombstones: [] }, verifiers } as never;
+  const row: PendingActivation = { service, generation: 4, hash, previous: 3, previousHash: "e".repeat(64), approvedSha: sha };
+  const startedAt = 1_000;
+  const agent = (): ApplyEnrollment => ({ managed: true, service, credentialGeneration: 1,
+    transition: { generation: 4, startedAt, candidate: pair } } as ApplyEnrollment);
+  const status = (over: Record<string, unknown> = {}) => ({ installed: true, generation: 4, highWater: 4, activeHash: hash, candidate: null,
+    heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } }, ...over });
+  const beat = (over: Record<string, unknown> = {}) => ({ node, service, ...pair, bootId: "boot-1", at: 5_001, authenticated: true as const, ...over });
+
+  async function settle(o: { status?: Record<string, unknown> | undefined; beat?: ReturnType<typeof beat> | undefined; held?: string;
+    agents?: Record<string, ApplyEnrollment>; serving?: unknown; result?: string } = {}) {
+    const settled: unknown[] = [];
+    const out = await settleLandedActivations({
+      pending: [row], serving: ("serving" in o ? o.serving : serving) as never,
+      status: async () => ("status" in o ? o.status : status()),
+      heartbeat: async () => ("beat" in o ? o.beat : beat()) as never,
+      agents: async () => o.agents ?? { [node]: agent() },
+      held: () => o.held, now: () => 5_000,
+      settle: async (input) => { settled.push(input); return o.result ?? "committed"; },
+    });
+    return { note: out.get(service), settled };
+  }
+
+  it("settles a landed host cohort with each switched member's candidate pair and fresh authenticated heartbeat", async () => {
+    const { note, settled } = await settle();
+    expect(note).toBe("settled");
+    expect(settled).toEqual([{ row, worker: { generation: 4, activeHash: hash, candidate: null }, members: [{ node, expected: agent().transition,
+      entry: { managed: true, service, credentialGeneration: 1, deployed: pair, ready: { ...pair, bootId: "boot-1", active: true },
+        heartbeat: { ...pair, bootId: "boot-1", at: 5_001, authenticated: true } } }] }]);
+  });
+
+  it("settles a landed edge row (no switched member) on the Worker's readback alone", async () => {
+    const { note, settled } = await settle({ agents: {} });
+    expect(note).toBe("settled");
+    expect(settled).toMatchObject([{ members: [] }]);
+  });
+
+  it.each([
+    ["the status is unreadable", { status: undefined }, "the Worker status could not be read"],
+    ["a candidate is still prepared", { status: status({ highWater: 5, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 1, heartbeats: {} } }) }, "the activation has not landed"],
+    ["another generation is active", { status: status({ generation: 3, activeHash: "e".repeat(64) }) }, "the activation has not landed"],
+    ["the active hash differs", { status: status({ activeHash: "f".repeat(64) }) }, "the activation has not landed"],
+    ["the serving bindings are unknown", { serving: undefined }, "the activation has not landed"],
+    ["the serving slot hashes otherwise", { serving: { ...(serving as object), verifiers: [] } }, "the activation has not landed"],
+    ["a member is held", { held: "frozen" }, `${node} is held (frozen)`],
+    ["a member's last beat is of another pair", { status: status({ heartbeats: { [node]: { ...pair, configHash: "0".repeat(64), bootId: "boot-1", at: 2_000, features: [] } } }) }, `${node} has no heartbeat of its candidate`],
+    ["a member has no fresh heartbeat", { beat: undefined }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is unauthenticated", { beat: beat({ authenticated: false }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is stale", { beat: beat({ at: 5_000 }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is of another boot", { beat: beat({ bootId: "boot-2" }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the heartbeat is of another pair", { beat: beat({ configHash: "0".repeat(64) }) }, `${node} has no fresh authenticated heartbeat of its candidate`],
+    ["the journal refuses", { result: "not-committed" }, "the journal did not settle it (not-committed)"],
+  ] as const)("never settles when %s", async (_name, o, why) => {
+    const { note, settled } = await settle(o as never);
+    expect(note).toBe(why);
+    if (why.startsWith("the journal")) expect(settled).toHaveLength(1);
+    else expect(settled).toEqual([]);
   });
 });

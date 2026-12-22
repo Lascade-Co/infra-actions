@@ -731,12 +731,35 @@ describe("buildAgentAllowlist", () => {
       ["frozen", (f: Input) => { f.frozen.add(shop); }, "agent is outside the ready, allowed installer scope"],
       // A service with an unresolved Worker activation names that cause, not a scope problem.
       ["pending", (f: Input) => { f.pendingServices.add(shop); }, ACTIVATION_PENDING],
+      // Frozen and pending: the frozen fence is kept (the pending reason never hides it).
+      ["frozen and pending", (f: Input) => { f.frozen.add(shop); f.pendingServices.add(shop); }, "monitoring cohort member is frozen or not provisioned"],
     ] as const)("keeps its own reason for a %s node on its recorded instance", (_name, mutate, reason) => {
       const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
       mutate(f);
       const result = ready(f);
       expect(result.holds.get(shop)).toBe(reason);
       expect(result.ops).toEqual([]);
+    });
+
+    it("names the pending activation for a member its pending activation switched, so the Worker pass may resend and settle it", () => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.pendingServices.add(shop);
+      expect(ready(f).holds.get(shop)).toBe(ACTIVATION_PENDING);
+      // Without a pending activation, an unfinished switch stays an unresolved recovery.
+      f.pendingServices.delete(shop);
+      expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
+    });
+
+    it.each([
+      ["frozen", (f: Input) => { f.frozen.add(shop); }, "monitoring cohort member is frozen or not provisioned"],
+      ["unowned", (f: Input) => { f.inventory.entries.get(shop)!.managed = false; }, "agent ownership, service or recovery is unresolved"],
+    ] as const)("never lets the pending-activation reason hide that a %s node is also held for another reason", (_name, mutate, reason) => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.pendingServices.add(shop);
+      mutate(f);
+      expect(ready(f).holds.get(shop)).toBe(reason);
     });
 
     describe("a retained-data marker re-opted in behind a new instance", () => {

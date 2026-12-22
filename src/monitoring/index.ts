@@ -75,7 +75,9 @@ export interface BuiltApplier {
     after(): Promise<{ pending: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }> }>;
   };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
-  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string }> };
+  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string }>;
+    /** Per pending service: "settled" (its landed activation was recorded) or why it was not. */
+    notes?: ReadonlyMap<string, string> };
 }
 
 /** Observed agent state plus the reason this run holds every row. Per-node holds are AgentObserved.holds:
@@ -196,11 +198,13 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
 
 function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>): "done" | { held: string } | { error: string } {
   const rollout = pass?.services.get(service);
-  const detail = pass?.reason ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
+  const detail = pass?.notes?.get(service) ?? pass?.reason ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
   if (pending.has(service)) {
     return { error: `activation pending: still unresolved after this run (${detail}); see the runbook's "If an agent rollout stops midway"` };
   }
   if (!pass) return { error: "the Worker pass did not run" };
+  // Its landed activation was recorded in this run, on the Worker's readback and its members' evidence.
+  if (pass.notes?.get(service) === "settled") return "done";
   if (pass.outcome === "failed") return { error: `the Worker pass failed (${pass.reason ?? "worker"})` };
   if (rollout?.state === "refused") {
     return rollout.reason === "held" ? { held: "held: the Worker pass held this service" } : { error: `the Worker refused this service (${rollout.reason ?? "refused"})` };
