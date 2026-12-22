@@ -3,8 +3,10 @@
 
 import { describe, expect, it } from "vitest";
 import { WAF_RULE_DESCRIPTION } from "../../src/core/constants.js";
-import { hostsOfExpression, WAF_PATH_TEST, wafExpression } from "../../src/cloudflare/waf.js";
-import { type Call, changes, droplet, FakeCloudflare, planOnly, run, type RunResult, Z_COM, Z_NET } from "./fake.js";
+import { hostsOfExpression, loginPathHosts, WAF_PATH_TEST, wafExpression } from "../../src/cloudflare/waf.js";
+import { buildDesired } from "../../src/core/desired.js";
+import type { WorkerFile } from "../../src/core/model.js";
+import { type Call, changes, droplet, FakeCloudflare, planOnly, run, type RunResult, testAccount, Z_COM, Z_NET } from "./fake.js";
 
 const SHOP = "shop.example.com";
 const BLOG = "blog.example.com";
@@ -81,6 +83,45 @@ describe("which hostnames are in the rule", () => {
     g.frozen.add(BLOG);
     expect(wafOps(await run(g))).toEqual([]);
     expect(g.waf[Z_COM]).toBeUndefined();
+  });
+});
+
+describe("which Worker hostnames are in the rule", () => {
+  /** A Worker with a public root and the given rule on /ops, on every one of its hostnames. */
+  const worker = (name: string, hostnames: string[], over: Partial<WorkerFile> = {}): WorkerFile => ({
+    name,
+    owners: ["admins"],
+    hostnames,
+    access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],
+    frozen: false,
+    ...over,
+  });
+  const hostsFor = (zones: string[], ...files: WorkerFile[]) => {
+    const workers = files.map((file) => ({ file, source: `workers/${file.name}.yaml` }));
+    const desired = buildDesired({ account: testAccount(), profiles: {}, droplets: [], workers }, []);
+    return Object.fromEntries(loginPathHosts(desired, [], zones));
+  };
+
+  it("takes a login path's hostnames in their own zone: one level, the bare zone name and two levels deep", () => {
+    const files = [worker("site-web", ["www.example.com", "example.com", "a.b.example.com"]), worker("shop-web", ["www.example.net"])];
+    expect(hostsFor(["example.com", "example.net"], ...files)).toEqual({
+      "example.com": ["a.b.example.com", "example.com", "www.example.com"],
+      "example.net": ["www.example.net"],
+    });
+    // A zone the run did not observe has no rule to put them in.
+    expect(hostsFor(["example.net"], ...files)).toEqual({ "example.net": ["www.example.net"] });
+  });
+
+  it('leaves out a frozen Worker, a login only on "/" and paths open without a login', () => {
+    const only = (path: string, who: string) => ({ access: [{ pattern: "*", rules: [{ path, who: [who] }] }] });
+    expect(
+      hostsFor(
+        ["example.com"],
+        worker("cold", ["cold.example.com"], { frozen: true }),
+        worker("root", ["root.example.com"], only("/", "staff")),
+        worker("open", ["open.example.com"], only("/hooks", "ip:198.51.100.0/24")),
+      ),
+    ).toEqual({});
   });
 });
 

@@ -114,6 +114,15 @@ describe("check.yml", () => {
   });
 });
 
+describe("the Workers token", () => {
+  it("only apply.yml has it, and only its Apply step", async () => {
+    const uses = async (f: string) => (await steps(f)).filter((s) => secretsOf(s).some((v) => v.includes("CF_WORKERS_TOKEN"))).map((s) => s.name);
+    expect(await uses("apply.yml")).toEqual(["Apply"]);
+    expect(await uses("check.yml")).toEqual([]);
+    expect(await uses("drift.yml")).toEqual([]);
+  });
+});
+
 describe("ui-deploy-hook.sh", () => {
   it("never prints the hook URL", async () => {
     const text = await readFile(fileURLToPath(new URL("../.github/scripts/ui-deploy-hook.sh", import.meta.url)), "utf8");

@@ -85,6 +85,8 @@ const oneLevel = (h: string, zone: string) => !h.slice(0, h.length - zone.length
  *    builds a path login app on.
  *  - Never a frozen droplet's (frozen: no change), and only names a site can have (in an account
  *    zone, one level under it, not ssh-/vpc-).
+ * A Worker's hostname is in its own zone's list when its rules have such a path: at any depth and
+ * the bare zone name too, never a frozen Worker's, and only in a zone the run observed.
  */
 export function loginPathHosts(desired: DesiredState, sites: readonly WebSitePlan[], zoneNames: readonly string[]): Map<string, string[]> {
   const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
@@ -104,6 +106,13 @@ export function loginPathHosts(desired: DesiredState, sites: readonly WebSitePla
     const f = flattenName(h, zoneNames);
     if (!f.ok || !oneLevel(h, f.zone)) continue;
     byZone.set(f.zone, [...(byZone.get(f.zone) ?? []), h]);
+  }
+  for (const w of desired.workers) {
+    if (w.frozen) continue;
+    for (const { hostname, zone, access } of w.hosts) {
+      if (!zoneNames.includes(zone) || !HOST_RE.test(hostname) || !access.some((a) => a.norm !== "" && a.needsLogin)) continue;
+      byZone.set(zone, [...new Set([...(byZone.get(zone) ?? []), hostname])]);
+    }
   }
   for (const list of byZone.values()) list.sort();
   return byZone;
