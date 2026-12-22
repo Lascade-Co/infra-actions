@@ -9,11 +9,12 @@ import type { ModulePlan, PlanOp, RunMode } from "../../src/core/plan.js";
 import { observeWorkers } from "../../src/workers/observe.js";
 import { PHASE } from "../../src/workers/phase.js";
 import type { LoginInput, planLogins } from "../../src/workers/logins.js";
-import { noLogins, planWorkers } from "../../src/workers/plan.js";
+import { planWorkers } from "../../src/workers/plan.js";
 import { Z_COM, Z_NET } from "../cloudflare/fake.js";
 import { ctxFor, desiredWith, FakeWorkers, site, worker } from "./fake.js";
 
 type Logins = typeof planLogins;
+const noLogins: Logins = () => ({ ops: [], unchanged: 0, diagnostics: [], held: new Set(), waitFor: new Map() });
 
 const WWW = "www.example.com";
 const SITE = worker({ hostnames: [WWW] });
@@ -399,7 +400,7 @@ describe("joining the login planner", () => {
     let seen: LoginInput | undefined;
     const head = [worker({ hostnames: ["new.example.com"] }), worker({ name: "other" }), worker({ name: "third", frozen: true })];
     f.addWorker("third");
-    await plan({ head, base: [SITE], logins: (i) => noLogins((seen = i)) });
+    await plan({ head, base: [SITE], logins: (i) => ((seen = i), noLogins(i)) });
     expect([...seen!.detaching]).toEqual([WWW]);
     expect(seen!.level("site-web")).toBe("warning");
     expect(seen!.level("site-web", "new.example.com")).toBe("error");
@@ -457,8 +458,68 @@ describe("joining the login planner", () => {
     f.attach("site-web", WWW);
     f.attach("site-web", "p.example.com", { enabled: false, previews_enabled: true });
     let seen: LoginInput | undefined;
-    const p = await plan({ head: [EMPTY], base: [SITE], logins: (i) => noLogins((seen = i)) });
+    const p = await plan({ head: [EMPTY], base: [SITE], logins: (i) => ((seen = i), noLogins(i)) });
     expect(seen!.detaching.size).toBe(0);
+    expect(p.ops).toEqual([]);
+  });
+});
+
+describe("a removal its Worker's problem holds back", () => {
+  const taken = () => record("CNAME", "new.example.com");
+  const withNew = (over: Partial<WorkerFile> = {}) => worker({ hostnames: ["new.example.com"], ...over });
+
+  it("is an error naming the warning to fix, on the pull request only", async () => {
+    f.attach("site-web", WWW);
+    taken();
+    const base = [withNew({ hostnames: ["new.example.com", WWW] })];
+    const p = await plan({ head: [withNew()], base });
+    expect(problems(p)).toEqual(["warning hostname-taken", "error worker-removal-held"]);
+    expect(p.diagnostics[1]).toMatchObject({ file: "workers/site-web.yaml", message: expect.stringMatching(/www\.example\.com.*hostname-taken/) });
+    expect(p.ops).toEqual([]);
+    // Merged, and without a base.
+    for (const later of [[withNew()], undefined]) expect(problems(await plan({ head: [withNew()], base: later }))).toEqual(["warning hostname-taken"]);
+  });
+
+  it("names a login problem too", async () => {
+    f.attach("site-web", WWW);
+    const problem = { level: "warning", code: "worker-access-unresolved", message: "stub", file: "workers/site-web.yaml" } as const;
+    const logins = stub({ held: new Set(["site-web"]), diagnostics: [{ ...problem, code: "worker-login-kept" }, problem] });
+    const held = (await plan({ head: [EMPTY], base: [SITE], logins })).diagnostics.find((d) => d.code === "worker-removal-held")!;
+    expect(held.message).toContain("worker-access-unresolved");
+    expect(held.message).not.toContain("worker-login-kept");
+  });
+
+  it("adds nothing to an error, or to a file that is frozen now", async () => {
+    f.attach("site-web", WWW);
+    expect(problems(await plan({ head: [], base: [SITE] }))).toEqual(["error removed-worker-exists"]);
+    taken();
+    const base = [withNew({ hostnames: ["new.example.com", WWW] })];
+    expect(problems(await plan({ head: [withNew({ frozen: true })], base }))).toEqual(["warning hostname-taken"]);
+  });
+});
+
+describe("a Worker whose workers.dev name Cloudflare doesn't say", () => {
+  const without = async (head: WorkerFile[], base?: WorkerFile[]) => {
+    const desired = desiredWith({ workers: head, ...(base ? { base } : {}) });
+    const observed = await observeWorkers(ctxFor(f), desired);
+    delete observed.workers[0]!.devHost;
+    return planWorkers(desired, observed, "check");
+  };
+
+  it("holds only itself, and keeps a login that may be on its name", async () => {
+    f.ownLogin("site-web.team.workers.dev");
+    const head = [SITE, worker({ name: "other", hostnames: ["o.example.com"] })];
+    const p = await without(head);
+    expect(problems(p)).toEqual(["warning worker-no-dev-name"]);
+    expect(p.ops.map((o) => [o.worker, o.key])).toEqual([["other", "other.team.workers.dev"], ["other", "o.example.com"]]);
+    expect(problems(await without(head, []))).toContain("error worker-no-dev-name");
+  });
+
+  it("is skipped without a file, and its login is kept", async () => {
+    f.ownLogin("site-web.team.workers.dev");
+    f.ownLogin("other.team.workers.dev");
+    const p = await without([worker({ name: "other" })]);
+    expect(problems(p)).toEqual(["warning worker-login-kept"]);
     expect(p.ops).toEqual([]);
   });
 });

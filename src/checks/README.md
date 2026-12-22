@@ -106,6 +106,8 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `droplet-file-removed` | warning | the removed file |
 | `profile-changed` | info | `profile` |
 
+The codes that need the live Workers (`worker-not-found`, `worker-removal-held`, `worker-no-dev-name` and the rest) come from the workers module: [`src/workers/README.md`](../workers/README.md#diagnostic-codes).
+
 The loader keeps no YAML positions in `InfraConfig`, so these diagnostics have `file` and `path` but no `line`.
 
 **Not checked:** a swarm member's advertise address. The API doesn't show it, so the tool can't tell whether a member advertises a public address. Check it by hand (`docker node inspect`).

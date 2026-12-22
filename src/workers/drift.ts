@@ -13,14 +13,13 @@ import { workersInUse, type LiveWorker, type WorkersObserved } from "./observe.j
  * destination (Cloudflare documents that public destinations take precedence over worker ones).
  */
 function specificity(app: AccessApp, w: LiveWorker): number | undefined {
-  if (app.type !== "self_hosted") return undefined;
+  if (app.type !== "self_hosted" || !w.devHost) return undefined;
   const host = w.devHost.toLowerCase();
   // A destination with a path covers only a part of the name.
   const ranks = appDestinations(app)
     .filter((d) => !d.includes("/") && coversHost(d, host))
     .map((d) => (d === host ? Infinity : d.length));
-  // Cloudflare's worker destinations carry a worker_id, which AccessApp leaves out.
-  if ((app.destinations ?? []).some((d) => d.type === "worker" && (d as { worker_id?: string }).worker_id === w.id)) ranks.push(0);
+  if ((app.destinations ?? []).some((d) => d.type === "worker" && d.worker_id === w.id)) ranks.push(0);
   return ranks.length ? Math.max(...ranks) : undefined;
 }
 

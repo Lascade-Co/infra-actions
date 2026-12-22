@@ -58,7 +58,7 @@ describe("applyWorkers", () => {
   it("logins first, then the hostname, each with its own token and the body as planned", async () => {
     const f = fake();
     // Out of phase order on purpose; within a phase the given order is kept.
-    const ops = [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("access-app", `${HOST}/b`, { phase: PHASE.open }), make("access-app", HOST), make("access-app", `${HOST}/a`)];
+    const ops = [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("access-app", `${HOST}/b`, { phase: PHASE.gate }), make("access-app", HOST), make("access-app", `${HOST}/a`)];
     const r = await applyWorkers(ctx(f), ops);
     expect(r.module).toBe("workers");
     expect(r.failed).toEqual([]);
@@ -228,7 +228,7 @@ describe("applyWorkers", () => {
     ["an app delete with no id", make("access-app", HOST, { action: "delete" }), "no id"],
   ])("throws on %s before writing anything", async (_, bad, message) => {
     const f = fake();
-    await expect(applyWorkers(ctx(f), [make("access-app", "docs.example.com", { phase: PHASE.open }), bad])).rejects.toThrow(message);
+    await expect(applyWorkers(ctx(f), [make("access-app", "docs.example.com", { phase: PHASE.gate }), bad])).rejects.toThrow(message);
     expect(f.writes()).toEqual([]);
   });
 

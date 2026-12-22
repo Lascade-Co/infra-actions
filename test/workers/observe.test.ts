@@ -115,9 +115,24 @@ describe("observeWorkers", () => {
     await expect(observeWorkers(ctxFor(f), unattached())).rejects.toThrow("no zone example.com");
   });
 
-  it("names a Worker that has no workers.dev url", async () => {
-    const body = '{"success":true,"result":[{"id":"worker-1","name":"no-url","subdomain":{"enabled":false,"previews_enabled":false}}]}';
-    await expect(observeWorkers(answering(new FakeWorkers(), "/workers/workers", body), one)).rejects.toThrow("Worker no-url has no workers.dev url");
+  it("passes on a Worker with no workers.dev url without one", async () => {
+    const body = '{"success":true,"result":[{"id":"worker-1","name":"no-url","subdomain":{"enabled":false,"previews_enabled":false}},{"id":"worker-2","name":"bare"}]}';
+    const o = await observeWorkers(answering(new FakeWorkers(), "/workers/workers", body), one);
+    expect(o.workers).toEqual(["no-url", "bare"].map((name, i) => ({ id: `worker-${i + 1}`, name, devOn: false, previewsOn: false, routes: [] })));
+  });
+
+  it("reads the records of unattached hostnames that have a login, and fails with that read", async () => {
+    const f = new FakeWorkers();
+    f.addWorker("site-web");
+    f.attach("site-web", "a.example.com");
+    for (const place of ["a.example.com", "old.example.com", "old.example.com/ops", "site-web.team.workers.dev", "x.elsewhere.test"]) f.ownLogin(place);
+    f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: "hand.example.com" });
+    f.addDns({ id: "dns-old", zone_id: Z_COM, name: "old.example.com", type: "A", content: "192.0.2.1" });
+    const o = await observeWorkers(ctxFor(f), one);
+    expect(o.records).toMatchObject({ "old.example.com": [{ id: "dns-old" }] });
+    expect(Object.keys(o.records)).toEqual(["old.example.com"]);
+    f.failWhen((c) => c.path.endsWith("/dns_records"));
+    await expect(observeWorkers(ctxFor(f), one)).rejects.toThrow("HTTP 500");
   });
 
   it("passes a preview-only domain through and looks up no record for it", async () => {

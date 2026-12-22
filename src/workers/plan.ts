@@ -11,20 +11,11 @@ import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
 import { desiredWorkers, type DesiredWorker } from "./desired.js";
-import { coversHost } from "./hosts.js";
-import { type LoginInput, type LoginPlan, planLogins } from "./logins.js";
-import type { WorkerDomain, WorkersObserved } from "./observe.js";
+import { depsOf, refOf } from "./deps.js";
+import { servesHost } from "./hosts.js";
+import { planLogins } from "./logins.js";
+import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
-
-export const noLogins = (_: LoginInput): LoginPlan => ({ ops: [], unchanged: 0, diagnostics: [], held: new Set(), waitFor: new Map() });
-
-/** Record types that send a name's traffic somewhere; MX, TXT and the rest live beside a custom domain. */
-const ADDRESS_TYPES = new Set(["A", "AAAA", "CNAME"]);
-
-/** The host part of a route pattern (scheme and path ignored) covers the hostname. */
-function routeServes(pattern: string, hostname: string): boolean {
-  return coversHost(lc(pattern).replace(/^[^/]*:\/\//, "").split("/")[0]!, hostname);
-}
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -44,10 +35,10 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
 }
 
-const refOf = (op: PlanOp) => `${op.kind} ${op.key}`;
-const depsOf = (op: PlanOp): string[] => (op.ids?.deps ? (JSON.parse(op.ids.deps) as string[]) : []);
+/** Warnings about a Worker that don't hold it. */
+const NOT_HOLDING = new Set(["worker-login-kept", "worker-hostname-unlisted"]);
 
-export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: (i: LoginInput) => LoginPlan = planLogins): ModulePlan {
+export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
   const head = new Map(desired.workers.map((w) => [w.name, w]));
   const base = new Map((desired.baseWorkers ?? []).map((w) => [w.file.name, w]));
   const live = new Set(observed.workers.map((w) => w.name));
@@ -98,6 +89,16 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       continue;
     }
 
+    if (!observed.workers.find((x) => x.name === w.name)?.devHost) {
+      hold(w.name, {
+        level: level(w.name),
+        code: "worker-no-dev-name",
+        file: w.source,
+        path: "name",
+        message: `Cloudflare doesn't say what the workers.dev name of Worker ${w.name} is, so its login can't be planned; nothing changes for this Worker`,
+      });
+    }
+
     w.hosts.forEach(({ hostname, zone }, i) => {
       const h = lc(hostname);
       const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path: `hostnames[${i}]`, message });
@@ -108,7 +109,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
         return;
       }
 
-      const patterns = [...new Set(observed.workers.flatMap((x) => x.routes).filter((p) => routeServes(p, h)))];
+      const patterns = [...new Set(observed.workers.flatMap((x) => x.routes).filter((p) => servesHost(p, h)))];
       if (patterns.length) {
         problem("worker-hostname-route", `${h} is served by a Worker route (${patterns.join(", ")}); remove the route first, so that only the custom domain serves it`);
       }
@@ -118,7 +119,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
         const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
         const records = observed.records[hostname];
         if (!zoneId || !records) throw new Error(`the zone or DNS records of ${h} were not read; refusing to plan`);
-        const taken = records.filter((r) => ADDRESS_TYPES.has(r.type.toUpperCase()) && !r.meta?.origin_worker_id);
+        const taken = records.filter(answersElsewhere);
         if (taken.length) {
           problem(
             "hostname-taken",
@@ -198,6 +199,20 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   const all = [...login.ops, ...ops];
   const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
   const dropped = new Set(all.filter(isHeld).map(refOf));
+  // A detach is planned only from the base, so one held back now would never be planned again.
+  for (const op of ops) {
+    const worker = op.worker!;
+    if (op.action !== "delete" || !isHeld(op) || isFrozen(worker)) continue;
+    const source = head.get(worker)?.source ?? base.get(worker)!.source;
+    const holding = diagnostics.filter((d) => d.file === source && !NOT_HOLDING.has(d.code));
+    if (holding.some((d) => d.level === "error")) continue; // it fails the pull request already
+    diagnostics.push({
+      level: "error",
+      code: "worker-removal-held",
+      file: source,
+      message: `${op.key} can't be detached: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first: once this is merged, no later run detaches the hostname`,
+    });
+  }
   let kept = all.filter((op) => !isHeld(op) && !depsOf(op).some((ref) => dropped.has(ref)));
 
   // 6. The delete guard. Only what this pull request causes can fail it: any other login delete is a

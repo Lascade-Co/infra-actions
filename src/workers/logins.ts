@@ -17,8 +17,8 @@ import type { Json, PlanOp } from "../core/plan.js";
 import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
 import { resolveWorkerWho } from "./desired.js";
-import { coversHost } from "./hosts.js";
-import type { LiveWorker, WorkersObserved } from "./observe.js";
+import { hostPart, servesHost } from "./hosts.js";
+import { answersElsewhere, type LiveWorker, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
 
 export interface LoginInput {
@@ -63,12 +63,8 @@ const STAFF_ROOT = desiredAccess([{ path: "/", who: ["staff"] }]);
 const toJson = (x: unknown): Json => JSON.parse(JSON.stringify(x)) as Json;
 const nameOf = (a: AccessApp) => a.name ?? a.id;
 
-/** The host of a destination or a route pattern, which may start with a scheme. */
-const hostOf = (s: string) => lc(s).replace(/^[a-z*]+:\/\//, "").split("/")[0]!;
-
 const hasDestination = (a: AccessApp, type: string, workerId?: string): boolean =>
-  // Cloudflare's worker destinations carry a worker_id, which AccessApp leaves out.
-  (a.destinations ?? []).some((d) => d.type === type && (!workerId || (d as { worker_id?: string }).worker_id === workerId));
+  (a.destinations ?? []).some((d) => d.type === type && (!workerId || d.worker_id === workerId));
 
 const PREVIEW_TYPES = new Set([ALL_PREVIEWS, "preview_worker"]);
 
@@ -83,7 +79,7 @@ const isPreviewsApp = (a: AccessApp): boolean =>
 function placeOf(a: AccessApp): string | undefined {
   const all = appDestinations(a);
   const onlyPublic = (a.destinations ?? []).every((d) => d.uri && (d.type ?? "public") === "public");
-  return a.name !== PREVIEWS_APP_NAME && onlyPublic && all.length === 1 && !hostOf(all[0]!).includes("*") ? all[0] : undefined;
+  return a.name !== PREVIEWS_APP_NAME && onlyPublic && all.length === 1 && !hostPart(all[0]!).includes("*") ? all[0] : undefined;
 }
 
 const isNamedFor = (a: AccessApp, place: string): boolean => lc(a.name).slice(WORKER_APP_PREFIX.length).replace(/\/+$/, "") === place;
@@ -189,12 +185,12 @@ export function planLogins(input: LoginInput): LoginPlan {
     };
     for (const h of w.hosts) add(lc(h.hostname), h.access, false);
     // A Worker that doesn't exist is the hostname planner's to report.
-    if (live) add(lc(live.devHost), STAFF_ROOT, true);
+    if (live?.devHost) add(lc(live.devHost), STAFF_ROOT, true);
   }
 
   function planSite(site: Site, live: LiveWorker | undefined) {
     const { worker, host } = site;
-    const taken = foreign.filter((a) => appDestinations(a).some((d) => coversHost(hostOf(d), host)) || (live && hasDestination(a, "worker", live.id)));
+    const taken = foreign.filter((a) => appDestinations(a).some((d) => servesHost(d, host)) || (live && hasDestination(a, "worker", live.id)));
     if (taken.length) {
       held.add(worker);
       report(
@@ -253,17 +249,28 @@ export function planLogins(input: LoginInput): LoginPlan {
 
   // ---------- logins no file asks for ----------
 
-  const devHosts = new Map(observed.workers.map((w) => [lc(w.devHost), w.name]));
+  const devHosts = new Map(observed.workers.flatMap((w) => (w.devHost ? [[lc(w.devHost), w.name] as const] : [])));
+  const isDevName = (host: string) => host.endsWith(".workers.dev");
+  /** Why something other than a Worker may answer on `host`, which has no custom domain and is in no file. */
+  const elsewhere = (host: string): string | undefined => {
+    if (isDevName(host)) return undefined;
+    const records = observed.records[host];
+    if (!records) return "it is in no zone of the account, so what answers there can't be checked";
+    const found = records.filter(answersElsewhere);
+    return found.length ? `something other than a Worker answers there (${found.map((r) => `DNS record ${r.type} -> ${r.content}`).join(", ")})` : undefined;
+  };
   /** The Worker that still answers on `host` after this plan. */
   const servedBy = (host: string): string | undefined =>
     devHosts.get(host) ??
+    // A Worker whose workers.dev name Cloudflare doesn't say: this may be it.
+    (isDevName(host) ? observed.workers.find((w) => !w.devHost && lc(w.name) === host.split(".")[0])?.name : undefined) ??
     (detaching.has(host) ? undefined : domains.get(host)) ??
-    observed.workers.find((w) => w.routes.some((r) => coversHost(hostOf(r), host)))?.name;
+    observed.workers.find((w) => w.routes.some((r) => servesHost(r, host)))?.name;
   /** The Worker of a hostname no file lists: the base file's, else the one it is attached to. A devHost starts with its Worker's name. */
   const workerOf = (host: string): string | undefined =>
     desired.baseWorkers?.find((b) => b.file.hostnames.some((h) => lc(h) === host))?.file.name ??
     domains.get(host) ??
-    (host.endsWith(".workers.dev") ? files.find((w) => w.name === host.split(".")[0])?.name : undefined);
+    (isDevName(host) ? files.find((w) => w.name === host.split(".")[0])?.name : undefined);
 
   const keep = (a: AccessApp, why: string) =>
     report("warning", "worker-login-kept", `Access app "${nameOf(a)}" is kept: ${why}. Fix its name and destination in Cloudflare, or delete it there.`);
@@ -276,7 +283,7 @@ export function planLogins(input: LoginInput): LoginPlan {
 
   // Shortest first: a deleted login's path falls to the one above it, which must be gone by then.
   for (const [key, found] of [...own].sort(([a], [b]) => a.length - b.length)) {
-    const host = hostOf(key);
+    const host = hostPart(key);
     const site = sites.get(host);
     const wanted = !!site?.rules.some((r) => host + r.norm === key);
     const apps = wanted ? found : found.filter((a) => isNamedFor(a, key));
@@ -306,12 +313,19 @@ export function planLogins(input: LoginInput): LoginPlan {
     if (!apps.length) continue;
     const server = servedBy(host);
     if (server) {
-      const fix = devHosts.has(host) ? "Give the Worker a file, or delete the Worker" : "List the hostname in a Worker file, or detach it by hand";
+      // It has a file, and the hostname planner reports that its workers.dev name isn't known.
+      if (isDevName(host) && !devHosts.has(host) && desired.workers.some((w) => w.name === server)) continue;
+      const fix = isDevName(host) ? "Give the Worker a file, or delete the Worker" : "List the hostname in a Worker file, or detach it by hand";
       report("warning", "worker-login-kept", `the login on ${key} is kept: no file asks for it, but Worker ${server} still has ${host}. ${fix}.`, server);
       continue;
     }
     const detached = detaching.has(host);
     const worker = workerOf(host);
+    const other = detached ? undefined : elsewhere(host);
+    if (other) {
+      report("warning", "worker-login-kept", `the login on ${key} is kept: no file asks for it, but ${other}. If nothing needs the login, delete it in Cloudflare.`, worker);
+      continue;
+    }
     const reason = detached ? `${host} is detached from its Worker, so its login on ${key} goes after it` : `no Worker answers on ${host} any more, so its login on ${key} is not needed`;
     for (const existing of apps) {
       ops.push(appOp({ action: "delete", key, phase: PHASE.remove, reason, existing, ...(worker ? { worker } : {}), ...(detached ? { deps: [`worker-domain ${host}`] } : {}) }));
@@ -340,8 +354,9 @@ export function planLogins(input: LoginInput): LoginPlan {
     }
     const other = observed.apps.find((a) => !isPreviewsApp(a) && hasDestination(a, ALL_PREVIEWS));
     if (other) {
+      // Once on main, an error would block every other change.
       diagnostics.push({
-        level: "error",
+        level: desired.baseProtectsPreviews === false ? "error" : "warning",
         code: "worker-previews-taken",
         file: "account.yaml",
         path: "cloudflare.protect_worker_previews",

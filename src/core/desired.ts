@@ -165,6 +165,8 @@ export interface DesiredState {
   workers: DesiredWorker[];
   /** The base checkout's Worker files as written. Absent when there is no base checkout. */
   baseWorkers?: WorkerEntry[];
+  /** cloudflare.protect_worker_previews in the base checkout. Absent when there is no base checkout. */
+  baseProtectsPreviews?: boolean;
 }
 
 /** Only legacy droplets are created with the environment's firewall tag. */

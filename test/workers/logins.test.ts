@@ -224,6 +224,34 @@ describe("deleting logins", () => {
     expect(deps(none)).toEqual([]);
   });
 
+  const answer = (type: string, over: object = {}) => f.addDns({ id: `dns-${type}`, zone_id: "zone-com", name: WWW, type, content: "x.example.net", ...over });
+
+  it.each(["A", "AAAA", "CNAME"])("keeps the login of an unattached hostname with an %s record of someone else's", async (type) => {
+    f.ownLogin(DEV);
+    f.ownLogin(WWW);
+    answer(type);
+    const p = await plan(f, { head: [worker()], base: [site({ "/": ["staff"] })] });
+    expect(p.ops).toEqual([]);
+    expect(p.diagnostics).toMatchObject([{ level: "warning", code: "worker-login-kept", file: "workers/site-web.yaml", message: expect.stringContaining("x.example.net") }]);
+  });
+
+  it("deletes it when only mail, text or a custom domain's own record is left", async () => {
+    f.ownLogin(DEV);
+    f.ownLogin(WWW);
+    answer("MX");
+    answer("TXT");
+    answer("AAAA", { meta: { origin_worker_id: "gone" } });
+    expect(opKeys(await plan(f, { head: [worker()] }))).toEqual([`delete access-app ${WWW}`]);
+  });
+
+  it("keeps the login of a hostname in no zone of the account", async () => {
+    f.ownLogin(DEV);
+    f.ownLogin("app.elsewhere.test");
+    const p = await plan(f, { head: [worker()] });
+    expect(p.ops).toEqual([]);
+    expect(diag(p)).toEqual(["warning worker-login-kept"]);
+  });
+
   it("deletes a devHost login only once no Worker has that name", async () => {
     f.ownLogin(DEV);
     const base = [worker()];
@@ -440,11 +468,15 @@ describe("the previews login", () => {
     expect(p.diagnostics).toEqual([]);
   });
 
-  it("is an error when someone else's app covers all previews, only with the flag on", async () => {
+  it("is taken when someone else's app covers all previews: an error only where the flag is turned on", async () => {
     f.apps.push(handMade({ destinations: [{ type: "all_preview_workers" }] }));
-    const p = await plan(f, on);
-    expect(p.ops).toEqual([]);
-    expect(diag(p)).toEqual(["error worker-previews-taken"]);
+    for (const [before, level] of [[false, "error"], [true, "warning"], [undefined, "warning"]] as const) {
+      const desired = desiredWith({ workers: [], account: protect });
+      if (before !== undefined) desired.baseProtectsPreviews = before;
+      const p = await plan(f, { head: [], desired });
+      expect(p.ops).toEqual([]);
+      expect(diag(p)).toEqual([`${level} worker-previews-taken`]);
+    }
     expect((await plan(f, { head: [worker()] })).diagnostics).toEqual([]);
   });
 });

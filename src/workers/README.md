@@ -1,6 +1,6 @@
 # workers: Cloudflare Workers' hostnames and logins
 
-Each `workers/<name>.yaml` decides one Worker's custom domains and the Access apps in front of them. The Worker is deployed by its own project: the tool never uploads code. What the file means to the people who write it is in the root [README](../../README.md#the-worker-file); this is how the module works. It runs after `cloudflare` and before `oneuptime`.
+Each `workers/<name>.yaml` decides one Worker's custom domains and the Access apps in front of them. The Worker is deployed by its own project: the tool never uploads code. What the file means to the people who write it is in the root [README](../../README.md#the-worker-file); this is how the module works. It runs last, so a Worker change that fails stops no other module.
 
 With no Worker file in the head or the base and `protect_worker_previews` off, it makes no request, plans nothing and reports nothing (`workersInUse`).
 
@@ -11,13 +11,14 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `plan.ts` | pure: hostnames, their problems, the delete guard, and joining them with the logins |
 | `logins.ts`, `bodies.ts` | pure: the Access apps |
 | `drift.ts` | pure: what only `drift` reports |
-| `hosts.ts` | pure: whether a wildcard host covers a name |
+| `hosts.ts` | pure: whether a wildcard host, an Access destination or a route covers a name |
+| `deps.ts` | pure: how an op names the ones it waits for |
 | `phase.ts`, `apply.ts` | the order of the writes, and performing them |
 | `index.ts` | the provider |
 
 ## Reads
 
-Zones, Workers, scripts (for routes), custom domains, Access apps, and the DNS records of each wanted hostname that has no custom domain; `drift` also lists the Pages projects. Every read is strict: hostnames are detached and logins deleted from what these lists say, so a failed read, an answer with no list in it, one with fewer items than its total, or zero zones fails the module. A complete but empty list of Workers, scripts, domains or apps does mean "none". Only a failed read of the Pages projects is kept, and reported.
+Zones, Workers, scripts (for routes), custom domains, Access apps, and the DNS records of each hostname with no custom domain that a file wants or that has one of the tool's logins (names in no zone of the account aside); `drift` also lists the Pages projects. Every read is strict: hostnames are detached and logins deleted from what these lists say, so a failed read, an answer with no list in it, one with fewer items than its total, or zero zones fails the module. A complete but empty list of Workers, scripts, domains or apps does mean "none". Only a failed read of the Pages projects is kept, and reported. A Worker without a `subdomain.url` is no failure: with a file it is held (`worker-no-dev-name`), without one it is skipped, and a login on a `workers.dev` name that starts with its name is never deleted.
 
 ## Ownership
 
@@ -27,6 +28,9 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 
 - Every op has `provider: "cloudflare"`, `module: "workers"` and `worker`, which is what freezing goes by. Two have none, so freezing never applies to them: the previews login, and the delete of a login whose Worker isn't known. `after` is the exact request body; apply builds nothing itself.
 - A problem with a hostname or a Worker is an error on the pull request that introduces it (unless the Worker is frozen), and a warning after, since an error on `main` would block every other change. A who-list that can't be resolved is always a warning. Either way the Worker is held: it gets no op this run, and neither does an op that waits for one of those.
+- A login of a hostname no file lists goes only when nothing answers there any more: no Worker (custom domain, route or `workers.dev` name) and no A, AAAA or CNAME record of anything else. When the hostname is in no zone of the account that can't be checked, so the login is kept.
+- A detach held back with its Worker is the error `worker-removal-held` on the pull request that asks for it, because it is planned only from the base and would never be planned again. Not when the Worker already has an error, or is frozen now.
+- `worker-previews-taken` is an error only when the base checkout has `protect_worker_previews` off, that is, on the pull request that turns it on.
 - A hostname moved between two files is one `update`, never a detach and an attach, and only its body has `override_existing_origin`. A create never has it: Cloudflare's 409 is what stops the tool taking a name attached after the plan.
 - A domain with preview URLs on is never touched.
 - The delete guard counts detaches and login deletions that the pull request causes. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
@@ -47,7 +51,7 @@ Access applies the most specific path, so on each hostname:
 
 In phase order. An op runs only when everything it waits for ran and succeeded in this apply. Domains are written with `CF_WORKERS_TOKEN`, Access apps with `CF_API_TOKEN`; each token the plan needs is asked for before this module's first write, so a missing one leaves none of its changes half done (the modules before it have already written).
 
-A detach is planned only from the base, so one that failed is not tried again by the next merge, whose base no longer lists the hostname. The hostname and its login stay, and `drift` reports them (`worker-hostname-unlisted`, `worker-login-kept`). Failed attaches and logins are planned again.
+A detach and a move are planned only from the base, so one that failed is not tried again by the next merge, whose base no longer lists the hostname under the old Worker. The hostname and its login stay, and are reported: `worker-hostname-unlisted` (`drift`) and `worker-login-kept` after a detach, `worker-hostname-elsewhere` after a move. How to finish one is in the root [README](../../README.md#the-worker-file). Failed attaches and logins are planned again.
 
 ## Drift
 
@@ -56,3 +60,21 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 - `worker-no-file`: live Workers with no file;
 - `worker-dev-open`: those of them whose `workers.dev` name is on, with no login that keeps people out. The most specific app that covers the whole name decides (the name itself, then the longest wildcard, then an app for that Worker), and a bypass for everyone is no login;
 - `pages-project`: Pages projects, which the tool doesn't manage; `pages-unread` when they couldn't be listed.
+
+## Diagnostic codes
+
+"New" is the pull request that introduces the hostname or the Worker (see Plan); without a base nothing is new.
+
+| Code | Level | Holds the Worker |
+|---|---|---|
+| `worker-not-found`, `worker-no-dev-name`, `worker-preview-domain`, `worker-hostname-route`, `worker-hostname-elsewhere`, `hostname-taken` | error when new, else warning | yes |
+| `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
+| `worker-access-unresolved` | warning | yes |
+| `removed-worker-exists` | error; warning when the base file is frozen | yes |
+| `worker-removal-held` | error | it is held already |
+| `worker-login-kept`, `worker-leftover-logins` | warning | no |
+| `worker-previews-taken` | error when the pull request turns the flag on, else warning | no (no previews op) |
+| `worker-delete-guard` | error | no |
+| `worker-no-file`, `worker-dev-open`, `pages-project`, `pages-unread` | warning, `drift` only | no |
+
+The offline codes (`worker-hostname-no-access`, `worker-pattern-unused` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).

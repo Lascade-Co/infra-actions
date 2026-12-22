@@ -9,27 +9,15 @@ import { CfClient } from "../cloudflare/client.js";
 import { cloudflareClient } from "../cloudflare/index.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
+import { depsOf, refOf } from "./deps.js";
 
-const ref = (op: PlanOp) => `${op.kind} ${op.key}`;
 const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
 const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
-
-function depsOf(op: PlanOp): string[] {
-  if (!op.ids?.deps) return [];
-  let deps: unknown;
-  try {
-    deps = JSON.parse(op.ids.deps);
-  } catch {
-    // Reported below with the op's name.
-  }
-  if (!Array.isArray(deps) || !deps.every((d) => typeof d === "string")) throw new Error(`workers apply: ${ref(op)} has malformed deps`);
-  return deps;
-}
 
 /** The op's dependencies; throws for an op this module can't perform. Run on every op before anything is written. */
 function checkOp(op: PlanOp): string[] {
   if (op.kind !== "worker-domain" && op.kind !== "access-app") throw new Error(`workers apply does not handle ${op.kind}`);
-  if (op.action !== "create" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${ref(op)} has no id`);
+  if (op.action !== "create" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${refOf(op)} has no id`);
   return depsOf(op);
 }
 
@@ -64,7 +52,7 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
 
   // Per kind and key, the ops that have not succeeded (yet): a dependency is done at 0.
   const left = new Map<string, number>();
-  for (const op of ops) left.set(ref(op), (left.get(ref(op)) ?? 0) + 1);
+  for (const op of ops) left.set(refOf(op), (left.get(refOf(op)) ?? 0) + 1);
   for (const op of ops.filter((o) => !performed(o))) {
     skipped.push({ op, reason: op.action === "report" ? "report-only" : "waiting for a droplet that isn't up yet" });
   }
@@ -78,7 +66,7 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     try {
       await perform(op);
       applied.push(op);
-      left.set(ref(op), left.get(ref(op))! - 1);
+      left.set(refOf(op), left.get(refOf(op))! - 1);
     } catch (e) {
       failed.push({ op, error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) });
     }
