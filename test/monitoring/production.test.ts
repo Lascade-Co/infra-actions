@@ -1076,6 +1076,18 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
 
+  it("compares an edge-only service's committed content with what head publishes", () => {
+    const edge = config(1);
+    const file = edge.droplets[0]!.file;
+    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+      checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
+    const content = new Map([[shop, "0".repeat(64)]]);
+    // Published, its content differs: due.
+    expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker)
+      .toEqual(new Map([[shop, DUE.differs]]));
+    // An unpublished service has no desired content (desiredEdgeContent, worker-config.test.ts), so it is never compared.
+  });
+
   it("never compares the committed content of a service with an agent (its agent changes carry it), nor without a base", () => {
     const content = new Map([[shop, "0".repeat(64)]]);
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
@@ -1143,10 +1155,12 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
 
   const preparedStatus = (over: Record<string, unknown> = {}) => status({ generation: null, activeHash: null, candidate: { generation: 4, hash, preparedAt: 900,
     heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } }, heartbeats: {}, ...over });
+  const running = { ...pair, bootId: "boot-1", active: true };
   async function resume(o: { status?: Record<string, unknown>; agents?: Record<string, ApplyEnrollment>; pending?: PendingActivation[];
-    resendable?: boolean; begin?: string; held?: string } = {}) {
+    resendable?: boolean; begin?: string; held?: string; local?: typeof running | undefined } = {}) {
     const begun: unknown[] = [];
     const out = await resumeActivations({
+      local: async () => ("local" in o ? o.local : running),
       pending: o.pending ?? [], serving, status: async () => o.status ?? preparedStatus(), heartbeat: async () => beat() as never,
       agents: async () => o.agents ?? { [node]: agent() }, held: () => o.held, now: () => 5_000, settle: async () => "committed",
       approval: { sha: "f".repeat(40), resendable: () => o.resendable ?? true },
@@ -1168,6 +1182,28 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     // A switch that predates the candidate's preparation is no proof of running it.
     expect((await resume({ pending: [row], status: preparedStatus({ candidate: { generation: 4, hash, preparedAt: 1_500,
       heartbeats: { [node]: { ...pair, bootId: "boot-1", at: 2_000, features: [] } } } }) })).proofs).toBeUndefined();
+  });
+
+  it.each([
+    ["no local status", undefined],
+    ["another boot", { ...running, bootId: "boot-2" }],
+    ["another pair", { ...running, configHash: "0".repeat(64) }],
+    ["an inactive agent", { ...running, active: false }],
+  ] as const)("never sends an activation when the member's own transport status shows %s", async (_name, local) => {
+    const why = `${node}'s own status does not show its candidate running on the heartbeat's boot`;
+    const pending = await resume({ pending: [row], local });
+    expect(pending).toMatchObject({ note: why, proofs: undefined });
+    const adopted = await resume({ local });
+    expect(adopted).toMatchObject({ note: `an earlier run's switch is unresolved: ${why}`, proofs: undefined, begun: [] });
+  });
+
+  it("settles a landed row on the heartbeat alone (the journaled transition and a fresh authenticated beat), with no transport read", async () => {
+    let read = 0;
+    const out = await resumeActivations({ pending: [row], serving, status: async () => status(), heartbeat: async () => beat() as never,
+      agents: async () => ({ [node]: agent() }), held: () => undefined, now: () => 5_000, settle: async () => "committed",
+      approval: { sha, resendable: () => false }, local: async () => { read++; return undefined; } });
+    expect(out.notes.get(service)).toBe("settled");
+    expect(read).toBe(0);
   });
 
   it("adopts an unjournaled switch this approval desires exactly, as its own pending row, with fresh proofs", async () => {

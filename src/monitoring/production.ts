@@ -481,8 +481,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         if (raw?.pending) pending.add(service);
         for (const [node, entry] of Object.entries(raw?.agents ?? {})) {
           agents.set(node, entry);
-          // A switch still unjournaled after the run is as unresolved as a pending row.
-          if (entry.transition) switched.add(service);
+          // A switch still unjournaled after the run is as unresolved as a pending row (an unknown entry has its own row).
+          if (entry.transition && entry.managed && !entry.unknown) switched.add(service);
         }
       }
       return { pending, switched, agents };
@@ -577,6 +577,10 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         (resumable(intent.holds.get(node)) ? undefined : intent.holds.get(node)),
       settle: (input) => session.settleLanded(input),
       approval: { sha: approvedSha, resendable },
+      local: async (node) => {
+        const r = await remote.run(node, "status", {});
+        return r.ok ? r.current : undefined;
+      },
       ...(only ? {} : { adopt: { services: roster.map((r) => r.service),
         begin: (row: PendingActivation, nodes: string[]) => session.adoptSwitched(row, nodes) } }),
     });
@@ -755,7 +759,10 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
   // A switch an earlier run started and never journaled: the Worker pass adopts it, or reports why it cannot.
   for (const entry of intent.approvedPlan.inventory.values()) {
-    if (entry.transition && !worker.has(entry.service)) worker.set(entry.service, DUE.switched(entry.transition.generation));
+    // An unknown entry (an unverified rollback) is not adoptable: its own row says to check the node by hand.
+    if (entry.transition && entry.managed && !entry.unknown && !worker.has(entry.service)) {
+      worker.set(entry.service, DUE.switched(entry.transition.generation));
+    }
   }
   // A service with an agent change op has its Worker step carried by that change.
   const carried = new Set(intent.ops.map(serviceOfOp));
@@ -780,8 +787,11 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
     else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
     // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
     // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
-    else if (o.base && a && !a.agents && o.content?.has(service) &&
-        desiredEdgeContent(service, a.nodes as EffectiveNode[]) !== o.content.get(service)) worker.set(service, DUE.differs);
+    else if (o.base && a && !a.agents && o.content?.has(service)) {
+      const want = desiredEdgeContent(service, a.nodes as EffectiveNode[]);
+      // Only a service head publishes: one it does not (say set to off) is not compared, so it never triggers forever.
+      if (want !== undefined && want !== o.content.get(service)) worker.set(service, DUE.differs);
+    }
   }
   const records = new Map<string, AgentDue["records"] extends ReadonlyMap<string, infer V> ? V : never>();
   const plan = intent.approvedPlan, changed = new Set(intent.ops.map((op) => op.key));
@@ -883,12 +893,15 @@ export async function resumeActivations(o: {
   approval: { sha: string; resendable: (service: string, entry: ServiceConfig) => boolean };
   /** Services to look at for an unjournaled switch (adopt). */
   adopt?: { services: readonly string[]; begin: (row: PendingActivation, nodes: string[]) => Promise<string> };
+  /** A member's own read-only local status over the transport. Required, with the heartbeat, before any activation is
+   * sent: the pair and the boot must agree from both sources. */
+  local?: (node: string) => Promise<{ version: string; configHash: string; bootId: string; active: boolean } | undefined>;
 }): Promise<{ notes: Map<string, string>; proofs: Map<string, ActivationProof[]> }> {
   const notes = new Map<string, string>(), proofs = new Map<string, ActivationProof[]>();
   const slotOf = (service: string, generation: number | null) =>
     generation === null ? undefined : o.serving?.config.services.find((x) => x.service === service && x.generation === generation);
   /** The slot's cohort switched to it, each member proven now; or why not. */
-  const prove = async (service: string, slot: ServiceConfig, previous: number | null, beats: unknown, generation: number):
+  const prove = async (service: string, slot: ServiceConfig, previous: number | null, beats: unknown, generation: number, activate = false):
     Promise<Member[] | string> => {
     const agents = await o.agents(service).catch(() => undefined);
     if (!agents) return "Monitoring state could not be read";
@@ -921,6 +934,12 @@ export async function resumeActivations(o: {
         deployed: { version: candidate.version, configHash: candidate.configHash }, ready,
         heartbeat: { version: candidate.version, configHash: candidate.configHash, bootId, at: hb.at, authenticated: true } } });
     }
+    // An activation is sent only on two sources: each node's own transport status must show the same pair and boot.
+    for (const { node, entry } of activate ? members : []) {
+      const local = await o.local?.(node).catch(() => undefined);
+      if (!local || local.active !== true || local.version !== entry.deployed!.version || local.configHash !== entry.deployed!.configHash ||
+          local.bootId !== entry.ready!.bootId) return `${node}'s own status does not show its candidate running on the heartbeat's boot`;
+    }
     return members;
   };
   /** Proofs for the Worker's own check: this boot runs the candidate, switched no earlier than its preparation. */
@@ -943,7 +962,7 @@ export async function resumeActivations(o: {
       continue;
     }
     if (prepared && row.closeOutProofs) { notes.set(service, "the activation has not landed: the Worker pass resends its journaled activation"); continue; }
-    const members = await prove(service, slot, row.previous, landed ? raw?.["heartbeats"] : st.candidate!.heartbeats, row.generation);
+    const members = await prove(service, slot, row.previous, landed ? raw?.["heartbeats"] : st.candidate!.heartbeats, row.generation, !landed);
     if (typeof members === "string") { notes.set(service, members); continue; }
     if (landed) {
       const result = await o.settle({ row, worker: { generation: row.generation, activeHash: row.hash, candidate: null }, members }).catch(() => "unknown");
@@ -975,7 +994,7 @@ export async function resumeActivations(o: {
       notes.set(service, "an earlier run's switch is unresolved: this commit does not want its candidate");
       continue;
     }
-    const members = await prove(service, slot, st.generation, st.candidate.heartbeats, generation);
+    const members = await prove(service, slot, st.generation, st.candidate.heartbeats, generation, true);
     if (typeof members === "string") { notes.set(service, `an earlier run's switch is unresolved: ${members}`); continue; }
     const built = proofsOf(members, st.candidate.preparedAt);
     if (!built) { notes.set(service, "an earlier run's switch is unresolved: a member's switch predates its candidate"); continue; }

@@ -1350,7 +1350,7 @@ describe("the production applier", () => {
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
-    const control = { closingOut: false, clock: false, dropActivate: false, dead: false, failUpload: false };
+    const control = { closingOut: false, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "" };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1403,6 +1403,8 @@ describe("the production applier", () => {
     const remote = (options: SshRemoteOptions) => {
       given = options;
       return { transportEvidence: (reply: RemoteStatus) => switched.get(reply), async run(node: string, operation: string, payload: Record<string, unknown>) {
+        // The runner is cancelled as it starts this node's install: the install never runs, nothing after it happens.
+        if (operation === "install" && control.cancelInstallOf === node) control.dead = true;
         if (control.dead) throw new Error("cancelled");
         events.push(`ssh ${operation} ${node}`);
         if (operation === "status") return { ok: true, current: running.get(node)?.state };
@@ -2105,7 +2107,8 @@ describe("the production applier", () => {
         expect(later.result!.failed).toEqual([]);
         expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
         expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
-        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([]);
+        // Read-only: each member's own status over SSH (the second source), no install.
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual(names.map((n) => `ssh status ${n}`));
         const j = (await journalOf(h))!;
         expect(j.pending).toBeUndefined();
         expect(j).toMatchObject({ committed: { generation: 1 } });
@@ -2145,7 +2148,8 @@ describe("the production applier", () => {
         expect(later.result!.failed).toEqual([]);
         expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
         expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
-        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([]);
+        // Read-only: each member's own status over SSH (the second source), no install.
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual(names.map((n) => `ssh status ${n}`));
         const j = (await journalOf(h))!;
         expect(j.pending).toBeUndefined();
         expect(j).toMatchObject({ committed: { generation: 1, approvedSha: sha2 } });
@@ -2154,6 +2158,54 @@ describe("the production applier", () => {
         const after = await h.planApply(sha2, head(), head(), { mode: "check" });
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("never settles a landed cohort through a member held at apply time: the row stays pending and names it, with no Worker write", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        cancelCommit(h);
+        await h.planApply(sha, head(), head(names));
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1 });
+        delete h.state.beforeCommit;
+        // W1's installer link is removed in the dashboard: W1 is out of the installer scope.
+        const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+        app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+        h.events.length = 0;
+        const later = await h.planApply(sha2, head(), head());
+        expect(later.result!.failed.map((f) => [f.op.kind, f.op.key, f.error])).toEqual([["monitoring-worker", shop,
+          expect.stringMatching(new RegExp(`^activation pending: still unresolved after this run \\(${W1.replace(/\./g, "\\.")} is held \\(emergency revocation: `))]]);
+        expect(h.events.filter((e) => e.startsWith("worker") && e !== "worker upload" && e !== "worker promote")).toEqual([]);
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([]);
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha });
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it.each([
+      ["a one-node service (the pilot's shape), its only install", [shop], shop],
+      ["a cohort with one member switched and the next not", [shop, W1], W1],
+    ] as const)("pins what a cancel during the install leaves (%s): a red row naming the node, never a write", async (_name, names, at) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const optedOut = [shop, W1].filter((n) => !(names as readonly string[]).includes(n));
+        h.control.cancelInstallOf = at;
+        await h.planApply(sha, head(optedOut), head([shop, W1]));
+        h.control.dead = false;
+        h.control.cancelInstallOf = "";
+        const stopped = (await journalOf(h))!;
+        expect(stopped.pending).toBeUndefined();
+        expect(stopped.agents[at]!.transition).toMatchObject({ generation: 1 });
+        h.events.length = 0;
+        const files = structuredClone([...h.state.files]);
+        const later = await h.planApply(sha2, head(optedOut), head(optedOut));
+        expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.switched(1)]]);
+        expect(later.result!.failed.map((f) => [f.op.kind, f.op.key, f.error])).toEqual([["monitoring-worker", shop,
+          `switch unresolved: an earlier run's cohort switch is still unjournaled after this run (an earlier run's switch is unresolved: ${at} has no heartbeat of its candidate); see the runbook's "If an agent rollout stops midway"`]]);
+        expect(h.events.filter((e) => e.startsWith("ssh") || (e.startsWith("worker") && e !== "worker upload" && e !== "worker promote"))).toEqual([]);
+        expect([...h.state.files].filter(([k]) => k.startsWith("rollout/"))).toEqual(files.filter(([k]) => k.startsWith("rollout/")));
         expect(h.unexpected).toEqual([]);
       });
     });
