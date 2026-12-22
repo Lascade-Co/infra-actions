@@ -1353,7 +1353,7 @@ describe("the production applier", () => {
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
     /** failRevoke: a revoke is lost on the way (the Worker never gets it). unreadable: this service's status read fails. */
     const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
-      failRevoke: false, unreadable: "" };
+      failRevoke: false as boolean | string, unreadable: "" };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1440,7 +1440,7 @@ describe("the production applier", () => {
         const { action, service: target } = JSON.parse(String(init.body)) as { action: string; service: string };
         // The Worker's live writer is closing out its incidents (the runbook's Rollback step 1): it holds the activation.
         // The runner is cancelled as it sends the activation: the request never reaches the Worker.
-        if (action === "revoke" && control.failRevoke) {
+        if (action === "revoke" && (control.failRevoke === true || control.failRevoke === target)) {
           events.push("worker revoke (lost)");
           throw new Error("simulated cancellation in flight");
         }
@@ -2107,6 +2107,10 @@ describe("the production applier", () => {
           expect(triggers(check.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.retire]]);
           expect(h.events).toEqual([]);
           expect([...h.state.files]).toEqual(files);
+          // Drift has no reviewed base: its agent plan is held as a whole, so it has no trigger row (as for every other).
+          expect(triggers((await h.planApply(sha2, gone(), undefined, { mode: "drift", env: checkEnv })).plan.ops)).toEqual([]);
+          expect(h.events).toEqual([]);
+          expect([...h.state.files]).toEqual(files);
           const r = await h.planApply(sha2, gone(), edgeOnly());
           expect(r.ready).toEqual(check.ready);
           expect(r.result!.failed).toEqual([]);
@@ -2247,6 +2251,35 @@ describe("the production applier", () => {
           expect(deleted.result!.applied.map((op) => op.key)).toEqual([shop]);
           expect(workerEvents(h)).toEqual(retirement);
           expect((await journalOf(h))!.committed).toBeUndefined();
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("two edge-only services retiring in one run: one's failure leaves the other retired and its row applied", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c, { own: [W1] });
+          const own = { own: [W1] };
+          // shop and W1 each the root of an edge-only service of its own.
+          const both = head([], own);
+          for (const { file } of both.droplets) {
+            file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+              checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
+          }
+          for (const n of [shop, W1]) expect(resolveMonitoring(both).nodes.get(n)).toMatchObject({ service: n, needsAgent: false });
+          expect((await h.planApply(sha, both, head([shop, W1], own))).result!.failed).toEqual([]);
+          for (const n of [shop, W1]) expect(await c.status(n)).toMatchObject({ generation: 1, candidate: null });
+          h.control.failRevoke = shop;
+          const r = await h.planApply(sha2, head([shop, W1], own), both);
+          expect(triggers(r.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.retire], ["monitoring-worker", W1, "update", DUE.retire]]);
+          expect(r.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", W1]]);
+          expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, RETIRE_FAILED("the Worker pass failed (revoke-failed)")]]);
+          expect(await c.status(W1)).toMatchObject({ generation: null, candidate: null });
+          expect(await c.status(shop)).toMatchObject({ generation: 1 });
+          h.control.failRevoke = false;
+          const later = await h.planApply("f".repeat(40), head([shop, W1], own), head([shop, W1], own));
+          expect(later.result!.failed).toEqual([]);
+          expect(later.result!.applied.map((op) => op.key)).toEqual([shop]);
+          expect(await c.status(shop)).toMatchObject({ generation: null, candidate: null });
           expect(h.unexpected).toEqual([]);
         });
       });

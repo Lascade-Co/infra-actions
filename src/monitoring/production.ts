@@ -626,24 +626,26 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       for (const [service, note] of (await resume(serving, resent)).notes) notes.set(service, note);
     }
 
-    // The edge-only retirements: the existing deployer's retirement (tombstone, revoke, slots released) in a pass naming
-    // only their tombstones, so every other service is carried as it is. Held out of it: every service with an outstanding
+    // The edge-only retirements: the existing deployer's retirement (tombstone, revoke, slots released), one pass per
+    // service naming only its tombstone, so every other service is carried as it is. Held out of it: every service with an outstanding
     // activation (the main pass resumed those; this pass never resends one). Then each planned retirement is read back from
     // the Worker and recorded in its journal, also one an earlier run left un-recorded.
     if (retireRows.size) {
-      let edgePass: DeployResult | undefined;
-      if (retiringEdge.size) {
+      // One pass per service: the deployer stops a pass at its first failed revoke, so a shared pass would share fate.
+      const failed = new Map<string, string>();
+      for (const [service, r] of [...retiringEdge].sort(([a], [b]) => byCodePoint(a, b))) {
         const outstanding = (await session.journal.pending().catch(() => [])).map((p) => p.service);
-        edgePass = await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
+        const pass = await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
           holdOut: new Set([...retireHold, ...outstanding]) }).deployWorker(i.source,
-          { v: 1, services: [], tombstones: [...retiringEdge].map(([service, r]) => ({ service, generation: r.generation })) });
+          { v: 1, services: [], tombstones: [{ service, generation: r.generation }] });
+        if (pass.outcome === "failed" || pass.outcome === "refused") {
+          failed.set(service, `the Worker pass ${pass.outcome} (${pass.reason ?? pass.services.get(service)?.reason ?? pass.outcome})`);
+        }
       }
       const current = await uploader.serving().catch(() => undefined);
       for (const service of [...retireRows].sort(byCodePoint)) {
         if (retireHeld.has(service)) continue;
-        const failed = edgePass && retiringEdge.has(service) && (edgePass.outcome === "failed" || edgePass.outcome === "refused")
-          ? `the Worker pass ${edgePass.outcome} (${edgePass.reason ?? edgePass.services.get(service)?.reason ?? edgePass.outcome})` : undefined;
-        notes.set(service, await recordRetirement({ service, serving: current, status: operatorStatus(operator), failed,
+        notes.set(service, await recordRetirement({ service, serving: current, status: operatorStatus(operator), failed: failed.get(service),
           record: (input) => session.recordRetired(input) }));
       }
     }
@@ -787,8 +789,8 @@ export const DUE = {
   worker: "deploy the reviewed Worker change: no agent change in this service",
   differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
   first: "deploy the service's first Worker generation: it has no agent",
-  retire: `${RETIRE_DUE}: head no longer publishes it and it has no agent node (revoked under a new ` +
-    "tombstone generation, read back, then recorded in its journal)",
+  retire: `${RETIRE_DUE}: head no longer publishes it and it has no agent node (revoked under a new tombstone ` +
+    "generation if the Worker still serves it; then read back from the Worker and recorded in its journal)",
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
   optOut: "record the reviewed opt-out: its removal is held (see its row)",
