@@ -39,6 +39,8 @@ export const HEALTH_BYPASS_PATH = "healthcheck";
 export const WEB_APP_PREFIX = "infra-sync: web ";
 export const WEB_ADMIN_APP_PREFIX = "infra-sync: web-admin ";
 export const WEB_EXCEPTION_APP_PREFIX = "infra-sync: web-exception ";
+/** Access apps of Cloudflare Workers: the workers module's, never the droplet planner's. */
+export const WORKER_APP_PREFIX = "infra-sync: worker ";
 /**
  * Decision 21: the description of the one WAF custom rule per zone the tool owns (it blocks
  * percent-encoded slashes on hostnames with a path-level login app). Rules with any other

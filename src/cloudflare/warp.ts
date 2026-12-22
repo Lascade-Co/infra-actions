@@ -24,7 +24,7 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import type { PortSpec, Who, WhoEntry } from "../core/model.js";
 import type { Json, PlanOp } from "../core/plan.js";
 import { formatPort } from "../core/values.js";
-import { lc } from "./bodies.js";
+import { isOwnedWorkerApp, lc } from "./bodies.js";
 import { isToolApp } from "./taken.js";
 import type { AccessApp, CloudflareObserved, GatewayRule, ReadError } from "./types.js";
 
@@ -123,14 +123,14 @@ function isDefaultDeny(r: GatewayRule): boolean {
 // ---------- hand-made Access apps with the WARP session off (report only) ----------
 
 /**
- * Hand-made self-hosted Access apps (not the tool's) with an allow policy (people log in) whose
- * allow_authenticate_via_warp is not on: a device enrolled in WARP still gets the login page there.
- * One note per app; nothing is changed.
+ * Hand-made self-hosted Access apps (not the tool's, Cloudflare Workers' included) with an allow
+ * policy (people log in) whose allow_authenticate_via_warp is not on: a device enrolled in WARP still
+ * gets the login page there. One note per app; nothing is changed.
  */
 export function warpSessionReport(apps: readonly AccessApp[]): Diagnostic[] {
   const out: Diagnostic[] = [];
   for (const a of apps) {
-    if (isToolApp(a) || a.type !== "self_hosted" || a.allow_authenticate_via_warp === true) continue;
+    if (isToolApp(a) || isOwnedWorkerApp(a) || a.type !== "self_hosted" || a.allow_authenticate_via_warp === true) continue;
     if (!(a.policies ?? []).some((p) => p.decision === "allow")) continue;
     const where = a.domain ?? a.self_hosted_domains?.[0] ?? a.destinations?.[0]?.uri ?? a.id;
     out.push({

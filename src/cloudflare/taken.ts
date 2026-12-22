@@ -30,7 +30,10 @@ export interface DropletSelf {
   ownHostnames: readonly string[];
 }
 
-/** Any app the tool creates: ssh-, infrastructure, healthcheck, site and allow.tunnel route apps. */
+/**
+ * Any app the droplet planner creates: ssh-, infrastructure, healthcheck, site and allow.tunnel route
+ * apps. Cloudflare Workers' Access apps are left out: a droplet must not take a Worker's hostname.
+ */
 export const isToolApp = (a: AccessApp) =>
   isOwnedApp(a) || isOwnedInfraApp(a) || isOwnedHealthApp(a) || isOwnedWebApp(a) || isOwnedRouteApp(a);
 
