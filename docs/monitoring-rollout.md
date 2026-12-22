@@ -192,7 +192,7 @@ the Infisical `/monitoring` folder. A value never appears in a pull request, a l
 If any of these is missing, apply holds every agent row with a reason that names the missing input. It makes no SSH
 connection and no Worker call, and other modules run as usual.
 
-**Monitoring state** lives on the `monitoring-state` branch of the private `infra` repo. Only apply writes it (and, for one node at a
+**Monitoring state** lives on the `monitoring-state` branch of the private `infra` repo. Only apply writes it (and, for one service at a
 time, the person-run `monitoring-clear-switch` below), and it holds no secrets: hashes, counters, IDs, proofs, manifests and journals. `ssh-config`, `snapshot` and `monitoring-state`
 are the apply-owned branches. The PR check fails an infra pull request whose base is one of them. That check is
 advisory (the free plan has no required checks) and cannot catch a direct push, so only apply should ever write those
@@ -398,7 +398,7 @@ rollout is on hold.
 
 | Apply message | What happens next |
 |---|---|
-| `transport reported unchanged` | The agent already matched the target, but this run cannot prove who switched it or when. The run keeps every journal entry of the service. When every member of the cohort had started its switch, the next apply resumes it as in the table below, from fresh evidence of every member, siblings that switched earlier included; it never takes this run's word for it. When only some had, the row says "the switched members do not match the activation's cohort": see the install-cancel row under "When apply cannot settle it" and "Clearing a switch a node never made". |
+| `transport reported unchanged` | The agent already matched the target, but this run cannot prove who switched it or when. The run keeps every journal entry of the service. When every member of the cohort had started its switch, the next apply resumes it as in the table below, from fresh evidence of every member, siblings that switched earlier included; it never takes this run's word for it. When only some had, the row says "the switched members do not match the activation's cohort": see the install-cancel row under "When apply cannot settle it" and "Resetting a stuck service". |
 | `Worker service activation is pending` | A lost response is not evidence of a failed activation. The next apply reads back the serving generation and its configuration hash itself and resumes as below. Do not deploy the Worker by hand. |
 | `cohort commit is unknown` | The next apply reopens the journal: a cohort that committed shows as settled; one that did not is settled from the Worker's readback and fresh heartbeats, as below. Do not clear an individual node's record to force a retry. |
 
@@ -434,9 +434,9 @@ reason. The other services go ahead, and the run still fails.
 |---|---|
 | "the activation has not landed, and this commit no longer wants its slot: ..." | A commit after the one that started it changed the service's monitoring before the activation landed, so apply will not send the old activation. Revert that later change to the service's monitoring in a pull request, so that the head of main wants exactly the pending config again. Its apply sends and commits the pending activation. Then re-apply the change in a new pull request. |
 | "an earlier run's switch is unresolved: this commit does not want its candidate" | The adopt counterpart of the row above: an earlier run switched the cohort and never journaled it, and a later commit changed the service's monitoring. Do the same: revert that later change in a pull request so the head of main wants exactly the switched candidate again; its apply adopts, activates and commits the switch. Then re-apply the change in a new pull request. |
-| "`<node>` has no heartbeat of its candidate", or "the switched members do not match the activation's cohort" | The run was cancelled during an install or upgrade: the node never proved the new release, so apply neither finishes the switch nor rolls the node back, and no later apply clears it. Keep the service on hold (its agent changes are held already) and keep legacy monitoring on. Do not edit `monitoring-state` by hand. If the node never switched, a person clears it: follow "Clearing a switch a node never made" below. If it did switch, or the cohort stopped half switched, escalate to the owner. |
-| "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared" | The node started a switch to a candidate the Worker no longer holds, so no activation can match it, and no commit brings that candidate back. If the node never switched, clear it as in "Clearing a switch a node never made" below; the next apply then installs (or upgrades) the node on a new Worker generation, binding the node's same credential there and dropping the withdrawn slot. If the node did switch, escalate to the owner. |
-| "the activation has not landed: a member's switch predates its candidate", or "an earlier run's switch is unresolved: a member's switch predates its candidate" | The switch time apply journaled (the runner's clock) is earlier than the time the Worker prepared the candidate (Cloudflare's clock), so apply cannot prove the switch was to this candidate and never sends it. The journaled times do not change, so no later apply settles it. Apply reaches this row only after the members' own status shows the candidate running, so the clearance below always refuses it ("it did switch"). Escalate to the owner. To keep it from recurring, check the runner's clock is synchronized before the next rollout: a runner clock behind Cloudflare's by more than the seconds between preparation and switch causes it. |
+| "`<node>` has no heartbeat of its candidate", or "the switched members do not match the activation's cohort" | The run was cancelled during an install or upgrade: the node never proved the new release, so apply neither finishes the switch nor rolls the node back, and no later apply clears it. Keep legacy monitoring on. Do not edit `monitoring-state` by hand. Whether or not the node switched, and also for a cohort stopped half switched: reset the service, as in "Resetting a stuck service" below. |
+| "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared" | The node started a switch to a candidate the Worker no longer holds, so no activation can match it, and no commit brings that candidate back. Reset the service, as in "Resetting a stuck service" below. |
+| "the activation has not landed: a member's switch predates its candidate", or "an earlier run's switch is unresolved: a member's switch predates its candidate" | The switch time apply journaled (the runner's clock) is earlier than the time the Worker prepared the candidate (Cloudflare's clock), so apply cannot prove the switch was to this candidate and never sends it. The journaled times do not change, so no later apply settles it. Reset the service, as in "Resetting a stuck service" below. To keep it from recurring, check the runner's clock is synchronized before the next rollout: a runner clock behind Cloudflare's by more than the seconds between preparation and switch causes it. |
 | "the journal did not settle it (...)" or "an earlier run's switch is unresolved: the journal did not adopt it (...)" | Monitoring state changed between apply's checks and its write, or the write's reply was lost ("unknown"). Nothing else was written. The next apply reads the journal afresh: a write that did land shows the row settled; otherwise it checks again. If the same text repeats on every apply, the service's node rows name the entry that disagrees (a hold, an unknown state); deal with that. |
 | "the activation did not land: the Worker withdrew its candidate and serves the previous config, so the Worker pass clears the row" | Shown only if the pass stopped before clearing it. The next apply clears the row and reports "not deployed: ..." (see "Apply problems and their fixes"). |
 | "the activation has not landed" (with nothing after it), or "(verification)" | The Worker serves neither the journaled slot, nor its predecessor with that candidate prepared, nor the predecessor alone: something changed the Worker outside apply. Apply leaves that service exactly as it is, and fails its row on every apply; other services go ahead. Do not deploy or roll back the Worker by hand: the Worker keeps its own stored state (generations, candidate), which a version rollback does not restore. Find the change in the Cloudflare audit log and escalate to the owner; no apply path settles it. |
@@ -446,66 +446,64 @@ reason. The other services go ahead, and the run still fails.
 | "the activation has not landed: the Worker pass resends its journaled activation", "the activation has not landed: the Worker pass activates it on its members' fresh evidence" or "adopted an earlier run's switch: the Worker pass activates it on its members' fresh evidence" | The pass sent the activation and it did not land: held again while OneUptime is unreachable (Rollback step 1), lost on the way, or refused because a member's evidence changed meanwhile (say it rebooted). The journal keeps the row; that service's bindings are untouched, and other services' Worker changes go ahead. The next apply tries again from fresh evidence. If OneUptime is unreachable, acknowledge the incident there meanwhile. If it repeats while OneUptime answers, check the members' agents are running and reporting. |
 
 A node whose row says "agent state unknown after an unverified rollback: check the node by hand" is not part of this:
-an earlier run tried to roll it back and could not prove the result. It stays held, as before.
+an earlier run tried to roll it back and could not prove the result, and no apply clears it. Look at the node, then
+reset the service, as in "Resetting a stuck service" below.
 
-### Clearing a switch a node never made
+### Resetting a stuck service
 
-Use this only for the rows above that send you here. It is a command a person runs from an operator machine for one
-named node, never CI: no workflow and no apply, check or drift runs it. It changes one thing, that node's entry in the
-service's rollout journal on `monitoring-state` (and the service's pending activation, if that is left with no switch
-behind it), in one write. It never writes the Worker and never touches the node. It clears only when all of these
-hold, read now: the journal has an unfinished switch for that node and for no other member of its service; the node's
-own status over the installer's SSH transport (pinned host keys, through Access) shows the release the journal has
-running and ready, or no agent at all for a first install, and never the candidate; the Worker has not activated that
-generation (a fresh read with the operator read token); and nothing else changed Monitoring state meanwhile.
+Use this for every row above that sends you here. It is a command a person runs from an operator machine for one named
+service, never CI: no workflow and no apply, check or drift runs it. It resets that service in Monitoring state so the
+next apply reinstalls **every** agent node of the service from scratch, with new credentials, and deploys a new Worker
+generation for it the normal way.
+
+**The service's monitoring is off from the reset until that apply finishes.** Use it only while an engineer is working
+on the service. A **live** service's Worker may raise a missing-heartbeat alert during the window: the engineer
+acknowledges it.
+
+What it changes, in one write to that service's journal on `monitoring-state`: every unfinished switch, every entry
+"unknown after an unverified rollback" and every recovery fence of the service go, and each agent node becomes a bare
+enrollment on the next credential generation, marked for reinstall. The service's pending activation, if any, follows
+the Worker: recorded as committed if the Worker serves it (the activation landed and was never journaled), cleared if
+the Worker serves anything else, and kept if the Worker could not be read. It never writes the Worker, never connects to
+a node to change it, and never touches another service. It reads each node's status (over the installer's SSH
+transport, pinned host keys, through Access) and the Worker's status only to report them; a failed read never stops it.
 
 1. **Check.** No apply run of the infra repository is in progress or queued: look at its Actions page, or run
    `gh run list -R <infra repo> --status in_progress` and `gh run list -R <infra repo> --status queued`. Do not
-   start one until this is done. (The command runs outside apply's concurrency group. The journal's revision check
-   refuses its write if an apply wrote first, but this check keeps an apply from starting on the old journal.) Find
-   the node: the row names it, or, for a row about the whole service, it is the member whose install or upgrade the
-   cancelled run had started (that run's report names it; in a one-node service it is the service's own node). Check
-   the node's other rows do not say "unknown after an unverified rollback".
+   start one until step 3. (The command runs outside apply's concurrency group. The journal's revision check refuses
+   its write if an apply wrote first, but this check keeps an apply from starting on the old journal.) The service is
+   the one the failed row names (a service root's own node name).
 2. **Run** it from a clean checkout of this repository at main (`npm ci && npm run build`), with the infra checkout
    at main's head:
 
    ```sh
    INFRA_GH_TOKEN="$(gh auth token)" infisical run --env=prod --path=/monitoring --silent \
      ${INFISICAL_PROJECT_ID:+--projectId="$INFISICAL_PROJECT_ID"} -- \
-     node dist/cli.js monitoring-clear-switch <infra-dir> --node <node> --cloudflared "$(command -v cloudflared)"
+     node dist/cli.js monitoring-clear-switch <infra-dir> --service <service> --cloudflared "$(command -v cloudflared)"
    ```
 
    As with bootstrap, `INFISICAL_PROJECT_ID` names the `infra` project; without it the Infisical CLI uses the
-   `.infisical.json` of the working directory.
-
-   It reads `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` and
-   `MONITORING_OPERATOR_READ_TOKEN` from the environment (Infisical `/monitoring`, `infra` project) and `INFRA_GH_TOKEN`
-   (your own GitHub token, with write access to the infra repo). None of them is ever an argument. If any is missing
-   it names it and reads nothing else (exit 2). `--cloudflared` is needed only when `cloudflared` is not at
-   `/usr/local/bin/cloudflared`.
-3. **Success** is the one line `monitoring-clear-switch: cleared (one journal write; the Worker was read, not changed)`,
-   exit 0. Then run apply (dispatch it by hand if no push follows). Its plan shows the node's install (or upgrade)
-   again as a fresh change. When main's head still wants the same config, its apply reuses the Worker's prepared
-   candidate. When the config changed (another release, or a member added), it replaces the candidate with a new
-   generation. When the Worker withdrew the candidate, it prepares a new generation the same way. A
-   second clearance of the same node is refused with "nothing to clear".
-4. **Refused** prints `monitoring-clear-switch: refused: <reason>; nothing changed`, exit 1. Nothing was written:
+   `.infisical.json` of the working directory. `INFRA_GH_TOKEN` (your own GitHub token, with write access to the infra
+   repo) is required; without it the command names it and reads nothing else (exit 2). `MONITORING_SSH_KEY`,
+   `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` and `MONITORING_OPERATOR_READ_TOKEN` come
+   from Infisical; without them the nodes or the Worker are reported "not read". None of them is ever an argument.
+   `--cloudflared` is needed only when `cloudflared` is not at `/usr/local/bin/cloudflared`.
+3. **Success** is one line, exit 0: `monitoring-clear-switch: cleared <n> agent node(s) in one journal write ...
+   (the Worker was not changed); before: node status: ...; Worker: ...`. If it says the pending activation was
+   **KEPT** (the Worker was not read), fix the Worker read (the operator read token, the network) and run it again
+   before going on. Then dispatch apply by hand (or let the next push run it). Its plan shows every agent node of the
+   service as a fresh install (`create`) with nothing held. Its apply installs each node over whatever it runs, waits
+   for each node's authenticated heartbeat as for any install, activates a new Worker generation, and ends green. The
+   service is monitored again from then on. If that apply fails for a node, read its row: an install that fails over a
+   running agent leaves it "unknown after an unverified rollback", and the reset can be run again.
+4. **Refused** prints `monitoring-clear-switch: refused: <reason>; nothing changed; ...`, exit 1. Nothing was written:
 
 | Reason | What it means and what to do |
 |---|---|
-| "the node has no unfinished switch in Monitoring state: nothing to clear" | Wrong node name, or the switch was already cleared or settled. Read the failed row again for the node. |
-| "the node's entry is unknown after an unverified rollback: this operation does not clear it" | See "check the node by hand" above. Escalate to the owner. |
-| "another member of the service also has an unfinished switch (a cohort stopped half switched): this operation does not clear it" | A member switched before the cancel. Clearing one member would leave the other's switch with no activation. Escalate to the owner. |
-| "the node's own status could not be read over the installer's SSH transport" | The node is off, an install is still running on it (the installer's lock is held), Access refused, or a value is wrong (`MONITORING_KNOWN_HOSTS` must hold the node's key; never skip host-key checks). Fix that and run it again. |
-| "the node runs (or has installed) its candidate: it did switch, so the next apply resumes it from the agents' evidence" | Do not clear it. Run apply: once the node reports the candidate, apply resumes and activates the switch. If its row says "predates its candidate", escalate to the owner. |
-| "the node's own status does not show the release the journal has running and ready" | An upgrade's node runs neither its old release nor the candidate, or its agent is not ready. Check the agent on the node (`systemctl status`), get the old release running, and run it again; otherwise escalate. |
-| "the node's own status does not show the absence of any agent (a first install)" | Something of an agent is installed on a node the journal has never installed. Escalate to the owner; do not remove it by hand. |
-| "the Worker status could not be read" | The Worker or the network failed, or `MONITORING_OPERATOR_READ_TOKEN` is wrong. Run it again. |
-| "the Worker has activated the switch's generation (or a later one)" | The switch landed. Do not clear it: run apply, which settles it. |
-| "the service's pending activation still has its candidate prepared: a lost activation could still land" | Run apply first: it resends or settles the activation. Clear only if a row from the table above still says so. |
-| "Monitoring state does not allow it (it no longer matches what was read)" or "Monitoring state changed since it was read, or the write failed: run it again once no apply is running" | Something wrote the journal meanwhile, or the write's reply was lost. Repeat step 1, then run it again: a write that did land shows "nothing to clear". |
-| "MONITORING_OPERATOR_READ_TOKEN is not the bootstrapped operator read token", "Monitoring state has no bootstrap record ...", "account.monitoring.worker is not set", "Monitoring state could not be opened ...", "the node has no SSH hostname under the account's zones", "the installer SSH transport could not be set up ...", "the infra checkout does not load ..." or "Monitoring state or an input could not be read" | An input is wrong or missing. Fix it and run it again. |
-
+| "Monitoring state has no agent node for that service: nothing to clear" | Wrong service name (give the service root's node name), or the service has no agent. |
+| "a removal is in progress in that service: let apply finish it first" | A node of the service is being removed. Let apply finish the removal (see "Removing a node and replacement nodes"), then run it again if the service is still stuck. |
+| "Monitoring state changed since it was read, or the write failed: run it again once no apply is running" | An apply (or another person) wrote the journal meanwhile, or the write's reply was lost. Repeat step 1, then run it again. |
+| "Monitoring state could not be opened ...", "the infra checkout does not load ..." or "Monitoring state or an input could not be read" | An input is wrong or missing. Fix it and run it again. |
 
 ## Rollback
 
