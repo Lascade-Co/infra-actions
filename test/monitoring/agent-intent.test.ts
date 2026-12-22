@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildDesired } from "../../src/core/desired.js";
-import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { ACTIVATION_PENDING, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { planAgents } from "../../src/monitoring/plan.js";
@@ -729,7 +729,8 @@ describe("buildAgentAllowlist", () => {
     it.each([
       // The frozen fence is recorded first, then the installer-scope hold reports it for the node.
       ["frozen", (f: Input) => { f.frozen.add(shop); }, "agent is outside the ready, allowed installer scope"],
-      ["pending", (f: Input) => { f.pendingServices.add(shop); }, "agent is outside the ready, allowed installer scope"],
+      // A service with an unresolved Worker activation names that cause, not a scope problem.
+      ["pending", (f: Input) => { f.pendingServices.add(shop); }, ACTIVATION_PENDING],
     ] as const)("keeps its own reason for a %s node on its recorded instance", (_name, mutate, reason) => {
       const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
       mutate(f);

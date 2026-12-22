@@ -65,6 +65,10 @@ export type AgentIntentResult =
     retainedData: ReadonlySet<string>;
   };
 
+/** Every agent change of a service whose Worker activation an earlier run left pending (the journal's pending row):
+ * held until the apply's Worker pass resolves it. Names the cause, never a value. */
+export const ACTIVATION_PENDING = "activation pending: an earlier run's Worker activation of this service is unresolved; the apply's Worker pass resumes, settles or reports it";
+
 const sha = /^[a-f0-9]{40}$/;
 const digest = /^[a-f0-9]{64}$/;
 const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
@@ -259,7 +263,11 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
         hold(node, "agent ownership, service or recovery is unresolved", service, enrolled.service);
         continue;
       }
-      if (pendingServices.has(service) || frozen(node) || !active || !instanceMatches || !allowed || isBlocked(allowed.access, true)) {
+      if (pendingServices.has(service)) {
+        hold(node, ACTIVATION_PENDING, service);
+        continue;
+      }
+      if (frozen(node) || !active || !instanceMatches || !allowed || isBlocked(allowed.access, true)) {
         hold(node, "agent is outside the ready, allowed installer scope", service);
         continue;
       }
@@ -315,7 +323,7 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     const revokedOk = beforeCutOff(enrolled) || gone || cleanupComplete(enrolled);
     const blocked = pendingServices.has(service) || frozen(node) || !verified ||
       enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute && !beforeCutOff(enrolled), revokedOk);
-    if (blocked) hold(node, "reviewed cleanup awaits independent reconciliation or access", service);
+    if (blocked) hold(node, pendingServices.has(service) ? ACTIVATION_PENDING : "reviewed cleanup awaits independent reconciliation or access", service);
     changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove", ...(gone ? { gone: true } : {}) });
     if (!blocked) ops.push(opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null));
   }
