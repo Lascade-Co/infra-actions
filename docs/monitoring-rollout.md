@@ -266,9 +266,10 @@ monitoring is turned off for it. What happens depends on whether it still has ag
   then the Worker's retirement, then each node's removal; see "Removing a node and replacement nodes").
 - **An edge-only service** (no agent node: watched only from Cloudflare traffic, such as the `web` profile) gets a
   "Monitoring Worker cohorts" row of its own, in check and in apply: "retire the service from the Worker: head no longer
-  publishes it and it has no agent node (revoked under a new tombstone generation, read back, then recorded in its
-  journal)". Check computes it read-only, from the service's rollout journal (it still holds the service's committed
-  Worker receipt) and the checkout.
+  publishes it and it has no agent node (revoked under a new tombstone generation if the Worker still serves it; then
+  read back from the Worker and recorded in its journal)". Check computes it read-only, from the service's rollout
+  journal (it still holds the service's committed Worker receipt) and the checkout. A drift run has no reviewed base, so
+  it holds the agent plan as a whole and shows no such row.
 
 Apply retires it with the Worker deployment's own retirement, in a pass of its own after the run's main Worker pass:
 
@@ -286,14 +287,20 @@ above the tombstone.
 
 **Open incidents.** The revoke does not close out an incident. If a live service has an incident open when it is
 retired, the Worker suspends its live writer: the incident stays as it is in OneUptime, and nothing resolves, notes or
-pages it from then on. Resolve it by hand in OneUptime. To have the Worker resolve it first, move the service to shadow
-in one pull request (the live-to-shadow switch closes the incident out; see "Rollback"), and remove it in a later one.
+pages it from then on. Nothing clears that suspended writer, not even resolving the incident by hand in OneUptime: the
+same service name opted in again can then run in shadow, but its activation in live is refused. So before retiring a
+live service, either confirm that it has no open incident (its Worker status shows no active severity and nothing
+queued), or move it to shadow in one pull request (the live-to-shadow switch closes the incident out; see "Rollback")
+and remove it in a later one. If an incident was suspended anyway, resolve it by hand in OneUptime.
 
 **Holds and failures.** A retirement is never planned while the service has a pending activation (that is resumed
-first, then the retirement is planned) or while its service or root node is held; a frozen root droplet holds it, so
-no row shows until it is unfrozen. A node of the service held at apply time skips the row with "held: <node> is held
-(<why>)". A deleted droplet does not hold it: retirement touches only the Worker. The retirement pass names only the retiring services, so a failure
-there fails that service's row alone: every other service's changes in the same run go ahead. A failed row reads "not
+first, then the retirement is planned) or while its service or root node is held. A pending activation that never
+landed is not resent once head no longer wants its slot, so it holds the retirement until a person resolves it (see
+"If an agent rollout stops midway"): meanwhile the service's previous generation keeps serving, and, if live, paging.
+A frozen root droplet holds it too, so no row shows until it is unfrozen. A node of the service held at apply time
+skips the row with "held: <node> is held (<why>)". A deleted droplet does not hold it: retirement touches only the
+Worker. Each retirement runs in a Worker pass of its own that names only that service, so a failure there fails that
+service's row alone: every other service's changes in the same run go ahead, another retirement included. A failed row reads "not
 retired: <why>; the next apply resumes or records it from the Worker's readback". The next apply does exactly that:
 
 | Why | What the next apply does |
@@ -303,8 +310,10 @@ retired: <why>; the next apply resumes or records it from the Worker's readback"
 | "the Worker status could not be read" | Apply leaves the service exactly as it is. Restore the operator read, then re-run. |
 | "the serving Worker has no tombstone for it" or "the Worker's status does not read back its tombstone" | The Worker shows no retirement apply can prove. Compare the Worker's status for the service with its journal before re-running. |
 
-A service with agents whose removals all finished also gets this row once, after the removals. Its journal still holds
-the committed receipt, so the next apply records the retirement from the Worker's readback alone, with no Worker write.
+A service with agents whose removals all finished also gets this row once, after the removals: the Worker already
+retired it, but its journal still holds the committed receipt, which would refuse the service's first activation if it
+were opted in again. The next apply records the retirement from the Worker's readback alone, with no Worker write. The
+first apply after this change does the same for every agent service retired earlier.
 
 ## Apply problems and their fixes
 
