@@ -103,12 +103,28 @@ export interface SiteCfg {
   health_accept_app_404?: boolean;
 }
 
+export const testZones = (): Zone[] => [
+  { id: Z_COM, name: "example.com" },
+  { id: Z_NET, name: "example.net" },
+  { id: Z_ORG, name: "example.org" },
+];
+
+/** The account's reusable policies: the staff one. */
+export const testReusablePolicies = (): Record<string, any> => ({
+  [STAFF_POLICY]: { id: STAFF_POLICY, name: "staff", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], reusable: true },
+});
+
+/** Reusable policies attached as {id, precedence} come back expanded, as from the real API. */
+export function expandPolicies(ps: any[] | undefined, reusable: Record<string, any>, id: (x: any) => string): any[] {
+  return (ps ?? []).map((x: any) => {
+    const shared = x.id && !("decision" in x) ? reusable[x.id] : undefined;
+    if (shared) return { ...structuredClone(shared), precedence: x.precedence };
+    return { id: id(x), ...x };
+  });
+}
+
 export class FakeCloudflare {
-  zones: Zone[] = [
-    { id: Z_COM, name: "example.com" },
-    { id: Z_NET, name: "example.net" },
-    { id: Z_ORG, name: "example.org" },
-  ];
+  zones: Zone[] = testZones();
   targets: InfraTarget[] = [];
   apps: AccessApp[] = [];
   tunnels: Record<string, TunnelConfiguration> = {};
@@ -143,9 +159,7 @@ export class FakeCloudflare {
 
   // Account-level (reusable) Access policies. An app body may attach one as {id, precedence};
   // like the real API, the app is then returned with the policy expanded.
-  reusablePolicies: Record<string, any> = {
-    [STAFF_POLICY]: { id: STAFF_POLICY, name: "staff", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], reusable: true },
-  };
+  reusablePolicies = testReusablePolicies();
 
   constructor() {
     for (const t of [T_NYC1, T_BLR1, T_SFO3]) {
@@ -155,11 +169,7 @@ export class FakeCloudflare {
   }
 
   private appPolicies(ps: any[] | undefined, keepIds: boolean): any[] {
-    return (ps ?? []).map((x: any) => {
-      const shared = x.id && !("decision" in x) ? this.reusablePolicies[x.id] : undefined;
-      if (shared) return { ...structuredClone(shared), precedence: x.precedence };
-      return { id: keepIds ? (x.id ?? newId("pol")) : newId("pol"), ...x };
-    });
+    return expandPolicies(ps, this.reusablePolicies, (x) => (keepIds ? (x.id ?? newId("pol")) : newId("pol")));
   }
 
   writes(): Call[] {
@@ -356,7 +366,7 @@ export function defaultDeny(precedence = 5000, traffic = "net.dst.ip in {10.0.0.
   return { id: `gw-deny-${precedence}`, name: "Block direct access to private ranges", action: "block", enabled: true, filters: ["l4"], traffic, identity: "", device_posture: "", precedence, ...over };
 }
 
-function json(body: unknown, status = 200): Response {
+export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
@@ -453,7 +463,7 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
   return buildDesired(config, observed);
 }
 
-export function testContext(f: FakeCloudflare, account: AccountConfig = testAccount(), allowWrites = true): RunContext {
+export function testContext(f: Pick<FakeCloudflare, "fetch">, account: AccountConfig = testAccount(), allowWrites = true): RunContext {
   return {
     mode: allowWrites ? "apply" : "check",
     account,

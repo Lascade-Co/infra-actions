@@ -10,9 +10,8 @@ import { WORKER_APP_PREFIX } from "../../src/core/constants.js";
 import { buildDesired, type DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, WorkerEntry, WorkerFile } from "../../src/core/model.js";
 import type { RunContext, RunMode } from "../../src/core/plan.js";
-import { Secrets } from "../../src/core/secrets.js";
 import type { WorkerDomain } from "../../src/workers/observe.js";
-import { ACCOUNT, CF_TOKEN, STAFF_POLICY, testAccount, Z_COM, Z_NET, Z_ORG } from "../cloudflare/fake.js";
+import { ACCOUNT, CF_TOKEN, expandPolicies, json, STAFF_POLICY, testAccount, testContext, testReusablePolicies, testZones } from "../cloudflare/fake.js";
 
 /** The token of the custom-domain writes; CF_TOKEN is everything else's. */
 export const WORKERS_TOKEN = "cf-workers-test-token-value";
@@ -38,11 +37,7 @@ export interface FakeWorker {
 }
 
 export class FakeWorkers {
-  zones: Zone[] = [
-    { id: Z_COM, name: "example.com" },
-    { id: Z_NET, name: "example.net" },
-    { id: Z_ORG, name: "example.org" },
-  ];
+  zones: Zone[] = testZones();
   workers: FakeWorker[] = [];
   domains: WorkerDomain[] = [];
   apps: AccessApp[] = [];
@@ -53,9 +48,7 @@ export class FakeWorkers {
   calls: Call[] = [];
   private failers: Failer[] = [];
   private seq = 0;
-  private reusablePolicies: Record<string, object> = {
-    [STAFF_POLICY]: { id: STAFF_POLICY, name: "staff", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], reusable: true },
-  };
+  private reusablePolicies = testReusablePolicies();
 
   private newId(prefix: string): string {
     return `${prefix}-${(++this.seq).toString().padStart(4, "0")}`;
@@ -99,12 +92,8 @@ export class FakeWorkers {
     this.failers.push(f);
   }
 
-  /** Reusable policies attached as {id, precedence} come back expanded, as from the real API. */
   private expand(policies: any[] | undefined): any[] {
-    return (policies ?? []).map((p) => {
-      const shared = p.id && !("decision" in p) ? this.reusablePolicies[p.id] : undefined;
-      return shared ? { ...structuredClone(shared), precedence: p.precedence } : { id: this.newId("pol"), ...p };
-    });
+    return expandPolicies(policies, this.reusablePolicies, () => this.newId("pol"));
   }
 
   fetch = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -161,7 +150,13 @@ export class FakeWorkers {
     }
 
     if (p === `${acct}/workers/domains` && method === "PUT") {
-      const { hostname, service, enabled, previews_enabled } = body;
+      const { hostname, service, zone_id, enabled, previews_enabled } = body;
+      if (!hostname || !service || !zone_id) return fail(400, 10001, "hostname, service and zone_id are required");
+      // Not observed live: the next three fail on purpose, so that a wrong request can't pass a test.
+      const zone = this.zones.find((z) => z.id === zone_id);
+      if (!zone || (hostname !== zone.name && !hostname.endsWith(`.${zone.name}`))) return fail(400, 10001, `${hostname} is not in zone ${zone_id}`);
+      if (!this.workers.some((w) => w.name === service)) return fail(404, 10007, `no Worker ${service}`);
+      if (this.dns.some((r) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id)) return fail(409, 10001, `a DNS record already holds ${hostname}`);
       const d = this.domains.find((x) => x.hostname === hostname);
       if (!d) return ok(this.attach(service, hostname, { enabled, previews_enabled }));
       if (d.service !== service && body.override_existing_origin !== true) return fail(409, 100116, "the hostname is attached to another Worker");
@@ -200,10 +195,6 @@ export class FakeWorkers {
   }
 }
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-}
-
 const fail = (status: number, code: number, message: string) => json({ success: false, errors: [{ code, message }] }, status);
 
 // ---------- Worker files ----------
@@ -231,14 +222,7 @@ export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; 
   return desired;
 }
 
-export function ctxFor(f: FakeWorkers, mode: RunMode = "check"): RunContext {
-  return {
-    mode,
-    account: testAccount(),
-    secrets: new Secrets({ CF_API_TOKEN: CF_TOKEN }),
-    fetch: f.fetch,
-    allowWrites: mode === "apply",
-    now: () => new Date("2026-12-23T00:00:00Z"),
-    sleep: async () => {},
-  };
+/** Holds only CF_API_TOKEN. `account`: the one given to desiredWith, when it isn't the default. */
+export function ctxFor(f: FakeWorkers, mode: RunMode = "check", account: AccountConfig = testAccount()): RunContext {
+  return { ...testContext(f, account, mode === "apply"), mode };
 }

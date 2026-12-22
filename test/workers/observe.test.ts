@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { RunContext } from "../../src/core/plan.js";
 import { observeWorkers, workersInUse } from "../../src/workers/observe.js";
 import { ACCOUNT, CF_TOKEN, testAccount, Z_COM, Z_NET } from "../cloudflare/fake.js";
 import { ctxFor, desiredWith, FakeWorkers, worker, WORKERS_TOKEN } from "./fake.js";
@@ -66,6 +67,68 @@ describe("observeWorkers", () => {
     await expect(observeWorkers(ctxFor(f), desired)).rejects.toThrow("HTTP 500");
   });
 
+  const unattached = () => desiredWith({ workers: [worker({ hostnames: ["b.example.com"] })] });
+  /** The fake's answers, except `body` for requests of `path` (and `page`, when given). */
+  const answering = (f: FakeWorkers, path: string, body: string, page?: number): RunContext => ({
+    ...ctxFor(f, "drift"),
+    fetch: async (input, init) => {
+      const u = new URL(input);
+      if (u.pathname.endsWith(path) && (page === undefined || u.searchParams.get("page") === String(page))) return new Response(body, { status: 200 });
+      return f.fetch(input, init);
+    },
+  });
+  const BAD = { "an empty body": "", "an empty object": "{}", "result: null": '{"success":true,"result":null}' };
+  const READS = ["/zones", "/workers/workers", "/workers/scripts", "/workers/domains", "/access/apps", "/dns_records"];
+
+  it.each(READS.flatMap((path) => Object.entries(BAD).map(([what, body]) => ({ path, what, body }))))("rejects $what from $path", async ({ path, body }) => {
+    await expect(observeWorkers(answering(new FakeWorkers(), path, body), unattached())).rejects.toThrow("refusing a partial read");
+  });
+
+  it.each(Object.entries(BAD))("keeps %s from Pages as an error, not an empty list", async (_, body) => {
+    const o = await observeWorkers(answering(new FakeWorkers(), "/pages/projects", body), one);
+    expect(o.pages).toEqual({ error: expect.stringContaining("refusing a partial read") });
+  });
+
+  it.each([
+    ["no result", '{"success":true,"result":null}'],
+    ["an empty result short of total_count", '{"success":true,"result":[],"result_info":{"total_count":101}}'],
+  ])("rejects a second page of Workers with %s", async (_, body) => {
+    const f = new FakeWorkers();
+    for (let i = 0; i < 101; i++) f.addWorker(`w${i}`);
+    await expect(observeWorkers(answering(f, "/workers/workers", body, 2), one)).rejects.toThrow("refusing a partial read");
+  });
+
+  it.each(["/workers/scripts", "/workers/domains", "/dns_records"])("rejects fewer items than total_count from %s", async (path) => {
+    const body = '{"success":true,"result":[],"result_info":{"total_count":1}}';
+    await expect(observeWorkers(answering(new FakeWorkers(), path, body), unattached())).rejects.toThrow("0 of 1 read");
+  });
+
+  it("rejects zero zones", async () => {
+    const f = new FakeWorkers();
+    f.zones = [];
+    await expect(observeWorkers(ctxFor(f), one)).rejects.toThrow("zero zones");
+  });
+
+  it("rejects when a wanted hostname's zone isn't returned", async () => {
+    const f = new FakeWorkers();
+    f.zones = f.zones.filter((z) => z.name !== "example.com");
+    await expect(observeWorkers(ctxFor(f), unattached())).rejects.toThrow("no zone example.com");
+  });
+
+  it("names a Worker that has no workers.dev url", async () => {
+    const body = '{"success":true,"result":[{"id":"worker-1","name":"no-url","subdomain":{"enabled":false,"previews_enabled":false}}]}';
+    await expect(observeWorkers(answering(new FakeWorkers(), "/workers/workers", body), one)).rejects.toThrow("Worker no-url has no workers.dev url");
+  });
+
+  it("passes a preview-only domain through and looks up no record for it", async () => {
+    const f = new FakeWorkers();
+    const d = f.attach("site-web", "b.example.com", { enabled: false, previews_enabled: true });
+    const o = await observeWorkers(ctxFor(f), unattached());
+    expect(o.domains).toMatchObject([d]);
+    expect(o.records).toEqual({});
+    expect(paths(f).filter((p) => p.endsWith("/dns_records"))).toEqual([]);
+  });
+
   it("reads Pages projects only in drift, and keeps their failure", async () => {
     const f = new FakeWorkers();
     f.addWorker("site-web");
@@ -81,10 +144,37 @@ describe("observeWorkers", () => {
   });
 });
 
+describe("FakeWorkers domain PUT", () => {
+  const good = { hostname: "www.example.com", service: "site-web", zone_id: Z_COM, enabled: true, previews_enabled: false };
+  const cname = { id: "dns-1", zone_id: Z_COM, name: "www.example.com", type: "CNAME", content: "x.example.net" };
+
+  it.each([
+    ["no hostname", { hostname: undefined }, [], 400],
+    ["no service", { service: undefined }, [], 400],
+    ["no zone_id", { zone_id: undefined }, [], 400],
+    ["another zone's id", { zone_id: Z_NET }, [], 400],
+    ["a Worker that doesn't exist", { service: "nope" }, [], 404],
+    ["a name a CNAME holds", {}, [cname], 409],
+  ])("refuses %s", async (_, over, dns, status) => {
+    const f = new FakeWorkers();
+    f.addWorker("site-web");
+    f.dns.push(...dns);
+    const res = await f.fetch(`https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers/domains`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${WORKERS_TOKEN}` },
+      body: JSON.stringify({ ...good, ...over }),
+    });
+    expect(res.status).toBe(status);
+    expect(f.domains).toEqual([]);
+  });
+});
+
 // Nothing writes yet: this pins the fake's domain writes to the live API's behaviour.
 describe("FakeWorkers domain writes", () => {
   it("attaches with a DNS record, refuses a taken name without the override, and detaches", async () => {
     const f = new FakeWorkers();
+    f.addWorker("site-web");
+    f.addWorker("other");
     const url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers/domains`;
     const send = (method: string, path = "", body?: object, token = WORKERS_TOKEN) =>
       f.fetch(url + path, { method, headers: { Authorization: `Bearer ${token}` }, ...(body ? { body: JSON.stringify(body) } : {}) });

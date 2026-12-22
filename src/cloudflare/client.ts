@@ -11,7 +11,7 @@ const MAX_PAGES = 100;
 
 interface Envelope<T> {
   result?: T;
-  result_info?: { total_pages?: number };
+  result_info?: { total_pages?: number; total_count?: number };
 }
 
 export class CfClient {
@@ -35,12 +35,18 @@ export class CfClient {
     return `/accounts/${this.accountId}`;
   }
 
-  /** Every page of a paged listing. Public for workers/client.ts. */
-  async listAll<T>(path: string, query: Record<string, string>, perPage: number): Promise<T[]> {
+  /**
+   * Every page of a paged listing. Public for workers/client.ts, which reads `strict`: a page whose
+   * result is not an array, or fewer items than total_count, throws instead of reading as the list.
+   */
+  async listAll<T>(path: string, query: Record<string, string>, perPage: number, strict = false): Promise<T[]> {
     const out: T[] = [];
+    let total = 0;
     for (let page = 1; page <= MAX_PAGES; page++) {
       const body = await this.api.get<Envelope<T[]>>(path, { ...query, per_page: perPage, page });
+      if (strict && !Array.isArray(body.result)) throw new Error(`cloudflare GET ${path}: page ${page} has no result list; refusing a partial read`);
       const result: T[] = Array.isArray(body.result) ? body.result : [];
+      total = Math.max(total, body.result_info?.total_count ?? 0);
       out.push(...result);
       const totalPages = body.result_info?.total_pages;
       if (result.length === 0) break;
@@ -51,6 +57,7 @@ export class CfClient {
       }
       if (page === MAX_PAGES) throw new Error(`cloudflare GET ${path}: more than ${MAX_PAGES} pages; refusing a partial read`);
     }
+    if (strict && out.length < total) throw new Error(`cloudflare GET ${path}: ${out.length} of ${total} read; refusing a partial read`);
     return out;
   }
 
@@ -62,14 +69,14 @@ export class CfClient {
   // ---------- reads ----------
 
   /** GET /zones?account.id= (per_page max 50). */
-  listZones(): Promise<Zone[]> {
-    return this.listAll<Zone>("/zones", { "account.id": this.accountId }, 50);
+  listZones(strict?: boolean): Promise<Zone[]> {
+    return this.listAll<Zone>("/zones", { "account.id": this.accountId }, 50, strict);
   }
   listTargets(): Promise<InfraTarget[]> {
     return this.listAll<InfraTarget>(`${this.acct}/infrastructure/targets`, {}, 1000);
   }
-  listAccessApps(): Promise<AccessApp[]> {
-    return this.listAll<AccessApp>(`${this.acct}/access/apps`, {}, 1000);
+  listAccessApps(strict?: boolean): Promise<AccessApp[]> {
+    return this.listAll<AccessApp>(`${this.acct}/access/apps`, {}, 1000, strict);
   }
   getTunnelConfig(tunnelId: string): Promise<TunnelConfiguration> {
     return this.result<TunnelConfiguration>("GET", `${this.acct}/cfd_tunnel/${tunnelId}/configurations`);

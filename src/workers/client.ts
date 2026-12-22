@@ -1,5 +1,8 @@
 // Cloudflare API v4, the Workers endpoints, over cloudflare/client.ts. Domains and scripts take no
 // paging parameters: one request returns them all.
+//
+// Every read here is strict: hostnames are detached and logins deleted from what these lists say, so
+// an empty or cut-short response must never read as "none".
 
 import type { CfClient } from "../cloudflare/client.js";
 import type { DnsRecord } from "../cloudflare/types.js";
@@ -9,7 +12,7 @@ export interface ApiWorker {
   id: string;
   name: string;
   /** url is there even when the workers.dev address is off. */
-  subdomain: { enabled: boolean; previews_enabled: boolean; url: string };
+  subdomain?: { enabled: boolean; previews_enabled: boolean; url?: string };
 }
 
 export interface ApiScript {
@@ -29,12 +32,16 @@ export class WorkersClient {
   }
 
   private async getAll<T>(path: string, query?: Record<string, string>): Promise<T[]> {
-    const body = await this.cf.api.get<{ result?: T[] | null }>(path, query);
-    return body.result ?? [];
+    const body = await this.cf.api.get<{ result?: T[] | null; result_info?: { total_count?: number } }>(path, query);
+    const { result, result_info } = body;
+    if (!Array.isArray(result)) throw new Error(`cloudflare GET ${path}: no result list; refusing a partial read`);
+    const total = result_info?.total_count ?? 0;
+    if (result.length < total) throw new Error(`cloudflare GET ${path}: ${result.length} of ${total} read; refusing a partial read`);
+    return result;
   }
 
   listWorkers(): Promise<ApiWorker[]> {
-    return this.cf.listAll<ApiWorker>(`${this.acct}/workers/workers`, {}, 100);
+    return this.cf.listAll<ApiWorker>(`${this.acct}/workers/workers`, {}, 100, true);
   }
   listScripts(): Promise<ApiScript[]> {
     return this.getAll<ApiScript>(`${this.acct}/workers/scripts`);
@@ -48,6 +55,6 @@ export class WorkersClient {
   }
   /** per_page is at most 10 here. */
   listPagesProjects(): Promise<Array<{ name: string }>> {
-    return this.cf.listAll<{ name: string }>(`${this.acct}/pages/projects`, {}, 10);
+    return this.cf.listAll<{ name: string }>(`${this.acct}/pages/projects`, {}, 10, true);
   }
 }
