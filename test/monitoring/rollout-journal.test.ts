@@ -516,6 +516,43 @@ describe("service rollout journal", () => {
     expect((await open(storage)).committed.get(service)).toBe(next.hash);
   });
 
+  it("records a retirement only on the Worker's readback of its tombstone, dropping the committed receipt so a re-add starts fresh", async () => {
+    const storage = local(), session = await open(storage);
+    await session.journal.begin(activation);
+    expect(await session.commitEdge(activation)).toBe("committed");
+    const gone = { generation: null, highWater: 9, candidate: null };
+    const later = await open(storage, otherSha);
+    // Not the tombstone's readback: an active slot, a candidate, another high-water mark, a tombstone not above the receipt.
+    for (const worker of [{ ...gone, generation: 7 }, { ...gone, candidate: { generation: 9, hash: next.hash } }, { ...gone, highWater: 8 }]) {
+      expect(await later.recordRetired({ service, tombstone: 9, worker })).toBe("unknown");
+    }
+    expect(await later.recordRetired({ service, tombstone: 7, worker: { ...gone, highWater: 7 } })).toBe("not-retired");
+    expect(await later.recordRetired({ service: retired, tombstone: 9, worker: gone })).toBe("unknown");
+    expect((await open(storage)).committed.get(service)).toBe(activation.hash);
+    expect(await later.recordRetired({ service, tombstone: 9, worker: gone })).toBe("retired");
+    const after = await open(storage);
+    expect(after.committed.has(service)).toBe(false);
+    // Once recorded, nothing is left to record.
+    expect(await after.recordRetired({ service, tombstone: 9, worker: gone })).toBe("not-retired");
+    // Re-added later: its first activation has no predecessor, as for a service never deployed.
+    const readd = { ...activation, generation: 10, hash: next.hash };
+    await after.journal.begin(readd);
+    expect(await after.commitEdge(readd)).toBe("committed");
+  });
+
+  it("never records a retirement over a pending activation or a live enrollment", async () => {
+    const worker = { generation: null, highWater: 9, candidate: null };
+    const pending = local(), withPending = await open(pending);
+    await withPending.journal.begin(activation);
+    expect(await withPending.recordRetired({ service, tombstone: 9, worker })).toBe("not-retired");
+    expect(await withPending.journal.pending()).toEqual([activation]);
+    const enrolled = local(), cohortSession = await prepared(enrolled);
+    expect(await cohortSession.inventory.commitCohort(cohort)).toBe("committed");
+    const reopened = await open(enrolled);
+    expect(await reopened.recordRetired({ service, tombstone: 9, worker })).toBe("not-retired");
+    expect((await open(enrolled)).committed.get(service)).toBe(activation.hash);
+  });
+
   it("enumerates retired services under a moved head, and CAS-clears the old intent without dropping any node transition", async () => {
     const storage = local(), old = local(), session = await prepared(storage);
     const tombstone = { service: retired, storage: old, nodes: [] };

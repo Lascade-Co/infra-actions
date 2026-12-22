@@ -555,8 +555,31 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     } catch { return "unknown" as const; }
   }
 
+  /**
+   * Record that the Worker retired a service: its committed receipt is dropped, so no later plan asks to retire it again
+   * and a re-add's first activation starts with no predecessor (the retired slot no longer serves). Only on the Worker's
+   * own readback of the tombstone (no active slot, no candidate, its high-water mark exactly the tombstone generation),
+   * above the receipt, with no pending activation and no enrollment that can still carry work (a removal in progress
+   * keeps its service's receipt). Never touches the Worker. "not-retired": nothing to record, or not over this journal.
+   */
+  async function recordRetired(input: { service: string; tombstone: number;
+    worker: { generation: number | null; highWater: number; candidate: unknown } }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      check(owner && number(p.tombstone, 1));
+      const w = p.worker;
+      check(w && w.generation === null && w.candidate === null && w.highWater === p.tombstone);
+      const written = await change(owner, s => {
+        if (s.pending || !s.committed || s.committed.generation >= p.tombstone) return false;
+        if (Object.values(s.agents).some(e => !retainedOnly(e))) return false;
+        delete s.committed;
+      });
+      return written ? "retired" as const : "not-retired" as const;
+    } catch { return "unknown" as const; }
+  }
+
   return {
-    adoptSwitched,
+    adoptSwitched, recordRetired,
     journal, inventory, observed, committed, clearSwitch,
     /** service -> serviceContent of its committed slot, where the journal recorded one (an opening snapshot). */
     committedContent: committedContent as ReadonlyMap<string, string>,
