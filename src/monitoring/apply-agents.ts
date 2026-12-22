@@ -495,7 +495,8 @@ export function createAgentApplier(deps: AgentApplyDeps) {
         await save(node, entry);
       }
       if (entry.cleanup === "quiesced") {
-        const { deployed: _pair, ready: _state, heartbeat: _hb, disabled: _disabled, ...rest } = entry;
+        // From here the agent is gone or going: a person's reinstall marker has nothing left to install over.
+        const { deployed: _pair, ready: _state, heartbeat: _hb, disabled: _disabled, reinstall: _reinstall, ...rest } = entry;
         if (gone) {
           // The instance is affirmatively gone, and the agent with it (its recordings too): nothing to remove over SSH.
           await fresh(node, "known", true, true);
@@ -548,11 +549,8 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       // Persist independent opt-outs before a denied re-enrollment can stop this reconciliation.
       for (const node of removals) {
         const e = inventory.get(node)!;
-        // An opt-out ends a person's reset for that node: the reinstall marker goes with it.
-        if (!e.tombstone) {
-          const { reinstall: _, ...kept } = e;
-          await save(node, { ...kept, tombstone: true });
-        }
+        // A reinstall marker stays: if head opts the node in again, the cancel keeps it and the install goes over the agent.
+        if (!e.tombstone) await save(node, { ...e, tombstone: true });
       }
       for (const node of approved.wanted) {
         const e = inventory.get(node);

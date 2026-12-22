@@ -751,16 +751,27 @@ describe("service rollout journal", () => {
       expect(after.observed.get(sibling)).toEqual(marker);
     });
 
+    it("carries a recorded removal through the reset: the tombstone and its cleanup stage stay, everything else resets", async () => {
+      const storage = local(), writer = await committed(storage);
+      await writer.inventory.save(service, { ...a.entry, transition: upgrade });
+      await writer.journal.begin(next);
+      await writer.inventory.save(sibling, { ...b.entry, tombstone: true });
+      const s = JSON.parse(JSON.stringify(await storage.transaction(async (tx) => tx.get("rollout-v1"))));
+      s.agents[sibling].cleanup = "quiescing";
+      await storage.transaction(async (tx) => { await tx.put("rollout-v1", s); });
+      expect(await (await open(storage, otherSha)).resetService(service, { generation: 7, activeHash: activation.hash }))
+        .toEqual({ result: "cleared", pending: "cleared" });
+      const after = await open(storage, otherSha);
+      expect(after.observed.get(service)).toEqual(fresh);
+      expect(after.observed.get(sibling)).toEqual({ ...fresh, tombstone: true, cleanup: "quiescing" });
+      expect(await after.journal.pending()).toEqual([]);
+    });
+
     it.each([
-      ["a removal in progress (an opt-out recorded, its cleanup not finished)", "removal"],
       ["a service with no agent in Monitoring state", "empty"],
       ["a service outside Monitoring state", "empty"],
     ] as const)("refuses, changing nothing, for %s", async (name, outcome) => {
       const storage = local();
-      if (name.startsWith("a removal")) {
-        const writer = await committed(storage);
-        await writer.inventory.save(sibling, { ...b.entry, tombstone: true });
-      }
       const snapshot = await storage.transaction(async (tx) => structuredClone(await tx.get("rollout-v1")));
       const person = await open(storage, otherSha);
       expect(await person.resetService(name.includes("outside") ? retired : service)).toEqual({ result: outcome });

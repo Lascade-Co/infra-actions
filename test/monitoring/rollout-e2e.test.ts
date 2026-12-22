@@ -2506,15 +2506,68 @@ describe("the production applier", () => {
       });
     });
 
-    it("refuses, changing nothing, a service with no agent in Monitoring state or one with a removal in progress", async () => {
+    it("refuses, changing nothing, a service with no agent in Monitoring state", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
-        expect(await h.clear(shop)).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.empty });
-        expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
-        edit(h, (j) => { j.agents[W1]!.tombstone = true; });
         const files = structuredClone([...h.state.files]);
-        expect(await h.clear(shop)).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.removal });
+        expect(await h.clear(shop)).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.empty });
         expect([...h.state.files]).toEqual(files);
+      });
+    });
+
+    /** A half-switched cohort, then a reviewed opt-out of W1 recorded over it: apply holds that removal behind the switch. */
+    async function stuckWithOptOut(h: Harness, c: Client) {
+      await stuck["a half-switched cohort (one member switched, the next cancelled during its install)"]!.make(h, c);
+      h.control.dead = false;
+      const recorded = await h.planApply("a".repeat(40), head([W1]), head());
+      expect(recorded.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("switch unresolved")]);
+      expect((await journalOf(h))!.agents[W1]).toMatchObject({ tombstone: true, transition: expect.anything() });
+      // Held: a later apply of the same head settles nothing.
+      expect((await h.planApply("b".repeat(40), head([W1]), head([W1]))).result!.failed).toHaveLength(1);
+    }
+
+    it("carries a recorded opt-out through the reset: the next apply removes that node normally and reinstalls the rest", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        await stuckWithOptOut(h, c);
+        expect(await h.clear(shop, head([W1]))).toMatchObject({ outcome: "cleared", nodes: 2 });
+        expect((await journalOf(h))!.agents[W1]).toEqual({ managed: true, service: shop, credentialGeneration: 1, reinstall: true, tombstone: true });
+        h.events.length = 0;
+        const r = await h.planApply("c".repeat(40), head([W1]), head([W1]));
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "delete"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${shop}`, "worker activate", `ssh remove ${W1}`]));
+        expect(h.running.has(W1)).toBe(false);
+        expect(h.unexpected).toEqual([]);
+        const j = (await journalOf(h))!;
+        expect(j.agents[W1]).toMatchObject({ tombstone: true, cleanup: "retained" });
+        expect(j.agents[W1]).not.toHaveProperty("reinstall");
+        expect(j.agents[shop]).toMatchObject({ credentialGeneration: 1, deployed: expect.anything() });
+        expect(j.agents[shop]).not.toHaveProperty("reinstall");
+      });
+    });
+
+    it("carries a recorded opt-out through the reset: when head opts the node in again, the next apply cancels it and reinstalls every node", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        await stuckWithOptOut(h, c);
+        // Head opts W1 in again while the service is stuck: nothing is applied, and the tombstone stays.
+        expect(changeRows((await h.planApply("c".repeat(40), head(), head([W1]))).plan.ops)).toEqual([]);
+        expect((await journalOf(h))!.agents[W1]).toMatchObject({ tombstone: true });
+        expect(await h.clear(shop, head())).toMatchObject({ outcome: "cleared", nodes: 2 });
+        h.events.length = 0;
+        const r = await h.planApply("d".repeat(40), head(), head());
+        expect(r.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${shop}`, `ssh install ${W1}`, "worker activate"]));
+        expect(h.events.filter((e) => e.startsWith("ssh remove"))).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+        const j = (await journalOf(h))!;
+        for (const node of [shop, W1]) {
+          expect(j.agents[node]).toMatchObject({ credentialGeneration: 1, deployed: expect.anything() });
+          expect(j.agents[node]).not.toHaveProperty("tombstone");
+          expect(j.agents[node]).not.toHaveProperty("reinstall");
+        }
+        expect((await h.planApply("e".repeat(40), head(), head())).result?.failed ?? []).toEqual([]);
       });
     });
 

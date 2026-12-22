@@ -14,7 +14,7 @@ const worker = { installed: true, generation: 4, highWater: 5, activeHash: "d".r
   candidate: { generation: 5, hash: "e".repeat(64), preparedAt: 500, heartbeats: {} } };
 
 async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: Record<string, RemoteStatus | "throws">; worker?: unknown;
-  journal?: "cleared" | "removal" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean } = {}) {
+  journal?: "cleared" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean } = {}) {
   const asked: unknown[] = [], reads: string[] = [];
   const out = await resetMonitoredService({
     service,
@@ -63,7 +63,6 @@ describe("resetMonitoredService: a person-run reset of one whole service; the re
 
   it.each([
     ["the service has no agent entry", "empty", CLEAR_REFUSED.empty],
-    ["a removal is in progress", "removal", CLEAR_REFUSED.removal],
     ["Monitoring state changed since it was read (CAS), or the write failed", "unknown", CLEAR_REFUSED.changed],
   ] as const)("refuses when %s", async (_name, journal, reason) => {
     const { out } = await run({ journal });

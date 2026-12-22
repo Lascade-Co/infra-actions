@@ -103,7 +103,7 @@ function enrollment(e: ApplyEnrollment, service: string) {
   fields(e, "managed", "service", "credentialGeneration", "deployed", "ready", "heartbeat", "transition", "unknown", "disabled", "tombstone", "cleanup", "retained", "reinstall");
   check(e.managed === true && e.service === service && number(e.credentialGeneration));
   for (const flag of [e.unknown, e.disabled, e.tombstone, e.retained]) check(flag === undefined || typeof flag === "boolean");
-  check(e.reinstall === undefined || (e.reinstall === true && e.deployed === undefined && !e.tombstone));
+  check(e.reinstall === undefined || (e.reinstall === true && e.deployed === undefined));
   check(e.cleanup === undefined || CLEANUP.includes(e.cleanup));
   // Recordings kept by a proven removal: never with a deployed pair, never before the removal is proven.
   check(e.cleanup !== "retained" || e.retained === true);
@@ -485,8 +485,10 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
    * activation go. Each agent entry becomes a bare enrollment on credential generation + 1, so the next apply plans a
    * fresh install of the desired release with new credentials (a new configHash, token and verifier: no stale agent or
    * dead Worker slot can match them). A finished retained-data marker is kept as it is. A cleared pending row is fenced
-   * like any cleared activation. Refused while a removal is in progress, or when the service has no agent entry. The
-   * Worker is never touched: the next apply deploys a new generation for the service the normal way.
+   * like any cleared activation. A recorded removal is carried through: its tombstone and cleanup stage stay, so the
+   * next apply runs the removal (or, when head opts the node in again, the cancel and a reinstall) through the existing
+   * paths. Refused only when the service has no agent entry (or on a CAS conflict). The Worker is never touched: the
+   * next apply deploys a new generation for the service the normal way.
    *
    * The pending row needs the Worker's word, read by the caller just before: if the Worker serves the row's slot (the
    * activation landed and was never journaled), the row becomes the committed activation, so the next generation has
@@ -494,19 +496,18 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
    * serves anything else, the row is cleared. Without a Worker read the row is kept, and the person runs it again.
    */
   async function resetService(service: string, worker?: { generation: number | null; activeHash: string | null }):
-    Promise<{ result: "cleared"; pending: "none" | "committed" | "cleared" | "kept" } | { result: "removal" | "empty" | "unknown" }> {
+    Promise<{ result: "cleared"; pending: "none" | "committed" | "cleared" | "kept" } | { result: "empty" | "unknown" }> {
     try {
       const owner = services.get(service);
       if (!owner) return { result: "empty" };
-      let refusal: "removal" | "empty" | undefined;
+      let refusal: "empty" | undefined;
       let pending: "none" | "committed" | "cleared" | "kept" = "none";
       const written = await change(owner, s => {
         const live = Object.entries(s.agents).filter(([, e]) => !retainedOnly(e));
         if (!live.length) { refusal = "empty"; return false; }
-        if (live.some(([, e]) => e.tombstone || e.cleanup)) { refusal = "removal"; return false; }
         for (const [node, e] of live) {
           s.agents[node] = { managed: true, service: e.service, credentialGeneration: e.credentialGeneration + 1, reinstall: true,
-            ...(e.retained ? { retained: true } : {}) };
+            ...(e.tombstone ? { tombstone: true } : {}), ...(e.cleanup ? { cleanup: e.cleanup } : {}), ...(e.retained ? { retained: true } : {}) };
         }
         const row = s.pending;
         if (row && !worker) pending = "kept";
