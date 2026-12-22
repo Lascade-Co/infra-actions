@@ -8,6 +8,9 @@
 //        re-observe them and re-plan the rest (new droplets now have IPs), stopping if that plan
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped.
+//        The one exception: a deferred error (Diagnostic.deferred, a failure contained to one node)
+//        blocks no write. It fails the run, whether found by the plan or raised by a module's apply
+//        (ApplyResult.diagnostics, added to the report), and the modules after it still apply.
 //   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
 //        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
 //        monitoring module (last) to read. check and drift get neither.
@@ -31,13 +34,13 @@
 
 import { introducedHostnames } from "./checks/index.js";
 import { buildDesired, type DesiredState } from "./core/desired.js";
-import { hasErrors, NotImplementedError } from "./core/diagnostics.js";
+import { hasBlockingErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
 import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, RunResults, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
-import { newReport, PublicCodeError, reportPassed, type RunReport } from "./core/report.js";
+import { newReport, PublicCodeError, reportPassed, reportUnblocked, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
 import { inDomain } from "./oneuptime/api-people.js";
@@ -428,7 +431,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     // first: the checkout loads, every check ran without an error (checkConfig, checkDesired,
     // and checkChange when --base is given) and every module observed and planned without an
     // error. The PR check runs the same code, but merging is not blocked by a failed check.
-    if (!reportPassed(report) || hasErrors(report.diagnostics)) {
+    // A deferred error (contained to one node) is the one error that blocks no write; it still fails the run.
+    if (!reportUnblocked(report)) {
       stages.skip("apply", "the plan has errors or failed stages; nothing applied");
       return;
     }
@@ -467,7 +471,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       if (!res.ok) return false;
       res.value.skipped.push(...notReady.map((op) => ({ op, reason: "waiting for a droplet that isn't up yet" })));
       report.applied.push(res.value);
-      return res.value.failed.length === 0;
+      // Deferred errors raised during the apply fail the run, never the module: the modules after it still apply.
+      const raised = res.value.diagnostics ?? [];
+      report.diagnostics.push(...raised);
+      return res.value.failed.length === 0 && !hasBlockingErrors(raised);
     };
 
     // All-or-nothing, part 2: the first module that fails stops the run. The modules after it
@@ -500,7 +507,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       const all = [state.droplets, ...state.others];
       record(state.desired, all);
       const broken = report.stages.slice(firstStage).some((st) => st.status === "failed" || st.status === "not-implemented");
-      if (broken || hasErrors(fresh) || hasErrors(all.flatMap((p) => p.plan?.diagnostics ?? []))) {
+      if (broken || hasBlockingErrors(fresh) || hasBlockingErrors(all.flatMap((p) => p.plan?.diagnostics ?? []))) {
         stop(state.others, "the plan made again after the droplet changes has errors or failed stages; nothing else applied");
         return;
       }

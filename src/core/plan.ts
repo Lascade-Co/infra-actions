@@ -134,6 +134,11 @@ export interface ApplyResult {
   failed: OpFailure[];
   /** Ops not performed: report ops, frozen droplets, steps after a failure... */
   skipped: Array<{ op: PlanOp; reason: string }>;
+  /**
+   * Deferred errors raised during apply (Diagnostic.deferred): the engine adds them to the report, so the run fails,
+   * while the module still counts as applied (no failed op) and the modules after it apply.
+   */
+  diagnostics?: Diagnostic[];
 }
 
 export type RunMode = "check" | "apply" | "drift";

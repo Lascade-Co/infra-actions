@@ -261,6 +261,43 @@ describe("engine: apply", () => {
     expect(report.stages.find((s) => s.stage === "apply")!.error).toMatch(/^the plan made again/);
   });
 
+  it("a deferred plan error blocks no write: every module applies, and the run fails", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
+    const { report, calls, telegram } = await run("apply", { cloudflareDiagnostics: [deferred] }, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
+    expect(report.stages.some((s) => s.stage === "apply")).toBe(false);
+    expect(report.plans.find((p) => p.module === "cloudflare")!.diagnostics).toContainEqual(deferred);
+    expect(reportPassed(report)).toBe(false);
+    expect(telegram).toEqual([["summary"]]);
+  });
+
+  it("a deferred error next to a blocking one still applies nothing", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
+    const { report, calls } = await run("apply", {
+      cloudflareDiagnostics: [deferred, { level: "error", code: "cloudflare-dependent", message: "a DNS-only record depends on it" }],
+    });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual([]);
+    expect(report.applied).toEqual([]);
+    expect(reportPassed(report)).toBe(false);
+  });
+
+  it("a deferred error in the plan made again after the droplet changes blocks nothing; a blocking one still stops", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-revocation-unrecorded", message: "contained" };
+    const soft = await run("apply", { desiredDiagnostics: (n) => (n === 1 ? [] : [deferred]) });
+    expect(soft.calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
+    expect(reportPassed(soft.report)).toBe(false);
+  });
+
+  it("a deferred error raised during apply: the modules after it still apply, the error is in the report and the run fails", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-revocation-unrecorded", droplet: "shop.example.com", message: "shop.example.com: not yet recorded" };
+    const { report, calls } = await run("apply", { applyDiagnostics: { cloudflare: [deferred] } }, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
+    expect(applyStages(report)).toEqual([["apply droplets", "ok"], ["apply cloudflare", "ok"], ["apply firewall", "ok"], ["apply sshconfig", "ok"]]);
+    expect(report.diagnostics).toContainEqual(deferred);
+    expect(report.applied.find((a) => a.module === "cloudflare")!.failed).toEqual([]);
+    expect(reportPassed(report)).toBe(false);
+  });
+
   it("never applies in drift mode, and sends the drift summary to Telegram", async () => {
     const { report, calls, contexts, telegram } = await run("drift", {}, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
     expect(contexts[0]!.allowWrites).toBe(false);
@@ -310,6 +347,14 @@ describe("engine: droplet snapshot", () => {
 
   it("apply with errors writes no snapshot", async () => {
     const { report, calls } = await run("apply", { checkErrors: [{ level: "error", code: "x", message: "bad reference" }] });
+    expect(calls).not.toContain("write snapshot");
+    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "the apply did not pass: snapshot not written" }]);
+  });
+
+  it("apply that failed only on a deferred error still writes no snapshot (it did not pass)", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
+    const { report, calls } = await run("apply", { cloudflareDiagnostics: [deferred] });
+    expect(calls).toContain("apply sshconfig 0");
     expect(calls).not.toContain("write snapshot");
     expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "the apply did not pass: snapshot not written" }]);
   });

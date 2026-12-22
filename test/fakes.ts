@@ -26,6 +26,8 @@ export interface FakeOptions {
   cloudflareDiagnostics?: Diagnostic[];
   /** The snapshot write throws this error. */
   failSnapshot?: Error;
+  /** Deferred errors a module's apply raises (ApplyResult.diagnostics): it applies every op and fails the run. */
+  applyDiagnostics?: Partial<Record<ModuleName, Diagnostic[]>>;
 }
 
 export interface FakeRun {
@@ -56,7 +58,8 @@ export function fakeModules(opts: FakeOptions): FakeRun {
     const f = opts.failApply?.[m];
     if (f instanceof Error) throw f;
     if (f === "op" && ops.length) return { module: m, applied: [], failed: [{ op: ops[0]!, error: "HTTP 500" }], skipped: ops.slice(1).map((op) => ({ op, reason: "after a failure" })) };
-    return applyAll(m, ops);
+    const deferred = opts.applyDiagnostics?.[m];
+    return { ...applyAll(m, ops), ...(deferred ? { diagnostics: deferred } : {}) };
   };
   let desiredCalls = 0;
 

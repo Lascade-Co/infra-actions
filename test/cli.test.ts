@@ -89,6 +89,22 @@ describe("cli", () => {
     }
   });
 
+  it.each(["check", "apply", "drift"])("%s fails (exit 1) on a deferred error, printing counts only, with the error in the detail file", async (cmd) => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", droplet: "shop.example.com",
+      message: "shop.example.com: a revoked installer grant was re-added by hand" };
+    const f = fakeModules({ droplets: DROPLETS, cloudflareDiagnostics: [deferred] });
+    const { io: x, stdout, stderr } = io({ modules: f.modules });
+    const out = join(dir, "report.md");
+    expect(await main([cmd, EXAMPLE_DIR, "--out", out], x)).toBe(1);
+    expect(stdout).toHaveLength(1);
+    expect(stderr).toEqual([]);
+    expect(stdout[0]).toMatch(new RegExp(`^infra ${cmd}: FAIL \\| droplet files 6 \\| .* errors 1 `));
+    for (const s of await sensitiveStrings()) expect(stdout[0], s).not.toContain(s);
+    // The apply still wrote every module's changes.
+    if (cmd === "apply") expect(f.calls).toEqual(expect.arrayContaining(["apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]));
+    expect(await readFile(out, "utf8")).toContain("shop.example.com: a revoked installer grant was re-added by hand");
+  });
+
   it("keeps validation errors out of stdout and stderr", async () => {
     const t = await tempDir();
     try {

@@ -18,10 +18,19 @@ export interface Diagnostic {
   line?: number;
   /** Droplet name this is about, when there is one. */
   droplet?: string;
+  /**
+   * A deferred error (level "error" only): it fails the run like any error (the CLI exits 1, the PR check is red,
+   * the Telegram summary shows it) but blocks no write. Only a failure contained to one node may be deferred: an
+   * emergency revocation that could not be recorded, and a revoked installer grant re-added by hand. Every other
+   * error keeps the all-or-nothing rule (decision 16).
+   */
+  deferred?: true;
 }
 
 export const errorsIn = (ds: readonly Diagnostic[]): Diagnostic[] => ds.filter((d) => d.level === "error");
 export const hasErrors = (ds: readonly Diagnostic[]): boolean => ds.some((d) => d.level === "error");
+/** Errors that block writes: every error except a deferred one. */
+export const hasBlockingErrors = (ds: readonly Diagnostic[]): boolean => ds.some((d) => d.level === "error" && d.deferred !== true);
 
 /** "droplets/x.yaml:12 web.origin: message" */
 export function formatDiagnostic(d: Diagnostic): string {
