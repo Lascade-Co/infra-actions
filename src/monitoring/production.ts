@@ -35,7 +35,8 @@ import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialSto
 import { withVerifiedAgent } from "./download.js";
 import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "./index.js";
-import { HEARTBEAT_DEADLINE_MS, type RemoteStatus } from "./installer.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS, type RemoteStatus } from "./installer.js";
+export { HEARTBEAT_POLL_MS };
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
 import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
@@ -61,8 +62,6 @@ export type MonitoringEnvName = (typeof MONITORING_ENV)[number];
 
 /** The account file entry naming the Worker's Custom Domain. */
 export const WORKER_ACCOUNT_ENTRY = "account.monitoring.worker";
-/** The operator status is polled this often while waiting for a heartbeat. */
-export const HEARTBEAT_POLL_MS = 5_000;
 export const MALFORMED_CREDENTIALS = "held: Monitoring state is malformed: the node is enrolled but has no valid credential record";
 export const TRACES_HELD = "held: traces are not supported yet (no receiver token): turn diagnostics.traces off for this node";
 export const MULTIPLE_SERVICES = "held: Monitoring state is malformed: the node is enrolled in more than one service";

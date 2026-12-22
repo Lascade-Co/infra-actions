@@ -53,8 +53,10 @@ export interface Remote {
 
 /** Trusted SSH readiness deadline. */
 export const SSH_READY_MS = 180_000;
-/** A fresh matching heartbeat must arrive within this long after the switch. */
+/** A fresh matching heartbeat must arrive within this long after the switch: one agent heartbeat interval and a margin. */
 export const HEARTBEAT_DEADLINE_MS = 150_000;
+/** The operator status is polled this often while waiting for a heartbeat. */
+export const HEARTBEAT_POLL_MS = 5_000;
 /** One canary host first, then batches of at most this many. */
 export const BATCH_MAX = 5;
 

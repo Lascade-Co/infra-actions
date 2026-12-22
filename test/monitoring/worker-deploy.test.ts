@@ -15,6 +15,7 @@ import {
   type DeployDeps, type DeployEvent, type PendingActivation, type ServingWorker, type WorkerUpload,
 } from "../../src/monitoring/worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "../../src/monitoring/installer.js";
 import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
 
@@ -469,6 +470,65 @@ describe("a slot that never activated", () => {
     const result = await deploy(old(), { committed, credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
     expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
     expect(fake.uploads).toHaveLength(0);
+  });
+});
+
+describe("an unchanged member's beat at activation", () => {
+  /** shop's worker node re-added after a committed removal: a cohort of one, and shop's own agent left unchanged. */
+  async function reAdded(options: Partial<DeployDeps> = {}) {
+    const original = old(), installed = original.services.find((s) => s.service === shop)!;
+    const removal: ServiceConfig = { ...structuredClone(installed), generation: 2, nodes: installed.nodes.filter((n) => n.node !== worker) };
+    fake.seed({ ...original, services: [...original.services, removal] });
+    const committed = new Map([[shop, fake.installed.get(fake.slot(shop).active!)!]]);
+    const run = await deploy(old(), { committed, ...options });
+    expect(run.services.get(shop)).toMatchObject({ state: "prepared", generation: 3, cohort: [worker] });
+    const candidate = fake.slot(shop).candidate!.entry;
+    const beat = (node: string) => {
+      const n = candidate.nodes.find((x) => x.node === node)!;
+      expect(fake.beat(shop, node, 3, { version: n.version!, configHash: n.configHash }, fake.now, digestOf(shop, node, node === worker ? 3 : 2))).toBe(true);
+    };
+    const switched = { ...proof, switchedAt: fake.slot(shop).candidate!.preparedAt };
+    fake.now++;
+    beat(worker); // The cohort member proved its own beat before activating.
+    return { run, beat, switched };
+  }
+
+  it("waits for an unchanged member's beat that arrives inside the window, then activates", async () => {
+    const slept: number[] = [];
+    let late: (() => void) | undefined;
+    const { run, beat, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; if (slept.length === 3) late!(); } });
+    late = () => beat(shop);
+    await run.activate(worker, switched);
+    expect(run.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+    expect(slept).toEqual([HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS]);
+  });
+
+  it("fails with the existing reason when no beat comes within one interval and a margin, and waits no longer", async () => {
+    const slept: number[] = [];
+    const { run, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    expect(await errorCode(run.activate(worker, switched))).toBe("heartbeat");
+    expect(slept.every((ms) => ms <= HEARTBEAT_POLL_MS)).toBe(true);
+    expect(slept.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(HEARTBEAT_DEADLINE_MS);
+    expect(fake.slot(shop)).toMatchObject({ active: { generation: 2 }, candidate: { entry: { generation: 3 } } });
+  });
+
+  it("is bounded on real timers too, even when the clock does not advance", async () => {
+    vi.useFakeTimers();
+    try {
+      const { run, switched } = await reAdded(); // The default sleep (setTimeout); fake.now never moves.
+      const failed = errorCode(run.activate(worker, switched));
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_DEADLINE_MS);
+      expect(await failed).toBe("heartbeat");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never waits for a cohort member: a stale one fails at once", async () => {
+    const slept: number[] = [];
+    const { run } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    expect(await errorCode(run.activate(worker, { bootId: "another-boot", switchedAt: proof.switchedAt }))).toBe("heartbeat");
+    expect(slept).toEqual([]);
   });
 });
 

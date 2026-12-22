@@ -8,6 +8,7 @@ import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
   HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
   type ServiceConfig, type Tombstone, type VerifierMaterial, type WorkerConfigV1, type WorkerNode,
@@ -712,9 +713,9 @@ class Deployment {
   private async activateCohort(change: Change) {
     const { entry, previous, rollout, proofs } = change;
     const { service, generation } = entry;
-    const before = await this.read(service);
+    let before = await this.read(service);
     if (before.generation !== generation) {
-      const c = before.candidate;
+      let c = before.candidate;
       if (before.generation !== previous || c?.generation !== generation) fail("verification");
       // Capture exactly the local switch proofs being checked, before approvals or
       // journal I/O. Never adopt a replacement boot from a later status read.
@@ -723,7 +724,23 @@ class Deployment {
         if (!proof) fail("proof");
         return { node, bootId: proof.bootId, switchedAt: proof.switchedAt };
       });
-      if (!entry.nodes.every((n) => !n.version || fresh(n, c, this.deps.now(), proofs.get(n.node)))) {
+      const stale = (s: NonNullable<Status["candidate"]>) =>
+        entry.nodes.filter((n) => n.version && !fresh(n, s, this.deps.now(), proofs.get(n.node))).map((n) => n.node);
+      // The cohort's own members proved their beat before this call. A member left unchanged beats on its own interval and
+      // may not have beaten since the candidate was prepared: wait for it, bounded by one interval and a margin
+      // (HEARTBEAT_DEADLINE_MS) from the preparation and from the start of the wait, polling at the heartbeat pace.
+      if (rollout.cohort.length && stale(c).length && !stale(c).some((node) => rollout.cohort.includes(node))) {
+        const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+        const start = this.deps.now();
+        const deadline = Math.min(start + HEARTBEAT_DEADLINE_MS, Math.max(start, c.preparedAt + HEARTBEAT_DEADLINE_MS + MAX_CLOCK_SKEW_MS));
+        for (let polls = 0; stale(c).length && this.deps.now() < deadline && polls < Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS); polls++) {
+          await sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - this.deps.now())));
+          before = await this.read(service);
+          if (before.generation !== previous || before.candidate?.generation !== generation || before.candidate.hash !== c.hash) fail("verification");
+          c = before.candidate;
+        }
+      }
+      if (stale(c).length) {
         if (rollout.cohort.length) fail("heartbeat");
         return; // Unchanged agents can mirror fresh beats; retry on the next reconciliation.
       }

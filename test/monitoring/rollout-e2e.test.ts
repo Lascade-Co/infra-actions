@@ -1352,7 +1352,7 @@ describe("the production applier", () => {
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
     const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
-      onStatus: undefined as (() => void) | undefined, silent: "", beatOthers: false };
+      onStatus: undefined as (() => void) | undefined };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1424,8 +1424,6 @@ describe("the production applier", () => {
         const reply = { ok: true, current } as const;
         switched.set(reply, { switchedAt: now });
         expect((await beat(node)).status).toBe(200);
-        // Every other running agent keeps beating meanwhile, as a real one does on its interval.
-        if (control.beatOthers) for (const other of running.keys()) if (other !== node) expect((await beat(other)).status).toBe(200);
         return reply;
       } } as unknown as SshRemote;
     };
@@ -1500,11 +1498,7 @@ describe("the production applier", () => {
       results.publishCloudflare(zones);
       const sleep = async (ms: number) => {
         if (control.clock) now += ms;
-        // A node being removed may still run an agent whose stale beats the Worker may no longer take: not asserted.
-        for (const node of running.keys()) {
-          const status = (await beat(node)).status;
-          if (node !== control.silent) expect(status).toBe(200);
-        }
+        for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
       };
       const review = base ? previewMonitoring(base, infra) : undefined;
       const ctx: RunContext = { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep,
@@ -2476,7 +2470,6 @@ describe("the production applier", () => {
         expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
         expect(await h.clear(shop)).toMatchObject({ outcome: "cleared", nodes: 2 });
         h.events.length = 0;
-        h.control.beatOthers = true;
         const r = await h.planApply(sha2, head([W1]), head());
         expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "delete"]]);
         expect(r.result!.failed).toEqual([]);
