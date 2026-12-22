@@ -109,3 +109,17 @@ export const CI_TOKEN_PREFIX = "ci-";
  * droplet that will be created shows it in `after`; apply re-plans after the droplet is up.
  */
 export const KNOWN_AFTER_CREATE = "(known after create)";
+
+// ---------- Apply-owned branches of the infra repo ----------
+
+/** The infra repo branch holding Monitoring state (hashes, counters, ids and proofs; never a secret). */
+export const MONITORING_STATE_BRANCH = "monitoring-state";
+/** Default branch of the ssh config (account.yaml github.ssh_config_branch). */
+export const DEFAULT_SSH_CONFIG_BRANCH = "ssh-config";
+/** Default branch of the snapshot (account.yaml github.snapshot_branch). */
+export const DEFAULT_SNAPSHOT_BRANCH = "snapshot";
+/**
+ * Branches only apply writes to. A pull request into one of them is failed by the check
+ * (.github/scripts/apply-owned-branch.sh keeps the same list; a test compares both).
+ */
+export const APPLY_OWNED_BRANCHES: readonly string[] = [DEFAULT_SSH_CONFIG_BRANCH, DEFAULT_SNAPSHOT_BRANCH, MONITORING_STATE_BRANCH];

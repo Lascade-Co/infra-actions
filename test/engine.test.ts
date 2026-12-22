@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../src/core/constants.js";
 import * as loader from "../src/core/loader.js";
 import { reportPassed } from "../src/core/report.js";
-import type { ModulePlan, PlanOp, Provider } from "../src/core/plan.js";
+import { RunResults, type ModulePlan, type PlanOp, type Provider } from "../src/core/plan.js";
 import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
 import { observeDrift, type MonitoringDrift } from "../src/monitoring/drift.js";
 import { createMonitoringProvider } from "../src/monitoring/index.js";
@@ -19,6 +19,8 @@ const EXISTING = [
   observedDroplet("tools.example.net", { id: 4, region: "blr1", privateIpv4: "10.0.0.14" }),
   observedDroplet("build-box", { id: 5 }),
 ];
+
+const SHA = "a".repeat(40);
 
 const noFetch: EngineOptions["fetch"] = async () => {
   throw new Error("tests make no network calls");
@@ -404,14 +406,29 @@ describe("engine: monitoring agents (offline, report-only)", () => {
   };
 
   it("keeps a legacy apply unchanged: no monitoring op, nothing read for opted-out nodes, no apply stage or result", async () => {
-    const f = fakeModules({ droplets: EXISTING });
-    const reads: string[] = [];
-    const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
-    expect(reportPassed(report)).toBe(true);
-    expect(reads).toEqual([]);
-    expect(report.plans.find((p) => p.module === "monitoring")).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
-    expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
-    expect(report.applied.map((a) => a.module)).toEqual(["droplets", "cloudflare", "firewall", "sshconfig"]);
+    const legacy = async (extra: Partial<EngineOptions>) => {
+      const f = fakeModules({ droplets: EXISTING });
+      const reads: string[] = [];
+      const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {}, ...extra });
+      expect(reportPassed(report)).toBe(true);
+      expect(reads).toEqual([]);
+      expect(report.plans.find((p) => p.module === "monitoring")).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
+      expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
+      expect(report.applied.map((a) => a.module)).toEqual(["droplets", "cloudflare", "firewall", "sshconfig"]);
+      return { report, ctx: f.contexts[0]! };
+    };
+    const without = await legacy({});
+    expect(without.ctx.run).toBeUndefined();
+    // With the dispatched commit and a base, the monitoring module also has run and results: still nothing changes.
+    const withRun = await legacy({ infraCommit: SHA, baseDir: EXAMPLE_DIR });
+    expect(withRun.ctx.run?.approvedSha).toBe(SHA);
+    expect(withRun.ctx.results).toBeInstanceOf(RunResults);
+    const { infraCommit, startedAt: _a, finishedAt: _b, ...rest } = withRun.report;
+    const { startedAt: _c, finishedAt: _d, ...before } = without.report;
+    expect(infraCommit).toBe(SHA);
+    // The base adds its load and comparison stages only; the plans, results and diagnostics are the same.
+    expect(rest.stages.filter((st) => st.stage !== "load base" && st.stage !== "checks against base")).toEqual(before.stages);
+    expect({ ...rest, stages: [] }).toEqual({ ...before, stages: [] });
   });
 
   it("stops at a forged monitoring change: the module's apply refuses it", async () => {
@@ -443,7 +460,9 @@ describe("engine: monitoring agents (offline, report-only)", () => {
     try {
       const f = fakeModules({ droplets: [observedDroplet(shop)] });
       const reads: string[] = [];
-      const report = await runEngine({ mode, infraDir: "head", ...(baseDir ? { baseDir } : {}), env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+      // An apply is dispatched for a commit: without it every row is held for the missing approved run.
+      const report = await runEngine({ mode, infraDir: "head", ...(baseDir ? { baseDir } : {}), ...(mode === "apply" ? { infraCommit: "a".repeat(40) } : {}),
+        env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
       const plan = report.plans.find((p) => p.module === "monitoring")!;
       expect([plan.ops[0]!.key, plan.ops[0]!.action, plan.ops[0]!.heldAction]).toEqual([shop, "report", heldAction]);
       if (!heldAction) expect(plan.ops[0]!.reason).toMatch(/base unknown/);
@@ -457,6 +476,71 @@ describe("engine: monitoring agents (offline, report-only)", () => {
     } finally {
       load.mockRestore();
     }
+  });
+});
+
+describe("engine: run inputs for the monitoring module", () => {
+  /** Records ctx.run and ctx.results as a provider last in the registry sees them when it observes (or applies). */
+  const spying = (f: ReturnType<typeof fakeModules>, seen: Array<{ at: string; run: unknown; results: unknown }>): EngineOptions["modules"] => (ctx) => {
+    const m = f.modules(ctx);
+    const spy: Provider<unknown> = {
+      module: "monitoring",
+      observe: async () => { seen.push({ at: "observe", run: ctx.run, results: ctx.results }); return {}; },
+      diff: () => ({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] }),
+      apply: async () => { seen.push({ at: "apply", run: ctx.run, results: ctx.results }); return { module: "monitoring", applied: [], failed: [], skipped: [] }; },
+    };
+    return { ...m, providers: [...m.providers, spy] };
+  };
+  const runWith = async (mode: EngineOptions["mode"], extra: Partial<EngineOptions> = {}) => {
+    const f = fakeModules({ droplets: EXISTING });
+    const seen: Array<{ at: string; run: unknown; results: unknown }> = [];
+    const report = await runEngine({ mode, infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, modules: spying(f, seen), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {}, ...extra });
+    return { report, seen, ctx: f.contexts[0]! };
+  };
+
+  it("apply gives the module the dispatched commit, the head and the base checkouts, from observe onwards", async () => {
+    let atCreation: unknown = "not called";
+    const f = fakeModules({ droplets: EXISTING });
+    const seen: Array<{ at: string; run: unknown; results: unknown }> = [];
+    const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, baseDir: EXAMPLE_DIR, infraCommit: SHA, env: {}, fetch: noFetch,
+      modules: (ctx) => { atCreation = ctx.run; return spying(f, seen)!(ctx); }, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+    expect(reportPassed(report)).toBe(true);
+    expect(atCreation).toBeUndefined();
+    const run = f.contexts[0]!.run!;
+    expect(run.approvedSha).toBe(SHA);
+    expect(run.head.droplets).toHaveLength(report.dropletFiles!);
+    expect(run.base?.droplets).toHaveLength(report.dropletFiles!);
+    expect(run.base).not.toBe(run.head);
+    expect(Object.isFrozen(run)).toBe(true);
+    // Observed twice (the re-plan after the droplet creates); never applied, as it has no op.
+    expect(seen.map((x) => x.at)).toEqual(["observe", "observe"]);
+    for (const x of seen) {
+      expect(x.run).toBe(run);
+      expect(x.results).toBe(f.contexts[0]!.results);
+    }
+    // The fakes publish nothing: every result stays unavailable.
+    expect(f.contexts[0]!.results!.oneuptimeRefs()).toBeUndefined();
+    expect(f.contexts[0]!.results!.cloudflareZones()).toBeUndefined();
+  });
+
+  it("apply without a base has run without base; without a full commit SHA it has no run", async () => {
+    const noBase = await runWith("apply", { infraCommit: SHA });
+    expect(noBase.ctx.run?.approvedSha).toBe(SHA);
+    expect(noBase.ctx.run && "base" in noBase.ctx.run).toBe(false);
+    for (const infraCommit of [undefined, "", "abc1234", "A".repeat(40), `${SHA}0`]) {
+      const r = await runWith("apply", infraCommit === undefined ? {} : { infraCommit });
+      expect(r.ctx.run).toBeUndefined();
+      expect(r.seen.every((x) => x.run === undefined)).toBe(true);
+      expect(r.ctx.results).toBeInstanceOf(RunResults);
+    }
+  });
+
+  it.each(["check", "drift"] as const)("%s never gets run or results, even with the commit and a base", async (mode) => {
+    const r = await runWith(mode, { infraCommit: SHA, ...(mode === "check" ? { baseDir: EXAMPLE_DIR } : {}) });
+    expect(r.ctx.run).toBeUndefined();
+    expect(r.ctx.results).toBeUndefined();
+    expect(r.seen.map((x) => x.at)).toEqual(["observe"]);
+    expect(r.seen[0]).toEqual({ at: "observe", run: undefined, results: undefined });
   });
 });
 

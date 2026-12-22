@@ -11,6 +11,9 @@ files in the private `infra` repo, plus the staff-only Infra UI that edits those
 `droplets/<name>.yaml` in `infra`: the source of truth for one droplet.
 _Avoid_: droplet config, droplet yaml
 
+**Droplet profile**:
+A recipe for creating a droplet, not for changing an existing one.
+
 **Who-list**:
 A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`, `droplet:<name>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone`, `ip:` or `droplet:`).
 
@@ -34,6 +37,63 @@ _Avoid_: conflict, clash, occupied domain
 **Managed tunnel**:
 A Cloudflare tunnel listed in `account.yaml` (`cloudflare.tunnels`). It is the tool's alone (decision 37): every route in it is the tool's, and one no **Droplet file** wants is deleted. Other tunnels are never read or written.
 _Avoid_: owned route, foreign rule
+
+### Monitoring rollout
+
+**Monitoring Worker**:
+The Cloudflare Worker that holds one coordinator per monitored service and decides what pages. It serves only on the Custom Domain named in `account.yaml` (`monitoring.worker.hostname`), never on `workers.dev`. A one-time bootstrap creates it, its secrets and its domain; apply only deploys new versions of it.
+_Avoid_: coordinator Worker, alert Worker, the DO
+
+**Monitoring state**:
+What apply remembers between runs about agents it installed and Worker versions it trusts: the enrollment inventory, the rollout and activation journals and the Worker version journal. It lives only on the `monitoring-state` branch of `infra`, written only by apply, one compare-and-swap commit per change, and never holds a secret.
+_Avoid_: journal store, apply database, cache
+
+**Coordinator token**:
+The secret one node's agent uses to report to its service's coordinator in the monitoring Worker. Apply derives it from `MONITORING_CREDENTIAL_KEY` and the node's service, node, credential generation, configuration hash and issue counter; the Worker and **Monitoring state** keep only its hash. Revoking it bumps the issue counter, so a revoked token is never issued again.
+_Avoid_: node token, agent password, enrollment secret
+
+**Agent ingestion key** (`MONITORING_OTLP_TOKEN`):
+The one OneUptime telemetry ingestion key every monitoring agent uses to send diagnostics (logs, metrics, traces). It is used for nothing else. Nothing pages from telemetry, so a leaked key can only add false diagnostics; revoking it means one key change and a reload of every agent.
+_Avoid_: OneUptime token, API key (the paging key is a different credential)
+
+**Installer login**:
+How apply reaches a monitored node: as `ubuntu` with `sudo -n`, using the existing Deployment key (`ci-deploy-permanent`, held as `MONITORING_SSH_KEY`), through Cloudflare Access with the `infra-monitoring` service token. The token is granted only to nodes that opt into monitoring, so the key alone never gets in. The node's host key must come from a channel already trusted, such as the DigitalOcean web console, never from the connection itself.
+_Avoid_: monitoring key, root login
+
+**Replacement node**:
+A monitored droplet name that now points at a different DigitalOcean instance than the one apply recorded installing on. Apply relies on the name: the opt-in carries no instance ID. A replacement's old enrollment is retired and its **Coordinator token** revoked, and it gets a fresh install only after a person records its new host key, which is the identity check.
+_Avoid_: impostor, renamed droplet, re-pin
+
+### Monitoring
+
+**Monitoring profile**:
+A named set of defaults in the same form as a droplet's monitoring settings.
+_Avoid_: profile (alone), monitoring template
+
+**Effective monitoring settings**:
+The settings for a droplet after applying its explicit overrides to the defaults in its **Monitoring profile**.
+
+**infra-agent**:
+The per-node service that collects and diagnoses failures locally, keeps a **Local recording** when enabled, and sends summaries and selected evidence to OneUptime.
+
+**Incident coordinator**:
+The per-service Durable Object that is the only writer of a service's **Grouped incident**.
+_Avoid_: incident manager, alert router
+
+**Grouped incident**:
+One incident with a continuous timeline of related failures, recoveries and recurrences affecting a service.
+_Avoid_: incident episode (a separate OneUptime grouping of multiple incidents)
+
+**Failure episode**:
+One continuous stretch of active failure within a **Grouped incident**; paging and escalation follow it.
+_Avoid_: incident episode, outage (alone)
+
+**Flapping**:
+Several **Failure episodes** within a short window on one **Grouped incident**, treated as Critical even when each recovers quickly.
+
+**Local recording**:
+A rolling history of request statistics and spans kept on the host for on-demand inspection, including requests not sent to OneUptime.
+_Avoid_: flight recorder, trace buffer
 
 ### Access and firewalls
 
@@ -84,6 +144,14 @@ _Avoid_: unused, orphan, dead droplet
 ## Relationships
 
 - A **Droplet file** holds several **Who-lists**
+- A **Droplet file** can select a **Monitoring profile** independently of its **Droplet profile**.
+- A **Monitoring profile** and its droplet overrides can enable and tune built-in capabilities only. Neither can supply scripts, new kinds of checks or raw collector or OneUptime configuration.
+- A droplet overrides only the settings it specifies. Turning off host metrics does not turn off other diagnostics from the **Monitoring profile**.
+- An **infra-agent** belongs to a node, not to the Swarm or an application stack. The node need not have joined a Swarm.
+- When the **Effective monitoring settings** require **infra-agent**, the PR shows the installer's derived SSH access without requiring a token entry in the droplet's SSH **Who-list**.
+- An **infra-agent** runs the version pinned in `infra`. Publishing a release makes a version available; only a merged change to the pin deploys it.
+- Failures of several brands during a common service outage belong on the same **Grouped incident**.
+- The Django **Monitoring profile** includes a **Local recording** alongside selective export to OneUptime. A failure does not upload the whole recording.
 - A PR that introduces a **Taken hostname** fails the PR check; one already on `main` is only a warning
 - **Nothing reaches it** is computed from all **Droplet files** together, never stored in one
 - An **Enforced droplet** has exactly one **Managed firewall**, and zero or more pieces of **Legacy cover** until they are removed by hand
@@ -104,4 +172,6 @@ _Avoid_: unused, orphan, dead droplet
 - "the firewall" was used for both the **Managed firewall** and **Legacy cover**. Resolved: name which one; a droplet's ports are the union of both until the legacy cover is gone.
 
 - "who is notified for health" means the droplet's **Owners**: there is no separate notify list.
+- "Profile" can mean a **Droplet profile** or a **Monitoring profile**. Resolved: use the full name when both are in scope.
+- "On demand" means inspecting the **Local recording** when needed. Resolved: recording is continuous and bounded, not started after a failure.
 - "unused" was used for droplets the files show no traffic to. Resolved: say **Nothing reaches it**, since live traffic is never checked.

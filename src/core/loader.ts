@@ -21,7 +21,7 @@ import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseAllDocuments, visit, type Alias, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
 import type { MonitoringInput, MonitoringProfile, ReleaseManifest } from "../monitoring/types.js";
-import { RESERVED_PREFIXES } from "./constants.js";
+import { DEFAULT_SNAPSHOT_BRANCH, DEFAULT_SSH_CONFIG_BRANCH, RESERVED_PREFIXES } from "./constants.js";
 import type { Diagnostic } from "./diagnostics.js";
 import { hasErrors } from "./diagnostics.js";
 import type {
@@ -484,8 +484,8 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
   }
   const ids = Object.values(cf.service_tokens);
   if (new Set(ids).size !== ids.length) ctx.err(["cloudflare", "service_tokens"], "two names point at the same service token id", "invalid");
-  const ssh_config_branch = raw.github.ssh_config_branch ?? "ssh-config";
-  const snapshot_branch = raw.github.snapshot_branch ?? "snapshot";
+  const ssh_config_branch = raw.github.ssh_config_branch ?? DEFAULT_SSH_CONFIG_BRANCH;
+  const snapshot_branch = raw.github.snapshot_branch ?? DEFAULT_SNAPSHOT_BRANCH;
   const snapshotProblem = snapshotBranchProblem(snapshot_branch, ssh_config_branch);
   if (snapshotProblem) ctx.err(["github", "snapshot_branch"], snapshotProblem, "snapshot-branch");
   const { oneuptime, ...rest } = raw;

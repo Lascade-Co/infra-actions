@@ -16,7 +16,10 @@ import type { AgentArch } from "./types.js";
 /** Out-of-band data keyed by exact service AND node, not checkout data or TypeScript defaults.
  * Only a deployment needs a candidate architecture and credential generation. */
 export interface TrustedAgentTarget {
-  /** Positive provider instance ID for the reviewed node, never inferred from its current name. */
+  /** Positive provider instance ID that the node's name points at today (buildAgentAllowlist). The name is not
+   * proof of identity: the trust anchor is the host key a person pinned in MONITORING_KNOWN_HOSTS, which SSH
+   * checks before any remote step. The durable binding (AgentIntentInput.inventory.instanceIds) records the
+   * instance apply actually installed on, and this value must match it. */
   instanceId: number;
   arch?: AgentArch;
   /** Must equal the single trusted value in AgentIntentInput.credentialGenerations; never a second source. */
@@ -36,7 +39,8 @@ export interface AgentIntentInput {
   inventory?: {
     complete: true;
     entries: ReadonlyMap<string, ApplyEnrollment>;
-    /** Original provider IDs from the durable enrollment journal, not today's inventory or roster. */
+    /** The instance each enrollment was actually installed on, from the durable enrollment journal, not today's
+     * inventory or roster. */
     instanceIds: ReadonlyMap<string, number>;
   };
   allowlist: ReadonlyMap<string, ReadonlyMap<string, TrustedAgentTarget>>;
@@ -78,10 +82,36 @@ const opFor = (node: string, action: "create" | "update" | "delete", before: Pla
   reason: "approved agent change",
 });
 
-function isBlocked(access: AgentAccess | undefined, needsRoute: boolean): boolean {
-  return !access || access.block !== undefined || typeof access.derived !== "boolean" || typeof access.independent !== "boolean" ||
+/** The instance scope for every monitored droplet whose name exactly one live droplet holds: keyed by service,
+ * then node, with instanceId set to that droplet's live ID. The opt-in carries no instance ID, so the name is the
+ * only link; the host key in MONITORING_KNOWN_HOSTS is the identity check. A duplicate name (status "conflict"),
+ * a droplet not in `observed`, or a live ID that disagrees with the desired state's gets no entry and is held.
+ * It supplies only instanceId: the caller merges in arch, credentialGeneration and access from their own trusted
+ * sources. An opted-out node (no monitoring in the desired state) gets no entry, so its cleanup scope must come
+ * from elsewhere. */
+export function buildAgentAllowlist(
+  desired: DesiredState,
+  observed: ReadonlyMap<string, { id: number; status: string }>,
+): ReadonlyMap<string, ReadonlyMap<string, TrustedAgentTarget>> {
+  const allowlist = new Map<string, Map<string, TrustedAgentTarget>>();
+  for (const d of desired.droplets) {
+    const service = d.monitoring?.service, live = observed.get(d.name);
+    if (!service || d.status !== "exists" || !live || !validInstanceId(live.id) || d.observed?.id !== live.id) continue;
+    const scope = allowlist.get(service) ?? allowlist.set(service, new Map()).get(service)!;
+    scope.set(d.name, { instanceId: live.id });
+  }
+  return allowlist;
+}
+
+/** `revokedOk`: an emergency revocation does not block this step (a removal's cut-off, a gone instance, or the steps
+ * after the SSH remove); only known access is required. `needsRoute`: the step runs over SSH. */
+function isBlocked(access: AgentAccess | undefined, needsRoute: boolean, revokedOk = false): boolean {
+  return !access || (access.block !== undefined && !(revokedOk && access.block === "revoked")) ||
+    typeof access.derived !== "boolean" || typeof access.independent !== "boolean" ||
     (needsRoute && !access.derived && !access.independent);
 }
+/** Not yet cut off at the Worker: the removal's next step is the counter bump and the generation without the node. */
+export const beforeCutOff = (e: Pick<ApplyEnrollment, "cleanup">) => e.cleanup === undefined || e.cleanup === "quiescing";
 
 /** Pure by construction. Only independent input can reconstruct a candidate for apply. The
  * caller still needs approval/rollout rechecks, scoped grants, exact Worker cohort preparation,
@@ -204,7 +234,16 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     // A finished retained-data removal needs no installer scope; only a re-opt-in rebinds the instance.
     const finished = retainedOnly(enrolled) && !next?.needsAgent;
     if (!finished && (enrolled ? (!validInstanceId(originalId) || originalId !== allowed?.instanceId) : instanceIds.has(node) && !forget.has(node))) {
-      hold(node, "durable agent enrollment does not match the trusted instance scope", previous?.service, next?.service, enrolled?.service);
+      // A valid recorded instance and a different, valid live one is a replacement node. The applier cannot yet
+      // retire one enrollment and install another under the same name, so it is held with its own reason.
+      // A finished retained-data marker is not one: its re-opt-in installs fresh through forget above once the
+      // freeze, pending service or ambiguous observation that kept the marker clears.
+      const retained = retainedOnly(enrolled);
+      const replaced = enrolled && !retained && validInstanceId(originalId) && validInstanceId(allowed?.instanceId);
+      hold(node, replaced ? `replacement detected: recorded instance ${originalId}, live instance ${allowed!.instanceId}; ` +
+        `held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")`
+        : retained ? "retained marker cannot be cleared yet: frozen, pending, unbound or ambiguous observation"
+        : "durable agent enrollment does not match the trusted instance scope", previous?.service, next?.service, enrolled?.service);
       continue;
     }
     const instanceMatches = validInstanceId(allowed?.instanceId) && allowed.instanceId === observedId;
@@ -266,14 +305,18 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
       hold(node, "cleanup ownership, service or scope is unverified", service, enrolled.service);
       continue;
     }
-    const needsRoute = !cleanupComplete(enrolled);
-    // A completed remote removal can finish scoped revocation when the instance is gone. A
-    // same-name replacement or ambiguous observation is not proof of absence and still holds.
+    // The recorded instance is affirmatively gone: absent by name in a complete read, and its ID shown nowhere (no
+    // duplicate hides one). Its agent went with the droplet: the cut-off and the proof still run, the SSH remove is
+    // skipped. A same-name replacement or an ambiguous observation is not proof of absence and still holds.
+    const gone = absent && !hidden && validInstanceId(originalId) && !visible.has(originalId);
+    const needsRoute = !cleanupComplete(enrolled) && !gone;
     const verified = needsRoute ? active && instanceMatches : absent || instanceMatches;
+    // An emergency revocation needs a person only for the by-hand uninstall (a present instance, stage "quiesced").
+    const revokedOk = beforeCutOff(enrolled) || gone || cleanupComplete(enrolled);
     const blocked = pendingServices.has(service) || frozen(node) || !verified ||
-      enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute);
+      enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute && !beforeCutOff(enrolled), revokedOk);
     if (blocked) hold(node, "reviewed cleanup awaits independent reconciliation or access", service);
-    changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove" });
+    changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove", ...(gone ? { gone: true } : {}) });
     if (!blocked) ops.push(opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null));
   }
 

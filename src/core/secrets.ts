@@ -9,11 +9,17 @@ export const SECRET_NAMES = [
   "ONEUP_ACCESS_CLIENT_ID",
   "ONEUP_ACCESS_CLIENT_SECRET",
   "TELEGRAM_BOT_TOKEN",
-  // Apply-only inputs. Enrollment material is node-scoped, not a shared environment secret.
+  // Apply-only monitoring inputs (src/monitoring/production.ts MONITORING_ENV): every one is listed
+  // here so its value is masked in all output. Coordinator tokens are derived per node, never stored.
+  "MONITORING_CREDENTIAL_KEY",
+  "MONITORING_OTLP_TOKEN",
   "MONITORING_SSH_KEY",
+  "MONITORING_KNOWN_HOSTS",
   "MONITORING_ACCESS_ID",
   "MONITORING_ACCESS_SECRET",
-  "MONITORING_KNOWN_HOSTS",
+  "MONITORING_WORKER_TOKEN",
+  "MONITORING_OPERATOR_TOKEN",
+  "MONITORING_OPERATOR_READ_TOKEN",
   // Optional Drift-only operator reader; not wired into any workflow here.
   "MONITORING_DRIFT_ORIGIN",
   "MONITORING_DRIFT_READ_TOKEN",

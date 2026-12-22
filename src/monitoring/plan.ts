@@ -72,9 +72,18 @@ export interface AgentObserved {
   at: number;
   /** Reviewed intent against the base (previewMonitoring); undefined without a base. */
   review?: readonly MonitoringDelta[];
+  /** Why there is no reviewed base, when the run knows (an apply given no base, or one whose base failed to load). */
+  baseUnknown?: string;
   /** Keyed by node. Undefined when no inventory is configured or it could not be read. */
   inventory?: ReadonlyMap<string, Enrollment>;
   access: ReadonlyMap<string, AgentAccess>;
+  /** Nodes held by the inventory reader (malformed state for the node, an unsupported setting), with the reason.
+   * A held node is never a change. In every service it is desired or enrolled in, its existing Worker entry is
+   * kept as is: never added to a new cohort, never dropped, never retired, and its credential is never re-issued. */
+  holds?: ReadonlyMap<string, string>;
+  /** Every service each node is enrolled in, from all the rollout journals read, when that is more than its
+   * inventory entry shows (a node enrolled in two services). A hold covers each of them. */
+  enrolledIn?: ReadonlyMap<string, readonly string[]>;
 }
 
 export type AgentStep = "install" | "upgrade" | "config";
@@ -101,12 +110,19 @@ export function targetOf(node: EffectiveNode, e: Enrollment | undefined): AgentI
 }
 
 const verb = { install: "install", upgrade: "upgrade", config: "reload the configuration of" } as const;
+const MANUAL_REMOVAL = "a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access";
+const RESTORE_ROUTE = "a person must restore its SSH access or delete the droplet";
+/** Said only once the removal's cut-off (counter bump, generation without the node) has completed. */
+const CUT_OFF = "its token is revoked and the Worker no longer accepts it";
 
 export function planAgents(desired: DesiredState, observed: AgentObserved): ModulePlan {
   const plan: ModulePlan = { module: "monitoring", ops: [], unchanged: 0, diagnostics: [] };
   const byName = new Map(desired.droplets.map((d) => [d.name, d]));
   const wanted = (d: DesiredDroplet | undefined) => (d?.monitoring?.needsAgent && d.monitoring.version ? d.monitoring : undefined);
   const { inventory, access, review } = observed;
+  const holds = observed.holds ?? new Map<string, string>();
+  // Per service: held nodes desired or enrolled in it. Their existing Worker entries are kept as is.
+  const heldBy = new Map<string, string[]>();
   const names = new Set(desired.droplets.filter((d) => wanted(d)).map((d) => d.name));
   for (const name of inventory?.keys() ?? []) names.add(name);
   const observe = desired.account.oneuptime?.mode === "observe";
@@ -123,14 +139,32 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     });
     return !frozen && !blocked;
   };
-  const accessBlock = (a: AgentAccess | undefined, removal: boolean): string | undefined => {
-    if (a?.block === "revoked") return "emergency revocation: installer access is not recreated and cleanup is manual";
+  // A removal's counter bump and Worker cut-off need no SSH route and go ahead after an emergency revocation; only
+  // the SSH remove of a present instance (stage "quiesced") needs the route, or a person after a revocation. A removal
+  // whose droplet is gone (the agent went with it) needs neither. The token claim is made only once the cut-off is done.
+  const conflicts = desired.droplets.some((d) => d.status === "conflict");
+  /** Affirmatively gone in this complete read: no droplet of that name, managed or not, and no duplicate hiding one. */
+  const dropletGone = (name: string) => {
+    const d = byName.get(name);
+    return !conflicts && !desired.unmanaged.some((u) => u.name === name) &&
+      (!d || (!d.observed && (d.status === "missing" || d.status === "create")));
+  };
+  const accessBlock = (a: AgentAccess | undefined, removal: boolean, stage?: Enrollment["cleanup"], gone = false): string | undefined => {
+    const sshStage = removal && stage === "quiesced" && !gone;
+    if (a?.block === "revoked") {
+      if (removal && !sshStage) return undefined;
+      return `emergency revocation: installer access is not recreated; ${removal ? `${CUT_OFF}; ` : ""}${MANUAL_REMOVAL}`;
+    }
     if (a?.block === "denied") return "installer access denied";
     if (a === undefined) return "installer access unknown";
-    if (removal && !a.derived && !a.independent) return "cleanup pending: installer access unavailable";
+    if (sshStage && !a.derived && !a.independent) return `cleanup pending: no SSH route to the node; ${CUT_OFF}; ${RESTORE_ROUTE}`;
     return undefined;
   };
-  // Every opted-in node of a service, also when held: the Worker cohort it must keep expecting.
+  /** What follows the cut-off of a removal that cannot finish over SSH by itself. */
+  const afterCutOff = (a: AgentAccess | undefined, gone: boolean) => gone ? "no SSH remove: the droplet is gone, and its agent with it"
+    : a?.block === "revoked" ? MANUAL_REMOVAL : a && !a.derived && !a.independent ? RESTORE_ROUTE : undefined;
+  // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing
+  // entry is kept as is; see heldBy).
   const members = new Set(desired.droplets.flatMap((d) => (wanted(d) ? [wanted(d)!.service] : [])));
   const retired = new Map<string, string[]>();
   const retire = (service: string, name: string) => retired.set(service, [...(retired.get(service) ?? []), name]);
@@ -144,6 +178,13 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     }
     const e = inventory.get(name);
     const a = access.get(name);
+    const held = holds.get(name);
+    if (held) {
+      // Every service the node is in: a hold in one must not let another prepare it, drop it or retire it.
+      for (const service of new Set([node?.service, e?.service, ...observed.enrolledIn?.get(name) ?? []])) {
+        if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
+      }
+    }
     if (node) {
       const target = targetOf(node, e);
       if (e && !e.managed) {
@@ -155,14 +196,15 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
         continue;
       }
       if (same(e?.deployed, target)) {
-        if (healthy(e!, target, observed.at)) plan.unchanged++;
+        if (held) push(name, { ...target }, { ...target }, "keep the deployed agent as it is", undefined, held);
+        else if (healthy(e!, target, observed.at)) plan.unchanged++;
         else push(name, { ...target }, { ...target }, "keep the deployed agent as it is", undefined,
           "stale: the deployed agent has no fresh matching heartbeat and active readiness (drift reports it)");
         continue;
       }
       const step: AgentStep = !e?.deployed ? "install" : e.deployed.version !== target.version ? "upgrade" : "config";
       const unknown = !review || delta.get(name)?.kind === "unknown";
-      const blocked = unknown ? "base unknown: no reviewed base to compare" : accessBlock(a, false);
+      const blocked = held ?? (unknown ? (!review && observed.baseUnknown) || "base unknown: no reviewed base to compare" : accessBlock(a, false));
       const executable = push(name, e?.deployed ? { ...e.deployed } : null,
         { service: node.service, version: target.version, configHash: target.configHash, step, grant: !!a && !a.derived && !a.independent },
         `${verb[step]} agent ${target.version}`, step === "install" ? "create" : "update", blocked);
@@ -188,19 +230,35 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       push(name, before, null, would, undefined, "an agent this tool did not install: left alone");
       continue;
     }
-    if (push(name, before, null, would, "delete", reviewed ? accessBlock(a, true) : "ownership ambiguous: no reviewed removal, nothing deleted")) retire(e.service, name);
+    const gone = dropletGone(name);
+    const then = !held && reviewed && (e.cleanup === undefined || e.cleanup === "quiescing") ? afterCutOff(a, gone) : undefined;
+    const removing = then ? `${would}; removal pending: cutting the node off at the Worker; then ${then}` : would;
+    if (push(name, before, null, removing, "delete", held ?? (reviewed ? accessBlock(a, true, e.cleanup, gone) : "ownership ambiguous: no reviewed removal, nothing deleted"))) retire(e.service, name);
   }
 
-  for (const service of [...new Set([...cohorts.keys(), ...retired.keys()])].sort()) {
-    const nodes = cohorts.get(service) ?? [], removed = retired.get(service) ?? [];
+  const keptAsIs = "held nodes keep their existing Worker entry as is until their holds clear: never added to a new cohort, " +
+    "dropped or retired, and no credential is issued for them (see each node's row)";
+  const notRetired = "held: the service is not retired while a node of it is held (see each node's row)";
+  for (const service of [...new Set([...cohorts.keys(), ...retired.keys(), ...heldBy.keys()])].sort()) {
+    const nodes = cohorts.get(service) ?? [], removed = retired.get(service) ?? [], held = heldBy.get(service) ?? [];
     const keep = members.has(service);
-    plan.ops.push({
-      provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "report", heldAction: "update",
-      before: null, after: { nodes, ...(removed.length ? { removed } : {}), steps: keep ? ["prepare", "activate"] : ["retire"] },
-      reason: keep
-        ? `${guard}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
-        : `${guard}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`,
-    });
+    const after = { nodes, ...(removed.length ? { removed } : {}), ...(held.length ? { held } : {}) };
+    const base = { provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "report", before: null } as const;
+    if (!keep && held.length) {
+      // Retirement revokes every key of the service, the held node's too: never while a node of it is held.
+      plan.ops.push({ ...base, after: { nodes: [], held, steps: [] }, reason: notRetired });
+      continue;
+    }
+    if (!nodes.length && !removed.length) {
+      // Only held nodes: no Worker change, just why.
+      plan.ops.push({ ...base, after: { ...after, steps: [] }, reason: `held: ${keptAsIs}` });
+      continue;
+    }
+    const reason = keep
+      ? `${guard}: would prepare the service's reviewed generation and activate it after every changed node reports a fresh matching heartbeat`
+      : `${guard}: would retire the service's generation after cleanup, so the Worker stops expecting heartbeats`;
+    plan.ops.push({ ...base, heldAction: "update", after: { ...after, steps: keep ? ["prepare", "activate"] : ["retire"] },
+      reason: held.length ? `${reason}; ${keptAsIs}` : reason });
   }
   return plan;
 }

@@ -4,8 +4,13 @@ This runbook describes how one service moves from shadow monitoring to live pagi
 uptime monitors are finally retired. It is for the person running the rollout and for the reviewers of each per-service
 pull request.
 
-**This build does not deploy the monitoring Worker, install agents or enable live paging.** The pilot, cutover and recovery
-steps below describe a future authorized rollout. Changing a service's YAML alone cannot enable those operations.
+**Agent changes wait for the agent transport, then for a switch.** This build has no agent transport: apply installs,
+upgrades and removes no agent, and it attaches or detaches no installer SSH grant, whatever the repository variable
+`MONITORING_AGENTS_ENABLED` says. The switch has no effect until the agent transport ships (PR 2 of the monitoring
+hookup); leave it unset until then. After that, once the one-time bootstrap has run (see "Worker bootstrap") and the
+switch is `true`, apply installs, upgrades and removes agents on opted-in nodes and deploys new monitoring Worker
+versions. With the switch off, every agent change is held. Live paging is still a separate, per-service decision (see
+"Cutover"). Changing a service's YAML alone never enables paging.
 
 Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
 `service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
@@ -111,14 +116,119 @@ rings, whether a node's host key is genuine, or whether the smallest droplet has
 
 ## Worker bootstrap
 
-Apply never creates the monitoring Worker, its Durable Object namespace or its secrets. A separately approved
-bootstrap must create the Worker with `workers.dev` and preview URLs off, the `Coordinator` namespace at migration
-`v1`, and all six fixed secrets: `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`,
-`WORKER_HEARTBEAT_URL`, `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET`. Record that first version in the
-private version journal. Later versions inherit these secrets by name; the uploader cannot set or read secret values,
-so it refuses a serving version that lacks any of them. Live paging also needs the six `ONEUPTIME_*` secrets on the
-serving version. An upload keeps 13 of the Worker's 64 binding slots for these twelve secrets and the namespace, so
-payload chunks may use at most 51.
+Apply never creates the monitoring Worker, its Durable Object namespace or its secrets. A person does that once, from an
+operator machine, with `monitoring-bootstrap`. Run it only after the heartbeat privacy checks below pass and after the
+OneUptime and Cloudflare API shapes listed in the bootstrap's report have been verified read-only.
+
+1. Create the two Cloudflare tokens in the Cloudflare dashboard and paste each straight into Infisical (`/monitoring`
+   folder, `infra` project, `prod` environment). They are `MONITORING_WORKER_TOKEN` (Workers Scripts edit only) and `ANALYTICS_TOKEN`
+   (the analytics read token). Bootstrap refuses to start without both. The bootstrap never creates Cloudflare tokens.
+2. Run `node dist/cli.js monitoring-bootstrap <infra-dir> --dry-run`. It does every check that needs no created object
+   and stops before the first write. Fix whatever it reports.
+3. Run it again without `--dry-run`. It writes every generated value to Infisical before it creates anything. Then it
+   creates the heartbeat monitor and ingestion key, uploads the Worker with seven secrets (the six fixed ones plus
+   `MONITORING_VERIFIERS`), copies the apply secrets, including `MONITORING_WORKER_TOKEN`, to the GitHub `production`
+   environment through stdin, and creates the `monitoring-state` branch.
+4. If it stops part way, run it again with `--resume`. It reads the values back from Infisical and generates nothing new.
+5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. Leave the repository variable `MONITORING_AGENTS_ENABLED` unset until the agent transport ships (PR 2): before that it has no effect, and every agent change and installer grant stays held with "the agent transport is not available in this build". Once it has shipped, set the variable to `true` only when you want apply to start changing agents.
+
+The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
+secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,
+`WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET`. Later versions inherit these secrets by name; the uploader
+cannot set or read secret values, so it refuses a serving version that lacks any of them. Live paging also needs the six
+`ONEUPTIME_*` secrets on the serving version. An upload keeps 13 of the Worker's 64 binding slots for these twelve
+secrets and the namespace, so payload chunks may use at most 51. The Worker serves only on the hostname recorded in
+`account.yaml` `monitoring.worker.hostname`.
+
+## Production secrets and state
+
+Apply reads these secrets from the `production` environment of this repository. The source of record for every value is
+the Infisical `/monitoring` folder. A value never appears in a pull request, a log or the state branch.
+
+| Secret | Who creates it |
+|---|---|
+| `MONITORING_CREDENTIAL_KEY` | Bootstrap generates it. Every node's coordinator token derives from it. |
+| `MONITORING_OTLP_TOKEN` | OneUptime returns it when bootstrap creates the ingestion key. |
+| `MONITORING_OPERATOR_TOKEN` | Bootstrap generates it. Write access to the Worker's operator API. |
+| `MONITORING_OPERATOR_READ_TOKEN` | Bootstrap generates it. Read access. The deployer needs both operator tokens. |
+| `MONITORING_WORKER_TOKEN` | A person creates it in the Cloudflare dashboard (Workers Scripts edit only). |
+| `MONITORING_SSH_KEY` | The existing `ci-deploy-permanent` Deployment key. Its private half lives in the Infra Infisical project and is synced to this repository's secrets. |
+| `INFRA_GH_TOKEN` | Already exists. Apply also uses it to read and write the `monitoring-state` branch. |
+| `MONITORING_KNOWN_HOSTS` | A person records each node's host key from a channel already trusted, such as the DigitalOcean web console. Never take it from the connection itself. |
+| `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | A person copies them from the `infra-monitoring` Cloudflare service token. |
+
+If any of these is missing, apply holds every agent row with a reason that names the missing input. It makes no SSH
+connection and no Worker call, and other modules run as usual.
+
+**Monitoring state** lives on the `monitoring-state` branch of the private `infra` repo. Only apply writes it, and it
+holds no secrets: hashes, counters, IDs, proofs, manifests and journals. `ssh-config`, `snapshot` and `monitoring-state`
+are the apply-owned branches. The PR check fails an infra pull request whose base is one of them. That check is
+advisory (the free plan has no required checks) and cannot catch a direct push, so only apply should ever write those
+branches. If the check cannot read the pull request's base, it warns and skips. A hand-edited, unknown-version or
+out-of-order state file holds every monitoring change until a person fixes it.
+
+Apply logs in to a node as `ubuntu` with `sudo -n`, using the Deployment key, through Cloudflare Access with the
+`infra-monitoring` service token. It never bypasses a host-key check.
+
+**Deployment key check on adopted droplets.** A droplet the tool did not build may not have the Deployment key or
+passwordless sudo. Before you opt one in, use the web console to confirm that the key is in the `ubuntu` user's
+authorized keys and that `sudo -n true` works for that user. If either fails, fix the droplet first. Apply cannot repair
+a login it cannot make.
+
+## Emergency stop and revocation
+
+**Stop everything.** Set the repository variable `MONITORING_AGENTS_ENABLED` to anything other than `true`. A run reads
+it once at the start, so the next run is affected. To stop a run already in progress, cancel it; its journals are
+write-ahead and resume safely. With the switch off:
+
+- apply makes no new agent installs, upgrades or removals;
+- no new installer SSH grant attaches or detaches (existing grants stay);
+- people and group Access changes, including revocations, still go through. They never wait on the switch or on any
+  monitoring state.
+
+**Revoke installer SSH access for one node.** Remove the `infra-monitoring` grant from that node's SSH app in the
+Cloudflare Access dashboard. The next apply records the node as revoked and never attaches the grant again. To bring the
+node back:
+
+1. Remove its monitoring opt-in in a pull request.
+2. Let the removal finish. Apply can no longer log in, so a person must uninstall the agent by hand.
+3. Opt the node in again.
+
+Do not add the grant back by hand. Apply treats it as an unprotected link and fails every run until it is removed.
+
+## Removing a node and replacement nodes
+
+To take a node out of monitoring, remove its opt-in in a pull request. Apply then does these steps in order:
+
+1. Bumps the node's token counter.
+2. Activates the service's next Worker version without the node. From this point its token is rejected, and nothing pages
+   for its silence.
+3. Uninstalls the agent over SSH. Local recordings stay on the host.
+4. Checks that the Worker no longer knows the node.
+5. Revokes its SSH grant and deletes its record.
+
+If SSH fails (the droplet is down or has no route), the removal waits and retries on each run. The node is already cut
+off. If the droplet is deleted, the removal finishes on its own once DigitalOcean shows it gone. When a removal is held,
+the plan says in words what a person must do.
+
+A droplet replaced under the same name (a new instance) is **held**. Apply does not reinstall it; automatic replacement
+is a follow-up. Remove the node's opt-in, let the removal finish, then opt it in again.
+
+Do not remove `account.monitoring`, or the `infra-monitoring` entry under the Cloudflare service tokens, from
+`account.yaml` while any node is opted in or any installer record exists in Monitoring state, including revoked and held
+ones. Remove the opt-ins first and let every removal finish. Otherwise people changes on those SSH apps can be held and
+stale links can be misread.
+
+Traces stay off during the pilot. A node with traces on is held.
+
+## Apply problems and their fixes
+
+| What you see | What to do |
+|---|---|
+| `Cause: the installer inventory could not be read (...); its links are kept, not dropped. Fix: restore the read (INFRA_GH_TOKEN, the monitoring-state branch, or the Cloudflare token's Access policy read) and re-run.` | Do what the message says, then re-run. Apply keeps the existing installer links meanwhile. |
+| A node held with "attached without its record in Monitoring state" | The node's SSH app carries an `infra-monitoring` grant that Monitoring state has no record of: an attach worked but its record did not save, or someone added the grant by hand. Remove the grant in the Access dashboard. The next apply attaches it again and records it. Meanwhile the node's agent changes stay held, and people and group changes on its SSH app, revocations included, still go through with the grant left exactly as it is. Only when the app is in some other shape (the grant not last, or another link next to it) is the app held as a whole until you clean it up. |
+| Nodes held because no installer policy was found, or several | Apply finds the policy itself: the one reusable account Access policy whose only rule is the `infra-monitoring` service token. Make sure exactly one exists. Do not create a second. |
+| A node held as a replacement | See "Removing a node and replacement nodes". |
 
 ## Heartbeat privacy and operator access
 
@@ -126,10 +236,13 @@ Before deploying even in shadow, check these two destinations independently. Nei
 pull request.
 
 **Heartbeat.** Keep Worker tracing on. A URL path can appear in a trace even when the query string is redacted. Use a
-disposable heartbeat monitor and test values first. Require a separately generated, random `X-OneUptime-Secret` at
+disposable heartbeat monitor and test values first. Require a separately generated, random `X-Lascade-Heartbeat-Secret` at
 the receiver. Never reuse an analytics, operator, node, Access or notification credential for the header or URL token.
 The origin is the exact approved HTTPS origin of the receiver; never follow a redirect with this header. Keep the real
 values of `WORKER_HEARTBEAT_URL`, `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET` out of the checkout and logs.
+Do not use `X-OneUptime-Secret`: OneUptime takes that name for its own project secret and removes it before a
+monitor's criteria run, so a heartbeat carrying only that header can never mark the monitor up. OneUptime also writes
+the criteria's value, the secret, into the monitor's logs, so treat the secret as readable by the OneUptime project.
 
 In a separately approved test:
 

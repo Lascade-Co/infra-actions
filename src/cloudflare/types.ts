@@ -1,6 +1,8 @@
 // Cloudflare API shapes, ported from infra-sync src/types.ts. They follow the Cloudflare
 // OpenAPI schema (github.com/cloudflare/api-schemas). B1 may extend them.
 
+import type { InstallerView } from "./installer-inventory.js";
+
 export interface Zone {
   id: string;
   name: string;
@@ -141,6 +143,20 @@ export interface CloudflareObserved {
    * deny they go above). A failed read is an error in the plan (it blocks the apply).
    */
   gateway: GatewayRule[] | ReadError;
+  /**
+   * The installer inventory (installer-inventory.ts), read only when monitoring is on either side and the
+   * provider was given the Monitoring state. Absent on a legacy run: the plan is exactly as before.
+   */
+  installer?: InstallerObserved;
+}
+
+export interface InstallerObserved {
+  /** MONITORING_AGENTS_ENABLED === "true" for this run (read once). */
+  rollout: boolean;
+  /** Why no new derived grant may be attached this run. Names only, never values. */
+  hold?: string;
+  /** Absent when the records or the account's policies could not be read: no trusted row at all. */
+  view?: InstallerView;
 }
 
 // ---------- Dependents (names that point at a site; guard rail 1) ----------

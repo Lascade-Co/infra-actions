@@ -1,6 +1,6 @@
 import type { AgentObservationV1 } from "../../src/monitoring/types.js";
 import { requestedFeatures, type Deployment } from "../../src/monitoring/worker-contract.js";
-export { isCommand, observation, trust } from "../../src/monitoring/worker-contract.js";
+export { heartbeatTarget, isCommand, observation, trust } from "../../src/monitoring/worker-contract.js";
 
 const encoder = new TextEncoder();
 export async function sha256(text: string): Promise<string> {

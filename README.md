@@ -9,7 +9,7 @@
 
 The principles behind it are recorded as [architecture decision records](docs/adr/README.md), and its terms in [CONTEXT.md](CONTEXT.md).
 
-**Status:** phase B done and the workflows are in place (B8). Every module is built and tested against fakes of the APIs, never against the live accounts. There has been no run against the real accounts yet (phase D: the plan against the live account must show zero changes before the tool takes over from the Worker).
+**Status:** phase B done and the workflows are in place (B8). Apply is live for the existing providers. The monitoring hookup (agent installs and Worker deploys, behind the `MONITORING_AGENTS_ENABLED` switch, see [Monitoring](#monitoring)) is built and tested against fakes of the APIs, and has not yet run against the real accounts. This build has no agent transport yet, so it installs no agent and attaches no installer grant whatever the switch says; leave the switch unset until the transport ships (PR 2).
 
 ## Two repos
 
@@ -55,7 +55,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
   1. Runs everything `check` runs. If any check, read or plan has an error, it writes nothing.
   2. Creates droplets from their profiles, with the old firewall tag of their `env` only if they have not opted into firewall enforcement (create-only: it never resizes, rebuilds or deletes one, and never writes a tag on an existing droplet; decision 20).
   3. Waits for the new droplets' IPs, then plans again. The new plan must be as clean as the first, or nothing else is applied.
-  4. Applies opted-in firewalls first, then Cloudflare, OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config. Monitoring comes last and is report-only in this build. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
+  4. Applies opted-in firewalls first, then Cloudflare, OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config. Monitoring comes last; its agent changes are held unless the `MONITORING_AGENTS_ENABLED` switch is on, and in this build (no agent transport) always. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
   5. Sends the Telegram summary, also when apply was blocked or stopped.
 
   `--base` is the commit `main` was at before the push, so the decision-15 check also stops the apply. It catches a removed file only on the merge that removes it.
@@ -92,13 +92,20 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
-| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
+| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
+| `MONITORING_CREDENTIAL_KEY`, `MONITORING_OTLP_TOKEN`, `MONITORING_OPERATOR_TOKEN`, `MONITORING_OPERATOR_READ_TOKEN` | apply (monitoring) | created by the one-time bootstrap: the key that derives node tokens, the agents' telemetry key, and write and read access to the Worker's operator API |
+| `MONITORING_WORKER_TOKEN` | apply (monitoring) | a Cloudflare token (Workers Scripts edit only) that a person creates in the dashboard; deploys Worker versions |
+| `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS` | apply (monitoring) | the existing `ci-deploy-permanent` Deployment key (its private half is in the Infra Infisical project, synced to this repo's secrets) and the trusted host keys of monitored nodes, added by a person |
+| `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | apply (monitoring) | the `infra-monitoring` Cloudflare service token that lets the installer through Access |
+| `MONITORING_AGENTS_ENABLED` | apply (monitoring); check and drift (plan only, so a pull request's plan shows what apply will do) | a repository **variable**, not a secret. Anything other than `true` holds every agent change. Read once per run. No effect until the agent transport ships (PR 2): leave it unset until then |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
 | `TELEGRAM_CHAT_ID` | load-failure alert | optional fallback chat id when `account.yaml` is missing or unreadable; the workflows pass the repository **secret** `TELEGRAM_CHAT_ID` (a secret because GitHub prints each step's env in the public log and masks only secrets) |
 
-`validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN`; a missing one fails that module's read, and the run fails.
+The nine `MONITORING_*` secrets live in the `production` environment, with Infisical `/monitoring` as the source of record. Check and drift run without them. If one is missing, apply holds every agent change and names the missing input. Each secret's source and the bootstrap steps are in the [rollout runbook](docs/monitoring-rollout.md).
+
+`validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN` and the `MONITORING_*` secrets; a missing one fails that module's read, and the run fails.
 
 **Cloudflare token permissions** (one token, decision 14; `check` and `drift` only read with it). API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
 
@@ -121,8 +128,9 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | report-only unless the droplet [opts in by name](src/firewall/README.md) |
 | `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one legacy on-call policy per owner set (owners, then `admins` after 15 minutes), Major and Minor policies for opted-in services, owners invited to the project from the check | `oneuptime.mode: observe` reports changes without writing; legacy monitors mark down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
-| `monitoring` | agent and monitoring Worker plans based on each node's effective monitoring settings | report-only; runs last; see [Monitoring](#monitoring) |
+| `monitoring` | agent installs, upgrades and removals, the monitoring Worker's versions and the installer SSH grant, based on each node's effective monitoring settings | runs last; agent changes need `MONITORING_AGENTS_ENABLED=true` and the agent transport (not in this build), otherwise they are held; see [Monitoring](#monitoring) |
 | `snapshot` | `snapshot.json`: every DigitalOcean droplet (name, region, IPs, size, tags, whether it has a file) on the `snapshot` branch, for the Infra UI | written by `apply` (after a passing run) and `drift`; commits only when the droplets changed; see [`src/snapshot/README.md`](src/snapshot/README.md) |
+| `monitoring-state` (branch of `infra`) | Monitoring state: what apply remembers about installed agents and Worker versions | written only by apply; never holds a secret; created by the bootstrap; the PR check fails a pull request into it |
 | `output` (B7) | the log line, PR comment, apply summary, drift report and Telegram | |
 
 See the module READMEs for API calls and diagnostics, and the links under [Monitoring](#monitoring) for rollout and paging.
@@ -369,7 +377,7 @@ An agent needs an exact reviewed release pin: `account.yaml` sets `monitoring.ag
 
 `monitoring.mode: shadow` is the default for a service. The monitoring Worker records would-be incidents in shadow; it doesn't write incidents, send pages or notify subscribers. Existing `monitors:` and `health:` checks still page as before. The separate OneUptime apply step can still create or update on-call policies, including for shadow services. The account-level `oneuptime.mode: observe` holds OneUptime writes, agent installs and new installer grants. It is not a service monitoring mode and doesn't pause existing monitors.
 
-In this build, agent changes and new derived grants are report-only, including on frozen nodes. The apply path doesn't run the installer or deploy the monitoring Worker. The SSH transport hasn't been verified against a real host, and live incident delivery is disabled. `check` and `drift` don't SSH; without a runtime reader, drift shows monitoring status as unavailable, not healthy. A monitoring change never rebuilds Django. App tracing needs a separate application deployment.
+Apply installs, upgrades and removes agents over SSH (as `ubuntu` with `sudo -n`, through Access with the `infra-monitoring` service token) and deploys new monitoring Worker versions, but only while the repository variable `MONITORING_AGENTS_ENABLED` is `true`, and only once the agent transport ships (PR 2). Until then every agent change and every new installer grant is held whatever the switch says; leave it unset. Set it to anything else to stop new agent changes on the next run; cancel a run to stop one in progress. People and group Access changes are never held by the switch. The one-time `monitoring-bootstrap` command creates the Worker and its secrets first. Live incident delivery stays off until a service is cut over. `check` and `drift` don't SSH and get no monitoring secrets; without a runtime reader, drift shows monitoring status as unavailable, not healthy. A monitoring change never rebuilds Django. App tracing needs a separate application deployment.
 
 See the [rollout runbook](docs/monitoring-rollout.md), the [shadow comparison](docs/monitoring-shadow.md) and [OneUptime paging compatibility](monitoring-worker/docs/paging-compatibility.md).
 

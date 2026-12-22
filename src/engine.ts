@@ -8,6 +8,9 @@
 //        re-observe them and re-plan the rest (new droplets now have IPs), stopping if that plan
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped.
+//   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
+//        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
+//        monitoring module (last) to read. check and drift get neither.
 //   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
 //        last observed droplets: drift whenever the droplets were observed, apply only when the
 //        run passed, check never. A failed write is a warning; it never fails the run.
@@ -33,7 +36,7 @@ import type { FetchFn } from "./core/http.js";
 import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
-import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
+import { isChange, RunResults, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
 import { newReport, PublicCodeError, reportPassed, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
@@ -56,8 +59,8 @@ export interface EngineOptions {
   fetch: FetchFn;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
-  /** Injectable for tests; defaults to the registry. */
-  modules?: (ctx: RunContext) => Modules;
+  /** Injectable for tests; defaults to the registry. results: the run's results writer (apply only). */
+  modules?: (ctx: RunContext, results?: RunResultsWriter) => Modules;
   /**
    * validate only: the run this validation guards (the workflows validate without the API
    * tokens first). When the checkout doesn't load, send the load-failure alert to Telegram as
@@ -66,6 +69,7 @@ export interface EngineOptions {
   notifyLoadFailure?: "apply" | "drift";
 }
 
+const FULL_SHA = /^[0-9a-f]{40}$/;
 const errText = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
 
 class Stages {
@@ -303,6 +307,9 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   let ouUntrusted: string | undefined;
   // Declared before ctx: monitoringReview reads it, and a module may call that while it is created.
   let base: InfraConfig | undefined;
+  // apply only. ctx carries its getters; the writer goes to the registry, which hands each publish method to its
+  // own provider (Cloudflare, OneUptime) alone.
+  const results = mode === "apply" ? new RunResults() : undefined;
   const ctx: RunContext = {
     mode,
     account: config.account,
@@ -316,8 +323,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
     // Reviewed intent only exists against a loaded base whose preview ran (step 2 below).
     monitoringReview: () => (base && report.monitoring) || undefined,
+    // Filled only by the providers that verified something in their own apply (core/plan.ts).
+    ...(results ? { results } : {}),
   };
-  const modules = (opts.modules ?? createModules)(ctx);
+  const modules = (opts.modules ?? createModules)(ctx, results);
 
   // 2. Offline checks.
   const checked = await stages.run("checks", () => modules.checks.checkConfig(config));
@@ -326,6 +335,13 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const b = await stages.run("load base", () => loadInfraDir(opts.baseDir!));
     if (b.ok && b.value.config) base = b.value.config;
     else if (b.ok) stages.skip("checks against base", "the base checkout does not load");
+  }
+  // What this apply was dispatched for: only with the commit's full SHA, after the base is read and
+  // before any module observes. check and drift never get it. Without a base it says why: none given,
+  // or given but it did not load.
+  if (mode === "apply" && typeof opts.infraCommit === "string" && FULL_SHA.test(opts.infraCommit)) {
+    ctx.run = Object.freeze({ approvedSha: opts.infraCommit, head: config,
+      ...(base ? { base } : { baseUnavailable: opts.baseDir ? "unloadable" as const : "none" as const }) });
   }
   if (mode === "check") {
     ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);
