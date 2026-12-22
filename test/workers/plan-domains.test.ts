@@ -45,7 +45,7 @@ async function plan({ head, base, mode = "check", logins = noLogins }: Opts): Pr
 const opKeys = (p: ModulePlan) => p.ops.map((o) => `${o.action} ${o.kind} ${o.key}`);
 const problems = (p: ModulePlan) => p.diagnostics.map((d) => `${d.level} ${d.code}`);
 const deps = (op: PlanOp | undefined) => (op?.ids?.deps ? JSON.parse(op.ids.deps) : undefined);
-const record = (type: string, name = WWW, content = "x.example.net") => f.dns.push({ id: `dns-${type}-${name}`, zone_id: Z_COM, name, type, content });
+const record = (type: string, name = WWW, content = "x.example.net") => f.addDns({ id: `dns-${type}-${name}`, zone_id: Z_COM, name, type, content });
 const body = (hostname: string, service = "site-web", zone_id = Z_COM) => ({ hostname, service, zone_id, environment: "production", enabled: true, previews_enabled: false });
 
 /** A stub login planner that returns this much of a plan. */
@@ -106,7 +106,7 @@ describe("attaching", () => {
   });
 
   it("does not count a custom domain's own record as taking the name", async () => {
-    f.dns.push({ id: "dns-own", zone_id: Z_COM, name: WWW, type: "AAAA", content: "100::", meta: { origin_worker_id: "domain-old" } });
+    f.addDns({ id: "dns-own", zone_id: Z_COM, name: WWW, type: "AAAA", content: "100::", meta: { origin_worker_id: "domain-old" } });
     expect(opKeys(await plan({ head: [SITE], base: [] }))).toEqual([`create worker-domain ${WWW}`]);
   });
 

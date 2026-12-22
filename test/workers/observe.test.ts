@@ -30,11 +30,11 @@ describe("observeWorkers", () => {
     f.addWorker("site-web", { routes: ["www.example.com/*"] });
     f.addWorker("other", { devOn: false, previewsOn: true });
     f.attach("site-web", "a.example.com");
-    f.dns.push(
+    f.addDns(
       { id: "dns-b", zone_id: Z_COM, name: "b.example.com", type: "CNAME", content: "x.example.net" },
       { id: "dns-c", zone_id: Z_COM, name: "c.example.com", type: "A", content: "192.0.2.1" },
     );
-    f.dns.push({ id: "dns-net", zone_id: Z_NET, name: "new.example.net", type: "A", content: "192.0.2.2" });
+    f.addDns({ id: "dns-net", zone_id: Z_NET, name: "new.example.net", type: "A", content: "192.0.2.2" });
     f.ownLogin("a.example.com");
     const desired = desiredWith({
       workers: [
@@ -158,7 +158,7 @@ describe("FakeWorkers domain PUT", () => {
   ])("refuses %s", async (_, over, dns, status) => {
     const f = new FakeWorkers();
     f.addWorker("site-web");
-    f.dns.push(...dns);
+    f.addDns(...dns);
     const res = await f.fetch(`https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers/domains`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${WORKERS_TOKEN}` },
@@ -183,7 +183,7 @@ describe("FakeWorkers domain writes", () => {
     await put("site-web");
     await put("site-web");
     expect(f.domains).toHaveLength(1);
-    expect(f.dns).toMatchObject([{ name: "www.example.com", type: "AAAA", content: "100::", meta: { origin_worker_id: f.domains[0]!.id } }]);
+    expect(f.allDns()).toMatchObject([{ name: "www.example.com", type: "AAAA", content: "100::", meta: { origin_worker_id: f.domains[0]!.id } }]);
     const id = f.domains[0]!.id;
 
     const refused = await put("other");
@@ -191,10 +191,10 @@ describe("FakeWorkers domain writes", () => {
     expect(await refused.json()).toMatchObject({ errors: [{ code: 100116 }] });
     await put("other", { override_existing_origin: true });
     expect(f.domains).toMatchObject([{ id, service: "other" }]);
-    expect(f.dns).toHaveLength(1);
+    expect(f.allDns()).toHaveLength(1);
 
     await send("DELETE", `/${id}`);
-    expect([f.domains, f.dns]).toEqual([[], []]);
+    expect([f.domains, f.allDns()]).toEqual([[], []]);
 
     expect((await send("GET", "", undefined, "nope")).status).toBe(403);
     await send("GET", "", undefined, CF_TOKEN);

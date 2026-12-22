@@ -69,7 +69,7 @@ export interface Call {
 type Failer = (c: Call) => { status: number; body?: unknown } | undefined;
 
 let idSeq = 0;
-const newId = (p: string) => `${p}-${(++idSeq).toString().padStart(4, "0")}`;
+export const newId = (p: string) => `${p}-${(++idSeq).toString().padStart(4, "0")}`;
 
 /** A DigitalOcean droplet as a Worker test described it: name, region, private IP, tags. */
 export interface FakeDroplet {
@@ -263,7 +263,7 @@ export class FakeCloudflare {
       const recs = this.dns[zid] ?? (this.dns[zid] = []);
       if (method === "GET") {
         const prefix = u.searchParams.get("name.startswith");
-        const exact = u.searchParams.get("name");
+        const exact = u.searchParams.get("name.exact") ?? u.searchParams.get("name");
         return list(recs.filter((r) => (!prefix || r.name.startsWith(prefix)) && (!exact || r.name === exact)));
       }
       if (method === "POST") {

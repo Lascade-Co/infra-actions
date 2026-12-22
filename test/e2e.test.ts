@@ -3,7 +3,7 @@
 // fetch that routes by host (anything else throws). Apply creates the two new droplets and
 // everything that hangs off them; a second apply finds nothing to change and writes nothing.
 
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,27 +13,18 @@ import { OBSERVE_MODE_LABEL } from "../src/output/markdown.js";
 import { main } from "../src/cli.js";
 import { loadInfraFiles } from "../src/core/loader.js";
 import { isChange } from "../src/core/plan.js";
-import { reportPassed } from "../src/core/report.js";
+import { reportPassed, type RunReport } from "../src/core/report.js";
+import { renderDetail, renderTelegram } from "../src/output/index.js";
 import { runEngine } from "../src/engine.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
 import { EXAMPLE_DIR, exampleFiles } from "./helpers.js";
 import { fakeOneUptimeAll } from "./oneuptime/fake-all.js";
 import { SECRETS_ENV as OU_SECRETS } from "./oneuptime/fake-oneuptime.js";
-
-// TEMPORARY: the example checkout has a Worker file, but the fakes below have no Workers endpoints
-// yet. Until this test covers Workers, their provider plans and does nothing; remove this then.
-vi.mock("../src/workers/index.js", () => ({
-  createWorkersProvider: () => ({
-    module: "workers",
-    observe: async () => ({}),
-    diff: () => ({ module: "workers", ops: [], unchanged: 0, diagnostics: [] }),
-    apply: async () => ({ module: "workers", applied: [], failed: [], skipped: [] }),
-  }),
-}));
+import { FakeWorkers, WORKERS_TOKEN } from "./workers/fake.js";
 
 const GH_TOKEN = "gh-test-token-value";
-const ENV = { CF_API_TOKEN: CF_TOKEN, DO_TOKEN: "do-test-token-value", INFRA_GH_TOKEN: GH_TOKEN, ...OU_SECRETS };
+const ENV = { CF_API_TOKEN: CF_TOKEN, CF_WORKERS_TOKEN: WORKERS_TOKEN, DO_TOKEN: "do-test-token-value", INFRA_GH_TOKEN: GH_TOKEN, ...OU_SECRETS };
 
 const json = (status: number, body?: unknown) =>
   new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -143,6 +134,28 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
   for (const t of Object.values(account.cloudflare.tunnels)) cf.tunnels[t] = { tunnel_id: t, source: "cloudflare", version: 1, config: { ingress: [{ service: "http_status:404" }] } };
   // The hand-made Gateway default deny the WARP rules go above (decision 38).
   cf.gateway = [defaultDeny(5000, "ip.dst in {10.0.0.0/8}")];
+  // The example's Worker is deployed; its hostname and logins are the tool's to make.
+  const workers = new FakeWorkers();
+  workers.joinAccount(cf);
+  workers.addWorker("site-web");
+  /** Every Cloudflare write in order, whichever fake answers it: "<method> <what>", with names in place of ids. */
+  const cfWrites: string[] = [];
+  const noteWrite = (input: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (method === "GET") return;
+    const path = new URL(input).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const last = path.split("/").pop();
+    const what = path.includes("/access/apps")
+      ? `login ${body?.name ?? cf.apps.find((a) => a.id === last)?.name}`
+      : path.includes("/workers/domains")
+        ? `domain ${body?.hostname ?? workers.domains.find((d) => d.id === last)?.hostname}`
+        : path.includes("/rulesets")
+          ? "waf rule"
+          : path;
+    cfWrites.push(`${method} ${what}`);
+  };
+  const telegram: string[] = [];
   const doApi = fakeDo({
     droplets: [
       doDroplet(11, "db.example.com"),
@@ -168,11 +181,15 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
         if (url.pathname.startsWith("/v2/firewalls")) return fw.fetch(input, init);
         return doApi.fetch(input, init);
       case "https://api.cloudflare.com":
-        return cf.fetch(input, init);
+        noteWrite(input, init);
+        return FakeWorkers.serves(input) ? workers.fetch(input, init) : cf.fetch(input, init);
       case account.oneuptime!.url:
         return ou.fetch(input, init);
       case "https://api.github.com":
         return gh.fetch(input, init);
+      case "https://api.telegram.org":
+        telegram.push(String(init?.body));
+        return json(200, { ok: true });
       default:
         other.push(url.origin);
         throw new Error(`unexpected host ${url.origin}`);
@@ -180,11 +197,11 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
   };
   const writes = () => ({
     digitalocean: doApi.writes().length + fw.writes.length,
-    cloudflare: cf.writes().length,
+    cloudflare: cf.writes().length + workers.writes().length,
     oneuptime: ou.writes().length,
     github: gh.writes.length,
   });
-  return { cf, doApi, fw, ou, gh, fetch, writes, other };
+  return { cf, workers, cfWrites, telegram, doApi, fw, ou, gh, fetch, writes, other };
 }
 
 /** A check compares with a base, as the workflow's: by default the same checkout (account settings unchanged). */
@@ -222,6 +239,12 @@ describe("end to end: the example checkout against fakes of every API", () => {
     ]);
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
     expect(w.ou.monitors.monitors.length).toBeGreaterThan(0);
+    // The example's Worker file: its hostname, the login on /ops and the one on its workers.dev name.
+    expect(w.workers.domains.map((d) => [d.hostname, d.service])).toEqual([["www.example.com", "site-web"]]);
+    expect(w.cf.apps.map((a) => a.name).filter((n) => n?.startsWith("infra-sync: worker ")).sort()).toEqual([
+      "infra-sync: worker site-web.team.workers.dev",
+      "infra-sync: worker www.example.com/ops",
+    ]);
     expect(w.gh.file("ssh_config")).toContain("Host worker-2.example.com");
     const snap = JSON.parse(w.gh.snapshot()!);
     expect(snap.droplets).toHaveLength(6);
@@ -236,6 +259,10 @@ describe("end to end: the example checkout against fakes of every API", () => {
     // Stronger than trusting the plan: no API saw a write.
     expect(w.writes()).toEqual(firstWrites);
     expect(w.gh.snapshotPuts()).toBe(1);
+    // Nor does the check of the next pull request plan a change.
+    const check = await run(w, "check");
+    expect(reportPassed(check)).toBe(true);
+    expect(check.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
     // What is left is report-only: the frozen droplet, the firewall plan and routes not built.
     const reports = second.plans.flatMap((p) => p.ops).filter((o) => o.action === "report");
     expect(reports.length).toBeGreaterThan(0);
@@ -666,5 +693,270 @@ describe("end to end: a droplet caller created in the same apply (decision 39)",
     expect(reportPassed(second)).toBe(true);
     expect(second.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
     expect(w.writes()).toEqual(before);
+  });
+});
+
+describe("end to end: Workers", () => {
+  const SITE_FILE = "workers/site-web.yaml";
+  const DEV = "site-web.team.workers.dev";
+  const login = (place: string) => `infra-sync: worker ${place}`;
+  const WORKER_ENV = { ...ENV, TELEGRAM_BOT_TOKEN: "123:telegram-test-token-value" };
+
+  /** site-web with www.example.com (/ open, /ops staff) and docs.example.com (all of it staff). */
+  const TWO_HOSTS = `name: site-web
+owners: [admins]
+hostnames: [www.example.com, docs.example.com]
+access:
+  "*":
+    /: [everyone]
+    /ops: [staff]
+  docs.example.com:
+    /: [staff]
+`;
+
+  type Changes = Record<string, string | null>;
+
+  /** The example checkout twice, as main and as the pull request, each with its files replaced (text) or removed (null). */
+  async function checkouts(changes: { base?: Changes; head?: Changes }): Promise<{ base: string; head: string }> {
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const make = async (name: "base" | "head") => {
+      const dir = join(tmp!, name);
+      await cp(EXAMPLE_DIR, dir, { recursive: true });
+      await mkdir(join(dir, "workers"), { recursive: true });
+      for (const [file, text] of Object.entries(changes[name] ?? {})) {
+        if (text === null) await rm(join(dir, file));
+        else await writeFile(join(dir, file), text);
+      }
+      return dir;
+    };
+    return { base: await make("base"), head: await make("head") };
+  }
+
+  type World = Awaited<ReturnType<typeof world>>;
+
+  /** Like the workflows, check and apply both compare with the commit main was at before. */
+  const go = (w: World, mode: "check" | "apply" | "drift", infraDir: string, baseDir: string) =>
+    runEngine({
+      mode,
+      infraDir,
+      ...(mode === "drift" ? {} : { baseDir }),
+      env: WORKER_ENV,
+      fetch: w.fetch,
+      now: () => new Date("2026-11-19T00:00:00Z"),
+      sleep: async () => {},
+    });
+
+  /** An account that already matches this checkout; its write log starts empty. */
+  async function settled(dir: string): Promise<World> {
+    const w = await world();
+    expect(reportPassed(await go(w, "apply", dir, dir))).toBe(true);
+    w.cfWrites.length = 0;
+    return w;
+  }
+
+  const planOf = (r: RunReport, module: string) => r.plans.find((p) => p.module === module)!;
+  const changesOf = (r: RunReport) => r.plans.flatMap((p) => p.ops).filter(isChange);
+  const codes = (r: RunReport) => [...r.diagnostics, ...r.plans.flatMap((p) => p.diagnostics)].filter((d) => d.level !== "info").map((d) => `${d.level} ${d.code}`);
+  const hostnames = (w: World) => w.workers.domains.map((d) => d.hostname).sort();
+  const workerLogins = (w: World) => w.cf.apps.flatMap((a) => (a.name?.startsWith("infra-sync: worker ") ? [a.name] : [])).sort();
+  /** The comment's text from this heading to the next one of any level. */
+  const section = (md: string, heading: string) => {
+    const from = md.indexOf(heading);
+    expect(from).toBeGreaterThan(-1);
+    return md.slice(from + heading.length).split(/\n(?:#|<details>)/)[0]!;
+  };
+
+  it("a droplet-only pull request plans the same and passes while main's Worker is gone from Cloudflare", async () => {
+    const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
+    const { base, head } = await checkouts({ head: { "droplets/shop.example.com.yaml": shop.replace("    /internal: [staff]\n", "    /internal: [staff]\n    /reports: [staff]\n") } });
+    const w = await settled(base);
+    const healthy = await go(w, "check", head, base);
+    // The login on the new path, and its 404 on the site's other hostname.
+    expect(changesOf(healthy).map((o) => [o.action, o.kind, o.droplet])).toEqual([
+      ["create", "access-app", "shop.example.com"],
+      ["update", "tunnel-ingress", "shop.example.com"],
+    ]);
+
+    // Deleting a Worker takes its custom domains and their DNS records with it.
+    w.workers.workers.length = 0;
+    w.workers.domains.length = 0;
+    for (const records of Object.values(w.cf.dns)) records.splice(0, records.length, ...records.filter((r) => !r.meta?.origin_worker_id));
+    const broken = await go(w, "check", head, base);
+    expect(reportPassed(broken)).toBe(true);
+    expect(codes(broken)).toContain("warning worker-not-found");
+    expect(planOf(broken, "workers").ops).toEqual([]);
+    const others = (r: RunReport) => r.plans.filter((p) => p.module !== "workers");
+    expect(others(broken)).toEqual(others(healthy));
+
+    const logins = workerLogins(w);
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    expect(w.cfWrites).toContain("POST login infra-sync: web-admin shop.example.com/reports");
+    expect(w.cfWrites.filter((x) => x.includes("infra-sync: worker") || x.includes("domain"))).toEqual([]);
+    expect(workerLogins(w)).toEqual(logins);
+  });
+
+  it("a new Worker file: the comment lists its changes under the Worker; apply makes the logins, then the hostname", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
+    const w = await settled(base);
+    expect([hostnames(w), workerLogins(w)]).toEqual([[], []]);
+
+    const check = await go(w, "check", head, base);
+    expect(reportPassed(check)).toBe(true);
+    const listed = section(renderDetail(check), "#### Worker site-web (3)");
+    for (const item of [`access-app \`${DEV}\``, "access-app `www.example.com/ops`", "worker-domain `www.example.com`"]) expect(listed).toContain(`**create** Cloudflare ${item}`);
+    expect(w.cfWrites).toEqual([]);
+
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    const ofWorkers = w.cfWrites.filter((x) => x !== "POST waf rule" && x !== "PATCH waf rule");
+    expect(ofWorkers.slice(0, -1).sort()).toEqual([`POST login ${login(DEV)}`, `POST login ${login("www.example.com/ops")}`]);
+    expect(ofWorkers.at(-1)).toBe("PUT domain www.example.com");
+    expect(w.workers.writes().map((c) => c.token)).toEqual(["workers"]);
+    expect(changesOf(await go(w, "check", head, head))).toEqual([]);
+  });
+
+  it("the same file frozen: its changes are in the frozen section, nothing is applied and the run passes", async () => {
+    const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: null }, head: { [SITE_FILE]: `${file}frozen: true\n` } });
+    const w = await settled(base);
+    const before = w.writes();
+
+    const check = await go(w, "check", head, base);
+    expect(reportPassed(check)).toBe(true);
+    expect(changesOf(check)).toEqual([]);
+    const md = renderDetail(check);
+    expect(md).not.toContain("#### Worker site-web");
+    const frozen = section(md, "<details><summary>Frozen droplets and Workers: changes shown, never applied");
+    for (const key of [DEV, "www.example.com/ops", "www.example.com"]) expect(frozen).toContain(`\`${key}\`: frozen Worker, would create`);
+
+    const apply = await go(w, "apply", head, base);
+    expect(reportPassed(apply)).toBe(true);
+    expect(apply.applied.flatMap((a) => a.applied)).toEqual([]);
+    expect(w.writes()).toEqual(before);
+    expect([hostnames(w), workerLogins(w)]).toEqual([[], []]);
+  });
+
+  it("a removed hostname is detached, then its login is deleted; a second run is clean", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: TWO_HOSTS } });
+    const w = await settled(base);
+    expect(hostnames(w)).toEqual(["docs.example.com", "www.example.com"]);
+
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    expect(w.cfWrites).toEqual(["DELETE domain docs.example.com", `DELETE login ${login("docs.example.com")}`]);
+    expect(hostnames(w)).toEqual(["www.example.com"]);
+    expect(workerLogins(w)).toEqual([login(DEV), login("www.example.com/ops")]);
+    // The domain's own DNS record went with it, and only that one.
+    expect(w.workers.allDns().filter((r) => r.meta?.origin_worker_id).map((r) => r.name)).toEqual(["www.example.com"]);
+
+    const before = w.writes();
+    for (const [mode, b] of [["apply", base], ["check", head]] as const) {
+      const again = await go(w, mode, head, b);
+      expect(reportPassed(again)).toBe(true);
+      expect(changesOf(again)).toEqual([]);
+    }
+    expect(w.writes()).toEqual(before);
+  });
+
+  it("a removed file whose Worker still exists: the check fails and apply writes nothing, the droplets included", async () => {
+    const { base, head } = await checkouts({ head: { [SITE_FILE]: null } });
+    // Nothing is applied yet, so there are droplets, routes and monitors to create.
+    const w = await world();
+    const check = await go(w, "check", head, base);
+    expect(reportPassed(check)).toBe(false);
+    expect(codes(check).filter((c) => c.startsWith("error"))).toEqual(["error removed-worker-exists"]);
+    expect(planOf(check, "droplets").ops.filter(isChange).length).toBeGreaterThan(0);
+
+    const apply = await go(w, "apply", head, base);
+    expect(reportPassed(apply)).toBe(false);
+    expect(apply.applied).toEqual([]);
+    expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
+    expect(w.telegram.join()).toContain("Worker site-web still exists");
+  });
+
+  it("a hostname that can't be attached: its logins stay, the later modules don't run, and the next apply finishes", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
+    const w = await world();
+    let down = true;
+    w.workers.failWhen((c) => down && c.method === "PUT" && c.path.endsWith("/workers/domains"));
+
+    const first = await go(w, "apply", head, base);
+    expect(reportPassed(first)).toBe(false);
+    expect(first.applied.flatMap((a) => a.failed).map((f) => `${f.op.kind} ${f.op.key}`)).toEqual(["worker-domain www.example.com"]);
+    expect([hostnames(w), workerLogins(w)]).toEqual([[], [login(DEV), login("www.example.com/ops")]]);
+    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "workers"]);
+    for (const m of ["oneuptime", "sshconfig"]) expect(first.stages.filter((s) => s.stage === `apply ${m}`).map((s) => s.status)).toEqual(["skipped"]);
+    expect(w.writes()).toMatchObject({ oneuptime: 0, github: 0 });
+
+    // The next merge: main already has the file.
+    down = false;
+    w.cfWrites.length = 0;
+    const next = await go(w, "apply", head, head);
+    expect(reportPassed(next)).toBe(true);
+    expect(w.cfWrites).toEqual(["PUT domain www.example.com"]);
+    expect(w.writes().oneuptime).toBeGreaterThan(0);
+    expect(w.writes().github).toBeGreaterThan(0);
+    expect(changesOf(await go(w, "check", head, head))).toEqual([]);
+  });
+
+  it("the droplet planner neither changes nor mentions a Worker login", async () => {
+    const account = await readFile(join(EXAMPLE_DIR, "account.yaml"), "utf8");
+    // The previews login lets staff in without the WARP session: what the WARP note is about.
+    const previews = { "account.yaml": account.replace("cloudflare:\n", "cloudflare:\n  protect_worker_previews: true\n"), [SITE_FILE]: TWO_HOSTS };
+    const { head } = await checkouts({ head: previews });
+    const w = await settled(head);
+    expect(workerLogins(w)).toEqual([login("docs.example.com"), login("previews"), login(DEV), login("www.example.com/ops")]);
+    // A hand-made app of the same shape is mentioned, so the note works here.
+    w.cf.apps.push({ ...w.cf.apps.find((a) => a.name === login("previews"))!, id: "hand-made", name: "hand-made previews", destinations: [{ type: "public", uri: "hand.example.com" }] });
+    const before = structuredClone(w.cf.apps);
+
+    for (const mode of ["check", "apply", "drift"] as const) {
+      const report = await go(w, mode, head, head);
+      const plan = planOf(report, "cloudflare");
+      expect(plan.ops.filter(isChange)).toEqual([]);
+      expect(plan.diagnostics.filter((d) => d.code === "cloudflare-warp-session-off").map((d) => d.message)).toEqual([expect.stringContaining('"hand-made previews"')]);
+      expect(JSON.stringify([plan.ops, plan.diagnostics])).not.toContain("infra-sync: worker");
+    }
+    expect(w.cf.apps).toEqual(before);
+  });
+
+  it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
+    const w = await settled(base);
+    const rule = () => w.cf.waf["zone-com"]!.rules!.map((r) => r.expression).join();
+    expect(rule()).toContain('{"shop.example.com"}');
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    expect(rule()).toContain('{"shop.example.com" "www.example.com"}');
+    // The block is up before the hostname serves anything.
+    expect(w.cfWrites.indexOf("PATCH waf rule")).toBeGreaterThan(-1);
+    expect(w.cfWrites.indexOf("PATCH waf rule")).toBeLessThan(w.cfWrites.indexOf("PUT domain www.example.com"));
+  });
+
+  it("no secret value reaches a report, a comment or a Telegram text, even when Cloudflare's error repeats the tokens", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
+    const w = await world();
+    let down = true;
+    const echo = { success: false, errors: [{ code: 10000, message: `bad request with ${WORKERS_TOKEN} and ${CF_TOKEN}` }] };
+    w.workers.failWhen((c) => (down && c.method === "PUT" ? { status: 400, body: echo } : undefined));
+    const reports = [await go(w, "check", head, base), await go(w, "apply", head, base)];
+    expect(reports[1]!.applied.flatMap((a) => a.failed).map((f) => f.error)).toEqual([expect.stringContaining("bad request with *** and ***")]);
+    down = false;
+    reports.push(await go(w, "apply", head, head), await go(w, "drift", head, head));
+    expect(reports.map(reportPassed)).toEqual([true, false, true, true]);
+    expect(w.workers.writes().every((c) => c.token === "workers")).toBe(true);
+
+    // One failed apply, one that passed and one drift run told Telegram.
+    expect(w.telegram.length).toBeGreaterThanOrEqual(3);
+    const texts = [...reports.flatMap((r) => [JSON.stringify(r), renderDetail(r), ...renderTelegram(r)]), ...w.telegram];
+    for (const [name, value] of Object.entries(WORKER_ENV)) expect([name, texts.filter((t) => t.includes(value)).length]).toEqual([name, 0]);
+  });
+
+  // KNOWN BUG: observeWorkers keeps a failed Pages read as its raw error text, which drift then
+  // reports without redacting it. Make this a plain `it` once that is fixed.
+  it.fails("no secret value reaches the drift report or Telegram when the Pages read's error repeats the token", async () => {
+    const { head } = await checkouts({});
+    const w = await settled(head);
+    const echo = { success: false, errors: [{ code: 10000, message: `bad request with ${CF_TOKEN}` }] };
+    w.workers.failWhen((c) => (c.path.endsWith("/pages/projects") ? { status: 400, body: echo } : undefined));
+    const report = await go(w, "drift", head, head);
+    expect([JSON.stringify(report), renderDetail(report), ...w.telegram].filter((t) => t.includes(CF_TOKEN))).toEqual([]);
   });
 });

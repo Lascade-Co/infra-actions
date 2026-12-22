@@ -4,14 +4,13 @@
 //
 // Everything here is fake: example.com/.net/.org and placeholder ids.
 
-import { webAccessAppBody } from "../../src/cloudflare/bodies.js";
 import type { AccessApp, DnsRecord, Zone } from "../../src/cloudflare/types.js";
-import { WORKER_APP_PREFIX } from "../../src/core/constants.js";
 import { buildDesired, type DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, WorkerEntry, WorkerFile } from "../../src/core/model.js";
 import type { RunContext, RunMode } from "../../src/core/plan.js";
+import { workerAppBody } from "../../src/workers/bodies.js";
 import type { WorkerDomain } from "../../src/workers/observe.js";
-import { ACCOUNT, CF_TOKEN, expandPolicies, json, STAFF_POLICY, testAccount, testContext, testReusablePolicies, testZones } from "../cloudflare/fake.js";
+import { ACCOUNT, CF_TOKEN, expandPolicies, type FakeCloudflare, json, newId, STAFF_POLICY, testAccount, testContext, testReusablePolicies, testZones } from "../cloudflare/fake.js";
 
 /** The token of the custom-domain writes; CF_TOKEN is everything else's. */
 export const WORKERS_TOKEN = "cf-workers-test-token-value";
@@ -41,21 +40,40 @@ export class FakeWorkers {
   workers: FakeWorker[] = [];
   domains: WorkerDomain[] = [];
   apps: AccessApp[] = [];
-  /** Every zone's records; zone_id says whose. */
-  dns: DnsRecord[] = [];
+  /** By zone id, as FakeCloudflare's. */
+  dns: Record<string, DnsRecord[]> = {};
   /** Pages project names. */
   pages: string[] = [];
   calls: Call[] = [];
   private failers: Failer[] = [];
-  private seq = 0;
   private reusablePolicies = testReusablePolicies();
 
-  private newId(prefix: string): string {
-    return `${prefix}-${(++this.seq).toString().padStart(4, "0")}`;
+  /**
+   * The rest of the same account is `cf`: its zones, Access apps and DNS records become this fake's
+   * too, so each module sees what the other wrote. Give this fake the requests it `serves`.
+   */
+  joinAccount(cf: FakeCloudflare): void {
+    this.zones = cf.zones;
+    this.apps = cf.apps;
+    this.dns = cf.dns;
+  }
+
+  /** The endpoints FakeCloudflare doesn't have. */
+  static serves(input: string): boolean {
+    return /\/accounts\/[^/]+\/(workers|pages)\//.test(new URL(input).pathname);
+  }
+
+  /** Adds records to the zone their zone_id names. */
+  addDns(...records: Array<DnsRecord & { zone_id: string }>): void {
+    for (const r of records) (this.dns[r.zone_id] ??= []).push(r);
+  }
+
+  allDns(): DnsRecord[] {
+    return Object.values(this.dns).flat();
   }
 
   addWorker(name: string, over: Partial<Omit<FakeWorker, "name">> = {}): FakeWorker {
-    const w: FakeWorker = { id: this.newId("worker"), name, devOn: true, previewsOn: false, routes: [], ...over };
+    const w: FakeWorker = { id: newId("worker"), name, devOn: true, previewsOn: false, routes: [], ...over };
     this.workers.push(w);
     return w;
   }
@@ -64,11 +82,11 @@ export class FakeWorkers {
   attach(service: string, hostname: string, over: Partial<Pick<WorkerDomain, "enabled" | "previews_enabled">> = {}): WorkerDomain {
     const zone = this.zones.find((z) => hostname === z.name || hostname.endsWith(`.${z.name}`));
     if (!zone) throw new Error(`${hostname} is in no zone of the fake`);
-    const d: WorkerDomain = { id: this.newId("domain"), hostname, zone_id: zone.id, service, enabled: true, previews_enabled: false, ...over };
+    const d: WorkerDomain = { id: newId("domain"), hostname, zone_id: zone.id, service, enabled: true, previews_enabled: false, ...over };
     this.domains.push(d);
     // read_only is not in DnsRecord's meta: the tool only reads origin_worker_id.
     const meta = { origin_worker_id: d.id, read_only: true };
-    this.dns.push({ id: this.newId("dns"), zone_id: zone.id, name: hostname, type: "AAAA", content: "100::", proxied: true, meta });
+    this.addDns({ id: newId("dns"), zone_id: zone.id, name: hostname, type: "AAAA", content: "100::", proxied: true, meta });
     return d;
   }
 
@@ -78,8 +96,8 @@ export class FakeWorkers {
     const host = slash < 0 ? dest : dest.slice(0, slash);
     const path = slash < 0 ? "/" : dest.slice(slash);
     const staff = { everyone: false, staff: true, emails: [], ips: [], tokenIds: [] };
-    const body = webAccessAppBody(slash < 0 ? "site" : "admin", host, path, staff, STAFF_POLICY);
-    const app = { ...body, id: this.newId("app"), name: WORKER_APP_PREFIX + dest, policies: this.expand(body.policies) };
+    const body = workerAppBody(slash < 0 ? "site" : "admin", host, path, staff, STAFF_POLICY);
+    const app = { ...body, id: newId("app"), policies: this.expand(body.policies) };
     this.apps.push(app);
     return app;
   }
@@ -93,7 +111,7 @@ export class FakeWorkers {
   }
 
   private expand(policies: any[] | undefined): any[] {
-    return expandPolicies(policies, this.reusablePolicies, () => this.newId("pol"));
+    return expandPolicies(policies, this.reusablePolicies, () => newId("pol"));
   }
 
   fetch = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -145,7 +163,7 @@ export class FakeWorkers {
       if (p === `${acct}/pages/projects`) return page(this.pages.map((name) => ({ name })), 10, true);
       if ((m = p.match(/^\/zones\/([^/]+)\/dns_records$/))) {
         const exact = u.searchParams.get("name.exact");
-        return all(this.dns.filter((r) => r.zone_id === m![1] && (exact === null || r.name === exact)));
+        return all((this.dns[m[1]!] ?? []).filter((r) => exact === null || r.name === exact));
       }
     }
 
@@ -156,7 +174,7 @@ export class FakeWorkers {
       const zone = this.zones.find((z) => z.id === zone_id);
       if (!zone || (hostname !== zone.name && !hostname.endsWith(`.${zone.name}`))) return fail(400, 10001, `${hostname} is not in zone ${zone_id}`);
       if (!this.workers.some((w) => w.name === service)) return fail(404, 10007, `no Worker ${service}`);
-      if (this.dns.some((r) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id)) return fail(409, 10001, `a DNS record already holds ${hostname}`);
+      if (this.allDns().some((r) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id)) return fail(409, 10001, `a DNS record already holds ${hostname}`);
       const d = this.domains.find((x) => x.hostname === hostname);
       if (!d) return ok(this.attach(service, hostname, { enabled, previews_enabled }));
       if (d.service !== service && body.override_existing_origin !== true) return fail(409, 100116, "the hostname is attached to another Worker");
@@ -167,14 +185,17 @@ export class FakeWorkers {
       const i = this.domains.findIndex((d) => d.id === m![1]);
       if (i < 0) return fail(404, 404, "domain not found");
       this.domains.splice(i, 1);
-      this.dns = this.dns.filter((r) => r.meta?.origin_worker_id !== m![1]);
+      for (const records of Object.values(this.dns)) {
+        const at = records.findIndex((r) => r.meta?.origin_worker_id === m![1]);
+        if (at >= 0) records.splice(at, 1);
+      }
       return ok({ id: m[1] });
     }
 
     if (p === `${acct}/access/apps`) {
       if (method === "GET") return all(this.apps);
       if (method === "POST") {
-        const a = { id: this.newId("app"), ...body, policies: this.expand(body.policies) };
+        const a = { id: newId("app"), ...body, policies: this.expand(body.policies) };
         this.apps.push(a);
         return ok(a);
       }
