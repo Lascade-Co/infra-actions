@@ -7,6 +7,8 @@
 
 `infra-actions` holds the code and workflows that keep our infrastructure in step with a private data repo. It replaces the infra-sync Cloudflare Worker: droplet files become the input in place of DigitalOcean tags and `web-config.json`.
 
+The principles behind it are recorded as [architecture decision records](docs/adr/README.md), and its terms in [CONTEXT.md](CONTEXT.md).
+
 **Status:** phase B done and the workflows are in place (B8). Apply is live for the existing providers. The monitoring hookup (agent installs and Worker deploys, behind the `MONITORING_AGENTS_ENABLED` switch, see [Monitoring](#monitoring)) is built and tested against fakes of the APIs, and has not yet run against the real accounts. The switch takes effect: while it is exactly `true`, apply attaches installer grants and installs, upgrades and removes agents on opted-in nodes; leave it unset until the pilot is ready.
 
 ## Two repos
