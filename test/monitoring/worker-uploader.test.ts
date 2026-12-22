@@ -47,7 +47,8 @@ function observedBindings(bindings: Binding[]): Binding[] {
 }
 function version(id: string, bindings: Binding[], message: string) {
   return { id, annotations: { "workers/message": message }, resources: {
-    script_runtime: { migration_tag: "v1", compatibility_date: "2026-12-18", compatibility_flags: [] as string[] },
+    // As Cloudflare returns it: a version with no compatibility flags carries no compatibility_flags key.
+    script_runtime: { migration_tag: "v1", compatibility_date: "2026-12-18" } as { migration_tag: string; compatibility_date: string; compatibility_flags?: string[] },
     bindings: observedBindings(bindings),
   } };
 }
@@ -157,7 +158,7 @@ describe("approved Worker version transport", () => {
     expect(h.writes()).toEqual([`POST ${scripts}/versions?bindings_inherit=strict`, `POST ${scripts}/deployments`, `POST ${scripts}/deployments`]);
   });
 
-  it.each(["wrong namespace", "migration", "split", "wrong source", "broken pin", "missing journal", "preview", "unknown binding", "redirect"])(
+  it.each(["wrong namespace", "migration", "split", "wrong source", "broken pin", "missing journal", "preview", "unknown binding", "redirect", "compatibility flag"])(
     "cannot stage with %s", async (problem) => {
       const h = harness(), existing = h.versions.get(old)!;
       const doBinding = existing.resources.bindings[0]!;
@@ -169,6 +170,7 @@ describe("approved Worker version transport", () => {
       if (problem === "preview") h.state.previews = true;
       if (problem === "unknown binding") existing.resources.bindings.push({ name: "PR_CHOSEN", type: "secret_text" });
       if (problem === "redirect") h.state.redirect = true;
+      if (problem === "compatibility flag") existing.resources.script_runtime.compatibility_flags = ["nodejs_compat"];
       if (problem === "broken pin") expect(() => createWorkerUploader(h.deps)).toThrow("Monitoring Worker uploader");
       else {
         const uploader = createWorkerUploader(h.deps);

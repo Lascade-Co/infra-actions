@@ -119,7 +119,9 @@ class FakeCloudflare {
       const runtime = m["migrations"] as { new_tag: string };
       const version: Record<string, unknown> = {
         id: VERSION, annotations: m["annotations"],
-        resources: { bindings, script_runtime: { migration_tag: runtime.new_tag, compatibility_date: m["compatibility_date"], compatibility_flags: m["compatibility_flags"] } },
+        resources: { bindings, script_runtime: { migration_tag: runtime.new_tag, compatibility_date: m["compatibility_date"],
+          // Cloudflare leaves compatibility_flags out of a version that has none.
+          ...((m["compatibility_flags"] as string[]).length ? { compatibility_flags: m["compatibility_flags"] } : {}) } },
       };
       this.tamper?.(version);
       return cfOk(version);
