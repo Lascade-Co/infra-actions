@@ -1350,7 +1350,7 @@ describe("the production applier", () => {
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
-    const control = { closingOut: false, clock: false, dropActivate: false, dead: false };
+    const control = { closingOut: false, clock: false, dropActivate: false, dead: false, failUpload: false };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1375,6 +1375,7 @@ describe("the production applier", () => {
     const uploader: DeployDeps["uploader"] = {
       serving: async () => structuredClone(serving), compatible: async () => true,
       upload: async (u) => {
+        if (control.failUpload) throw new Error("simulated upload failure");
         const id = `example-v${versions.size + 2}`;
         versions.set(id, { worker: { versionId: id, source: u.source, config: JSON.parse(u.config), verifiers: u.verifiers }, config: u.config });
         events.push("worker upload");
@@ -1934,6 +1935,44 @@ describe("the production applier", () => {
         expect(none.result).toBeUndefined();
         // Drift has no base: no change op at all, whatever changed.
         expect(triggers((await h.planApply(sha2, edgeOnly(9), undefined, { mode: "drift" })).plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("an edge-only update that failed before its activation was journaled is deployed by the next commit, found read-only in check", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect((await h.planApply(sha, edgeOnly(), head([shop, W1]))).result!.failed).toEqual([]);
+        const firstContent = ((await journalOf(h))!.committed as { content?: string }).content;
+        expect(firstContent).toMatch(/^[0-9a-f]{64}$/);
+        // The threshold change fails at the upload: nothing is prepared or journaled, the old config keeps serving.
+        h.control.failUpload = true;
+        const failed = await h.planApply(sha2, edgeOnly(7), edgeOnly());
+        expect(failed.result!.failed.map((f) => [f.op.kind, f.op.key])).toEqual([["monitoring-worker", shop]]);
+        h.control.failUpload = false;
+        expect(await journalOf(h)).toMatchObject({ committed: { generation: 1, content: firstContent } });
+        expect((await journalOf(h))!.pending).toBeUndefined();
+        // The next commit changes nothing else (base equals head): check finds the difference read-only, with only the
+        // state token and the switch (no monitoring secret), no Worker call and no write.
+        const files = structuredClone([...h.state.files]);
+        h.events.length = 0;
+        const checkEnv = { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" };
+        const check = await h.planApply(sha2, edgeOnly(7), edgeOnly(7), { mode: "check", env: checkEnv });
+        expect(check.deps.missing ?? []).toEqual([]);
+        expect(triggers(check.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.differs]]);
+        expect(check.result).toBeUndefined();
+        expect(h.events).toEqual([]);
+        expect([...h.state.files]).toEqual(files);
+        // Its apply deploys the reviewed config; then nothing is due.
+        const r = await h.planApply(sha2, edgeOnly(7), edgeOnly(7));
+        expect(triggers(r.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.differs]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect(h.events.filter((e) => e.startsWith("worker"))).toEqual(["worker upload", "worker promote", "worker prepare", "worker activate"]);
+        const j = (await journalOf(h))!;
+        expect(j).toMatchObject({ committed: { generation: 2 } });
+        expect((j.committed as { content?: string }).content).not.toBe(firstContent);
+        expect(triggers((await h.planApply(sha2, edgeOnly(7), edgeOnly(7), { mode: "check" })).plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);
       });
     });

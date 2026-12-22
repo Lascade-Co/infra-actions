@@ -9,7 +9,7 @@ import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-binding
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
 import {
-  HISTORY_BUDGET, historyBytes, workerConfigJson,
+  HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
   type ServiceConfig, type Tombstone, type VerifierMaterial, type WorkerConfigV1, type WorkerNode,
 } from "./worker-config.js";
 
@@ -71,6 +71,8 @@ export interface PendingActivation {
   /** Set only by markClosingOut after a close-out timed out: the exact switch proofs dispatched, so the same
    * approval can resend the same activation next run. A lost or in-flight PUT never carries them. */
   closeOutProofs?: ActivationProof[];
+  /** serviceContent of the slot activated: carried to the committed row, so a plan can compare it with desired state. */
+  content?: string;
 }
 export interface ActivationJournal {
   /** All outstanding records across runs, including services no longer requested by the checkout. */
@@ -699,7 +701,7 @@ class Deployment {
         return; // Unchanged agents can mirror fresh beats; retry on the next reconciliation.
       }
       const intent: PendingActivation = { service, generation, hash: c.hash, previous, previousHash: before.activeHash,
-        approvedSha: this.deps.approval.sha };
+        approvedSha: this.deps.approval.sha, content: serviceContent(entry) };
       await this.approve();
       await this.deps.journal.begin(intent).catch(() => fail("journal"));
       try { await this.approve(); } catch (error) {

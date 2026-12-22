@@ -7,6 +7,7 @@ import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { OneUptimeRefs, RoutingIds } from "../oneuptime/refs.js";
 import monitoringSchema from "../../schema/monitoring.schema.json" with { type: "json" };
+import { createHash } from "node:crypto";
 import { canonicalJson, configHash } from "./canonical.js";
 import type { EffectiveNode } from "./resolve.js";
 import type { Settings } from "./types.js";
@@ -74,6 +75,37 @@ const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 interface Member { droplet: DesiredDroplet; node: EffectiveNode }
 
+/** A node's configHash as its Worker entry carries it (and its agent checks it). */
+function nodeConfigHash(node: EffectiveNode, mode: string, service: string, credentialGeneration: number): string {
+  return configHash({ v: 1, ...(node.version ? { version: node.version } : {}), mode, service, node: node.node, credentialGeneration,
+    workloads: [...node.workloads], settings: JSON.parse(canonicalJson(node.settings)) as Settings } as Parameters<typeof configHash>[0]);
+}
+
+/**
+ * A service slot's reviewed content, independent of zone tags, live routing ids and generations: each node's configHash
+ * (which covers its mode, version, settings, workloads and credential generation) and the approved host names. Recorded
+ * with each journaled activation from the slot the Worker reads back, so a plan can tell, read-only, whether the last
+ * committed config is what desired state now asks for.
+ */
+export function serviceContent(slot: { nodes: readonly { node: string; configHash: string }[]; hosts: readonly { name: string }[] }): string {
+  const nodes = slot.nodes.map((n) => [n.node, n.configHash]).sort((a, b) => byText(a[0]!, b[0]!));
+  return createHash("sha256").update(canonicalJson({ nodes, hosts: slot.hosts.map((h) => h.name).sort(byText) })).digest("hex");
+}
+
+/** serviceContent of an edge-only service (no agent node) from its resolved nodes, as workerConfig would publish it;
+ * undefined for a service with an agent, or one not published (no root in shadow or live, or mixed modes). */
+export function desiredEdgeContent(service: string, nodes: readonly EffectiveNode[]): string | undefined {
+  const published = nodes.filter((n) => n.service === service && (n.mode === "shadow" || n.mode === "live"));
+  const root = published.find((n) => n.node === service);
+  if (!root || published.some((n) => n.needsAgent || n.version || n.mode !== root.mode)) return undefined;
+  try {
+    return serviceContent({ nodes: published.map((n) => ({ node: n.node, configHash: nodeConfigHash(n, root.mode, service, 0) })),
+      hosts: [...new Set(root.hosts)].map((name) => ({ name })) });
+  } catch {
+    return undefined;
+  }
+}
+
 export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs: WorkerConfigInputs): WorkerConfigV1 {
   const diagnostics: Diagnostic[] = [];
   const fail = (code: string, message: string, at?: DesiredDroplet) =>
@@ -127,8 +159,7 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
       let settings: Settings, hash: string;
       try {
         settings = JSON.parse(canonicalJson(node.settings)) as Settings;
-        hash = configHash({ v: 1, ...(node.version ? { version: node.version } : {}), mode, service: name, node: node.node,
-          credentialGeneration, workloads, settings });
+        hash = nodeConfigHash(node, mode, name, credentialGeneration);
       } catch {
         fail("monitoring-worker-settings", "A node's settings are not valid v1 monitoring configuration", droplet);
         continue;

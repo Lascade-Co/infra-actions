@@ -38,11 +38,11 @@ import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
 import { describeOp, PENDING_DUE, PLAN_MISMATCH, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
-import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring } from "./resolve.js";
+import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
-import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
+import { desiredEdgeContent, serviceContent, workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
   ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
@@ -723,7 +723,7 @@ async function approvedIntent(o: {
   const first = derive(o.holds);
   if (first.status === "held") return first;
   const due = (intent: ReadyIntent) => dueWork({ intent, ...(o.base ? { base: o.base } : {}), head: o.head, pending: pendingRows,
-    committed: session?.committed ?? new Map() });
+    committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map() });
   return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, due, ...(session ? { session } : {}) };
 }
 
@@ -733,6 +733,7 @@ export const DUE = {
   switched: (generation: number) => `resume the cohort switch an earlier run left unjournaled (generation ${generation}): the Worker pass ` +
     "adopts and activates it on its members' evidence, or reports why not",
   worker: "deploy the reviewed Worker change: no agent change in this service",
+  differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
   first: "deploy the service's first Worker generation: it has no agent",
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
@@ -747,7 +748,7 @@ export const DUE = {
  * removal's opt-out). Readable in check: journal rows, committed receipts and the two checkouts, no Worker read.
  */
 export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: InfraConfig; pending: readonly PendingActivation[];
-  committed: ReadonlyMap<string, string> }): AgentDue {
+  committed: ReadonlyMap<string, string>; content?: ReadonlyMap<string, string> }): AgentDue {
   const { intent } = o;
   const worker = new Map<string, string>();
   for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
@@ -776,6 +777,10 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
     // removed (their delete ops carry it), so the Worker pass would not retire an edge-only one; a trigger would claim it.
     if (o.base && a && key(b) !== key(a)) worker.set(service, DUE.worker);
     else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
+    // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
+    // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
+    else if (o.base && a && !a.agents && o.content?.has(service) &&
+        desiredEdgeContent(service, a.nodes as EffectiveNode[]) !== o.content.get(service)) worker.set(service, DUE.differs);
   }
   const records = new Map<string, AgentDue["records"] extends ReadonlyMap<string, infer V> ? V : never>();
   const plan = intent.approvedPlan, changed = new Set(intent.ops.map((op) => op.key));
@@ -961,7 +966,7 @@ export async function resumeActivations(o: {
     const built = proofsOf(members, st.candidate.preparedAt);
     if (!built) { notes.set(service, "an earlier run's switch is unresolved: a member's switch predates its candidate"); continue; }
     const row: PendingActivation = { service, generation, hash: st.candidate.hash, previous: st.generation, previousHash: st.activeHash,
-      approvedSha: o.approval.sha };
+      approvedSha: o.approval.sha, content: serviceContent(slot) };
     const begun = await o.adopt!.begin(row, members.map((m) => m.node)).catch(() => "unknown");
     if (begun !== "begun") { notes.set(service, `an earlier run's switch is unresolved: the journal did not adopt it (${begun})`); continue; }
     proofs.set(service, built);

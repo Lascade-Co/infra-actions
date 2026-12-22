@@ -24,6 +24,7 @@ import {
   NOT_WANTED, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
+import { serviceContent } from "../../src/monitoring/worker-config.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, sha, shop, tokenId, workerName } from "./fake-transport.js";
 import { INSTALLER_HOLDS } from "../../src/cloudflare/installer-inventory.js";
@@ -1075,6 +1076,12 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
 
+  it("never compares the committed content of a service with an agent (its agent changes carry it), nor without a base", () => {
+    const content = new Map([[shop, "0".repeat(64)]]);
+    expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
+  });
+
   it("names a switch an earlier run left unjournaled (transitions, no pending row), even for its held service", () => {
     const switching = { ...enrolled(), transition: { generation: 2, startedAt: now, candidate: expected } };
     const due = dueWork({ intent: intent({ held: [shop], inventory: [[shop, switching]] }), base: head, head, pending: [],
@@ -1091,7 +1098,7 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
   const node = workerName(1);
   const service = shop;
   const pair = { version: "1.2.3", configHash: "c".repeat(64) };
-  const slot = { service, generation: 4, mode: "shadow", nodes: [{ node, ...pair }] };
+  const slot = { service, generation: 4, mode: "shadow", nodes: [{ node, ...pair }], hosts: [] };
   const verifiers = [{ service, generation: 4, node, sha256: "d".repeat(64) }];
   const hash = createHash("sha256").update(canonicalJson({ ...slot, verifiers: { [node]: "d".repeat(64) } })).digest("hex");
   const serving = { versionId: "v", config: { v: 1, services: [slot], tombstones: [] }, verifiers } as never;
@@ -1165,7 +1172,8 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
 
   it("adopts an unjournaled switch this approval desires exactly, as its own pending row, with fresh proofs", async () => {
     const r = await resume();
-    expect(r.begun).toEqual([[{ service, generation: 4, hash, previous: null, previousHash: null, approvedSha: "f".repeat(40) }, [node]]]);
+    expect(r.begun).toEqual([[{ service, generation: 4, hash, previous: null, previousHash: null, approvedSha: "f".repeat(40),
+      content: serviceContent(slot) }, [node]]]);
     expect(r.proofs).toEqual([{ node, bootId: "boot-1", switchedAt: startedAt }]);
     expect(r.note).toBe("adopted an earlier run's switch: the Worker pass activates it on its members' fresh evidence");
   });

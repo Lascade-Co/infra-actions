@@ -92,7 +92,8 @@ const sameSlot = (a: PendingActivation | undefined, b: PendingActivation) => a?.
   a.hash === b.hash && a.previous === b.previous && a.previousHash === b.previousHash && a.approvedSha === b.approvedSha;
 
 function activation(row: PendingActivation, service: string) {
-  fields(row, "service", "generation", "hash", "previous", "previousHash", "approvedSha", "closeOutProofs");
+  fields(row, "service", "generation", "hash", "previous", "previousHash", "approvedSha", "closeOutProofs", "content");
+  if (row.content !== undefined) check(matches(row.content, HASH));
   // The dispatched switch proofs of a timed-out close-out, so the same approval can resend that activation.
   if (row.closeOutProofs !== undefined) {
     const proofs = row.closeOutProofs;
@@ -327,7 +328,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
       nodes.set(node, owner);
     }
   }
-  const observed = new Map<string, ApplyEnrollment>(), committed = new Map<string, string>();
+  const observed = new Map<string, ApplyEnrollment>(), committed = new Map<string, string>(), committedContent = new Map<string, string>();
   const recordedIds = new Map<string, number>(), retainedOwners = new Map<string, Session[]>();
   for (const owner of services.values()) {
     const s = await read(owner);
@@ -343,6 +344,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
       if (id !== undefined) recordedIds.set(node, id);
     }
     if (s.committed) committed.set(s.service, s.committed.hash);
+    if (s.committed?.content) committedContent.set(s.service, s.committed.content);
   }
 
   const journal: ActivationJournal = {
@@ -567,6 +569,8 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
   return {
     adoptSwitched,
     journal, inventory, observed, committed, recoveryDescriptor, settleRecovery,
+    /** service -> serviceContent of its committed slot, where the journal recorded one (an opening snapshot). */
+    committedContent: committedContent as ReadonlyMap<string, string>,
     /** Existing bound enrollments only. Never include roster-only nodes or send this over the wire. */
     instanceIds: recordedIds as ReadonlyMap<string, number>,
     /** Caller must independently verify activation and, on resume, the exact member proofs. */
