@@ -136,8 +136,9 @@ describe("apply.yml", () => {
     const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
     for (const n of monitoringSecrets) expect(apply.env?.[n]).toBe(`\${{ secrets.${n} }}`);
     expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+    // The cloudflared step is conditional on the switch, and reads nothing else.
     for (const s of all.filter((x) => x !== apply)) {
-      expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+      expect(JSON.stringify(s.name === "Install cloudflared" ? { ...s, if: undefined } : s)).not.toMatch(/MONITORING_/);
     }
     const build = all.find((s) => s.name === "Build")!;
     expect(build.run?.trim().split("\n")).toEqual(["npm ci --no-audit --no-fund", "npm run build"]);
@@ -172,8 +173,28 @@ describe("apply.yml", () => {
     expect(bundle.if).toBeUndefined();
     expect(bundle["continue-on-error"]).toBeUndefined();
     expect(bundle.shell).toBeUndefined();
-    // monitoring-worker appears nowhere else: no other install, and its scripts never run.
-    expect(all.filter((s) => JSON.stringify(s).includes("monitoring-worker"))).toEqual([bundle]);
+    // monitoring-worker appears nowhere else but in the cloudflared step's hold: no other install, and its scripts never run.
+    expect(all.filter((s) => JSON.stringify(s).includes("monitoring-worker"))).toEqual([bundle, all[i + 1]]);
+  });
+
+  it("installs the pinned cloudflared the installer's SSH route runs, only while the agent switch is on, before any secret", async () => {
+    const all = await steps("apply.yml");
+    const i = all.findIndex((s) => s.name === "Install cloudflared"), step = all[i]!;
+    expect(step.if).toBe("${{ vars.MONITORING_AGENTS_ENABLED == 'true' }}");
+    expect([step.env, step.with, step.uses, step.shell, step["continue-on-error"]]).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    expect(all.findIndex((s) => JSON.stringify(s).includes("secrets."))).toBeGreaterThan(i);
+    // A full version and its digest, installed where src/monitoring/remote.ts runs it.
+    expect(step.run).toMatch(/releases\/download\/\d{4}\.\d+\.\d+\/cloudflared-linux-amd64 &&/);
+    expect(step.run).toMatch(/echo "[0-9a-f]{64} {2}\$RUNNER_TEMP\/cloudflared" \| sha256sum -c - &&/);
+    expect(step.run).toContain('"$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared');
+    expect(await readFile(fileURLToPath(new URL("../src/monitoring/remote.ts", import.meta.url)), "utf8")).toContain('options.cloudflaredPath ?? "/usr/local/bin/cloudflared"');
+    // As the workflow's shell runs it: any failing command holds the agent changes with one warning, and exit 0.
+    for (const [fails, held] of [["curl", true], ["sha256sum", true], ["sudo", true], ["none", false]] as const) {
+      const stub = ["curl", "sha256sum", "sudo"].map((c) => `${c}() { [ ${c} != ${fails} ]; }`).join("\n");
+      const out = execFileSync("bash", ["-e", "-c", `${stub}\nrm() { echo "removed $*"; }\n${step.run}`], { encoding: "utf8", env: { ...process.env, RUNNER_TEMP: "/nonexistent" } });
+      expect(out.includes("removed -f monitoring-worker/dist/worker.js")).toBe(held);
+      expect(out.includes("::warning::")).toBe(held);
+    }
   });
 
   it("first (after the seal step) refuses unless INFRA_APPLY_ENABLED is true, before any checkout or secret", async () => {

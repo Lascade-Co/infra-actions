@@ -117,17 +117,15 @@ export interface ApplierSeams {
 
 /**
  * Each agent node's architecture, from the reviewed release manifest it is pinned to (agent-releases/<v>.yaml in the
- * approved checkout): the manifest's one architecture when it lists exactly one. With none or several, or no manifest
- * for the node's version, undefined: the intent holds the install ("agent release or architecture is unverified");
- * removals need none. The remote script also refuses a binary for another architecture before any switch.
+ * approved checkout): amd64 when it lists that, as every DigitalOcean droplet is x86, otherwise arm64. With neither, or
+ * no manifest for the node's version, undefined: the intent holds the install ("agent release or architecture is
+ * unverified"); removals need none. The remote script refuses a binary for another architecture before any switch.
  */
 export function releaseArch(releases: Readonly<Record<string, ReleaseManifest>>): (droplet: DesiredDroplet) => AgentArch | undefined {
   return (droplet) => {
     const version = droplet.monitoring?.version;
     const manifest = version !== undefined && Object.hasOwn(releases, version) ? releases[version] : undefined;
-    const arches = manifest ? Object.keys(manifest.sha256) : [];
-    const [arch] = arches;
-    return arches.length === 1 && (arch === "linux-amd64" || arch === "linux-arm64") ? arch : undefined;
+    return (["linux-amd64", "linux-arm64"] as const).find((arch) => manifest && Object.hasOwn(manifest.sha256, arch));
   };
 }
 

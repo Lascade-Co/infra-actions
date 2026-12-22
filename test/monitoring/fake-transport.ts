@@ -26,7 +26,7 @@ export const workerName = (i: number) => `worker-${i}.example.com`;
 export function config(count = 1, { observe = false } = {}): InfraConfig {
   const files: Record<string, string> = {
     "account.yaml": `${observe ? account.replace("mode: apply", "mode: observe") : account}\nmonitoring: { agent: { version: 1.2.3 } }\n`,
-    "agent-releases/1.2.3.yaml": stringify({ version: "1.2.3", sha256: { "linux-amd64": "c".repeat(64) } }),
+    "agent-releases/1.2.3.yaml": stringify({ version: "1.2.3", sha256: { "linux-amd64": "c".repeat(64), "linux-arm64": "d".repeat(64) } }),
     "monitoring/web.yaml": stringify({ name: "web", ...settings }),
   };
   for (let i = 0; i < count; i++) {

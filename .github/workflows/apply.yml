@@ -111,6 +111,21 @@ jobs:
             echo "::warning::The monitoring Worker could not be bundled: every agent change is held in this run. Everything else applies."
           fi
 
+      # The installer reaches a node's SSH through Cloudflare Access with cloudflared, which the runner image lacks. Only
+      # while the agent switch is on. No secret here. A failure is only a warning, as above: removing the Worker module
+      # holds every agent change, so no install starts that could not reach its node.
+      - name: Install cloudflared
+        if: ${{ vars.MONITORING_AGENTS_ENABLED == 'true' }}
+        run: |
+          if ! {
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 -o "$RUNNER_TEMP/cloudflared" https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 &&
+            echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  $RUNNER_TEMP/cloudflared" | sha256sum -c - &&
+            sudo install -o root -g root -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+          }; then
+            rm -f monitoring-worker/dist/worker.js
+            echo "::warning::cloudflared could not be installed: every agent change is held in this run. Everything else applies."
+          fi
+
       - name: The commit must be the head of infra's main
         env:
           GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
