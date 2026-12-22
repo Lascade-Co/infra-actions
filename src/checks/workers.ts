@@ -7,26 +7,19 @@ import type { DropletEntry, InfraConfig } from "../core/model.js";
 import { zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { bestPattern } from "../workers/desired.js";
+import { dropletClaims } from "./claims.js";
 
-/** Every name the droplet files claim (droplet names, site hostnames, tunnel routes) -> where. */
-function dropletClaims(droplets: readonly DropletEntry[]): Map<string, string> {
-  const claims = new Map<string, string>();
-  for (const e of droplets) {
-    const claim = (host: string, path: string) => claims.set(host, `${e.source} (${path})`);
-    e.file.web?.hostnames?.forEach((h, i) => claim(h, `web.hostnames[${i}]`));
-    e.file.allow.tunnel.forEach((t, i) => {
-      if (t.route !== undefined) claim(t.route, `allow.tunnel[${i}].route`);
-    });
-  }
-  // Last, so that a droplet's own name is the claim that is reported.
-  for (const e of droplets) claims.set(e.file.name, `${e.source} (name)`);
-  return claims;
+/** Claimed name -> where. A droplet's own name is set last, so it is the claim reported. */
+function claimedBy(droplets: readonly DropletEntry[]): Map<string, string> {
+  const all = [...dropletClaims(droplets)];
+  const namesLast = [...all.filter((c) => c.what !== "droplet name"), ...all.filter((c) => c.what === "droplet name")];
+  return new Map(namesLast.map((c) => [c.host, `${c.entry.source} (${c.path})`]));
 }
 
 export function checkWorkers(config: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
   const zones = config.account.cloudflare.zones;
-  const claims = dropletClaims(config.droplets);
+  const claims = claimedBy(config.droplets);
   // Workers are sorted by name, so a hostname in two files is reported on the later name.
   for (const e of config.workers) {
     const patterns = e.file.access.map((b) => b.pattern);

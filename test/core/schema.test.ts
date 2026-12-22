@@ -40,6 +40,10 @@ describe("schemas", () => {
     const copied = Object.keys(worker.definitions).filter((k) => k in droplet.definitions).sort();
     expect(copied).toEqual(["domain", "path", "slug", "whoEntry", "whoList"]);
     for (const k of copied) expect(worker.definitions[k], k).toEqual(droplet.definitions[k]);
+    // An access key is that domain pattern, optionally after "*.".
+    const keys = (worker.definitions.domain!.pattern as string).replace("^", "^(\\*\\.)?");
+    const access = (readSchema("worker") as { properties: { access: { propertyNames: { anyOf: Node[] } } } }).properties.access;
+    expect(access.propertyNames.anyOf[1]!.pattern).toBe(keys);
     // pathRules is the droplet's web.access with its own wording.
     const rules = ({ description: _d, "x-error": _e, propertyNames, ...rest }: Node) => ({ ...rest, names: (propertyNames as Node).anyOf });
     expect(rules(worker.definitions.pathRules!)).toEqual(rules(droplet.definitions.web.properties.access));

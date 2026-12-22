@@ -24,12 +24,8 @@ export function flattenName(name: string, zoneNames: readonly string[]): Flatten
   if (!/^[a-z0-9.-]+$/.test(name) || name.startsWith(".") || name.endsWith(".") || name.includes("..")) {
     return { ok: false, reason: "name is not a valid domain name" };
   }
-  // Longest zone suffix, matched on a dot boundary ("notexample.com" does not match "example.com").
-  let zone: string | undefined;
-  for (const z of zoneNames) {
-    const zl = z.toLowerCase();
-    if (name.endsWith("." + zl) && (!zone || zl.length > zone.length)) zone = zl;
-  }
+  // The name itself is left out: an apex has no label to flatten (but it may be under a shorter zone).
+  const zone = zoneOf(name, zoneNames.filter((z) => z.toLowerCase() !== name));
   if (!zone) {
     if (zoneNames.some((z) => name === z.toLowerCase())) {
       return { ok: false, reason: "name is a zone apex; it needs a label under the zone" };
@@ -50,9 +46,12 @@ export function flattenName(name: string, zoneNames: readonly string[]): Flatten
   return { ok: true, zone, label, sshHostname: `${sshLabel}.${zone}`, vpcHostname: `${VPC_PREFIX}${label}.${zone}` };
 }
 
-/** The longest zone the hostname is in, the bare zone name included (flattenName refuses that one). */
+/** The longest zone the hostname is in, lowercase, matched on a dot boundary; the bare zone name counts. */
 export function zoneOf(hostname: string, zones: readonly string[]): string | undefined {
-  return zones.filter((z) => hostname === z || hostname.endsWith("." + z)).sort((a, b) => b.length - a.length)[0];
+  return zones
+    .map((z) => z.toLowerCase())
+    .filter((z) => hostname === z || hostname.endsWith("." + z))
+    .sort((a, b) => b.length - a.length)[0];
 }
 
 /** A One-level name: directly under its zone (the only kind the free certificate covers). */

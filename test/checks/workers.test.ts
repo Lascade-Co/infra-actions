@@ -22,6 +22,7 @@ describe("patterns", () => {
     expect(zoneOf("example.com", ["example.com"])).toBe("example.com");
     expect(zoneOf("a.b.example.com", ["example.com", "b.example.com"])).toBe("b.example.com");
     expect(zoneOf("notexample.com", ["example.com"])).toBeUndefined();
+    expect(zoneOf("a.example.com", ["Example.COM"])).toBe("example.com");
   });
 });
 

@@ -7,11 +7,12 @@
 import { CI_TOKEN_PREFIX, HEALTH_BYPASS_PATH, RESERVED_GROUP_NAMES } from "../core/constants.js";
 import { desiredMonitors, desiredWeb, hasMonitor, monitorPathProblem, pathUnder, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import type { Diagnostic, Level } from "../core/diagnostics.js";
-import { ACCOUNT_FILE, DROPLETS_DIR } from "../core/loader.js";
+import { ACCOUNT_FILE, DROPLETS_DIR, WORKERS_DIR } from "../core/loader.js";
 import type { DropletEntry, DropletFile, InfraConfig, WhoEntry, WorkerEntry } from "../core/model.js";
 import { flattenName, isOneLevel } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
+import { dropletClaims, type Claim } from "./claims.js";
 import { checkWorkers } from "./workers.js";
 
 const fileOf = (name: string): string => `${DROPLETS_DIR}/${name}.yaml`;
@@ -20,7 +21,7 @@ const fileOf = (name: string): string => `${DROPLETS_DIR}/${name}.yaml`;
 /** A Worker file entry, or a droplet file entry, a desired droplet or a removed file (those three have a droplet name). */
 type At = DropletEntry | DesiredDroplet | WorkerEntry | { source: string; name: string };
 
-const isWorker = (at: At): at is WorkerEntry => "file" in at && "hostnames" in at.file;
+const isWorker = (at: At): at is WorkerEntry => at.source.startsWith(`${WORKERS_DIR}/`);
 
 function diag(level: Level, code: string, at: At, path: string | undefined, message: string): Diagnostic {
   const droplet = isWorker(at) ? undefined : "file" in at ? at.file.name : at.name;
@@ -82,15 +83,8 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
   }
 
   // ---------- hostnames and tunnel routes ----------
-  // Every name a file claims: its own droplet name, its extra site hostnames, its tunnel routes.
-  interface Claim {
-    entry: DropletEntry;
-    path: string;
-    what: string;
-  }
+  // Every name a file claims (claims.ts), by name.
   const claims = new Map<string, Claim[]>();
-  for (const e of config.droplets) claims.set(e.file.name, [{ entry: e, path: "name", what: "droplet name" }]);
-  const claim = (host: string, c: Claim) => claims.set(host, [...(claims.get(host) ?? []), c]);
   const oneLevel = (e: DropletEntry, host: string, path: string, what: string) => {
     const f = flattenName(host, zones);
     if (!f.ok) {
@@ -107,23 +101,13 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
       );
     }
   };
-  for (const e of config.droplets) {
-    const spec = e.file;
-    if (spec.web) {
+  for (const c of dropletClaims(config.droplets)) {
+    const { host, entry, path, what } = c;
+    if (what === "droplet name") {
       // The droplet's own name is a site hostname only when it has a web section; a naming error was reported above.
-      if (flattenName(spec.name, zones).ok) oneLevel(e, spec.name, "name", "site hostname");
-      spec.web.hostnames.forEach((h, i) => {
-        const path = `web.hostnames[${i}]`;
-        oneLevel(e, h, path, "site hostname");
-        claim(h, { entry: e, path, what: "a site hostname" });
-      });
-    }
-    spec.allow.tunnel.forEach((t, i) => {
-      if (t.route === undefined) return;
-      const path = `allow.tunnel[${i}].route`;
-      oneLevel(e, t.route, path, "tunnel route");
-      claim(t.route, { entry: e, path, what: "a tunnel route" });
-    });
+      if (entry.file.web && flattenName(host, zones).ok) oneLevel(entry, host, path, "site hostname");
+    } else oneLevel(entry, host, path, what === "a site hostname" ? "site hostname" : "tunnel route");
+    claims.set(host, [...(claims.get(host) ?? []), c]);
   }
 
   const where = (c: Claim) => `${c.entry.source} (${c.path})`;
