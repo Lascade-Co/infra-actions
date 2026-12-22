@@ -141,14 +141,15 @@ describe("which Worker hostnames are in the rule", () => {
     ).toEqual({});
   });
 
-  it("keeps a hostname gone from the files while its path login is live, unless this pull request removes it", () => {
+  it("keeps a hostname gone from the files while its path login is live, also one this pull request removes", () => {
     const apps = [app(`${OLD}/ops`)];
     expect(liveHosts(apps)).toEqual(KEPT); // no base
     // A [staff] path as Access lists it: the reusable staff policy, expanded, with its decision.
     const staff = { id: "staff-policy", name: "staff", decision: "allow" as const, include: [], reusable: true, precedence: 1 };
     expect(liveHosts([app(`${OLD}/ops`, { policies: [staff] })])).toEqual(KEPT);
     expect(liveHosts(apps, [], [])).toEqual(KEPT); // removed by an earlier push
-    expect(liveHosts(apps, [], [worker("site-web", [OLD])])).toEqual({});
+    // The rule is written before the detach, which may fail.
+    expect(liveHosts(apps, [], [worker("site-web", [OLD])])).toEqual(KEPT);
     // A frozen base file never detaches, so the login stays in use.
     expect(liveHosts(apps, [], [worker("site-web", [OLD], { frozen: true })])).toEqual(KEPT);
   });
@@ -157,7 +158,7 @@ describe("which Worker hostnames are in the rule", () => {
     const apps = [app(`${OLD}/ops`)];
     const frozen = worker("site-web", [OLD], { frozen: true });
     expect(liveHosts(apps, [frozen])).toEqual(KEPT);
-    // Moved into a frozen file: not removed, so still in.
+    // Moved into a frozen file.
     expect(liveHosts(apps, [frozen], [worker("shop-web", [OLD])])).toEqual(KEPT);
     expect(liveHosts(apps, [worker("site-web", [OLD], { access: [{ pattern: "*", rules: [{ path: "/", who: ["staff"] }] }] })])).toEqual({});
   });

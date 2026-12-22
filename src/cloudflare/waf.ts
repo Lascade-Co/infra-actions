@@ -88,8 +88,8 @@ const oneLevel = (h: string, zone: string) => !h.slice(0, h.length - zone.length
  * Worker hostnames (at any depth and the bare zone name too, in observed zones only):
  *  - in an unfrozen Worker file: when its rules have such a path, going by the file alone;
  *  - otherwise (gone from the files, or a frozen Worker's): while a live Worker login on one of its
- *    paths lets people in, so a login that is kept keeps the block. Not one this change removes
- *    (in an unfrozen base file and in no head file).
+ *    paths lets people in. That holds for one this change removes too: this rule is written before
+ *    the hostname is detached, which may fail, so it leaves the rule in the next run.
  */
 export function loginPathHosts(
   desired: DesiredState,
@@ -127,12 +127,10 @@ export function loginPathHosts(
 function workerLoginHosts(desired: DesiredState, apps: readonly AccessApp[]): string[] {
   const byFile = desired.workers.filter((w) => !w.frozen).flatMap((w) => w.hosts);
   const inFile = new Set(byFile.map((h) => h.hostname));
-  const inAnyFile = new Set(desired.workers.flatMap((w) => w.hosts.map((h) => h.hostname)));
-  const removed = new Set((desired.baseWorkers ?? []).flatMap((e) => (e.file.frozen ? [] : e.file.hostnames.filter((h) => !inAnyFile.has(h)))));
   const live = apps
     .filter((a) => isOwnedWorkerApp(a) && a.policies?.some((p) => p.decision === "allow"))
     .flatMap((a) => appDestinations(a).filter((d) => d.includes("/")).map((d) => d.split("/")[0]!))
-    .filter((h) => !inFile.has(h) && !removed.has(h));
+    .filter((h) => !inFile.has(h));
   return [...byFile.filter((h) => h.access.some((a) => a.norm !== "" && a.needsLogin)).map((h) => h.hostname), ...live];
 }
 

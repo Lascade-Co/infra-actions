@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isOwnedApp, isOwnedWorkerApp } from "../../src/cloudflare/bodies.js";
-import { droplet, exampleFixture, planOnly, testAccount } from "./fake.js";
+import type { ModulePlan } from "../../src/core/plan.js";
+import { droplet, exampleFixture, FakeCloudflare, planOnly, testAccount, Z_COM } from "./fake.js";
 
 const app = (name: string) => ({ id: `id-${name}`, name, type: "self_hosted", domain: "site.example.com" });
 
@@ -32,5 +33,30 @@ describe("Worker apps", () => {
     expect(p.diagnostics.filter((d) => d.code === "hostname-taken")).toEqual([
       expect.objectContaining({ level: "error", droplet: host, message: expect.stringContaining(`"infra-sync: worker ${host}"`) }),
     ]);
+  });
+
+  const host = "shop.example.com";
+  const login = (domain: string) => ({ ...app(`infra-sync: worker ${domain}`), domain });
+  const record = { id: "dns-worker", name: host, type: "AAAA", content: "100::", proxied: true, comment: null, meta: { origin_worker_id: "domain-1" } };
+
+  it.each<[string, (f: FakeCloudflare) => void]>([
+    ["a custom domain's record holds", (f) => f.dns[Z_COM]!.push(record)],
+    ["a login covers", (f) => f.apps.push(login(host))],
+    ["a login covers a path of", (f) => f.apps.push(login(`${host}/ops`))],
+  ])("%s a hostname: the droplet opens nothing on it, introduced or not, until that is gone", async (_what, hold) => {
+    const f = new FakeCloudflare();
+    f.droplets.push(droplet(41, host, "nyc1", "10.0.0.41", ["env-prod"]));
+    f.web[host] = { hostnames: ["brand.example.net"], access: { "/": ["everyone"], "/hooks": ["everyone"], "/admin": ["staff"], "/healthcheck/": ["everyone"] } };
+    const ofHost = (p: ModulePlan) => p.ops.filter((o) => ["access-app", "tunnel-ingress", "dns-record"].includes(o.kind) && o.key.includes(host) && !o.key.includes("-shop"));
+    hold(f);
+    const p = await planOnly(f);
+    expect(ofHost(p)).toEqual([]);
+    expect(p.diagnostics.filter((d) => d.code === "cloudflare-conflict")).toEqual([expect.objectContaining({ level: "warning", droplet: host, message: expect.stringContaining("Worker") })]);
+    // Its other hostname carries on.
+    expect(p.ops.some((o) => o.kind === "dns-record" && o.key.includes("brand.example.net"))).toBe(true);
+
+    f.dns[Z_COM] = [];
+    f.apps = [];
+    expect(ofHost(await planOnly(f)).map((o) => o.kind)).toEqual(expect.arrayContaining(["access-app", "tunnel-ingress", "dns-record"]));
   });
 });

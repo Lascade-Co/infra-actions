@@ -77,7 +77,8 @@ export interface AccessApp {
   type?: string;
   domain?: string;
   self_hosted_domains?: string[];
-  destinations?: Array<{ type?: string; uri?: string; hostname?: string }>;
+  /** worker_id: a Worker destination's (`worker`, `preview_worker`). */
+  destinations?: Array<{ type?: string; uri?: string; hostname?: string; worker_id?: string }>;
   session_duration?: string;
   app_launcher_visible?: boolean;
   allow_authenticate_via_warp?: boolean;

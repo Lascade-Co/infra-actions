@@ -47,6 +47,7 @@ import {
   isOwnedVpcDns,
   isOwnedWebApp,
   isOwnedWebDns,
+  isOwnedWorkerApp,
   isReservedName,
   lc,
   normCriteria,
@@ -73,6 +74,7 @@ import {
   webIngress,
   withPolicyIds,
 } from "./bodies.js";
+import { servesHost } from "../workers/hosts.js";
 import { findDependents, type SiteHosts } from "./dependents.js";
 import { hostnamesIn, type IngressTarget, NOT_FOUND_SERVICE } from "./ingress.js";
 import { foreignAppsByHost, isToolApp, type TakenHostname, takenHostnames } from "./taken.js";
@@ -710,6 +712,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     if (isOwnedHealthApp(a)) continue;
     for (const d of appDestinations(a)) foreignDestinations.set(d, a.name ?? a.id);
   }
+  const heldByWorker = workerHolds(snap);
   const health: HealthPlan[] = [];
   const heldHealth = new Set<string>(); // domains kept but not managed this run
   for (const n of heldNames) heldHealth.add(lc(`${n}/${HEALTH_BYPASS_PATH}`));
@@ -720,6 +723,10 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   for (const c of unique) {
     const domain = lc(`${c.name}/${HEALTH_BYPASS_PATH}`);
     if (!c.publicHealthcheck) continue;
+    if (heldByWorker(c.name)) {
+      heldHealth.add(domain); // planWeb says why
+      continue;
+    }
     const foreign = foreignDestinations.get(domain);
     if (foreign) {
       warn(`${c.name}: Access app "${foreign}" already covers ${domain}; the healthcheck bypass is left to it`, c.name);
@@ -1099,6 +1106,24 @@ interface Sink {
   warn: (message: string, droplet?: string) => void;
 }
 
+/**
+ * Why a hostname is a Cloudflare Worker's, or undefined when it isn't: its DNS record is a Worker
+ * custom domain's, or one of the workers module's logins covers it. Whether the pull request
+ * introduces the name makes no difference.
+ */
+function workerHolds(snap: Snapshot): (hostname: string) => string | undefined {
+  const attached = new Set(
+    Object.values(snap.zoneDns).flatMap((recs) => (!recs || isErr(recs) ? [] : recs.filter((r) => r.meta?.origin_worker_id).map((r) => lc(r.name)))),
+  );
+  const logins = snap.apps.filter(isOwnedWorkerApp);
+  return (hostname) => {
+    const h = lc(hostname);
+    if (attached.has(h)) return "a Worker's custom domain holds the name";
+    const login = logins.find((a) => appDestinations(a).some((d) => servesHost(d, h)));
+    return login && `the Worker login "${login.name}" covers it`;
+  };
+}
+
 const article = (type: string) => (/^[AEFHILMNORSX]/.test(type) ? "an" : "a");
 
 function describeRecords(recs: DnsRecord[]): string {
@@ -1234,6 +1259,8 @@ export function planWeb(
     }
   }
 
+  const heldByWorker = workerHolds(snap);
+
   // 1. Which droplet claims which site hostname.
   type Claim = { cand: WebCand; zone: string; zoneId: string; site: DesiredWeb; source: WebSitePlan["source"] };
   const claims = new Map<string, Claim[]>();
@@ -1285,6 +1312,14 @@ export function planWeb(
     }
     if (routeHosts.has(h)) {
       out.conflict(c.name, `site ${h} is also an allow.tunnel route; nothing created for it`);
+      blockedHosts.add(h);
+      continue;
+    }
+
+    // Before any app: an open path would let everyone into a private Worker that still answers here.
+    const workerHold = heldByWorker(h);
+    if (workerHold) {
+      out.conflict(c.name, `site ${h}: ${workerHold}; nothing created for it until the Worker's hostname and logins are gone`);
       blockedHosts.add(h);
       continue;
     }

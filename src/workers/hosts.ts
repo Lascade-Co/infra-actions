@@ -7,3 +7,9 @@
  */
 export const coversHost = (pattern: string, host: string): boolean =>
   new RegExp(`^${pattern.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(host);
+
+/** The host of an Access destination or a route pattern, lowercase: any scheme and path are left out. */
+export const hostPart = (s: string): string => s.toLowerCase().replace(/^[^/]*:\/\//, "").split("/")[0]!;
+
+/** An Access destination or a route pattern applies to some path of the hostname. */
+export const servesHost = (pattern: string, host: string): boolean => coversHost(hostPart(pattern), host);
