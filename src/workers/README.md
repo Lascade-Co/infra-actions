@@ -43,7 +43,7 @@ Access applies the most specific path, so on each hostname:
 
 ## Apply
 
-In phase order. An op runs only when everything it waits for ran and succeeded in this apply. Domains are written with `CF_WORKERS_TOKEN`, Access apps with `CF_API_TOKEN`; both are asked for before the first write, so a missing one leaves nothing half done.
+In phase order. An op runs only when everything it waits for ran and succeeded in this apply. Domains are written with `CF_WORKERS_TOKEN`, Access apps with `CF_API_TOKEN`; each token the plan needs is asked for before the first write, so a missing one leaves nothing half done.
 
 ## Drift
 

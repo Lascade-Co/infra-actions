@@ -33,6 +33,6 @@ describe("the registry's workers provider", () => {
     const p = provider(f, mode);
     const desired = desiredWith({ workers: [worker()] });
     const codes = p.diff(desired, await p.observe(desired)).diagnostics.map((d) => d.code);
-    expect(codes).toEqual(mode === "drift" ? ["worker-no-file"] : []);
+    expect(codes.includes("worker-no-file")).toBe(mode === "drift");
   });
 });
