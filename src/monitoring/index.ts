@@ -75,7 +75,7 @@ export interface BuiltApplier {
     after(): Promise<{ pending: ReadonlySet<string>; switched?: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }> }>;
   };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
-  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string }>;
+  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string }>;
     /** Per pending service: "settled" (its landed activation was recorded) or why it was not. */
     notes?: ReadonlyMap<string, string> };
 }
@@ -216,6 +216,10 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   if (rollout?.state === "refused") {
     return rollout.reason === "held" ? { held: "held: the Worker pass held this service" } : { error: `the Worker refused this service (${rollout.reason ?? "refused"})` };
   }
+  if (rollout?.state === "restored") return { error: RESTORED };
+  if (rollout?.failure) {
+    return { error: `the Worker refused this service's resent activation (${rollout.failure}): the row is cleared and the next apply plans the change again` };
+  }
   if (rollout?.state === "prepared") return { error: "the Worker prepared the new generation but did not activate it (an agent's heartbeat was not fresh): re-run apply" };
   if (rollout && !["unchanged", "activated"].includes(rollout.state)) return { error: `the Worker pass left this service ${rollout.state}` };
   if (pass.outcome === "refused") {
@@ -227,6 +231,10 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   if (!resumed && (!rollout || rollout.state === "unchanged")) return { held: NO_OP };
   return "done";
 }
+
+/** A pending row whose activation never landed: the Worker serves the previous slot, so the pass cleared the row. */
+export const RESTORED = "not deployed: the earlier run's activation never landed and the Worker serves the previous config; " +
+  "the row is cleared, and the next apply plans the change again";
 
 /** A Worker trigger op whose pass had nothing to deploy for its service (it already serves the reviewed config). */
 export const NO_OP = "no-op: the Worker pass had nothing to deploy for this service";

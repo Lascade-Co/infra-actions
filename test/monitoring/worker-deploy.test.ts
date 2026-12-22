@@ -1257,12 +1257,23 @@ describe("deployment recovery", () => {
       fake.pending.set(blog, unproven);
       fake.closingOut = 0;
       fake.rejectActivation = true;
-      const refused = await deploy(edge(), { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } });
-      expect(refused).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      // As in production, the proposal leaves the pending service out (the caller holds it): the refusal is contained
+      // to it, its row kept and its slots carried, while another service's change goes ahead.
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const before = fake.config().services.filter((s) => s.service === blog);
+      const refused = await deploy(shopOnly, { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } });
+      expect(refused.outcome).toBe("deployed");
+      expect(refused.services.get(blog)).toMatchObject({ state: "activation-pending" });
+      expect(refused.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(fake.config().services.filter((s) => s.service === blog)).toEqual(before);
       expect(fake.pending.size).toBe(1); // Never cleared: the members' switch stays journaled.
+      // Asked to change the pending service itself, a refused resend still stops the whole pass.
+      expect(await deploy(edge(), { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } }))
+        .toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      expect(fake.pending.size).toBe(1);
       fake.rejectActivation = false;
-      const next = await deploy(edge(), { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } });
-      expect(next).toMatchObject({ outcome: "deployed" });
+      const resent = await deploy(edge(), { recovered: new Map([[blog, []]]), sleep: async (ms) => { fake.now += ms; } });
+      expect(resent).toMatchObject({ outcome: "deployed" });
       expect(fake.slot(blog).candidate).toBeUndefined();
       expect(fake.pending.size).toBe(0); // The same approval's edge row, settled on the readback.
     });
@@ -1299,6 +1310,32 @@ describe("deployment recovery", () => {
       fake.rejectActivation = false;
       expect(await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } })).toMatchObject({ outcome: "deployed" });
       expect([...fake.committed.keys()]).toEqual([blog]);
+    });
+
+    it("contains a definite refusal of the resend to its service when the proposal leaves it out: the row cleared, the others deploy", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      fake.closingOut = 0; fake.rejectActivation = true;
+      const before = fake.config().services.filter((s) => s.service === blog);
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const contained = await deploy(shopOnly, { sleep: async (ms) => { fake.now += ms; } });
+      expect(contained.outcome).toBe("deployed");
+      expect(contained.services.get(blog)).toMatchObject({ state: "failed", failure: "activation-refused" });
+      expect(contained.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(fake.config().services.filter((s) => s.service === blog)).toEqual(before);
+      expect(fake.pending.size).toBe(0);
+    });
+
+    it("reports a pending row whose candidate was withdrawn (the Worker restored the previous slot) as restored, not as settled", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      fake.closingOut = 0;
+      delete fake.slot(blog).candidate; // Withdrawn: the previous slot still serves.
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const result = await deploy(shopOnly, { sleep: async (ms) => { fake.now += ms; } });
+      expect(result.outcome).toBe("deployed");
+      expect(result.services.get(blog)).toMatchObject({ state: "restored" });
+      expect(fake.pending.size).toBe(0);
     });
 
     it("never resends for a service held out after the timeout", async () => {

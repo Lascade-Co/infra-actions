@@ -1350,7 +1350,7 @@ describe("the production applier", () => {
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
-    const control = { closingOut: false, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "" };
+    const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "" };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1431,14 +1431,15 @@ describe("the production applier", () => {
       if (!url.startsWith("https://monitor.example.test/")) return forbid(`unexpected fetch ${new URL(url).host}`)();
       if (control.dead) throw new Error("cancelled");
       if (init?.method && init.method !== "GET") {
-        const action = JSON.parse(String(init.body)).action;
+        const { action, service: target } = JSON.parse(String(init.body)) as { action: string; service: string };
         // The Worker's live writer is closing out its incidents (the runbook's Rollback step 1): it holds the activation.
         // The runner is cancelled as it sends the activation: the request never reaches the Worker.
         if (action === "activate" && control.dropActivate) {
           events.push("worker activate (lost)");
           throw new Error("simulated cancellation in flight");
         }
-        if (action === "activate" && control.closingOut) {
+        // closingOut: every activation, or (a service name) only that service's.
+        if (action === "activate" && (control.closingOut === true || control.closingOut === target)) {
           events.push("worker activate (closing out)");
           return new Response(JSON.stringify({ ok: false, reason: "closing-out" }), { status: 409, headers: { "content-type": "application/json" } });
         }
@@ -2263,6 +2264,50 @@ describe("the production applier", () => {
         expect((await journalOf(h))!.pending).toBeUndefined();
         expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
         const after = await h.planApply(sha3, head([], own), head([], own), { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("contains a resend that does not land to its own service: the other service's Worker change lands, the run still fails", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        // Two services: shop's (shop) and worker-1's own (W1). shop's activation is held while closing out.
+        const h = await harness(c, { own: [W1] });
+        const own = { own: [W1] };
+        h.control.closingOut = true;
+        h.control.clock = true;
+        await h.planApply(sha, head([W1], own), head([shop, W1], own));
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha, closeOutProofs: expect.any(Object) });
+        // A later commit, a day later: OneUptime is still unreachable, so shop's resend (which this commit may send:
+        // it wants that exact slot) is held again. W1's own service installs and activates meanwhile.
+        h.control.closingOut = shop;
+        await h.tick(24 * 60 * 60_000);
+        const shopSlots = () => h.serving().config.services.filter((x) => x.service === shop);
+        const shopKeys = () => h.serving().verifiers.filter((k) => k.service === shop);
+        const before = { slots: structuredClone(shopSlots()), keys: structuredClone(shopKeys()) };
+        h.events.length = 0;
+        const later = await h.planApply(sha2, head([], own), head([W1], own));
+        expect(triggers(later.plan.ops)).toEqual([["agent-installation", W1, "create", "approved agent change"],
+          ["monitoring-worker", shop, "update", DUE.pending(1)]]);
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", W1]]);
+        expect(later.result!.failed.map((f) => [f.op.kind, f.op.key, f.error])).toEqual([["monitoring-worker", shop,
+          expect.stringMatching(/^activation pending: still unresolved after this run \(/)]]);
+        expect(h.events.filter((e) => e.startsWith("worker activate (closing out)")).length).toBeGreaterThan(0);
+        expect(h.events.filter((e) => e === "worker activate")).toEqual(["worker activate"]); // W1's own.
+        expect(shopSlots()).toEqual(before.slots);
+        expect(shopKeys()).toEqual(before.keys);
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha, closeOutProofs: expect.any(Object) });
+        expect(await c.status(W1)).toMatchObject({ generation: 1, candidate: null });
+        // OneUptime answers again: the next apply resends shop's switch and settles it.
+        h.control.closingOut = false;
+        await h.tick(60_000);
+        h.events.length = 0;
+        const settled = await h.planApply(sha2, head([], own), head([], own));
+        expect(settled.result!.failed).toEqual([]);
+        expect(settled.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect((await journalOf(h))!.pending).toBeUndefined();
+        const after = await h.planApply(sha2, head([], own), head([], own), { mode: "check" });
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);

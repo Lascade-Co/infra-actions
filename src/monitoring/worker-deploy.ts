@@ -126,6 +126,8 @@ export interface ServiceRollout {
   generation: number;
   state: RolloutState;
   reason?: RefusalReason;
+  /** Why a contained service failed in a pass that otherwise went ahead (its resend was definitely refused). */
+  failure?: DeployFailure;
   /** Only changed agents need an installer switch. Every versioned node still needs a fresh candidate heartbeat. */
   cohort: string[];
   heldOut: string[];
@@ -455,9 +457,11 @@ class Deployment {
       if (!active && status.activeHash !== intent.previousHash) fail("verification");
       if (status.candidate && status.candidate.hash !== intent.hash) fail("verification");
       if (!status.candidate && (!active || this.committed.get(service) === intent.hash)) {
-        // The restore or the inventory transaction finished before the previous process exited.
+        // The restore or the inventory transaction finished before the previous process exited. A restored row is
+        // reported as such: the reviewed slot does not serve.
         settled.push(intent);
-        this.rollouts.delete(service);
+        if (active) this.rollouts.delete(service);
+        else this.rollouts.set(service, { service, generation: target, state: "restored", cohort: [], heldOut: [] });
         continue;
       }
       if (active && !status.candidate && intent.approvedSha === this.deps.approval.sha && !cohortOf(entry, predecessor).length) {
@@ -658,8 +662,9 @@ class Deployment {
   }
 
   /** A pending activation that timed out closing out: resend the same proofs, for the same approval and the
-   * same prepared candidate only. Success leaves it as a verified activation for the usual settlement. */
-  private async resend(change: Change) {
+   * same prepared candidate only. Success leaves it as a verified activation for the usual settlement. A resend
+   * that does not land returns the failure, for the caller to contain to its service or stop the pass. */
+  private async resend(change: Change): Promise<DeployFailure | undefined> {
     const intent = change.intent!;
     await this.approve();
     const { code, after } = await this.dispatch(intent, change.resendProofs!);
@@ -668,13 +673,16 @@ class Deployment {
       // untouched: clear the row, as for a first refusal, so later runs are not held forever. Only for the journaled
       // close-out proofs: an evidence-built resend keeps its row, and the next run builds fresh evidence.
       if (code === 409 && intent.closeOutProofs && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
-        await this.deps.journal.clear(intent).catch(() => fail("activation-pending"));
-        delete change.intent;
-        this.recovery.delete(intent.service);
-        change.rollout.state = "prepared";
-        fail("activation-refused");
+        if (await this.deps.journal.clear(intent).then(() => true, () => false)) {
+          delete change.intent;
+          this.recovery.delete(intent.service);
+          change.rollout.state = "failed";
+          change.rollout.failure = "activation-refused";
+          return "activation-refused";
+        }
       }
-      fail("activation-pending");
+      change.rollout.state = "activation-pending";
+      return "activation-pending";
     }
     change.rollout.state = "activated";
     this.statuses.set(intent.service, after);
@@ -794,8 +802,16 @@ class Deployment {
       this.preflight(this.current, false);
       this.statuses = await this.scan(this.current).catch(() => fail(pending.length ? "activation-pending" : "verification"));
       const settled = this.recoverActivations(pending);
+      // A resend that does not land is contained to its service when the proposal leaves that service out (the caller
+      // holds it): its bindings stay byte for byte, its row stays (unless definitely refused), and its trigger row fails.
+      // Asked to change it, the whole deployment stops, as for any unresolved activation.
+      const proposed = new Set(names(this.desired));
       for (const change of this.resends) {
-        await this.resend(change);
+        const failure = await this.resend(change);
+        if (failure) {
+          if (proposed.has(change.entry.service)) fail(failure);
+          continue;
+        }
         const { entry, previous, intent } = change;
         // A host cohort is settled by its installer's evidence, and another approval's row by the caller's settleLanded
         // (on the Worker's readback): never committed here.

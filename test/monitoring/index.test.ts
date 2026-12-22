@@ -5,7 +5,7 @@ import type { DesiredState } from "../../src/core/desired.js";
 import type { PlanOp, RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
-import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
+import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, RESTORED, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "../../src/monitoring/index.js";
 import { AGENT_GUARD_REASON, PENDING_DUE, SWITCHED_DUE, TRANSPORT_CLOSED_HOLD, type AgentDue, type AgentGate, type AgentRecordWork } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
@@ -68,7 +68,7 @@ describe("the applier-only work: trigger ops (U3)", () => {
   const W = "worker-1.example.com";
   const due = { worker: new Map([[shop, worker]]), records: new Map() };
   const gate = (d: AgentDue = due): AgentGate => ({ ...open([]), due: d });
-  const pass = (outcome: string, services: [string, { state: string; reason?: string }][] = [], reason?: string) =>
+  const pass = (outcome: string, services: [string, { state: string; reason?: string; failure?: string }][] = [], reason?: string) =>
     ({ outcome, services: new Map(services), ...(reason ? { reason } : {}) });
   /** The applier's trigger state: what is due, what is held, and the journal as the run left it. */
   const triggers = (keys: string[], o: { held?: [string, string][]; pending?: string[]; agents?: [string, { tombstone?: boolean }][]; unreadable?: true } = {}) => ({
@@ -116,6 +116,9 @@ describe("the applier-only work: trigger ops (U3)", () => {
     ["the pass stopped on a pending activation", pass("failed", [], "activation-pending"), [shop],
       ["failed", `activation pending: still unresolved after this run (activation-pending); see the runbook's "If an agent rollout stops midway"`]],
     ["no pass", undefined, [], ["failed", "the Worker pass did not run"]],
+    ["the earlier activation never landed and was cleared", pass("deployed", [[shop, { state: "restored" }]]), [], ["failed", RESTORED]],
+    ["a resent activation was definitely refused", pass("deployed", [[shop, { state: "failed", failure: "activation-refused" }]]), [],
+      ["failed", "the Worker refused this service's resent activation (activation-refused): the row is cleared and the next apply plans the change again"]],
     ["settled, with nothing pending", pass("unchanged", [[shop, { state: "activated" }]]), [], ["applied"]],
     ["the pass did nothing for the service", pass("unchanged"), [], ["skipped", NO_OP]],
     ["the pass left the service unchanged", pass("deployed", [[shop, { state: "unchanged" }]]), [], ["skipped", NO_OP]],
