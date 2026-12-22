@@ -7,7 +7,7 @@
 
 `infra-actions` holds the code and workflows that keep our infrastructure in step with a private data repo. It replaces the infra-sync Cloudflare Worker: droplet files become the input in place of DigitalOcean tags and `web-config.json`.
 
-**Status:** phase B done and the workflows are in place (B8). Every module is built and tested against fakes of the APIs, never against the live accounts. Monitoring apply is live behind the `MONITORING_AGENTS_ENABLED` switch (see [Monitoring](#monitoring)): with it off, agent changes are held. There has been no run against the real accounts yet (phase D: the plan against the live account must show zero changes before the tool takes over from the Worker).
+**Status:** phase B done and the workflows are in place (B8). Apply is live for the existing providers. The monitoring hookup (agent installs and Worker deploys, behind the `MONITORING_AGENTS_ENABLED` switch, see [Monitoring](#monitoring)) is built and tested against fakes of the APIs, and has not yet run against the real accounts.
 
 ## Two repos
 
@@ -90,12 +90,12 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
-| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
+| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
 | `MONITORING_CREDENTIAL_KEY`, `MONITORING_OTLP_TOKEN`, `MONITORING_OPERATOR_TOKEN`, `MONITORING_OPERATOR_READ_TOKEN` | apply (monitoring) | created by the one-time bootstrap: the key that derives node tokens, the agents' telemetry key, and write and read access to the Worker's operator API |
 | `MONITORING_WORKER_TOKEN` | apply (monitoring) | a Cloudflare token (Workers Scripts edit only) that a person creates in the dashboard; deploys Worker versions |
-| `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS` | apply (monitoring) | the Deployment key and the trusted host keys of monitored nodes; added by a person |
+| `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS` | apply (monitoring) | the existing `ci-deploy-permanent` Deployment key (its private half is in the Infra Infisical project, synced to this repo's secrets) and the trusted host keys of monitored nodes, added by a person |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | apply (monitoring) | the `infra-monitoring` Cloudflare service token that lets the installer through Access |
 | `MONITORING_AGENTS_ENABLED` | apply (monitoring) | a repository **variable**, not a secret. Anything other than `true` holds every agent change. Read once per run |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |

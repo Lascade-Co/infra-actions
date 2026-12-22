@@ -118,8 +118,8 @@ operator machine, with `monitoring-bootstrap`. Run it only after the heartbeat p
 OneUptime and Cloudflare API shapes listed in the bootstrap's report have been verified read-only.
 
 1. Create the two Cloudflare tokens in the Cloudflare dashboard and paste each straight into Infisical (`/monitoring`
-   folder, `infra` project, `prod` environment). They are `MONITORING_WORKER_TOKEN` (Workers Scripts edit only) and the
-   analytics read token. The bootstrap never creates Cloudflare tokens.
+   folder, `infra` project, `prod` environment). They are `MONITORING_WORKER_TOKEN` (Workers Scripts edit only) and `ANALYTICS_TOKEN`
+   (the analytics read token). Bootstrap refuses to start without both. The bootstrap never creates Cloudflare tokens.
 2. Run `node dist/cli.js monitoring-bootstrap <infra-dir> --dry-run`. It does every check that needs no created object
    and stops before the first write. Fix whatever it reports.
 3. Run it again without `--dry-run`. It writes every generated value to Infisical before it creates anything. Then it
@@ -127,7 +127,7 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
    `MONITORING_VERIFIERS`), copies the apply secrets, including `MONITORING_WORKER_TOKEN`, to the GitHub `production`
    environment through stdin, and creates the `monitoring-state` branch.
 4. If it stops part way, run it again with `--resume`. It reads the values back from Infisical and generates nothing new.
-5. Set the repository variable `MONITORING_AGENTS_ENABLED` to `true` only when you want apply to start changing agents.
+5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. Then set the repository variable `MONITORING_AGENTS_ENABLED` to `true`, only when you want apply to start changing agents.
 
 The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
 secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,
@@ -149,7 +149,8 @@ the Infisical `/monitoring` folder. A value never appears in a pull request, a l
 | `MONITORING_OPERATOR_TOKEN` | Bootstrap generates it. Write access to the Worker's operator API. |
 | `MONITORING_OPERATOR_READ_TOKEN` | Bootstrap generates it. Read access. The deployer needs both operator tokens. |
 | `MONITORING_WORKER_TOKEN` | A person creates it in the Cloudflare dashboard (Workers Scripts edit only). |
-| `MONITORING_SSH_KEY` | A person adds the existing Deployment key. |
+| `MONITORING_SSH_KEY` | The existing `ci-deploy-permanent` Deployment key. Its private half lives in the Infra Infisical project and is synced to this repository's secrets. |
+| `INFRA_GH_TOKEN` | Already exists. Apply also uses it to read and write the `monitoring-state` branch. |
 | `MONITORING_KNOWN_HOSTS` | A person records each node's host key from a channel already trusted, such as the DigitalOcean web console. Never take it from the connection itself. |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | A person copies them from the `infra-monitoring` Cloudflare service token. |
 
@@ -221,7 +222,7 @@ Traces stay off during the pilot. A node with traces on is held.
 
 | What you see | What to do |
 |---|---|
-| `installer records unreadable` | Monitoring state could not be read. Check `INFRA_GH_TOKEN` and GitHub, then re-run. This blocks the whole apply only when installer grants exist. |
+| `Cause: the installer inventory could not be read (...); its links are kept, not dropped. Fix: restore the read (INFRA_GH_TOKEN, the monitoring-state branch, or the Cloudflare token's Access policy read) and re-run.` | Do what the message says, then re-run. Apply keeps the existing installer links meanwhile. |
 | A node held after an attach, with a reason about saving its record | The attach worked but the record did not save. Remove the grant in the Access dashboard. The next apply attaches it again and records it. |
 | Nodes held because no installer policy was found, or several | Apply finds the policy itself: the one reusable account Access policy whose only rule is the `infra-monitoring` service token. Make sure exactly one exists. Do not create a second. |
 | A node held as a replacement | See "Removing a node and replacement nodes". |
