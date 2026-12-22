@@ -359,6 +359,44 @@ describe("service rollout journal", () => {
     expect((await open(storage)).committed.get(service)).toBe(activation.hash);
   });
 
+  it("settles a landed activation begun under an earlier approval, only on the Worker's own readback of that exact slot", async () => {
+    const storage = local();
+    await prepared(storage);
+    const later = await open(storage, otherSha);
+    // The original approval's own paths stay bound to it.
+    expect(await later.resumeCohort(activation, cohort)).toBe("unknown");
+    const worker = { generation: 7, activeHash: activation.hash, candidate: null };
+    const bad = [
+      { row: activation, worker: { ...worker, activeHash: activation.hash.replace(/c$/, "d") }, members: [a, b] },
+      { row: activation, worker: { ...worker, candidate: { generation: 7, hash: activation.hash } }, members: [a, b] },
+      { row: activation, worker: { ...worker, generation: 8 }, members: [a, b] },
+      { row: { ...activation, approvedSha: otherSha }, worker, members: [a, b] },
+      { row: { ...activation, hash: next.hash }, worker: { ...worker, activeHash: next.hash }, members: [a, b] },
+      { row: activation, worker, members: [a] },
+      { row: activation, worker, members: [] },
+      { row: activation, worker, members: [a, { ...b, entry: { ...b.entry, heartbeat: { ...b.entry.heartbeat, at: 99 } } }] },
+    ];
+    for (const input of bad) expect(await later.settleLanded(input as Parameters<typeof later.settleLanded>[0])).not.toBe("committed");
+    expect(await later.journal.pending()).toEqual([activation]);
+    expect(await later.settleLanded({ row: activation, worker, members: [b, a] })).toBe("committed");
+    const reopened = await open(storage, otherSha);
+    expect(await reopened.journal.pending()).toEqual([]);
+    expect(reopened.committed.get(service)).toBe(activation.hash);
+    expect(reopened.observed).toEqual(new Map([[service, a.entry], [sibling, b.entry]]));
+  });
+
+  it("settles a landed edge activation (no switched member) begun under an earlier approval", async () => {
+    const storage = local();
+    await (await open(storage)).journal.begin(activation);
+    const later = await open(storage, otherSha);
+    expect(await later.commitEdge(activation)).toBe("unknown");
+    expect(await later.settleLanded({ row: activation, worker: { generation: 7, activeHash: activation.hash, candidate: null }, members: [a] }))
+      .not.toBe("committed");
+    expect(await later.settleLanded({ row: activation, worker: { generation: 7, activeHash: activation.hash, candidate: null }, members: [] }))
+      .toBe("committed");
+    expect((await open(storage, otherSha)).committed.get(service)).toBe(activation.hash);
+  });
+
   it("rejects subsets, duplicate members, stale journals, mismatching proofs and foreign data without publishing either member", async () => {
     const storage = local(), session = await prepared(storage);
     const bad = { ...b, expected: { ...b.expected, startedAt: 101 } };

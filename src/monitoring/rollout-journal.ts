@@ -395,6 +395,37 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
 
   const commitEdge = (verified: PendingActivation) => commit(verified, { ...verified, members: [] }, true);
 
+  /**
+   * Settle a pending activation that landed, whichever approval began it (a cancelled or timed-out earlier run): the
+   * caller's current approval records a fact the Worker's own readback proves (the row's exact slot active, no
+   * candidate), with each switched member's verified candidate pair, readiness and fresh authenticated heartbeat
+   * (matchesCohort). An edge activation has no member. Only the exact journaled pending row is settled.
+   */
+  async function settleLanded(input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: unknown };
+    members: Cohort["members"] }) {
+    try {
+      const row = structuredClone(input.row), members = structuredClone(input.members), owner = services.get(row?.service);
+      check(owner);
+      activation(row, owner.service);
+      const w = input.worker;
+      check(w && w.generation === row.generation && w.activeHash === row.hash && w.candidate === null);
+      const written = await change(owner, s => {
+        check(sameSlot(s.pending, row));
+        try {
+          if (!matchesCohort(s, members)) return false;
+        } catch { return false; }
+        for (const { node, entry } of members) s.agents[node] = entry;
+        delete s.transitionSha;
+        s.committed = s.pending;
+        delete s.pending;
+      });
+      if (!written) return "not-committed" as const;
+      delete owner.intent;
+      owner.started.clear();
+      return "committed" as const;
+    } catch { return "unknown" as const; }
+  }
+
   // Only a definite rejection of our *still pending* activation permits T14 compensation.
   // A missing or replaced row may mean another process already committed it.
   async function commit(verified: PendingActivation | undefined, request: Cohort, edge: boolean) {
@@ -510,5 +541,6 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     /** Caller must independently verify activation and, on resume, the exact member proofs. */
     resumeCohort: (verified: PendingActivation, c: Cohort) => commit(verified, c, false),
     commitEdge,
+    settleLanded,
   };
 }
