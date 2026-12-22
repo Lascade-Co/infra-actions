@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { ACTIVATION_PENDING, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { ACTIVATION_PENDING, REOPT_HELD, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { buildDesired } from "../../src/core/desired.js";
 import type { InfraConfig } from "../../src/core/model.js";
@@ -1924,7 +1924,7 @@ describe("the production applier", () => {
       return infra;
     }
     const triggers = (ops: readonly PlanOp[]) => ops.filter((op) => op.action !== "report").map((op) => [op.kind, op.key, op.action, op.reason]);
-    const journalOf = async (h: Awaited<ReturnType<typeof harness>>) => h.state.read(`rollout/${shop}.json`) as Promise<{
+    const journalOf = async (h: Awaited<ReturnType<typeof harness>>, service = shop) => h.state.read(`rollout/${service}.json`) as Promise<{
       agents: Record<string, ApplyEnrollment>; pending?: unknown; committed?: { generation: number } } | undefined>;
 
     it("an edge-only service's Worker change deploys with no agent op: the plan's Worker trigger op runs the Worker pass", async () => {
@@ -2506,6 +2506,41 @@ describe("the production applier", () => {
       });
     });
 
+    it.each(["an install", "a Worker resume"])("holds a re-opt-in over a recorded opt-out with its own service only: another service's %s goes ahead", async (work) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        // Two services: A is shop alone, B is W1 alone.
+        const own = { own: [W1] };
+        const h = await harness(c, own);
+        const resume = work === "a Worker resume";
+        expect((await h.planApply(sha, head([W1], own), head([shop, W1], own))).result!.failed).toEqual([]);
+        // A's upgrade lands, but its activation is held by the Worker closing out: A's activation is pending, so A is held.
+        h.control.closingOut = shop;
+        await h.planApply(sha2, release(head([W1], own), "1.2.4"), head([W1], own));
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 2 });
+        // A's opt-out is recorded and held with A. For the resume case, B is installed here and its activation lost too.
+        if (resume) h.control.closingOut = true;
+        await h.planApply("a".repeat(40), release(head(resume ? [shop] : [shop, W1], own), "1.2.4"), release(head([W1], own), "1.2.4"));
+        expect((await journalOf(h))!.agents[shop]).toMatchObject({ tombstone: true });
+        if (resume) expect((await journalOf(h, W1))!.pending).toBeDefined();
+        h.control.closingOut = shop;
+        // Head opts A's node in again while A is still held.
+        h.events.length = 0;
+        const files = h.state.files.get(`rollout/${shop}.json`);
+        const r = await h.planApply("b".repeat(40), release(head([], own), "1.2.4"), release(head(resume ? [shop] : [shop, W1], own), "1.2.4"));
+        // B goes ahead: its install, or its resumed activation, lands.
+        expect(r.result!.failed.map((f) => f.op.key)).toEqual([shop]);
+        expect(h.events).toEqual(expect.arrayContaining([...resume ? [] : [`ssh install ${W1}`], "worker activate"]));
+        expect((await journalOf(h, W1))!).toMatchObject({ committed: expect.anything() });
+        expect((await journalOf(h, W1))!.pending).toBeUndefined();
+        // A's row names the hold, and A's journal keeps its tombstone and pending row.
+        const reasons = r.plan.ops.filter((op) => op.key === shop).map((op) => (op as { reason?: string }).reason ?? "");
+        expect(reasons.some((x) => x.includes(REOPT_HELD))).toBe(true);
+        expect(h.events.filter((e) => e.endsWith(shop) && !e.startsWith("ssh status"))).toEqual([]);
+        expect((await journalOf(h))!.agents[shop]).toMatchObject({ tombstone: true });
+        expect(h.state.files.get(`rollout/${shop}.json`)).toBe(files);
+      });
+    });
+
     it("refuses, changing nothing, a service with no agent in Monitoring state", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
@@ -2551,13 +2586,13 @@ describe("the production applier", () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         await stuckWithOptOut(h, c);
-        // Head opts W1 in again while the service is stuck: the whole plan is held on the re-opt-in (the runbook's row
-        // for it sends the person to the reset), nothing is applied, and the tombstone stays.
+        // Head opts W1 in again while the service is stuck: the re-opt-in waits with its service (held per service, not
+        // the run), so the tombstone is neither cancelled nor run, and the service's row still names the stuck switch.
+        h.events.length = 0;
         const held = await h.planApply("c".repeat(40), head(), head([W1]));
-        expect(changeRows(held.plan.ops)).toEqual([]);
-        expect(held.plan.ops.map((op) => (op as { reason?: string }).reason))
-          .toEqual(expect.arrayContaining([expect.stringContaining("re-opted-in agent cleanup needs independent reconciliation")]));
-        expect(held.result).toBeUndefined();
+        expect(changeRows(held.plan.ops).filter(([, action]) => action !== "update")).toEqual([]);
+        expect(held.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("switch unresolved")]);
+        expect(h.events.filter((e) => !e.startsWith("ssh status"))).toEqual([]);
         expect((await journalOf(h))!.agents[W1]).toMatchObject({ tombstone: true });
         expect(await h.clear(shop, head())).toMatchObject({ outcome: "cleared", nodes: 2 });
         h.events.length = 0;

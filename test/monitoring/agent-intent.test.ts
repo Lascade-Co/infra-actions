@@ -626,7 +626,13 @@ describe("approved agent intent", () => {
     record(f, shop, { ...enrolled(), tombstone: true });
     if (id === undefined) f.inventory.instanceIds.delete(shop);
     else f.inventory.instanceIds.set(shop, id);
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
+    // Held per service: the node waits with its service, out of wanted and with no change, so nothing cancels it.
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(approvedPlan.changes.has(shop)).toBe(false);
+    expect(heldServices.has(shop)).toBe(true);
+    expect(holds.get(shop)).toBeDefined();
+    expect(ops).toEqual([]);
   });
 
   it("does not admit apply from a snapshot lacking an enrollment ID journal", () => {
@@ -656,7 +662,11 @@ describe("approved agent intent", () => {
   it("never passes an unsafe re-opt-in to the applier, which would otherwise write inventory for wanted nodes", () => {
     const f = fixture();
     record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
+    const waiting = ready(f);
+    expect(waiting.approvedPlan.wanted.has(shop)).toBe(false);
+    expect(waiting.approvedPlan.changes.has(shop)).toBe(false);
+    expect(waiting.heldServices.has(shop)).toBe(true);
+    expect(waiting.ops).toEqual([]);
     delete f.inventory.entries.get(shop)!.cleanup;
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.wanted.has(shop)).toBe(true);
