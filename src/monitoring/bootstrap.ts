@@ -35,8 +35,9 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ApiClient, FetchFn } from "../core/http.js";
@@ -609,8 +610,30 @@ export const spawnExec: Exec = (cmd, args, input) =>
     child.stdin.end(input ?? "");
   });
 
-/** Infisical, infra project, prod environment. A value travels only in a 0600 temp file, deleted in finally. */
-export function infisicalCli(exec: Exec, env: Record<string, string | undefined>): BootstrapDeps["infisical"] {
+/** The interrupts the CLI cleans up on. */
+export type InterruptSignal = "SIGINT" | "SIGTERM";
+/** How the CLI hears an interrupt and ends: the process in production, a fake in tests (which never exit). */
+export interface Interrupts {
+  on(signal: InterruptSignal, handler: () => void): void;
+  off(signal: InterruptSignal, handler: () => void): void;
+  exit(code: number): void;
+}
+export const processInterrupts: Interrupts = {
+  on: (signal, handler) => void process.on(signal, handler),
+  off: (signal, handler) => void process.off(signal, handler),
+  exit: (code) => process.exit(code),
+};
+/** The conventional exit code of a process ended by the signal: 128 + its number (130 for SIGINT, 143 for SIGTERM). */
+export const SIGNAL_EXIT: Readonly<Record<InterruptSignal, number>> = {
+  SIGINT: 128 + constants.signals.SIGINT, SIGTERM: 128 + constants.signals.SIGTERM,
+};
+
+/**
+ * Infisical, infra project, prod environment. A value travels only in a 0600 temp file, deleted in finally. An
+ * interrupt (SIGINT, SIGTERM) while the file may exist ends the process, which skips finally: the handler removes the
+ * temp dir first, then exits with the signal's conventional code.
+ */
+export function infisicalCli(exec: Exec, env: Record<string, string | undefined>, interrupts: Interrupts = processInterrupts): BootstrapDeps["infisical"] {
   const project = env["INFISICAL_PROJECT_ID"];
   if (project !== undefined && !/^[A-Za-z0-9-]{1,64}$/.test(project)) throw new BootstrapError("INFISICAL_PROJECT_ID is not a project ID");
   // Without INFISICAL_PROJECT_ID the CLI uses the .infisical.json of the working directory.
@@ -629,15 +652,26 @@ export function infisicalCli(exec: Exec, env: Record<string, string | undefined>
     async set({ path, name, value }) {
       checkName(name);
       if (!DOTENV_SAFE.test(value)) throw new BootstrapError(`the value of ${name} has characters a .env file cannot carry safely`);
-      const dir = await mkdtemp(join(tmpdir(), "infra-bootstrap-"));
+      let dir: string | undefined;
+      const handlers = (["SIGINT", "SIGTERM"] as const).map((signal) => [signal, () => {
+        try {
+          if (dir) rmSync(dir, { recursive: true, force: true });
+        } finally {
+          interrupts.exit(SIGNAL_EXIT[signal]);
+        }
+      }] as const);
+      // Registered before the dir exists, removed in finally (set runs once per secret).
+      for (const [signal, handler] of handlers) interrupts.on(signal, handler);
       try {
+        dir = await mkdtemp(join(tmpdir(), "infra-bootstrap-"));
         const file = join(dir, "secret.env");
         await writeFile(file, `${name}=${value}\n`, { mode: 0o600, flag: "wx" });
         await chmod(file, 0o600);
         const r = await exec("infisical", ["secrets", "set", `--file=${file}`, `--path=${path}`, ...common]);
         if (r.code !== 0) throw new BootstrapError(`infisical could not write ${name}`);
       } finally {
-        await rm(dir, { recursive: true, force: true });
+        for (const [signal, handler] of handlers) interrupts.off(signal, handler);
+        if (dir) await rm(dir, { recursive: true, force: true });
       }
     },
   };

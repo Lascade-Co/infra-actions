@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { main } from "../../src/cli.js";
@@ -10,7 +11,7 @@ import { Secrets } from "../../src/core/secrets.js";
 import { oneUptimeClient } from "../../src/oneuptime/api.js";
 import {
   BOOTSTRAP_FILE, BootstrapError, githubCli, GITHUB_WRITES, heartbeatProblem, HEARTBEAT_MONITOR, infisicalCli, INFISICAL_WRITES,
-  INGESTION_KEY, runBootstrap, WORKER_SETTINGS, type BootstrapDeps, type Exec,
+  INGESTION_KEY, runBootstrap, SIGNAL_EXIT, WORKER_SETTINGS, type BootstrapDeps, type Exec, type Interrupts, type InterruptSignal,
 } from "../../src/monitoring/bootstrap.js";
 import { versionJournal, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
 import { WORKER_FIXED_SECRETS } from "../../src/monitoring/worker-bindings.js";
@@ -737,6 +738,58 @@ describe("monitoring-bootstrap command line", () => {
       expect(calls[0]!.args.join(" ")).not.toContain(VALUE);
       await expect(access(file)).rejects.toThrow();
     }
+  });
+
+  /** Interrupts that record listeners and exit codes instead of ending the test process. */
+  function fakeInterrupts() {
+    const listeners = new Map<InterruptSignal, Set<() => void>>([["SIGINT", new Set()], ["SIGTERM", new Set()]]);
+    const exits: number[] = [];
+    const interrupts: Interrupts = {
+      on: (signal, handler) => void listeners.get(signal)!.add(handler),
+      off: (signal, handler) => void listeners.get(signal)!.delete(handler),
+      exit: (code) => void exits.push(code),
+    };
+    const raise = (signal: InterruptSignal) => { for (const handler of [...listeners.get(signal)!]) handler(); };
+    const count = () => listeners.get("SIGINT")!.size + listeners.get("SIGTERM")!.size;
+    return { interrupts, raise, exits, count };
+  }
+
+  it.each([["SIGINT", 130], ["SIGTERM", 143]] as const)("removes the Infisical temp file on %s while infisical runs, then exits %i", async (signal, code) => {
+    expect(SIGNAL_EXIT[signal]).toBe(code);
+    const sig = fakeInterrupts();
+    let file = "";
+    const exec: Exec = async (_, args) => {
+      file = args.find((a) => a.startsWith("--file="))!.slice("--file=".length);
+      expect(await readFile(file, "utf8")).toBe(`MONITORING_OTLP_TOKEN=${VALUE}\n`);
+      expect(sig.count()).toBe(2);
+      sig.raise(signal); // the operator interrupts `infisical secrets set`
+      await expect(access(dirname(file))).rejects.toThrow();
+      expect(sig.exits).toEqual([code]);
+      return { code: 1, stdout: "" };
+    };
+    await refusal(infisicalCli(exec, {}, sig.interrupts).set({ path: "/monitoring", name: "MONITORING_OTLP_TOKEN", value: VALUE }));
+    await expect(access(dirname(file))).rejects.toThrow();
+    expect(sig.count()).toBe(0);
+  });
+
+  it("removes its interrupt handlers after every write, and exits nothing without an interrupt", async () => {
+    const sig = fakeInterrupts();
+    let file = "";
+    const exec: Exec = async (_, args) => {
+      file = args.find((a) => a.startsWith("--file="))!.slice("--file=".length);
+      return { code: 0, stdout: "" };
+    };
+    const vault = infisicalCli(exec, {}, sig.interrupts);
+    for (const name of ["MONITORING_OTLP_TOKEN", "MONITORING_CREDENTIAL_KEY"]) {
+      await vault.set({ path: "/monitoring", name, value: VALUE });
+      expect(sig.count()).toBe(0);
+      await expect(access(dirname(file))).rejects.toThrow();
+    }
+    // A refused value never registers anything; an interrupt after the write has nothing left to do.
+    await refusal(vault.set({ path: "/monitoring", name: "X_TOKEN", value: "a b#c" }));
+    expect(sig.count()).toBe(0);
+    sig.raise("SIGINT");
+    expect(sig.exits).toEqual([]);
   });
 
   it("refuses an Infisical value a .env file cannot carry, before writing any file", async () => {
