@@ -288,13 +288,21 @@ Apply retires it with the Worker deployment's own retirement, in a pass of its o
 
 A later plan has no row for it. A plan made before an earlier apply finished the retirement is skipped at apply time with
 "no longer due at apply time: nothing left to do". Opting the service in again later deploys a fresh first generation
-above the tombstone. If that happens while the Worker is still closing out the retirement, the new generation's prepare
-withdraws the close-out and the still-serving writer goes on evaluating the service.
+above the tombstone. If the service is opted in again while its retirement has not landed (the Worker was still closing
+out), the retirement is withdrawn and the still-serving writer goes on evaluating the service: a changed config's
+prepare withdraws it, and an unchanged one makes apply stop publishing the retirement's tombstone, which the Worker
+then withdraws.
 
-A hostname moved in one commit from a retiring service to another service fails the run's main Worker pass, which runs
-first: the retiring service still serves the name, and one Worker version cannot give a name to two services. The
-retirement's own pass still goes ahead. The next apply deploys the move. To avoid the failed run, retire the service
-in one pull request and move the hostname in a later one.
+A service with agent nodes is retired the same way, from its nodes' removals. While its retirement has not landed, no
+node of it is cut off or uninstalled: the root's row says "cleanup pending: the service root's removal retires the
+service", another node's "cleanup pending: the service's retirement has not landed: the Worker still serves it". The
+next apply resumes them once the retirement lands.
+
+A hostname moved in one commit from a retiring edge-only service to another service fails the run's main Worker pass,
+which runs first: the retiring service still serves the name, and one Worker version cannot give a name to two
+services. That stops every other service's Worker change in the main pass of that run too. The retirement's own pass
+still runs after it, and once the retirement has landed the next apply deploys the move. To avoid the failed run,
+retire the service in one pull request and move the hostname in a later one.
 
 **Holds and failures.** A retirement is never planned while the service has a pending activation (that is resumed
 first, then the retirement is planned) or while its service or root node is held. A pending activation that never
@@ -311,7 +319,7 @@ retired: <why>; the next apply resumes or records it from the Worker's readback"
 |---|---|
 | "the Worker pass failed (revoke-failed)" or another pass failure | The service is still served (a tombstone may already be published). Apply publishes a new tombstone above it, revokes and reads back. |
 | "the journal did not record it (...)" | The Worker already retired it (the run was cancelled before the record). Apply reads it back and records it with no Worker write. |
-| "the Worker's live writer is still closing out its open incident (cancel, note, resolve) and still serves it until that drains" | OneUptime could not be reached in the two minutes. The service is still served, with its tombstone published. Apply resends the revoke under a new tombstone and waits again. Acknowledge the incident in OneUptime meanwhile so the calls stop. |
+| "the Worker's live writer is still closing out its open incident (cancel, note, resolve) and still serves it until that drains" | OneUptime could not be reached in the two minutes. The service is still served, with its tombstone published. Apply resends the revoke under a new tombstone and waits again. Acknowledge the incident in OneUptime meanwhile so the calls stop. While OneUptime stays unreachable the retirement cannot land: restore OneUptime access (the Worker's delivery readiness), then re-run apply. |
 | "the Worker status could not be read" | Apply leaves the service exactly as it is. Restore the operator read, then re-run. |
 | "the serving Worker has no tombstone for it" or "the Worker's status does not read back its tombstone" | The Worker shows no retirement apply can prove. Compare the Worker's status for the service with its journal before re-running. |
 
