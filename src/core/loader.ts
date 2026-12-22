@@ -3,8 +3,8 @@
 //
 // What the loader checks (single-file rules):
 //   - the layout: account.yaml, droplets/<name>.yaml, profiles/<name>.yaml,
-//     profiles/user-data/<file>; anything else in droplets/ or profiles/ is an error
-//     (so a droplet can never silently look like it has no file); no symlinks;
+//     profiles/user-data/<file>, monitoring/<name>.yaml and agent-releases/<version>.yaml;
+//     unexpected entries in the data directories are errors; no symlinks;
 //   - YAML: one document per file, no duplicate keys;
 //   - the JSON Schema of each file kind;
 //   - rules inside one file the schema can't express: file name == name, ports, CIDRs,
@@ -19,8 +19,9 @@
 
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { LineCounter, parseAllDocuments, type Document } from "yaml";
-import { RESERVED_PREFIXES } from "./constants.js";
+import { isAlias, isMap, isScalar, isSeq, LineCounter, parseAllDocuments, visit, type Alias, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
+import type { MonitoringInput, MonitoringProfile, ReleaseManifest } from "../monitoring/types.js";
+import { DEFAULT_SNAPSHOT_BRANCH, DEFAULT_SSH_CONFIG_BRANCH, RESERVED_PREFIXES } from "./constants.js";
 import type { Diagnostic } from "./diagnostics.js";
 import { hasErrors } from "./diagnostics.js";
 import type {
@@ -54,49 +55,72 @@ export const ACCOUNT_FILE = "account.yaml";
 export const DROPLETS_DIR = "droplets";
 export const PROFILES_DIR = "profiles";
 export const USER_DATA_DIR = "profiles/user-data";
-/** Files that may sit in droplets/ and profiles/ without being data. */
+export const MONITORING_DIR = "monitoring";
+export const AGENT_RELEASES_DIR = "agent-releases";
+/** Files that may sit in the data folders without being data. */
 const IGNORED_NAMES = new Set(["README.md", ".gitkeep"]);
 const MAX_FILE_BYTES = 256 * 1024;
+const oversizedFile = (file: string): Diagnostic => ({
+  level: "error", code: "layout", file, message: `file is larger than ${MAX_FILE_BYTES} bytes`,
+});
 
 const DROPLET_FILE_RE = /^droplets\/([a-z0-9.-]+)\.yaml$/;
 const PROFILE_FILE_RE = /^profiles\/([a-z0-9][a-z0-9-]*)\.yaml$/;
 const USER_DATA_FILE_RE = /^profiles\/user-data\/([A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
+// Data-only folders: one flat folder of <identity>.yaml files, each checked against `kind`.
+const FLAT_DATA = [
+  { dir: MONITORING_DIR, re: /^monitoring\/([a-z0-9][a-z0-9-]{0,62})\.yaml$/, kind: "monitoring", format: "<profile>" },
+  { dir: AGENT_RELEASES_DIR, re: /^agent-releases\/((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.yaml$/, kind: "agent-release", format: "<X.Y.Z>" },
+] as const;
+
+function flatLayout(spec: (typeof FLAT_DATA)[number], file: string): Diagnostic {
+  return { level: "error", code: "layout", file, message: `${spec.dir}/ may only hold ${spec.format}.yaml files (lowercase, .yaml, no subdirectories)` };
+}
+
 // ---------- reading a directory ----------
 
 /**
- * Reads account.yaml and everything under droplets/ and profiles/ (recursively, so that
- * stray subdirectories are reported). Symlinks and oversized files are reported, never
- * followed or read: a pull request must not be able to make the tool read other files.
+ * Reads account.yaml and the data directories. The monitoring and release directories
+ * must be flat. Symlinks and oversized files are reported, never followed or read.
  */
 export async function readInfraDir(dir: string): Promise<{ files: InfraFiles; diagnostics: Diagnostic[] }> {
   const files: InfraFiles = {};
   const diagnostics: Diagnostic[] = [];
-  const readOne = async (rel: string) => {
+  const readOne = async (rel: string, flat?: (typeof FLAT_DATA)[number]) => {
     const abs = join(dir, rel);
     const st = await lstat(abs);
     if (st.isSymbolicLink()) {
       diagnostics.push({ level: "error", code: "layout", file: rel, message: "symlinks are not allowed in the infra repo" });
+    } else if (flat && rel === flat.dir && !st.isDirectory()) {
+      diagnostics.push({ level: "error", code: "layout", file: rel, message: "not a directory" });
+    } else if (flat && rel !== flat.dir && (st.isDirectory() || !flat.re.test(rel))) {
+      if (!st.isFile() || !IGNORED_NAMES.has(rel.slice(flat.dir.length + 1))) diagnostics.push(flatLayout(flat, rel));
     } else if (st.isDirectory()) {
-      for (const name of (await readdir(abs)).sort()) await readOne(`${rel}/${name}`);
+      for (const name of (await readdir(abs)).sort()) await readOne(`${rel}/${name}`, flat);
     } else if (!st.isFile()) {
       diagnostics.push({ level: "error", code: "layout", file: rel, message: "not a regular file" });
     } else if (st.size > MAX_FILE_BYTES) {
-      diagnostics.push({ level: "error", code: "layout", file: rel, message: `file is larger than ${MAX_FILE_BYTES} bytes` });
+      diagnostics.push(oversizedFile(rel));
     } else {
       files[rel] = await readFile(abs, "utf8");
     }
   };
-  for (const top of [ACCOUNT_FILE, DROPLETS_DIR, PROFILES_DIR]) {
+  for (const top of [ACCOUNT_FILE, DROPLETS_DIR, PROFILES_DIR, MONITORING_DIR, AGENT_RELEASES_DIR]) {
+    const flat = FLAT_DATA.find(({ dir }) => dir === top);
     try {
       await lstat(join(dir, top));
-    } catch {
+    } catch (e) {
+      if (flat && (e as NodeJS.ErrnoException).code !== "ENOENT") {
+        diagnostics.push({ level: "error", code: "layout", file: top, message: "could not inspect directory" });
+        continue;
+      }
       // A missing account.yaml is reported once, by loadInfraFiles (which also sees in-memory
-      // file maps); profiles/ is optional.
+      // file maps); profiles/, monitoring/ and agent-releases/ are optional.
       if (top === DROPLETS_DIR) diagnostics.push({ level: "error", code: "layout", file: top, message: "missing" });
       continue;
     }
-    await readOne(top);
+    await readOne(top, flat);
   }
   return { files, diagnostics };
 }
@@ -153,9 +177,119 @@ class FileCtx {
   }
 }
 
-function parseYaml(file: string, text: string, out: Diagnostic[]): Parsed | undefined {
+// Tags that turn into plain JSON data.
+const PLAIN_TAGS = new Set(["str", "int", "float", "bool", "null", "map", "seq"].map((t) => `tag:yaml.org,2002:${t}`));
+
+const MERGE_TAG = "tag:yaml.org,2002:merge";
+interface YamlDataProblem {
+  message: string;
+  line?: number;
+}
+
+function plainDataProblem(doc: Document, lines: LineCounter): YamlDataProblem | undefined {
+  let problem: YamlDataProblem | undefined;
+  const at = (node: { range?: [number, number, number] | null }) => node.range ? lines.linePos(node.range[0]).line : undefined;
+  const merge = (node: Parameters<typeof at>[0]) => {
+    problem = { line: at(node), message: "YAML merge keys are not allowed in monitoring data" };
+    return visit.BREAK;
+  };
+  // YAML 1.1 can register an implicit merge tag despite merge: false. Resolved
+  // merge keys have a symbol value, and plain << keys still merge in that schema.
+  const implicitMerge = doc.schema.tags.some((tag) => tag.tag === MERGE_TAG && tag.default);
+  visit(doc, {
+    Pair(_key, { key }) {
+      if (implicitMerge && isScalar(key) && key.value === "<<" && (!key.type || key.type === "PLAIN")) return merge(key);
+      return undefined;
+    },
+    Node(_key, node) {
+      if (node.tag === MERGE_TAG || (isScalar(node) && typeof node.value === "symbol" && node.value.description === "<<")) return merge(node);
+      if (!problem && node.tag !== undefined && !PLAIN_TAGS.has(node.tag)) problem = { line: at(node), message: "monitoring data takes plain JSON tags only" };
+      return undefined;
+    },
+  });
+  if (problem) return problem;
+  // Even an allowlisted tag can fail to resolve and silently leave plain text.
+  const unresolved = doc.warnings.find((w) => w.code === "TAG_RESOLVE_FAILED");
+  return unresolved && { line: lines.linePos(unresolved.pos[0]).line, message: "YAML tags in monitoring data must resolve" };
+}
+
+/** Each alias -> the node it names: the last node with that anchor before it, as the yaml library resolves it. */
+function aliasTargets(doc: Document): Map<Alias, YamlNode> {
+  const anchors = new Map<string, YamlNode>();
+  const targets = new Map<Alias, YamlNode>();
+  visit(doc, {
+    Node(_key, node) {
+      if (isAlias(node)) {
+        const target = anchors.get(node.source);
+        if (target) targets.set(node, target);
+      } else if (node.anchor) anchors.set(node.anchor, node);
+    },
+  });
+  return targets;
+}
+
+/** Detect a direct or merged `monitoring` key on the root before conversion. Never scan unrelated values for a match. */
+function optsIntoMonitoring(doc: Document): boolean {
+  const root = doc.contents;
+  if (!isMap(root)) return false;
+  const targets = aliasTargets(doc);
+  const deref = (node: unknown): unknown => (isAlias(node) ? targets.get(node) : node);
+  // A resolved merge key holds the << symbol. YAML 1.1 also merges a plain << key that carries another tag such as !!str.
+  const implicitMerge = doc.schema.tags.some((tag) => tag.tag === MERGE_TAG && tag.default);
+  const isMergeKey = (key: unknown) =>
+    isScalar(key) &&
+    ((typeof key.value === "symbol" && key.value.description === "<<") ||
+      (implicitMerge && key.value === "<<" && (!key.type || key.type === "PLAIN")));
+
+  // Direct collection keys become YAML text. Merged keys pass through a JS Map and are coerced to
+  // property names: [monitoring] works, but longer arrays add commas. Visit each singleton chain once.
+  const keySequences = new Set<YamlNode>();
+  const isMonitoringKey = (key: unknown, merged: boolean): boolean => {
+    let name = deref(key);
+    while (merged && isSeq(name) && name.items.length === 1) {
+      if (keySequences.has(name)) return false;
+      keySequences.add(name);
+      name = deref(name.items[0]);
+    }
+    if (!isScalar(name)) return false;
+    const { value } = name;
+    if (value === "monitoring") return true;
+    // Node decodes !!binary as Buffer. A direct alias to an object keeps its `*anchor` spelling.
+    return (merged || !isAlias(key)) && value instanceof Uint8Array && value.length === "monitoring".length && String(value) === "monitoring";
+  };
+
+  // Set iteration visits maps added during it: each merged map and each merge sequence is read once.
+  const merged = new Set<YAMLMap>();
+  const mergeSequences = new Set<YamlNode>();
+  const scan = (map: YAMLMap, fromMerge: boolean): boolean => {
+    for (const { key, value } of map.items) {
+      if (!isMergeKey(key)) {
+        if (isMonitoringKey(key, fromMerge)) return true;
+        continue;
+      }
+      const source = deref(value);
+      if (isMap(source)) merged.add(source);
+      else if (isSeq(source) && !mergeSequences.has(source)) {
+        mergeSequences.add(source);
+        for (const item of source.items) {
+          const entry = deref(item);
+          if (isMap(entry)) merged.add(entry);
+        }
+      }
+    }
+    return false;
+  };
+  if (scan(root, false)) return true;
+  for (const map of merged) if (scan(map, true)) return true;
+  return false;
+}
+
+// Monitoring profiles, agent releases and any droplet or account file whose root has or obtains a monitoring key
+// must be plain data: no merge (explicit or YAML 1.1), no tag that is not JSON, no unresolved tag. All of that
+// is decided on the YAML tree before conversion. Any other file, merges and unknown tags included, loads as before.
+function parseYaml(file: string, text: string, out: Diagnostic[], strict = false): Parsed | undefined {
   const lines = new LineCounter();
-  const docs = parseAllDocuments(text, { uniqueKeys: true, lineCounter: lines, prettyErrors: false });
+  const docs = parseAllDocuments(text, { uniqueKeys: true, merge: false, lineCounter: lines, prettyErrors: false });
   if (!Array.isArray(docs)) {
     out.push({ level: "error", code: "yaml", file, message: "file is empty" });
     return undefined;
@@ -171,7 +305,22 @@ function parseYaml(file: string, text: string, out: Diagnostic[]): Parsed | unde
     }
     return undefined;
   }
-  const data = doc.toJS({ maxAliasCount: 50 }) as unknown;
+  const problem = plainDataProblem(doc, lines);
+  const reject = (p: NonNullable<typeof problem>): undefined => {
+    out.push({ level: "error", code: "yaml", file, ...(p.line ? { line: p.line } : {}), message: p.message });
+    return undefined;
+  };
+  if (problem && (strict || optsIntoMonitoring(doc))) return reject(problem);
+  let data: unknown;
+  try {
+    data = doc.toJS({ maxAliasCount: 50 });
+  } catch (e) {
+    // Alias limits and unresolved aliases can fail at conversion, not at parse time.
+    out.push({ level: "error", code: "yaml", file, message: e instanceof Error ? e.message.split("\n")[0]! : "cannot convert YAML to data" });
+    return undefined;
+  }
+  // Backstop: the tree walk found no monitoring key, yet the converted data has one.
+  if (problem && typeof data === "object" && data !== null && Object.hasOwn(data, "monitoring")) return reject(problem);
   return { data, doc, lines };
 }
 
@@ -187,10 +336,22 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
   const userData = new Map<string, string>();
   const profileFiles: Array<[string, string]> = [];
   const dropletFiles: Array<[string, string]> = [];
+  const flatFiles: Array<[(typeof FLAT_DATA)[number], string, string]> = [];
+  // No prototype: a lookup of "constructor" or "__proto__" must be a miss, never an inherited member.
+  const monitoringProfiles: InfraConfig["monitoringProfiles"] = Object.create(null);
+  const agentReleases: InfraConfig["agentReleases"] = Object.create(null);
 
   for (const rel of Object.keys(files).sort()) {
     const base = rel.split("/").pop()!;
     if (rel === ACCOUNT_FILE) continue;
+    const flat = FLAT_DATA.find(({ dir }) => rel === dir || rel.startsWith(`${dir}/`));
+    if (flat) {
+      if (IGNORED_NAMES.has(rel.slice(flat.dir.length + 1))) continue;
+      const identity = flat.re.exec(rel)?.[1];
+      if (identity === undefined) diagnostics.push(flatLayout(flat, rel));
+      else flatFiles.push([flat, rel, identity]);
+      continue;
+    }
     if (IGNORED_NAMES.has(base) && (rel.startsWith(`${DROPLETS_DIR}/`) || rel.startsWith(`${PROFILES_DIR}/`))) continue;
     if (USER_DATA_FILE_RE.test(rel)) userData.set(USER_DATA_FILE_RE.exec(rel)![1]!, files[rel]!);
     else if (PROFILE_FILE_RE.test(rel)) profileFiles.push([rel, files[rel]!]);
@@ -257,6 +418,28 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
     }
   }
 
+  // monitoring profiles and agent releases: data only, so tags such as !include are errors
+  for (const [spec, rel, identity] of flatFiles) {
+    const text = files[rel]!;
+    if (text.length > MAX_FILE_BYTES || new TextEncoder().encode(text).byteLength > MAX_FILE_BYTES) {
+      diagnostics.push(oversizedFile(rel));
+      continue;
+    }
+    const parsed = parseYaml(rel, text, diagnostics, true);
+    if (!parsed) continue;
+    const ctx = new FileCtx(rel, diagnostics, parsed);
+    if (!schemaCheck(spec.kind, ctx, parsed.data)) continue;
+    if (spec.kind === "monitoring") {
+      const profile = parsed.data as MonitoringProfile;
+      if (profile.name !== identity) ctx.err(["name"], `name "${profile.name}" must equal the file name "${identity}"`, "file-name");
+      else monitoringProfiles[identity] = profile;
+    } else {
+      const release = parsed.data as ReleaseManifest;
+      if (release.version !== identity) ctx.err(["version"], `version "${release.version}" must equal the file name "${identity}"`, "file-name");
+      else agentReleases[identity] = release;
+    }
+  }
+
   // droplets
   const droplets: DropletEntry[] = [];
   for (const [rel, text] of dropletFiles) {
@@ -277,7 +460,7 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
   droplets.sort((a, b) => a.file.name.localeCompare(b.file.name));
 
   if (hasErrors(diagnostics) || !account) return { diagnostics };
-  return { config: { account, profiles, droplets }, diagnostics };
+  return { config: { account, profiles, monitoringProfiles, agentReleases, droplets }, diagnostics };
 }
 
 // ---------- account ----------
@@ -301,8 +484,8 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
   }
   const ids = Object.values(cf.service_tokens);
   if (new Set(ids).size !== ids.length) ctx.err(["cloudflare", "service_tokens"], "two names point at the same service token id", "invalid");
-  const ssh_config_branch = raw.github.ssh_config_branch ?? "ssh-config";
-  const snapshot_branch = raw.github.snapshot_branch ?? "snapshot";
+  const ssh_config_branch = raw.github.ssh_config_branch ?? DEFAULT_SSH_CONFIG_BRANCH;
+  const snapshot_branch = raw.github.snapshot_branch ?? DEFAULT_SNAPSHOT_BRANCH;
   const snapshotProblem = snapshotBranchProblem(snapshot_branch, ssh_config_branch);
   if (snapshotProblem) ctx.err(["github", "snapshot_branch"], snapshotProblem, "snapshot-branch");
   const { oneuptime, ...rest } = raw;
@@ -357,6 +540,7 @@ interface RawDroplet {
     health_accept_app_404?: boolean;
   };
   monitors?: Array<{ type?: "http"; hostname: string; path?: string; accept_app_404?: boolean }>;
+  monitoring?: MonitoringInput;
   allow?: {
     droplet?: Array<{ from: string; ports: string[]; note?: string }>;
     tunnel?: Array<{ route?: string; port: string; who: string[]; note?: string }>;
@@ -511,6 +695,7 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
     ...(raw.owners ? { owners: [...raw.owners] } : {}),
     ...(web ? { web } : {}),
     ...(monitors ? { monitors } : {}),
+    ...(raw.monitoring !== undefined ? { monitoring: raw.monitoring } : {}),
     ...(health ? { health } : {}),
     allow: toAllow(raw.allow, raw.name, ctx),
     ...(raw.swarm

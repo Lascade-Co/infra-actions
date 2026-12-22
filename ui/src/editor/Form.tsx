@@ -3,11 +3,12 @@
 // file's diagnostics back in. Present keys render in document order, then + Add field.
 import { useEffect, useState } from "preact/hooks";
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
-import { loadInfraFiles } from "../../../src/core/loader.js";
-import type { InfraConfig } from "../../../src/core/model.js";
 import type { SchemaKind } from "../../../src/core/schema.js";
-import { data } from "../data";
+import { builtConfig, data } from "../data";
+import { MonitoringDetails, ReleaseDigests } from "../Monitoring";
 import { dropletCallers } from "../model/graph";
+import type { MonitoringView } from "../model/monitoring";
+import { sectionNames } from "./FileList";
 import { AccessTable } from "./controls/AccessTable";
 import { DropletPicker } from "./controls/DropletPicker";
 import { EnumSelect } from "./controls/EnumSelect";
@@ -22,6 +23,7 @@ export interface FormProps {
   kind: SchemaKind;
   doc: EditDoc;
   diagnostics: Diagnostic[];
+  monitoring: MonitoringView[];
   onChange(): void;
   readOnlyName: boolean;
   /**
@@ -31,22 +33,9 @@ export interface FormProps {
   waiting: "this-file" | "other-files" | null;
 }
 
-// The checkout as built, for suggestions (groups, tokens, droplets, profiles, clusters). Loaded once.
-let built: { config: InfraConfig | undefined } | undefined;
-export function builtConfig(): InfraConfig | undefined {
-  if (!built) {
-    try {
-      built = { config: loadInfraFiles(data.files).config };
-    } catch {
-      built = { config: undefined };
-    }
-  }
-  return built.config;
-}
-
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-export function Form({ kind, doc, diagnostics, onChange, readOnlyName, waiting }: FormProps) {
+export function Form({ kind, doc, diagnostics, monitoring, onChange, readOnlyName, waiting }: FormProps) {
   // The doc is edited in place; this re-renders the form after each edit.
   const [, setTick] = useState(0);
   const errors = doc.errors;
@@ -86,13 +75,30 @@ export function Form({ kind, doc, diagnostics, onChange, readOnlyName, waiting }
       <div class="form">
         {/* What no row shows: no path, or under a key that isn't present. */}
         <Diagnostics list={diagnosticsAt(diagnostics, [], top)} />
-        <Fields path={[]} value={isObject(root) ? root : {}} />
+        {doc.readOnlyReason ? (
+          <div class="callout"><b>Read-only.</b> {doc.readOnlyReason}</div>
+        ) : (
+          <Fields path={[]} value={isObject(root) ? root : {}} />
+        )}
         {waiting === "this-file" ? (
           <p class="f-note f-waiting">Other checks run once this file loads.</p>
         ) : waiting === "other-files" ? (
           <p class="f-note f-waiting">File checks couldn't run: other files don't load. Output lists them.</p>
         ) : null}
-        {kind === "droplet" && <CalledBy value={isObject(root) ? root : {}} />}
+        {kind === "droplet" && monitoring[0] && <MonitoringDetails view={monitoring[0]} />}
+        {kind !== "droplet" && monitoring.length > 0 && (
+          <section class="monitoring">
+            <b>{kind === "monitoring" ? "Droplets using this profile" : "Droplets requiring an agent"}</b>
+            {monitoring.map((view) => (
+              <details key={view.node}>
+                <summary>{view.node}{view.frozen ? " (frozen)" : ""}{view.tracePending ? " · app tracing pending" : ""}</summary>
+                <MonitoringDetails view={view} />
+              </details>
+            ))}
+          </section>
+        )}
+        {kind === "monitoring" && !waiting && !monitoring.length && <p class="f-note">No droplet uses this profile.</p>}
+        {kind === "droplet" && !doc.readOnlyReason && <CalledBy value={isObject(root) ? root : {}} />}
       </div>
     </FormContext.Provider>
   );
@@ -100,34 +106,28 @@ export function Form({ kind, doc, diagnostics, onChange, readOnlyName, waiting }
 
 /** The rows of an object's present keys, then + Add field. */
 function Fields({ path, value }: { path: Path; value: Record<string, unknown> }) {
-  const { kind, doc, change } = useForm();
   const present = Object.keys(value);
-  const addable = optionalKeys(kind, path, present);
   return (
     <div class="f-fields">
       {present.map((k) => (
         <Field key={k} path={[...path, k]} label={k} value={value[k]} />
       ))}
-      {addable.length > 0 && (
-        <AddField
-          keys={addable}
-          onAdd={(k) => {
-            doc.addKey(path, k, seed(kind, [...path, k]));
-            change();
-          }}
-        />
-      )}
+      <AddField path={path} present={present} />
     </div>
   );
 }
 
-function AddField({ keys, onAdd }: { keys: Array<{ key: string; description?: string }>; onAdd(key: string): void }) {
+function AddField({ path, present, shorthand }: { path: Path; present: string[]; shorthand?: boolean }) {
+  const { kind, doc, change } = useForm();
   const [open, setOpen] = useState(false);
+  const keys = optionalKeys(kind, path, present);
+  if (!keys.length) return null;
   return (
     <div class="f-addfield">
       <button type="button" class="f-more" aria-expanded={open} onClick={() => setOpen(!open)}>
-        + Add field
+        {shorthand ? "+ Add override" : "+ Add field"}
       </button>
+      {shorthand && open && <p class="f-note">Adding a field converts the shorthand to a map and keeps the selected profile.</p>}
       {open && (
         <ul class="f-keys">
           {keys.map(({ key, description }) => (
@@ -136,7 +136,8 @@ function AddField({ keys, onAdd }: { keys: Array<{ key: string; description?: st
                 type="button"
                 onClick={() => {
                   setOpen(false);
-                  onAdd(key);
+                  doc.addKey(path, key, seed(kind, [...path, key]));
+                  change();
                 }}
               >
                 <span class="mono">{key}</span>
@@ -153,7 +154,7 @@ function AddField({ keys, onAdd }: { keys: Array<{ key: string; description?: st
 /** One present key (or list item): its row and the control that fits its schema. */
 function Field({ path, label, value }: { path: Path; label: string; value: unknown }) {
   const { kind, doc, readOnlyName, change } = useForm();
-  const f = fieldAt(kind, path);
+  const f = fieldAt(kind, path, value);
   const remove = () => {
     doc.remove(path);
     change();
@@ -163,6 +164,10 @@ function Field({ path, label, value }: { path: Path; label: string; value: unkno
     change();
   };
   const row = { path, label, description: f?.description, onRemove: remove };
+  const reason = doc.readOnlyAt(path);
+  if (reason) {
+    return <Row {...row} onRemove={undefined}><p class="f-note"><b>Read-only.</b> {reason}</p></Row>;
+  }
 
   if (!f) return <Row {...row}><Raw value={value} /></Row>;
 
@@ -189,7 +194,7 @@ function Field({ path, label, value }: { path: Path; label: string; value: unkno
     return (
       <Row {...row}>
         <label class="f-check">
-          <input type="checkbox" checked={value === true} onChange={(e) => set((e.target as HTMLInputElement).checked)} />
+          <input type="checkbox" aria-label={path.join(".")} checked={value === true} onChange={(e) => set((e.target as HTMLInputElement).checked)} />
           <span>{value === true ? "yes" : "no"}</span>
         </label>
       </Row>
@@ -218,7 +223,27 @@ function Scalar({ path, label, f, value, onChange }: { path: Path; label: string
   if (kind === "droplet" && key === "profile") {
     return <EnumSelect label={label} value={value} options={Object.keys(config?.profiles ?? {})} onChange={onChange} />;
   }
-  if (kind === "droplet" && /^allow\.droplet\.\d+\.from$/.test(key)) {
+  if (f.kind === "monitoring-profile") {
+    const options = config ? Object.keys(config.monitoringProfiles) : sectionNames(data.files, "monitoring");
+    return (
+      <>
+        <EnumSelect label="Monitoring profile" value={value} options={options} onChange={onChange} />
+        {!options.length && <p class="f-note">No monitoring profiles yet. <a href="#monitoring/new">Create one</a> or define settings on this droplet.</p>}
+        {key === "monitoring" && <AddField path={path} present={["profile"]} shorthand />}
+      </>
+    );
+  }
+  if (f.kind === "agent-version") {
+    const releases = config?.agentReleases;
+    const release = releases?.[text];
+    return (
+      <>
+        <EnumSelect label="Agent version" value={value} options={Object.keys(releases ?? {})} onChange={onChange} />
+        {release ? <ReleaseDigests release={release} /> : <p class="f-note">Select an approved version from agent-releases/.</p>}
+      </>
+    );
+  }
+  if (kind === "droplet" && (key === "monitoring.service" || /^allow\.droplet\.\d+\.from$/.test(key))) {
     return <DropletPicker label={label} value={value} config={config} self={self} onChange={onChange} />;
   }
   if (f.schema.type === "integer" || f.schema.type === "number") {

@@ -2,14 +2,14 @@
 // and the draft notice. New files ask for the name first, so the file's path (and its draft) is
 // fixed before editing starts. Retire (droplets only) replaces the panes until "Back to the form".
 import { useMemo, useState } from "preact/hooks";
-import type { SchemaKind } from "../../../src/core/schema.js";
-import { data } from "../data";
+import { builtConfig, data } from "../data";
 import { checkEdit } from "../model/validate";
 import { fileRoute, toHash, type Section } from "../route";
 import { EditDoc } from "./doc";
 import { browserStorage, pendingDraft } from "./drafts";
-import { fileOf } from "./fields";
-import { builtConfig, Form } from "./Form";
+import { fileOf, sectionOf, type EditorKind } from "./fields";
+import { Form } from "./Form";
+import { fieldAt } from "./schemaWalk";
 import { crossFileHints, dropSelfLinks } from "./hints";
 import { DraftNotice, EditorPanes, Output } from "./Output";
 import { FileProblems, Retire } from "./Retire";
@@ -22,8 +22,9 @@ export interface EditorPageProps {
   adopt?: string;
 }
 
-const KIND: Record<EditorPageProps["section"], SchemaKind> = { droplets: "droplet", profiles: "profile", account: "account" };
-const ONE: Record<Section, string> = { droplets: "droplet", profiles: "profile" };
+const KIND: Record<EditorPageProps["section"], EditorKind> = { droplets: "droplet", profiles: "profile", account: "account", monitoring: "monitoring" };
+const ONE: Record<Section, string> = { droplets: "droplet", profiles: "profile", monitoring: "monitoring profile" };
+const monitoringName = new RegExp(String(fieldAt("monitoring", ["name"])!.schema.pattern));
 
 export function EditorPage({ section, name, isNew, adopt }: EditorPageProps) {
   const kind = KIND[section];
@@ -46,7 +47,8 @@ export function EditorPage({ section, name, isNew, adopt }: EditorPageProps) {
 function nameProblem(section: Section, name: string): string | undefined {
   if (!name) return "Enter a name.";
   if (/[\s/\\]/.test(name)) return "A name has no spaces or slashes.";
-  if (name === "new") return `"new" can't be a ${ONE[section]} name here.`;
+  if (section !== "monitoring" && name === "new") return `"new" can't be a ${ONE[section]} name here.`;
+  if (section === "monitoring" && !monitoringName.test(name)) return "Use a non-reserved name of up to 63 lowercase letters, digits or dashes. Start with a letter or digit.";
   return undefined;
 }
 
@@ -78,7 +80,9 @@ function NewFile({ section, adopt }: { section: Section; adopt?: string }) {
         <p class="out-note">
           {section === "droplets"
             ? "The droplet's full name, which is also its hostname. The file is droplets/<name>.yaml."
-            : "The profile's name, which droplets give as profile. The file is profiles/<name>.yaml."}
+            : section === "monitoring"
+              ? "Droplets select these defaults with monitoring: <name>. The file is monitoring/<name>.yaml."
+              : "The profile's name, which droplets give as profile. The file is profiles/<name>.yaml."}
         </p>
         <div class="f-line">
           <input
@@ -108,7 +112,7 @@ function NewFile({ section, adopt }: { section: Section; adopt?: string }) {
 }
 
 interface FileEditorProps {
-  kind: SchemaKind;
+  kind: EditorKind;
   path: string;
   name: string;
   isNew: boolean;
@@ -131,8 +135,8 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
   const baseline = useMemo(() => checkEdit(data.files, path, data.files[path] ?? null), [path]);
   const check = useMemo(() => checkEdit(data.files, path, text, baseline), [path, text, baseline]);
   const config = builtConfig();
-  const section: Section | undefined = kind === "droplet" ? "droplets" : kind === "profile" ? "profiles" : undefined;
-  // The page's own hash: a new file is #droplets/new or #profiles/new, else its fileRoute.
+  const section = kind === "account" ? undefined : sectionOf[kind];
+  // The page's own hash: a new file is #<section>/new, else its fileRoute.
   const here = isNew && section ? toHash({ view: "edit", section, isNew: true }) : toHash(fileRoute(path) ?? { view: "map" });
   // The doc is edited in place, so `text` is what says it changed.
   const hints = useMemo(() => (config ? dropSelfLinks(crossFileHints(config, path, doc), here) : []), [config, path, doc, text, here]);
@@ -180,7 +184,7 @@ function FileEditor({ kind, path, name, isNew, onRename }: FileEditorProps) {
           errors={errors}
           form={
             <>
-              <Form key={generation} kind={kind} doc={doc} diagnostics={check.forFile} onChange={() => setText(doc.toString())} readOnlyName={true} waiting={waiting} />
+              <Form key={generation} kind={kind} doc={doc} diagnostics={check.forFile} monitoring={check.monitoring} onChange={() => setText(doc.toString())} readOnlyName={true} waiting={waiting} />
               {check.elsewhere.length > 0 ? (
                 <div class="form ed-elsewhere">
                   <p class="callout">

@@ -1,7 +1,7 @@
 // The editor's document: a `yaml` Document edited node by node, so comments, key order and
 // untouched formatting survive. New keys go in at the schema's property order.
 import { diffArrays } from "diff";
-import { Document, isMap, isNode, isScalar, isSeq, Pair, parseDocument, YAMLMap, YAMLSeq, type Node } from "yaml";
+import { Document, isAlias, isMap, isNode, isPair, isScalar, isSeq, Pair, parseDocument, visit, YAMLMap, YAMLSeq, type Node } from "yaml";
 import type { SchemaKind } from "../../../src/core/schema.js";
 import { propertyOrder, type Path } from "./schemaWalk";
 
@@ -12,7 +12,7 @@ const PRINT = { lineWidth: 0, flowCollectionPadding: false } as const;
 const DROPLET_SCHEMA_LINE =
   "# yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/droplet.schema.json";
 
-const KINDS: SchemaKind[] = ["droplet", "profile", "account"];
+const KINDS: SchemaKind[] = ["droplet", "profile", "account", "monitoring"];
 
 type Collection = YAMLMap | YAMLSeq;
 
@@ -61,6 +61,8 @@ export class EditDoc {
   // otherwise toString() is the printer's output.
   private readonly base?: { original: string[]; printed: string[] };
   private readonly eol: string;
+  private readonly shared = new Set<string>();
+  readonly readOnlyReason?: string;
 
   private constructor(
     private readonly doc: Document,
@@ -70,6 +72,35 @@ export class EditDoc {
     // Line endings: the file's own (CRLF if its first line break is), "\n" inside.
     this.eol = text?.match(/\r?\n/)?.[0] ?? "\n";
     if (text === undefined || doc.errors.length > 0) return;
+    // Lock only the top-level fields on either end of a reference. A control can
+    // replace its entire group, and the anchor need not be in the alias's group.
+    const anchors = new Map<string, { node: Node; field?: string }>();
+    let unsafe = false;
+    visit(doc, {
+      Node: (_, node, path) => {
+        if (!isAlias(node) && !node.anchor) return;
+        const pair = path.find(isPair);
+        const field = pair && isScalar(pair.key) ? keyOf(pair) : undefined;
+        if (!isAlias(node)) {
+          anchors.set(node.anchor!, { node, field });
+          return;
+        }
+        const target = anchors.get(node.source);
+        if (!field || !target?.field || path.includes(target.node)) {
+          unsafe = true; // unresolved, recursive or not inside a named field
+          return visit.BREAK;
+        }
+        this.shared.add(field);
+        this.shared.add(target.field);
+      },
+    });
+    if (this.shared.size && !unsafe) {
+      try { doc.toJS({ maxAliasCount: 50 }); } catch { unsafe = true; }
+    }
+    if (unsafe) {
+      this.readOnlyReason = "The form can’t safely resolve this file’s YAML aliases. Edit the YAML on GitHub instead.";
+      return;
+    }
     const original = text.replace(/\r\n/g, "\n").split("\n");
     const printed = doc.toString(PRINT).split("\n");
     if (original.length === printed.length && original.every((l, i) => sameLine(l, printed[i]!))) {
@@ -96,13 +127,33 @@ export class EditDoc {
     return new EditDoc(doc, kind);
   }
 
+  readOnlyAt(path: Path): string | undefined {
+    if (this.readOnlyReason) return this.readOnlyReason;
+    if (this.shared.size && (typeof path[0] !== "string" || this.shared.has(path[0]))) {
+      return "This field shares values through YAML aliases. See Output for the YAML; edit it on GitHub to preserve the references.";
+    }
+    return undefined;
+  }
+
   get(path: Path): unknown {
+    if (this.readOnlyReason) return undefined;
+    if (this.readOnlyAt(path)) {
+      // The same bound as the loader. A context-free node.toJSON() would return
+      // {source: ...} instead of the actual entries for Called by and hints.
+      let value: unknown = this.doc.toJS({ maxAliasCount: 50 });
+      for (const key of path) {
+        if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) return undefined;
+        value = (value as Record<string, unknown>)[key];
+      }
+      return value;
+    }
     const v = this.doc.getIn(path);
     return isNode(v) ? v.toJSON() : v;
   }
 
   /** Sets the value at `path`, creating missing parents (new keys in schema order). */
   set(path: Path, value: unknown): void {
+    if (this.readOnlyAt(path)) return;
     if (path.length === 0) {
       if (!this.update(this.doc.contents, [], value)) this.doc.contents = this.doc.createNode(value);
       return;
@@ -114,19 +165,20 @@ export class EditDoc {
 
   /** Adds `key` to the map at `path` (created if missing), at its schema position among the siblings. */
   addKey(path: Path, key: string, value: unknown): void {
+    if (this.readOnlyAt([...path, key])) return;
     this.put(this.ensure(path, "map"), path, key, value);
   }
 
   remove(path: Path): void {
-    if (path.length === 0 || !this.doc.hasIn(path)) return;
+    if (this.readOnlyAt(path) || path.length === 0 || !this.doc.hasIn(path)) return;
     const parent = this.doc.getIn(path.slice(0, -1), true);
     if (isSeq(parent)) liftListComment(parent);
     this.doc.deleteIn(path);
   }
 
   toString(): string {
-    // A file that doesn't parse can't be rendered; it is shown as it was.
-    if (this.doc.errors.length > 0) return this.text ?? "";
+    // Never stringify a read-only file: an alias can be unresolved or cyclic.
+    if (this.readOnlyReason || this.doc.errors.length > 0) return this.text ?? "";
     const out = this.doc.toString(PRINT);
     const plain = out.split("\n").join(this.eol);
     if (!this.base) return plain;
@@ -143,7 +195,9 @@ export class EditDoc {
     // An original line can pair with a same-looking line of another node, where its spacing is
     // content (a block scalar). The splice is used only if it reads back as the document's values.
     const spliced = parseDocument(lines.join("\n"));
-    const same = spliced.errors.length === 0 && JSON.stringify(spliced.toJS()) === JSON.stringify(this.doc.toJS());
+    // Compare references as syntax here, never recursively stringify expanded aliases.
+    const comparable = (d: Document) => JSON.stringify(this.shared.size ? d.contents?.toJSON() : d.toJS());
+    const same = spliced.errors.length === 0 && comparable(spliced) === comparable(this.doc);
     return same ? lines.join(this.eol) : plain;
   }
 
@@ -159,8 +213,14 @@ export class EditDoc {
       const w = i + 1 < path.length ? (typeof next === "number" ? "seq" : "map") : want;
       let child: unknown = node.get(path[i], true);
       if (!wanted(child, w)) {
-        child = fresh(w);
-        this.place(node, path.slice(0, i), path[i]!, child as Collection);
+        const nextNode = fresh(w);
+        // Adding the first override deliberately turns shorthand into a map. Move the
+        // original scalar (including its comments), never copy the profile's defaults.
+        if (this.kind === "droplet" && i === 0 && path[0] === "monitoring" && isMap(nextNode) && isScalar(child) && typeof child.value === "string") {
+          nextNode.add(new Pair(this.doc.createNode("profile"), child));
+        }
+        this.place(node, path.slice(0, i), path[i]!, nextNode);
+        child = nextNode;
       }
       node = child as Collection;
     }

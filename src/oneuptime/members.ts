@@ -77,6 +77,28 @@ export function projectPeople(observed: MembersObserved): Map<string, ProjectPer
 /** email -> userId, for every project member (accepted or not). */
 export const userIdsByEmail = (observed: MembersObserved): Map<string, string> => new Map([...projectPeople(observed)].map(([e, p]) => [e, p.userId]));
 
+/** Live paging is stricter than inviting: accepted in any team, and a one-to-one
+ * email/user mapping across all teams. A pending row alone is not sufficient. */
+export function acceptedMembers(observed: MembersObserved): Set<string> {
+  const accepted = new Set<string>();
+  if (observed.unreadable) return accepted;
+  const users = new Map<string, string>();
+  const emails = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const row of observed.rows) {
+    const { email, userId } = row;
+    if (!email || !userId.trim()) return new Set();
+    if (users.has(email) && users.get(email) !== userId) ambiguous.add(email);
+    const other = emails.get(userId);
+    if (other && other !== email) ambiguous.add(other).add(email);
+    users.set(email, userId);
+    emails.set(userId, email);
+    if (row.accepted) accepted.add(email);
+  }
+  for (const email of ambiguous) accepted.delete(email);
+  return accepted;
+}
+
 /** Emails of the members of one team (e.g. Viewers), sorted. */
 export const teamEmails = (observed: MembersObserved, teamId: string): string[] =>
   [...new Set(observed.rows.filter((r) => r.teamId === teamId && r.email).map((r) => r.email!))].sort();
@@ -92,8 +114,10 @@ export interface NeededPerson {
   admin: boolean;
 }
 
-/** A droplet that gets at least one monitor (site monitors or health:). */
-export const isMonitored = (d: DesiredState["droplets"][number]): boolean => d.monitors.length > 0 || d.healthMonitor !== undefined;
+/** A service contributes its audience once, at the resolved root. Linked nodes
+ * never grant their own owners access to a service's paging policy. */
+export const isMonitored = (d: DesiredState["droplets"][number]): boolean =>
+  d.monitors.length > 0 || d.healthMonitor !== undefined || d.monitoring?.service === d.name;
 
 /** The `admins` group, lowercase, deduplicated, sorted. */
 export const adminEmails = (desired: DesiredState): string[] =>

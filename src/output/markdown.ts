@@ -3,7 +3,10 @@
 
 import type { Diagnostic } from "../core/diagnostics.js";
 import { countOps, isChange, type PlanOp } from "../core/plan.js";
-import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
+import { installerReview, PR_COMMENT_MAX, reportCounts, reportPassed, type RunReport } from "../core/report.js";
+import { monitoringDriftLines, monitoringDriftNeedsAttention } from "../monitoring/drift.js";
+import type { MonitoringDelta } from "../monitoring/preview.js";
+import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import {
   allDiagnostics,
   allOps,
@@ -19,6 +22,8 @@ import {
   isInvite,
   isObserveHeld,
   isOtherReport,
+  monitoringSummary,
+  shownSkip,
   ONEUPTIME_PEOPLE_CODES,
   PROVIDER_LABEL,
   PROVIDER_ORDER,
@@ -28,7 +33,7 @@ import {
 /** First line of every PR comment; the workflow finds and updates its own comment by it. */
 export const PR_COMMENT_MARKER = "<!-- infra-actions:plan -->";
 /** GitHub rejects comments over 65,536 characters; keep a margin. */
-export const PR_COMMENT_MAX = 60_000;
+export { PR_COMMENT_MAX };
 /** Longest error or warning text shown (each). */
 const MESSAGE_MAX = 1_000;
 /** A change longer than this goes in a collapsed block. */
@@ -48,14 +53,13 @@ export const code = (s: string): string => `\`${s.replace(/`/g, "'").replace(/\n
 // ---------- size budget ----------
 
 /**
- * Builds a markdown document under a size limit. `always` parts are never cut (counts,
- * errors). Sections are added whole items at a time; items that don't fit are counted and
+ * Reserve `always` parts before fitting optional sections. An over-limit PR is rebuilt
+ * in compact mode. Sections are added whole items at a time; items that don't fit are counted and
  * a note says how many were left out. A section is always closed, so no <details> stays open.
  */
 class Doc {
-  private readonly parts: string[] = [];
-  private used = 0;
-  omitted = 0;
+  private readonly parts: Array<string | { open: string; items: string[]; close: string }> = [];
+  private mandatory = 0;
   private static readonly NOTE_RESERVE = 300;
 
   constructor(private readonly limit = Number.POSITIVE_INFINITY) {}
@@ -63,34 +67,48 @@ class Doc {
   always(...lines: string[]) {
     for (const l of lines) {
       this.parts.push(l);
-      this.used += l.length + 1;
+      this.mandatory += l.length + 1;
     }
-  }
-
-  private fits(n: number): boolean {
-    return this.used + n + Doc.NOTE_RESERVE <= this.limit;
   }
 
   section(open: string, items: string[], close = "") {
-    if (!items.length) return;
-    if (!this.fits(open.length + 1 + items[0]!.length + 1 + close.length + 1)) {
-      this.omitted += items.length;
-      return;
-    }
-    if (open) this.always(open);
-    let i = 0;
-    for (; i < items.length; i++) {
-      const it = items[i]!;
-      if (!this.fits(it.length + 1 + close.length + 1)) break;
-      this.always(it);
-    }
-    this.omitted += items.length - i;
-    if (close) this.always(close);
+    if (items.length) this.parts.push({ open, items, close });
+  }
+
+  get overLimit(): boolean {
+    return this.mandatory + Doc.NOTE_RESERVE > this.limit;
   }
 
   text(): string {
-    const out = [...this.parts];
-    if (this.omitted) out.push("", `> **Detail truncated:** ${this.omitted} more item(s) not shown (comment size limit). The counts and errors above are complete.`);
+    // A fleet-wide change can fill the whole comment. Reserve even the mandatory
+    // warnings, counters and mode notices that come *after* the SSH preview.
+    let remaining = this.limit - this.mandatory - Doc.NOTE_RESERVE;
+    let omitted = 0;
+    const out: string[] = [];
+    for (const part of this.parts) {
+      if (typeof part === "string") {
+        out.push(part);
+        continue;
+      }
+      const { open, items, close } = part;
+      const framing = (open ? open.length + 1 : 0) + (close ? close.length + 1 : 0);
+      if (framing + items[0]!.length + 1 > remaining) {
+        omitted += items.length;
+        continue;
+      }
+      remaining -= framing;
+      if (open) out.push(open);
+      let shown = 0;
+      for (const item of items) {
+        if (item.length + 1 > remaining) break;
+        out.push(item);
+        remaining -= item.length + 1;
+        shown++;
+      }
+      omitted += items.length - shown;
+      if (close) out.push(close);
+    }
+    if (omitted) out.push("", `> **Detail truncated:** ${omitted} more item(s) not shown (comment size limit).`);
     return out.join("\n") + "\n";
   }
 }
@@ -132,12 +150,12 @@ export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean;
   ].join("\n");
 }
 
-const countsTable = (ops: PlanOp[], unchanged: number): string[] => {
+const countsTable = (ops: PlanOp[], unchanged: number, monitoring: boolean): string[] => {
   const rows = PROVIDER_ORDER.flatMap((p) => {
     const c = countOps(ops.filter((op) => op.provider === p));
     return c.create + c.update + c.delete + c.report ? [`| ${PROVIDER_LABEL[p]} | ${c.create} | ${c.update} | ${c.delete} | ${c.report} |`] : [];
   });
-  if (!rows.length) return [`No changes. ${unchanged} object(s) already match the droplet files.`];
+  if (!rows.length) return [`${monitoring ? "No provider operations planned." : "No changes."} ${unchanged} object(s) already match the droplet files.`];
   const t = countOps(ops);
   return [
     "| | create | update | delete | report only |",
@@ -160,8 +178,14 @@ function errorsSection(doc: Doc, r: RunReport, extra: string[] = []) {
   const stages = stageLines(r, "broken");
   const n = errors.length + stages.length + extra.length;
   if (!n) return;
-  doc.always("", `### ❌ Errors (${n})`, "", ...extra, ...errors.map(diagLine));
-  if (stages.length) doc.always(...(errors.length || extra.length ? [""] : []), "Stages that did not run:", "", ...stages);
+  doc.always("", `### ❌ Errors (${n})`, "");
+  for (const item of extra) doc.always(item);
+  for (const d of errors) doc.always(diagLine(d));
+  if (stages.length) {
+    if (errors.length || extra.length) doc.always("");
+    doc.always("Stages that did not run:", "");
+    for (const line of stages) doc.always(line);
+  }
 }
 
 /**
@@ -196,12 +220,67 @@ function warningsSections(doc: Doc, r: RunReport, opts: { except?: ReadonlySet<s
   const rest = warnings.filter((d) => !grouped.has(d.code));
   if (groups.length) {
     doc.always("", `### ⚠️ Warnings (${warnings.length})`);
-    for (const g of groups) doc.always("", `#### ${g.title} (${g.items.length})`, "", mdText(g.intro), "", ...g.items.map(diagLine));
+    for (const g of groups) {
+      doc.always("", `#### ${g.title} (${g.items.length})`, "", mdText(g.intro), "");
+      for (const d of g.items) doc.always(diagLine(d));
+    }
     doc.section(`\n#### Other warnings (${rest.length})\n`, rest.map(diagLine));
   } else {
     doc.section(`\n### ⚠️ Warnings (${warnings.length})\n`, warnings.map(diagLine));
   }
   doc.section(`\n<details><summary>Notes (${infos.length})</summary>\n`, infos.map(diagLine), "\n</details>");
+}
+
+// ---------- Monitoring (offline intent, not applied SSH operations) ----------
+
+function monitoringLine(d: MonitoringDelta): string {
+  const unknown = d.kind === "unknown";
+  if (unknown && !d.service) return `- ${code(d.node)} (base unknown): no monitoring in head; previous service and installer access unknown.`;
+  const change = (before?: string, after?: string, showBoth = false) =>
+    unknown || (before === after && !showBoth) ? after ?? "none" : `${before ?? "none"} → ${after ?? "none"}`;
+  const parts: string[] = [];
+  if (d.service !== d.node || (d.oldService && d.oldService !== d.service)) parts.push(`service ${code(change(d.oldService, d.service))}`);
+  if (d.oldEnv !== d.newEnv) parts.push(`env ${code(change(d.oldEnv, d.newEnv))}`);
+  parts.push(`mode ${code(change(d.oldMode, d.newMode))}`);
+  if (d.oldOwnerSetId !== d.newOwnerSetId) parts.push(`owner set ${code(change(d.oldOwnerSetId, d.newOwnerSetId))}`);
+  if (d.oldPin || d.newPin) parts.push(`agent ${code(change(d.oldPin, d.newPin, d.kind === "exempt"))}`);
+  if (d.overridden) parts.push(`droplet pin override${d.kind === "exempt" ? " (exempt from fleet change)" : ""}`);
+  else if (d.changedPaths.includes("agent.override") && d.newPin) parts.push("override removed; follows fleet pin");
+  if (d.frozen) parts.push("**frozen: held**");
+  else if (d.changedPaths.includes("frozen")) parts.push("no longer frozen");
+  if (d.pending) parts.push("app tracing pending");
+  for (const path of d.changedPaths) {
+    const value = d.settings[path];
+    if (value) parts.push(code(`${path}: ${value.before ?? "none"} → ${value.after ?? "none"}`));
+    else if (path === "hosts" || path === "workloads") parts.push(`${path} changed`);
+  }
+  return `- ${code(d.node)} (${unknown ? "base unknown" : d.kind}): ${parts.join("; ")}`;
+}
+
+function installerLabel(d: MonitoringDelta): string {
+  const intent = d.installer === "add" ? `add ${INSTALLER_TOKEN} (needed by monitoring)`
+    : d.installer === "remove" ? `remove ${INSTALLER_TOKEN} (only after agent cleanup)`
+    : d.installer === "replace" ? `replace ${INSTALLER_TOKEN} (installer identity changed${d.retainPrevious ? "; retain previous independent SSH grant" : ""})`
+    : `keep ${INSTALLER_TOKEN} (independent SSH grant or monitoring still requires it)`;
+  return `SSH: ${intent}${d.frozen ? "; **frozen: held**" : ""}`;
+}
+
+function monitoringSection(doc: Doc, r: RunReport, compact = false) {
+  const summary = monitoringSummary(r);
+  if (!summary || !r.monitoring) return;
+  doc.always("", `### ${summary}`, "", "Configuration preview and installer SSH intent only. These are not grants, installation results or measured drift.");
+  if (r.monitoring.some((d) => d.pending)) doc.always("", "App tracing pending: owners must enable instrumentation in a separately reviewed application deployment.");
+  // Every changed principal has a reserved place (or the check fails). Retention
+  // and settings are detail; neither can displace a later addition or revocation.
+  const { listed } = installerReview(r);
+  if (listed.length) doc.always("", "#### Installer access", "");
+  for (const [label, rows] of groupBy(listed, installerLabel)) {
+    doc.always(`- ${rows.map((d) => code(d.node)).join(", ")}: ${label}`);
+  }
+  if (compact) return;
+  const retained = r.monitoring.filter((d) => d.installer === "retain");
+  doc.section("\n#### Retained access\n", retained.map((d) => `- ${code(d.node)}: ${installerLabel(d)}`));
+  doc.section("\n#### Effective monitoring by node\n", r.monitoring.map(monitoringLine));
 }
 
 // ---------- SSH access (decision 18) ----------
@@ -363,8 +442,13 @@ function oneUptimeChange(op: PlanOp): string | undefined {
     return `→ ${parts.join("; ")}`;
   }
   if (op.kind === "on-call-policy" && Array.isArray(a["rules"])) {
-    const rules = (a["rules"] as Array<Record<string, unknown>>).map((r) => `${String(r["order"])}. ${String(r["name"])}: ${list(strs(r["users"]))}`);
-    return `→ ${rules.join("; ")}; next level or repeat after ${String((a["rules"] as Array<Record<string, unknown>>)[0]?.["escalateAfterInMinutes"] ?? "?")} min, ${String(a["repeatTimes"] ?? "?")} repeats`;
+    const levels = a["rules"] as Array<Record<string, unknown>>;
+    const rules = levels.map((r) => `${String(r["order"])}. ${String(r["name"])}: ${list(strs(r["users"]))}`).join("; ");
+    const delay = String(levels[0]?.["escalateAfterInMinutes"] ?? "?");
+    if (a["repeat"] === false && a["repeatTimes"] === 0) {
+      return `→ ${rules}; ${levels.length === 1 ? "no escalation or repeats" : `next level after ${delay} min, no repeats`}`;
+    }
+    return `→ ${rules}; next level or repeat after ${delay} min, ${String(a["repeatTimes"] ?? "?")} repeats`;
   }
   return undefined;
 }
@@ -480,44 +564,58 @@ export function renderPrComment(r: RunReport): string {
   const held = ops.filter(isObserveHeld).length;
 
   let verdict: string;
-  if (!passed) {
+  if (installerReview(r).omitted) {
+    verdict = "**Checks failed. Don't merge:** the installer SSH preview is incomplete. Split this pull request before merging; the review limit is enforced by check only.";
+  } else if (!passed) {
     verdict =
       "❌ **Checks failed. Don't merge this yet:** fix the errors below first. GitHub won't stop the merge. The apply after it repeats these checks and writes nothing while one fails, with one gap: a removed droplet file whose droplet still exists is caught only on the merge that removes the file.";
   } else if (changes.length) {
     verdict = `✅ **Checks passed.** Merging this applies the ${changes.length} change(s) below to the live accounts.`;
+  } else if (r.monitoring?.length) {
+    verdict = "✅ **Checks passed.** Review the monitoring preview below.";
   } else {
     verdict = "✅ **Checks passed.** Merging this changes nothing in the live accounts: they already match the droplet files.";
   }
   if (c.report) verdict += ` ${c.report} report-only item(s) are listed too; they are never applied.`;
   if (held) verdict += ` OneUptime is in ${OBSERVE_MODE_LABEL}: ${held} of those are what it would do in \`mode: apply\`.`;
 
-  doc.always(
-    PR_COMMENT_MARKER,
-    "## What happens when this is merged",
+  const heading = [PR_COMMENT_MARKER, "## What happens when this is merged", ""];
+  const counts = [
     "",
-    verdict,
-    "",
-    `Planned against the live accounts when this check ran${commitNote(r)}. Merge one pull request at a time: after a merge, update the next one's base so its plan is made again.`,
-    "",
-    ...countsTable(ops.filter((op) => !isInvite(op)), unchanged),
+    ...countsTable(ops.filter((op) => !isInvite(op)), unchanged, !!r.monitoring?.length),
     "",
     `Droplet files: ${c.dropletFiles} · Errors: ${c.errors} · Warnings: ${c.warnings} · Droplets with no file: ${c.unmanaged}`,
+  ];
+  doc.always(
+    ...heading, verdict, "",
+    `Planned against the live accounts when this check ran${commitNote(r)}. Merge one pull request at a time: after a merge, update the next one's base so its plan is made again.`,
+    ...counts,
   );
   errorsSection(doc, r);
+  monitoringSection(doc, r);
   warningsSections(doc, r, { except: ONEUPTIME_PEOPLE_CODES });
   tunnelRouteDeletes(doc, changes.filter(isTunnelRouteDelete));
   const notOneUptime = (op: PlanOp) => op.provider !== "oneuptime";
   opsByDroplet(doc, "Changes the apply will make", changes.filter((op) => notOneUptime(op) && !isTunnelRouteDelete(op)), { provider: true });
   reportOnlySections(doc, ops.filter(notOneUptime));
   unmanagedSection(doc, r, "Droplets in DigitalOcean that have no droplet file. The tool never touches them; add a file to manage one.");
-  // OneUptime next (a first run plans a monitor per site name), then the firewall report: when the
-  // comment hits its size limit, firewall detail is cut first, then OneUptime detail, never another
-  // provider's change, a frozen or other report-only item, or a droplet with no file. Its counts
-  // (the table) and errors are above and never cut.
+  // A first run plans a monitor per site name. Firewall detail gives way first.
   oneUptimeSection(doc, r);
-  // Last: it is by far the largest section.
   firewallSection(doc, ops);
-  return doc.text();
+  if (!doc.overLimit) return doc.text();
+
+  // Even mandatory diagnostic text may exceed GitHub's limit. Rebuild with a
+  // bounded header, reserved installer list and only as many whole errors and
+  // warnings as fit. Never slice through HTML, or drop the check's verdict.
+  const compact = new Doc(PR_COMMENT_MAX);
+  compact.always(...heading, passed ? "**Checks passed.**" : "**Checks failed. Don't merge this yet.**", ...counts);
+  if (r.oneuptime?.mode === "observe") compact.always(`OneUptime ${OBSERVE_MODE_LABEL}.`);
+  compact.always("", "> **Detail truncated:** Plan details omitted because the comment is too large. Split the pull request for a full preview.");
+  monitoringSection(compact, r, true);
+  const diagnostics = allDiagnostics(r);
+  compact.section(`\n### Errors (${c.errors})\n`, [...diagnostics.filter((d) => d.level === "error").map(diagLine), ...stageLines(r, "broken")]);
+  compact.section(`\n### Warnings (${c.warnings})\n`, diagnostics.filter((d) => d.level === "warning").map(diagLine));
+  return compact.text();
 }
 
 // ---------- apply ----------
@@ -529,7 +627,7 @@ export function renderApplySummary(r: RunReport): string {
   const stop = applyStopped(r);
   const applied = r.applied.flatMap((a) => a.applied);
   const failed = r.applied.flatMap((a) => a.failed);
-  const skipped = r.applied.flatMap((a) => a.skipped).filter((s) => s.op.action !== "report");
+  const skipped = r.applied.flatMap((a) => a.skipped).filter(shownSkip);
   const doc = new Doc();
 
   let status: string;
@@ -537,6 +635,7 @@ export function renderApplySummary(r: RunReport): string {
   else if (stop) status = "⛔ blocked: nothing was applied";
   else if (!reportPassed(r)) status = applied.length ? "❌ partly applied, with failures" : "❌ failed";
   else if (applied.length) status = "✅ applied";
+  else if (r.monitoring?.length) status = "monitoring preview; no provider operations applied";
   else status = "ℹ️ nothing to change";
 
   doc.always(
@@ -549,6 +648,7 @@ export function renderApplySummary(r: RunReport): string {
 
   const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
   errorsSection(doc, r, failedItems);
+  monitoringSection(doc, r);
   warningsSections(doc, r);
   opsByDroplet(doc, "Applied", applied, { provider: true });
   if (stop) opsByDroplet(doc, "Planned, not applied", stop.notApplied, { provider: true });
@@ -570,11 +670,14 @@ export function renderDriftReport(r: RunReport): string {
   const changes = ops.filter((op) => isChange(op) && !isInvite(op));
   const creds = credentialChecks(r);
   const credProblems = creds.filter((x) => x.level === "error" || x.level === "warning");
+  const runtime = r.plans.find((p) => p.module === "monitoring")?.monitoringDrift;
   const doc = new Doc();
 
   let status: string;
   if (!reportPassed(r)) status = "❌ errors";
   else if (changes.length || r.unmanaged.length || credProblems.length) status = "⚠️ drift found";
+  else if (runtime && monitoringDriftNeedsAttention(runtime)) status = "⚠️ monitoring runtime needs review";
+  else if (!runtime && r.monitoring?.length) status = "provider objects match; monitoring runtime unknown";
   else status = "✅ no drift";
 
   doc.always(
@@ -604,6 +707,10 @@ export function renderDriftReport(r: RunReport): string {
     );
   }
   errorsSection(doc, r);
+  if (runtime || r.monitoring?.length) {
+    doc.always("", "### Monitoring runtime", "", ...monitoringDriftLines(runtime).map((text) => `- ${mdText(text)}`));
+  }
+  if (!runtime) monitoringSection(doc, r);
   if (r.unmanaged.length) {
     doc.always("", `### Droplets with no file (${r.unmanaged.length})`, "", "They are left alone. Add a droplet file to manage one, or delete it by hand if it isn't needed.", "");
     doc.section("", r.unmanaged.map((d) => `- ${code(d.name)} (${mdText(d.region)}, id ${d.id})`));

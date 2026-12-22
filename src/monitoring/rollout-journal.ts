@@ -1,0 +1,514 @@
+// Internal storage only. Neither an enrollment nor a journal entry authorizes a rollout or SSH.
+import type { AgentApplyDeps, ApplyEnrollment } from "./apply-agents.js";
+import { retainedOnly, type AgentIdentity, type AgentState, type Heartbeat } from "./plan.js";
+import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
+import type { ActivationJournal, PendingActivation } from "./worker-deploy.js";
+
+export interface RolloutStorage {
+  transaction<T>(body: (tx: {
+    get(key: string): Promise<unknown>;
+    put(key: string, value: unknown): Promise<void>;
+  }) => Promise<T>): Promise<T>;
+}
+export interface RolloutService {
+  service: string;
+  /** Trusted ownership, including retiring nodes, not the proposed checkout. A finished retained-data
+   * marker may be left out: it carries no work, and leaving it out keeps it off the serving/retiring bound. */
+  nodes: readonly string[];
+  /** When supplied, covers the entire node roster. Omit only for legacy journal-only work. */
+  instanceIds?: ReadonlyMap<string, number>;
+  storage: RolloutStorage;
+}
+type Inventory = AgentApplyDeps["inventory"];
+type Cohort = Parameters<Inventory["commitCohort"]>[0];
+type Transition = NonNullable<ApplyEnrollment["transition"]>;
+
+/** Independent observations from the trusted reconciler, never an agent or checkout. */
+export interface RecoveryProof {
+  node: string;
+  service: string;
+  /** Current recovery approval; never inferred from the interrupted operation. */
+  approvedSha: string;
+  /** Original approval recorded before dispatch of this exact transition. */
+  transitionSha: string;
+  expected: Transition;
+  previous: AgentIdentity;
+  worker: { service: string; installed: true; generation: number; activeHash: string; highWater: number; candidate: null };
+  ready: AgentState;
+  heartbeat: Heartbeat & { node: string; service: string };
+  /** Exclusive recovery probe boundary and completion time (UTC ms). */
+  after: number;
+  verifiedAt: number;
+}
+
+const KEY = "rollout-v1";
+// MAX_NODES bounds the roster nodes that can carry work (serving plus retiring). Finished retained-data
+// markers carry none and have their own bound, so they can never crowd out a cohort or a removal.
+const MAX_SERVICES = 64, MAX_COHORT = 64, MAX_NODES = 2 * MAX_COHORT, MAX_RETAINED = MAX_NODES;
+const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const BOOT = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SHA = /^[a-f0-9]{40}$/, HASH = /^[a-f0-9]{64}$/;
+const CLEANUP = ["quiescing", "quiesced", "removed", "node-revoked", "retained"] as const;
+
+interface State {
+  v: 1;
+  service: string;
+  revision: number;
+  agents: Record<string, ApplyEnrollment>;
+  // Private identity fence, independent of enrollment payloads. An empty map still marks bound mode.
+  instanceIds?: Record<string, number>;
+  transitionSha?: string;
+  // If T14 marks the deployed pair unknown, retain the pre-switch identity only as a recovery fence.
+  prior?: Record<string, AgentIdentity>;
+  // A definitive refusal may leave the same candidate prepared, never a different slot at this generation.
+  cleared?: Pick<PendingActivation, "generation" | "hash">;
+  pending?: PendingActivation;
+  committed?: PendingActivation;
+}
+interface Session {
+  service: string;
+  storage: RolloutStorage;
+  nodes: Set<string>;
+  instanceIds?: ReadonlyMap<string, number>;
+  revision: number;
+  // A recreated adapter never inherits an earlier process's compensation or commit authority.
+  started: Set<string>;
+  intent?: PendingActivation;
+  clearedGeneration?: number; // No attempt ID on the wire: reusing a cleared slot requires reopening.
+}
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new Error("Rollout journal unavailable, invalid or stale");
+}
+function fields(value: object, ...allowed: string[]) {
+  check(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(k => allowed.includes(k)));
+}
+const matches = (value: string, pattern: RegExp) => typeof value === "string" && pattern.test(value);
+const number = (n: number, min = 0) => Number.isSafeInteger(n) && n >= min;
+const samePair = (a?: AgentIdentity, b?: AgentIdentity) => a?.version === b?.version && a?.configHash === b?.configHash;
+const sameTransition = (a: Transition, b: Transition) => a.generation === b.generation && a.startedAt === b.startedAt && samePair(a.candidate, b.candidate);
+const sameSlot = (a: PendingActivation | undefined, b: PendingActivation) => a?.service === b.service && a.generation === b.generation &&
+  a.hash === b.hash && a.previous === b.previous && a.previousHash === b.previousHash && a.approvedSha === b.approvedSha;
+
+function activation(row: PendingActivation, service: string) {
+  fields(row, "service", "generation", "hash", "previous", "previousHash", "approvedSha", "closeOutProofs");
+  // The dispatched switch proofs of a timed-out close-out, so the same approval can resend that activation.
+  if (row.closeOutProofs !== undefined) {
+    const proofs = row.closeOutProofs;
+    check(Array.isArray(proofs) && proofs.length <= MAX_COHORT && new Set(proofs.map(p => p?.node)).size === proofs.length);
+    for (const p of proofs) {
+      fields(p, "node", "bootId", "switchedAt");
+      check(matches(p.node, HOST) && matches(p.bootId, BOOT) && number(p.switchedAt));
+    }
+  }
+  check(row.service === service && number(row.generation, 1) && matches(row.hash, HASH) && matches(row.approvedSha, SHA));
+  check(row.previous === null ? row.previousHash === null : number(row.previous, 1) && row.previous < row.generation &&
+    row.previousHash !== null && matches(row.previousHash, HASH) && row.previousHash !== row.hash);
+}
+function pair(id: AgentIdentity, ...extra: string[]) {
+  fields(id, "version", "configHash", ...extra);
+  check(matches(id.version, VERSION) && id.version.length <= 32 && matches(id.configHash, HASH));
+}
+function transition(t: Transition) {
+  fields(t, "generation", "candidate", "startedAt");
+  check(number(t.generation, 1) && number(t.startedAt));
+  pair(t.candidate);
+}
+function enrollment(e: ApplyEnrollment, service: string) {
+  fields(e, "managed", "service", "credentialGeneration", "deployed", "ready", "heartbeat", "transition", "unknown", "disabled", "tombstone", "cleanup", "retained");
+  check(e.managed === true && e.service === service && number(e.credentialGeneration));
+  for (const flag of [e.unknown, e.disabled, e.tombstone, e.retained]) check(flag === undefined || typeof flag === "boolean");
+  check(e.cleanup === undefined || CLEANUP.includes(e.cleanup));
+  // Recordings kept by a proven removal: never with a deployed pair, never before the removal is proven.
+  check(e.cleanup !== "retained" || e.retained === true);
+  check(!e.retained || (e.deployed === undefined && e.cleanup !== "quiescing" && e.cleanup !== "quiesced"));
+  if (e.transition !== undefined) transition(e.transition);
+  if (e.deployed !== undefined) pair(e.deployed);
+  if (e.ready !== undefined) {
+    pair(e.ready, "active", "bootId");
+    check(e.ready.active === true && matches(e.ready.bootId, BOOT) && samePair(e.ready, e.deployed));
+  }
+  if (e.heartbeat !== undefined) {
+    pair(e.heartbeat, "authenticated", "bootId", "at");
+    check(e.heartbeat.authenticated === true && number(e.heartbeat.at) && matches(e.heartbeat.bootId, BOOT) &&
+      samePair(e.heartbeat, e.deployed) && e.heartbeat.bootId === e.ready?.bootId);
+  }
+}
+
+/** A finished retained-data marker that today's roster no longer binds: the node is left out, or its name now
+ * names another instance. It only fences the name and can only be forgotten, never adopted or changed. */
+function detached(s: State, owner: Session, node: string) {
+  return retainedOnly(s.agents[node]) &&
+    (!owner.nodes.has(node) || (owner.instanceIds !== undefined && owner.instanceIds.get(node) !== s.instanceIds?.[node]));
+}
+/** Roster nodes that can carry work: everything except a finished retained-data marker. */
+const working = (s: State, owner: Session) => [...owner.nodes].filter((node) => !retainedOnly(s.agents[node])).length;
+
+// Validate both restored and newly written records. All persisted strings are bounded ASCII.
+function validate(s: State, owner: Session) {
+  fields(s, "v", "service", "revision", "agents", "instanceIds", "transitionSha", "prior", "cleared", "pending", "committed");
+  check(s.v === 1 && s.service === owner.service && number(s.revision, 1));
+  check(Object.prototype.toString.call(s.agents) === "[object Object]");
+  if (s.instanceIds === undefined) {
+    // A present-day roster cannot prove the identity of an unbound enrollment.
+    check(!owner.instanceIds || Object.keys(s.agents).length === 0);
+  } else {
+    check(owner.instanceIds && Object.prototype.toString.call(s.instanceIds) === "[object Object]");
+    const bindings = Object.entries(s.instanceIds);
+    check(bindings.length === Object.keys(s.agents).length);
+    for (const [node, id] of bindings) {
+      check(Object.hasOwn(s.agents, node) && number(id, 1) && (owner.instanceIds.get(node) === id || detached(s, owner, node)));
+    }
+  }
+  if (s.prior !== undefined) {
+    check(Object.prototype.toString.call(s.prior) === "[object Object]");
+    for (const [node, id] of Object.entries(s.prior)) {
+      const e = s.agents[node];
+      check(e?.unknown && e.transition && !e.deployed);
+      pair(id);
+    }
+  }
+  if (s.committed !== undefined) activation(s.committed, s.service);
+  if (s.cleared !== undefined) {
+    fields(s.cleared, "generation", "hash");
+    check(!s.pending && number(s.cleared.generation, 1) && s.cleared.generation > (s.committed?.generation ?? 0) && matches(s.cleared.hash, HASH));
+  }
+  if (s.pending !== undefined) {
+    activation(s.pending, s.service);
+    if (s.committed) check(s.pending.previous === s.committed.generation && s.pending.previousHash === s.committed.hash);
+  }
+  // Every write, not only open: a re-opt-in over a listed marker must not leave a journal that cannot reopen.
+  check(working(s, owner) <= MAX_NODES);
+  let count = 0, retained = 0, generation = s.pending?.generation;
+  for (const [node, entry] of Object.entries(s.agents)) {
+    enrollment(entry, s.service);
+    if (retainedOnly(entry)) check(++retained <= MAX_RETAINED);
+    check(owner.nodes.has(node) || detached(s, owner, node));
+    if (!entry.transition) continue;
+    generation ??= entry.transition.generation;
+    check(++count <= MAX_COHORT && entry.transition.generation === generation && generation > (s.committed?.generation ?? 0) &&
+      generation >= (s.cleared?.generation ?? 0));
+  }
+  check(count ? s.transitionSha !== undefined && matches(s.transitionSha, SHA) && (!s.pending || s.pending.approvedSha === s.transitionSha)
+    : s.transitionSha === undefined);
+  check(JSON.stringify(s).length <= 512 * 1024);
+}
+
+function decode(raw: unknown, owner: Session): State {
+  if (raw === undefined) {
+    check(owner.revision === 0);
+    return { v: 1, service: owner.service, revision: 0, agents: {} };
+  }
+  const state = structuredClone(raw) as State;
+  validate(state, owner);
+  return state;
+}
+async function read(owner: Session): Promise<State> {
+  const state = await owner.storage.transaction(async tx => decode(await tx.get(KEY), owner));
+  check(state);
+  return state;
+}
+
+// DO transactions can retry. Only the working copy changes inside the closure. Never advance
+// the session fence after a thrown write or a lost reply; reopen and reconcile instead.
+async function change(owner: Session, mutate: (s: State) => void | false): Promise<boolean> {
+  const revision = owner.revision;
+  const result = await owner.storage.transaction(async tx => {
+    const s = decode(await tx.get(KEY), owner);
+    check(s.revision === revision);
+    if (mutate(s) === false) return 0;
+    s.revision++;
+    validate(s, owner);
+    await tx.put(KEY, s);
+    return s.revision;
+  });
+  if (result === 0) return false;
+  check(result === revision + 1);
+  owner.revision = result;
+  return true;
+}
+
+function ownsCohort(s: State, owner: Session) {
+  return Object.entries(s.agents).every(([node, e]) => !e.unknown && (!e.transition || (!e.tombstone && owner.started.has(node))));
+}
+
+function checkpoint(s: State, owner: Session, node: string, entry: ApplyEnrollment, sha: string) {
+  check(!detached(s, owner, node));
+  const old = s.agents[node];
+  check(!old?.unknown || entry.unknown);
+  if (s.pending && old && entry.tombstone && !old.tombstone) {
+    // A reviewed opt-out must survive even while activation is uncertain. Patch only that bit.
+    check(entry.credentialGeneration === old.credentialGeneration && entry.cleanup === old.cleanup &&
+      entry.disabled === old.disabled && entry.unknown === old.unknown && samePair(entry.deployed, old.deployed) &&
+      entry.ready?.bootId === old.ready?.bootId && entry.heartbeat?.at === old.heartbeat?.at &&
+      (old.transition ? entry.transition && sameTransition(old.transition, entry.transition) : !entry.transition));
+    old.tombstone = true;
+    return;
+  }
+  check(!s.pending || (entry.unknown && old?.transition && entry.transition));
+  // The marker appears only with the proven removal. A save never drops it: only a committed reinstall or forget().
+  check(!old?.retained || entry.retained === true);
+  if (entry.retained && !old?.retained) check(old?.cleanup === "quiesced" && entry.cleanup === "removed");
+  if (old) {
+    check(entry.credentialGeneration === old.credentialGeneration);
+    check(samePair(old.deployed, entry.deployed) || (!entry.deployed && (entry.unknown || entry.cleanup === "removed")));
+  } else check(entry.transition && !entry.deployed && !entry.cleanup);
+  if (entry.cleanup !== old?.cleanup) {
+    if (entry.cleanup) {
+      const index = old?.cleanup ? CLEANUP.indexOf(old.cleanup) + 1 : 0;
+      check(entry.tombstone && old?.tombstone && !old.transition && !entry.transition && !entry.unknown && CLEANUP[index] === entry.cleanup);
+      if (index >= 2) check(!entry.deployed);
+    } else {
+      // Re-opt-in after possible quiescence cannot report healthy until reconciliation.
+      check(!entry.tombstone && (entry.unknown || old?.cleanup === "removed" || old?.cleanup === "node-revoked" || old?.cleanup === "retained"));
+    }
+  }
+  if (old?.transition) {
+    if (entry.transition) check(sameTransition(old.transition, entry.transition));
+    else check(!s.pending && !old.unknown && !entry.unknown && owner.started.has(node) && s.transitionSha === sha);
+    if (old.tombstone && (s.pending || !entry.transition)) entry.tombstone = true;
+    if (old.deployed && !entry.deployed && entry.unknown) (s.prior ??= {})[node] = old.deployed;
+  } else if (entry.transition) {
+    check(ownsCohort(s, owner) && !entry.unknown && !entry.tombstone && (!s.transitionSha || s.transitionSha === sha));
+    s.transitionSha = sha;
+  }
+  if (!old && owner.instanceIds) {
+    const id = owner.instanceIds.get(node);
+    check(id !== undefined);
+    (s.instanceIds ??= {})[node] = id;
+  }
+  s.agents[node] = entry;
+  if (!Object.values(s.agents).some(e => e.transition)) delete s.transitionSha;
+}
+
+function matchesCohort(s: State, members: Cohort["members"]) {
+  const rows = Object.values(s.agents);
+  if (rows.some(e => e.unknown) || rows.filter(e => e.transition).length !== members.length || members.length > MAX_COHORT) return false;
+  const seen = new Set<string>();
+  for (const { node, expected, entry } of members) {
+    const old = s.agents[node];
+    transition(expected);
+    enrollment(entry, s.service);
+    if (seen.has(node) || !old?.transition || old.tombstone || !sameTransition(old.transition, expected) || entry.transition || entry.unknown ||
+        entry.cleanup || entry.tombstone || entry.disabled || !samePair(entry.deployed, expected.candidate) ||
+        !entry.ready || !entry.heartbeat || entry.heartbeat.at <= expected.startedAt) return false;
+    seen.add(node);
+  }
+  return true;
+}
+
+/** One serialized, trusted apply. Supply the COMPLETE service roster, including tombstones,
+ * with storage local to each service DO. Never expose this adapter or its storage to a request.
+ * observed, committed and instanceIds are opening snapshots, not authorization; reopen after uncertainty. */
+export async function openRolloutJournal(approvedSha: string, roster: readonly RolloutService[]) {
+  check(matches(approvedSha, SHA) && roster.length > 0 && roster.length <= MAX_SERVICES);
+  const services = new Map<string, Session>(), nodes = new Map<string, Session>(), stores = new Set<RolloutStorage>();
+  const seenIds = new Set<number>();
+  for (const { service, storage, nodes: names, instanceIds } of roster) {
+    check(matches(service, HOST) && !services.has(service) && names.length <= MAX_NODES + MAX_RETAINED);
+    check(typeof storage?.transaction === "function" && !stores.has(storage));
+    const owner: Session = { service, storage, nodes: new Set(names), revision: 0, started: new Set() };
+    if (instanceIds !== undefined) {
+      check(instanceIds && instanceIds.size === names.length && typeof instanceIds.get === "function");
+      const ids = new Map<string, number>();
+      for (const node of names) {
+        const id = instanceIds.get(node);
+        check(id !== undefined && number(id, 1) && !seenIds.has(id));
+        ids.set(node, id);
+        seenIds.add(id);
+      }
+      owner.instanceIds = ids;
+    }
+    stores.add(storage);
+    services.set(service, owner);
+    for (const node of names) {
+      check(matches(node, HOST) && !nodes.has(node));
+      nodes.set(node, owner);
+    }
+  }
+  const observed = new Map<string, ApplyEnrollment>(), committed = new Map<string, string>();
+  const recordedIds = new Map<string, number>(), retainedOwners = new Map<string, Session[]>();
+  for (const owner of services.values()) {
+    const s = await read(owner);
+    check(working(s, owner) <= MAX_NODES); // Also for an empty journal, which validate() never sees.
+    owner.revision = s.revision;
+    for (const [node, entry] of Object.entries(s.agents)) {
+      const fence = detached(s, owner, node);
+      if (fence) (retainedOwners.get(node) ?? retainedOwners.set(node, []).get(node)!).push(owner);
+      // A detached marker never hides a live enrollment of the same name in another service.
+      if (fence && observed.has(node)) continue;
+      observed.set(node, entry);
+      const id = s.instanceIds?.[node];
+      if (id !== undefined) recordedIds.set(node, id);
+    }
+    if (s.committed) committed.set(s.service, s.committed.hash);
+  }
+
+  const journal: ActivationJournal = {
+    async pending() {
+      const outstanding: PendingActivation[] = [];
+      for (const owner of services.values()) {
+        const { pending } = await read(owner);
+        if (pending) outstanding.push(pending);
+      }
+      return outstanding;
+    },
+    async begin(input) {
+      const row = structuredClone(input), owner = services.get(row.service);
+      check(owner && row.approvedSha === approvedSha);
+      activation(row, owner.service);
+      await change(owner, s => {
+        check(!s.pending && owner.clearedGeneration !== row.generation && ownsCohort(s, owner));
+        if (s.cleared) check(row.generation > s.cleared.generation || (row.generation === s.cleared.generation && row.hash === s.cleared.hash));
+        delete s.cleared;
+        s.pending = row;
+      });
+      owner.intent = row;
+    },
+    async clear(input) {
+      const row = structuredClone(input), owner = services.get(row.service);
+      check(owner);
+      activation(row, owner.service);
+      await change(owner, s => {
+        check(sameSlot(s.pending, row));
+        s.cleared = { generation: row.generation, hash: row.hash };
+        delete s.pending; // restoration never settles a host transition
+      });
+      owner.clearedGeneration = row.generation;
+      delete owner.intent;
+    },
+    // The deployer's settlement of a verified zero-cohort activation. Host cohorts commit through commitCohort.
+    commitEdge: (verified) => commitEdge(verified),
+    async markClosingOut(input, proofs) {
+      const row = structuredClone(input), owner = services.get(row.service);
+      check(owner && row.closeOutProofs === undefined);
+      const marked = { ...row, closeOutProofs: structuredClone(proofs) };
+      activation(marked, owner.service);
+      await change(owner, s => {
+        check(sameSlot(s.pending, row) && s.pending!.closeOutProofs === undefined);
+        s.pending = marked;
+      });
+      owner.intent = marked;
+    },
+  };
+
+  const commitEdge = (verified: PendingActivation) => commit(verified, { ...verified, members: [] }, true);
+
+  // Only a definite rejection of our *still pending* activation permits T14 compensation.
+  // A missing or replaced row may mean another process already committed it.
+  async function commit(verified: PendingActivation | undefined, request: Cohort, edge: boolean) {
+    try {
+      const row = structuredClone(verified), c = structuredClone(request), owner = services.get(c.service);
+      check(owner && row && c.approvedSha === approvedSha && row.approvedSha === approvedSha && row.generation === c.generation);
+      activation(row, owner.service);
+      const written = await change(owner, s => {
+        check(sameSlot(s.pending, row));
+        try {
+          if (edge !== (c.members.length === 0) || !matchesCohort(s, c.members)) return false;
+        } catch { return false; }
+        for (const { node, entry } of c.members) s.agents[node] = entry;
+        delete s.transitionSha;
+        s.committed = s.pending;
+        delete s.pending;
+      });
+      if (!written) return "not-committed" as const;
+      delete owner.intent;
+      owner.started.clear();
+      return "committed" as const;
+    } catch { return "unknown" as const; }
+  }
+
+  const inventory: Inventory = {
+    async save(node, input) {
+      const owner = nodes.get(node), entry = structuredClone(input);
+      check(owner);
+      enrollment(entry, owner.service);
+      let started = false;
+      await change(owner, s => {
+        started = !s.agents[node]?.transition && !!entry.transition;
+        checkpoint(s, owner, node, entry, approvedSha);
+      });
+      if (started) owner.started.add(node);
+      if (!entry.transition) owner.started.delete(node);
+    },
+    async clear(node) {
+      const owner = nodes.get(node);
+      check(owner);
+      await change(owner, s => {
+        const e = s.agents[node];
+        check(!s.pending && e?.tombstone && e.cleanup === "node-revoked" && !e.retained && !e.unknown && !e.transition && !e.deployed);
+        delete s.agents[node];
+        if (s.instanceIds) delete s.instanceIds[node];
+      });
+    },
+    // The caller proves from a trusted inventory that the instance whose recordings were kept is gone or
+    // replaced. Only a finished marker is forgotten, with its instance binding; nothing else changes.
+    async forget(node) {
+      const owners = new Set(retainedOwners.get(node)), listed = nodes.get(node);
+      if (listed) owners.add(listed);
+      let forgotten = false;
+      for (const owner of owners) {
+        forgotten = await change(owner, s => {
+          if (!Object.hasOwn(s.agents, node)) return false;
+          const e = s.agents[node]!;
+          check(!s.pending && retainedOnly(e) && e.tombstone === true && !e.deployed && !e.transition && !e.unknown);
+          delete s.agents[node];
+          if (s.instanceIds) delete s.instanceIds[node];
+        }) || forgotten;
+      }
+      check(forgotten);
+    },
+    commitCohort: c => commit(services.get(c.service)?.intent, c, false),
+  };
+  // Trusted reconciler only: return durable comparison fields, never an approval or proof.
+  async function recoveryDescriptor(node: string) {
+    const owner = nodes.get(node);
+    check(owner);
+    const s = await read(owner);
+    check(s.revision === owner.revision);
+    const entry = s.agents[node], previous = entry?.deployed ?? s.prior?.[node];
+    if (s.pending || !s.committed || !s.transitionSha || !entry?.transition || !previous) return;
+    const expected = Object.freeze({ ...entry.transition, candidate: Object.freeze(entry.transition.candidate) });
+    return Object.freeze({ node, service: s.service, transitionSha: s.transitionSha, expected, previous: Object.freeze(previous) });
+  }
+
+  // Record a verified return to the prior pair, not a forward commit. No pending activation,
+  // unknown predecessor, or first-install absence can be resolved by this operation.
+  async function settleRecovery(input: RecoveryProof) {
+    const p = structuredClone(input), owner = nodes.get(p.node);
+    check(owner && owner.service === p.service && p.approvedSha === approvedSha);
+    transition(p.expected);
+    pair(p.previous);
+    const { node, service, ...heartbeat } = p.heartbeat;
+    check(node === p.node && service === p.service && p.ready?.active === true && heartbeat.authenticated === true);
+    check(number(p.after) && number(p.verifiedAt) && p.after >= p.expected.startedAt &&
+      heartbeat.at > p.after && heartbeat.at <= p.verifiedAt + MAX_CLOCK_SKEW_MS && p.verifiedAt - p.after <= 150_000);
+    await change(owner, s => {
+      const old = s.agents[node], worker = p.worker;
+      check(!s.pending && s.transitionSha === p.transitionSha && old?.transition && sameTransition(old.transition, p.expected));
+      const previous = old.deployed ?? s.prior?.[node];
+      check(previous && samePair(previous, p.previous) && heartbeat.at > (old.heartbeat?.at ?? 0));
+      check(s.committed && worker.installed === true && worker.service === s.service && worker.candidate === null &&
+        worker.highWater === old.transition.generation && worker.generation === s.committed.generation && worker.activeHash === s.committed.hash);
+      const { transition: _transition, unknown: _unknown, disabled: _disabled, ...preserved } = old;
+      // validate() also checks the exact ready and authenticated heartbeat pairs and boot.
+      s.agents[node] = { ...preserved, deployed: previous, ready: p.ready, heartbeat };
+      if (s.prior) {
+        delete s.prior[node];
+        if (!Object.keys(s.prior).length) delete s.prior;
+      }
+      if (!Object.values(s.agents).some(e => e.transition)) delete s.transitionSha;
+    });
+    owner.started.delete(node);
+  }
+
+  return {
+    journal, inventory, observed, committed, recoveryDescriptor, settleRecovery,
+    /** Existing bound enrollments only. Never include roster-only nodes or send this over the wire. */
+    instanceIds: recordedIds as ReadonlyMap<string, number>,
+    /** Caller must independently verify activation and, on resume, the exact member proofs. */
+    resumeCohort: (verified: PendingActivation, c: Cohort) => commit(verified, c, false),
+    commitEdge,
+  };
+}

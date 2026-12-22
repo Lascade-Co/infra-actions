@@ -14,18 +14,131 @@ interface Step {
   run?: string;
   env?: Record<string, string>;
   with?: Record<string, string>;
+  shell?: string;
   "continue-on-error"?: boolean;
 }
 
-async function steps(file: string): Promise<Step[]> {
+interface Workflow {
+  on: Record<string, unknown>;
+  defaults?: { run?: { shell?: string } };
+  permissions?: Record<string, string>;
+  jobs: Record<string, {
+    steps: Step[];
+    defaults?: { run?: { shell?: string } };
+    environment?: unknown;
+    permissions?: Record<string, string>;
+  }>;
+}
+
+async function workflow(file: string): Promise<Workflow> {
   const path = fileURLToPath(new URL(`../.github/workflows/${file}`, import.meta.url));
-  const wf = parse(await readFile(path, "utf8")) as { jobs: Record<string, { steps: Step[] }> };
-  return Object.values(wf.jobs)[0]!.steps;
+  return parse(await readFile(path, "utf8")) as Workflow;
+}
+
+async function steps(file: string): Promise<Step[]> {
+  return Object.values((await workflow(file)).jobs)[0]!.steps;
 }
 
 const secretsOf = (s: Step) => Object.values(s.env ?? {}).filter((v) => v.includes("secrets."));
 
+// The transport may eventually be wired on Apply, but never in checkout, validation, a
+// different step/job, or a workflow/job-wide env. Walk the whole workflow, not just step env.
+const monitoringApplyInputs = [
+  "MONITORING_SSH_KEY", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_KNOWN_HOSTS",
+];
+it.each(["apply.yml", "check.yml", "drift.yml", "test.yml"])("%s keeps SSH inputs exclusive to sealed Apply step env", async (file) => {
+  const wf = await workflow(file);
+  if (file === "apply.yml") {
+    const apply = wf.jobs.apply!.steps.find((s) => s.name === "Apply" && s.id === "apply")!;
+    for (const input of monitoringApplyInputs) {
+      if (apply.env?.[input] === `\${{ secrets.${input} }}`) delete apply.env[input];
+    }
+  }
+  expect(JSON.stringify(wf)).not.toMatch(new RegExp(`\\b(?:${monitoringApplyInputs.join("|")})\\b`, "i"));
+});
+
+it.each(["apply.yml", "check.yml", "drift.yml", "test.yml"])("%s does not provision unapproved operator-read routing", async (file) => {
+  const wf = await workflow(file);
+  expect(JSON.stringify(wf)).not.toMatch(/\bMONITORING_DRIFT_(?:ORIGIN|READ_TOKEN)\b/i);
+});
+
+describe("test.yml", () => {
+  it("installs the Worker package before A can import it, then typechecks and tests the Worker", async () => {
+    const all = await steps("test.yml");
+    const commands = all.map((s) => s.run);
+    const installWorker = commands.indexOf("npm ci --prefix monitoring-worker");
+    const typecheckWorker = commands.indexOf("npm --prefix monitoring-worker run typecheck");
+    const testWorker = commands.indexOf("npm --prefix monitoring-worker test");
+    expect([installWorker, typecheckWorker, testWorker]).not.toContain(-1);
+    expect(installWorker).toBeLessThan(commands.indexOf("npm run typecheck"));
+    expect(installWorker).toBeLessThan(commands.indexOf("npm test"));
+    expect(installWorker).toBeLessThan(typecheckWorker);
+    expect(typecheckWorker).toBeLessThan(testWorker);
+    for (const index of [installWorker, typecheckWorker, testWorker]) {
+      expect(all[index]!.if).toBeUndefined();
+      expect(all[index]!["continue-on-error"]).toBeUndefined();
+    }
+  });
+
+  it("bundles the Worker after installing it, which apply.yml does not do yet", async () => {
+    const all = await steps("test.yml");
+    const commands = all.map((s) => s.run);
+    const bundle = commands.indexOf("npm --prefix monitoring-worker run bundle");
+    expect(bundle).toBeGreaterThan(commands.indexOf("npm ci --prefix monitoring-worker"));
+    expect(all[bundle]!.if).toBeUndefined();
+    expect(all[bundle]!["continue-on-error"]).toBeUndefined();
+    expect(JSON.stringify(await steps("apply.yml"))).not.toContain("monitoring-worker");
+  });
+
+  it("runs synthetic tests on push and PR with read-only permissions and sealed output", async () => {
+    const wf = await workflow("test.yml");
+    const job = wf.jobs.test!;
+    const first = job.steps[0]!;
+    const ref = /^Lascade-Co\/actions\/actions\/seal@([0-9a-f]{40})$/.exec(first.uses ?? "")?.[1];
+    expect(Object.keys(wf.on).sort()).toEqual(["pull_request", "push"]);
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(job.permissions).toBeUndefined();
+    expect(job.environment).toBeUndefined();
+    expect(JSON.stringify(wf)).not.toMatch(/\$\{\{[^}]*\bsecrets\b/i);
+    expect(ref).toBeDefined();
+    expect(first.if).toBeUndefined();
+    expect(first.with).toBeUndefined();
+    expect(first.env).toBeUndefined();
+    expect(job.steps.at(-1)).toEqual({ if: "always()", uses: `Lascade-Co/actions/actions/seal-upload@${ref}` });
+    for (const step of job.steps) {
+      if (step.uses) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
+      if (step.run) expect(step.shell ?? job.defaults?.run?.shell ?? wf.defaults?.run?.shell).toMatch(/^seal-bash(?:-e)? \{0\}$/);
+    }
+    expect(job.steps.filter((s) => s.uses?.startsWith("actions/checkout@"))).toEqual([
+      { uses: expect.stringMatching(/^actions\/checkout@/), with: { "persist-credentials": false } },
+    ]);
+  });
+});
+
+// Task 5 owns MONITORING_ENV; the names are repeated here so the workflow can't drift from them.
+const monitoringSecrets = [
+  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS",
+  "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_WORKER_TOKEN",
+  "MONITORING_OPERATOR_TOKEN", "MONITORING_OPERATOR_READ_TOKEN",
+];
+
 describe("apply.yml", () => {
+  it("passes every monitoring secret and the agents switch to the Apply step only, and installs no Worker toolchain", async () => {
+    const wf = await workflow("apply.yml");
+    const all = wf.jobs.apply!.steps;
+    const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
+    for (const n of monitoringSecrets) expect(apply.env?.[n]).toBe(`\${{ secrets.${n} }}`);
+    expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+    for (const s of all.filter((x) => x !== apply)) {
+      expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+    }
+    // Nothing in this build reads the Worker bundle (a missing one holds the applier), so a legacy apply installs and
+    // runs none of monitoring-worker's packages or postinstall scripts. PR 2 adds the step back.
+    const build = all.find((s) => s.name === "Build")!;
+    expect(build.run?.trim().split("\n")).toEqual(["npm ci --no-audit --no-fund", "npm run build"]);
+    expect(JSON.stringify(all)).not.toContain("monitoring-worker");
+  });
+
   it("first (after the seal step) refuses unless INFRA_APPLY_ENABLED is true, before any checkout or secret", async () => {
     const all = await steps("apply.yml");
     // The seal step uses only the job token: no with, no env, so no secret before the switch.
@@ -74,6 +187,21 @@ describe("apply.yml", () => {
   });
 });
 
+// Check and drift plan with the same switch apply reads, so a reviewed plan never says "held" for a grant the apply
+// of the same commit attaches. A repository variable, never a secret: no MONITORING_ secret reaches either workflow.
+it.each([["check.yml", "Check"], ["drift.yml", "Drift"]])("%s passes the agents switch to its %s step only, as apply.yml does", async (file, name) => {
+  const all = await steps(file);
+  const step = all.find((s) => s.name === name)!;
+  expect(step.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+  const apply = (await steps("apply.yml")).find((s) => s.name === "Apply" && s.id === "apply")!;
+  expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe(step.env?.["MONITORING_AGENTS_ENABLED"]);
+  for (const s of all.filter((x) => x !== step)) expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+  const wf = await workflow(file);
+  expect(JSON.stringify(wf)).not.toMatch(/secrets\.MONITORING_/);
+  expect(Object.keys(wf.on)).not.toContain("pull_request");
+  expect(Object.keys(wf.on)).not.toContain("pull_request_target");
+});
+
 describe("drift.yml", () => {
   it("skips validate and drift when infra's main has no account.yaml", async () => {
     const all = await steps("drift.yml");
@@ -102,6 +230,17 @@ describe("drift.yml", () => {
 });
 
 describe("check.yml", () => {
+  it("fails a PR into an apply-owned branch before the infra checkouts, with the base read through the API", async () => {
+    const all = await steps("check.yml");
+    const i = all.findIndex((s) => s.run?.includes("apply-owned-branch.sh"));
+    expect(i).toBeGreaterThan(all.findIndex((s) => s.id === "in"));
+    // The script lives in this repo's checkout, so the step must run after it.
+    expect(i).toBeGreaterThan(all.findIndex((s) => s.uses?.startsWith("actions/checkout@")));
+    expect(i).toBeLessThan(all.findIndex((s) => s.id === "head"));
+    expect(all[i]!.env).toEqual({ GH_TOKEN: "\${{ secrets.INFRA_GH_TOKEN }}", PR: "\${{ steps.in.outputs.pr }}" });
+    expect(all[i]!.run).toContain('"$PR"');
+  });
+
   it("runs the tool's check (never apply) and names the one OneUptime write in its header", async () => {
     const all = await steps("check.yml");
     const runs = all.map((s) => s.run ?? "").join("\n");

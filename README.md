@@ -7,13 +7,15 @@
 
 `infra-actions` holds the code and workflows that keep our infrastructure in step with a private data repo. It replaces the infra-sync Cloudflare Worker: droplet files become the input in place of DigitalOcean tags and `web-config.json`.
 
-**Status:** phase B done and the workflows are in place (B8). Every module is built and tested against fakes of the APIs, never against the live accounts. There has been no run against the real accounts yet (phase D: the plan against the live account must show zero changes before the tool takes over from the Worker).
+The principles behind it are recorded as [architecture decision records](docs/adr/README.md), and its terms in [CONTEXT.md](CONTEXT.md).
+
+**Status:** phase B done and the workflows are in place (B8). Apply is live for the existing providers. The monitoring hookup (agent installs and Worker deploys, behind the `MONITORING_AGENTS_ENABLED` switch, see [Monitoring](#monitoring)) is built and tested against fakes of the APIs, and has not yet run against the real accounts. This build has no agent transport yet, so it installs no agent and attaches no installer grant whatever the switch says; leave the switch unset until the transport ships (PR 2).
 
 ## Two repos
 
 | Repo | Visibility | Holds |
 |---|---|---|
-| `Lascade-Co/infra` | private | **Data only.** `account.yaml`, `droplets/*.yaml`, `profiles/*.yaml` with `profiles/user-data/*`, and the `ssh-config` branch. Staff propose changes by pull request from a fork. Nothing in it is ever executed. |
+| `Lascade-Co/infra` | private | **Data only.** `account.yaml`, `droplets/*.yaml`, `profiles/*.yaml` with `profiles/user-data/*`, `monitoring/*.yaml`, `agent-releases/*.yaml`, and the `ssh-config` branch. Staff propose changes by pull request from a fork. Nothing in it is ever executed. |
 | `Lascade-Co/infra-actions` (this repo) | public | **All code and workflows.** `infra` dispatches its pull requests (check) and its pushes to `main` (apply) here; each run is pinned to the dispatched `infra` commit. |
 
 Because this repo is public:
@@ -53,7 +55,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
   1. Runs everything `check` runs. If any check, read or plan has an error, it writes nothing.
   2. Creates droplets from their profiles, with the old firewall tag of their `env` only if they have not opted into firewall enforcement (create-only: it never resizes, rebuilds or deletes one, and never writes a tag on an existing droplet; decision 20).
   3. Waits for the new droplets' IPs, then plans again. The new plan must be as clean as the first, or nothing else is applied.
-  4. Applies opted-in firewalls first, then Cloudflare, OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
+  4. Applies opted-in firewalls first, then Cloudflare, OneUptime (on-call policies, then the monitors that page them; never invites) and the ssh config. Monitoring comes last; its agent changes are held unless the `MONITORING_AGENTS_ENABLED` switch is on, and in this build (no agent transport) always. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. With `oneuptime.mode: observe` the OneUptime step writes nothing.
   5. Sends the Telegram summary, also when apply was blocked or stopped.
 
   `--base` is the commit `main` was at before the push, so the decision-15 check also stops the apply. It catches a removed file only on the merge that removes it.
@@ -90,13 +92,20 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
-| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
+| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
+| `MONITORING_CREDENTIAL_KEY`, `MONITORING_OTLP_TOKEN`, `MONITORING_OPERATOR_TOKEN`, `MONITORING_OPERATOR_READ_TOKEN` | apply (monitoring) | created by the one-time bootstrap: the key that derives node tokens, the agents' telemetry key, and write and read access to the Worker's operator API |
+| `MONITORING_WORKER_TOKEN` | apply (monitoring) | a Cloudflare token (Workers Scripts edit only) that a person creates in the dashboard; deploys Worker versions |
+| `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS` | apply (monitoring) | the existing `ci-deploy-permanent` Deployment key (its private half is in the Infra Infisical project, synced to this repo's secrets) and the trusted host keys of monitored nodes, added by a person |
+| `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | apply (monitoring) | the `infra-monitoring` Cloudflare service token that lets the installer through Access |
+| `MONITORING_AGENTS_ENABLED` | apply (monitoring); check and drift (plan only, so a pull request's plan shows what apply will do) | a repository **variable**, not a secret. Anything other than `true` holds every agent change. Read once per run. No effect until the agent transport ships (PR 2): leave it unset until then |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
 | `TELEGRAM_CHAT_ID` | load-failure alert | optional fallback chat id when `account.yaml` is missing or unreadable; the workflows pass the repository **secret** `TELEGRAM_CHAT_ID` (a secret because GitHub prints each step's env in the public log and masks only secrets) |
 
-`validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN`; a missing one fails that module's read, and the run fails.
+The nine `MONITORING_*` secrets live in the `production` environment, with Infisical `/monitoring` as the source of record. Check and drift run without them. If one is missing, apply holds every agent change and names the missing input. Each secret's source and the bootstrap steps are in the [rollout runbook](docs/monitoring-rollout.md).
+
+`validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN` and the `MONITORING_*` secrets; a missing one fails that module's read, and the run fails.
 
 **Cloudflare token permissions** (one token, decision 14; `check` and `drift` only read with it). API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
 
@@ -117,12 +126,14 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `droplets` (B4) | creates droplets from profiles; only legacy droplets get the env's firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` service-token routes and one Gateway WARP rule per `allow.tunnel` port with people (decision 38), one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
 | `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | report-only unless the droplet [opts in by name](src/firewall/README.md) |
-| `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one on-call policy per owner set (owners, then `admins` after 15 minutes), owners invited to the project from the check | `oneuptime.mode: observe` plans and writes nothing; down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
+| `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one legacy on-call policy per owner set (owners, then `admins` after 15 minutes), Major and Minor policies for opted-in services, owners invited to the project from the check | `oneuptime.mode: observe` reports changes without writing; legacy monitors mark down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
+| `monitoring` | agent installs, upgrades and removals, the monitoring Worker's versions and the installer SSH grant, based on each node's effective monitoring settings | runs last; agent changes need `MONITORING_AGENTS_ENABLED=true` and the agent transport (not in this build), otherwise they are held; see [Monitoring](#monitoring) |
 | `snapshot` | `snapshot.json`: every DigitalOcean droplet (name, region, IPs, size, tags, whether it has a file) on the `snapshot` branch, for the Infra UI | written by `apply` (after a passing run) and `drift`; commits only when the droplets changed; see [`src/snapshot/README.md`](src/snapshot/README.md) |
+| `monitoring-state` (branch of `infra`) | Monitoring state: what apply remembers about installed agents and Worker versions | written only by apply; never holds a secret; created by the bootstrap; the PR check fails a pull request into it |
 | `output` (B7) | the log line, PR comment, apply summary, drift report and Telegram | |
 
-Each module's own `README.md` describes what it does, its API calls and its diagnostics.
+See the module READMEs for API calls and diagnostics, and the links under [Monitoring](#monitoring) for rollout and paging.
 
 ## The droplet file
 
@@ -337,11 +348,44 @@ Every schema key carries a `description`, and each multi-value enum an `x-enum-d
 
 See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
+## Monitoring
+
+A droplet opts in with `monitoring: <profile>` or a map with `profile` and per-node overrides. This is separate from the droplet creation profile. Monitoring profiles are data only and do not inherit from other profiles. The override below changes only the 5xx error count. The example uses passive HTTP checks on an existing site and doesn't need an agent.
+
+```yaml
+# monitoring/edge-only.yaml
+name: edge-only
+checks:
+  http_5xx: { enabled: true, severity: major, window_minutes: 5, min_ratio: 0.1, min_errors: 10 }
+diagnostics: {}
+incident: { recovery_minutes: 30 }
+```
+
+```yaml
+# Fragment of droplets/catalog.example.com.yaml (an existing web droplet with owners)
+monitoring:
+  profile: edge-only
+  checks:
+    http_5xx: { min_errors: 20 }
+```
+
+The tool applies overrides and checks which settings can run on each node. If a node needs an agent, the plan shows the need for `infra-monitoring` access on its `ssh-` route. This is not proof of a new grant: access may already exist, be held or be unknown. Passive HTTP checks alone need no grant. Derived access adds no human access and does not replace an explicit grant in `ssh:`. A shared profile edit can change access requirements for droplets whose files did not change.
+
+A preview never authorizes installation. The offline [agent intent check](src/monitoring/agent-intent.ts) reconstructs changes from the reviewed base and head, the post-provision plan, and a separate node and service allowlist. It needs a complete inventory, including pending cleanup. A hostname is not an instance identity. The approved instance ID must match the observed droplet and, for an enrolled agent, the ID recorded when it enrolled. Treat replacements as new instances and reconcile the old enrollment first. If any linked member is frozen or not yet provisioned, the service waits rather than activating with only some of its nodes.
+
+An agent needs an exact reviewed release pin: `account.yaml` sets `monitoring.agent.version` for the fleet, and a droplet can override it with its own `monitoring.agent.version`. The matching [`agent-releases/<version>.yaml` manifest](schema/agent-release.schema.json) lists approved SHA-256 digests by Linux architecture. There is no `latest` or automatic update.
+
+`monitoring.mode: shadow` is the default for a service. The monitoring Worker records would-be incidents in shadow; it doesn't write incidents, send pages or notify subscribers. Existing `monitors:` and `health:` checks still page as before. The separate OneUptime apply step can still create or update on-call policies, including for shadow services. The account-level `oneuptime.mode: observe` holds OneUptime writes, agent installs and new installer grants. It is not a service monitoring mode and doesn't pause existing monitors.
+
+Apply installs, upgrades and removes agents over SSH (as `ubuntu` with `sudo -n`, through Access with the `infra-monitoring` service token) and deploys new monitoring Worker versions, but only while the repository variable `MONITORING_AGENTS_ENABLED` is `true`, and only once the agent transport ships (PR 2). Until then every agent change and every new installer grant is held whatever the switch says; leave it unset. Set it to anything else to stop new agent changes on the next run; cancel a run to stop one in progress. People and group Access changes are never held by the switch. The one-time `monitoring-bootstrap` command creates the Worker and its secrets first. Live incident delivery stays off until a service is cut over. `check` and `drift` don't SSH and get no monitoring secrets; without a runtime reader, drift shows monitoring status as unavailable, not healthy. A monitoring change never rebuilds Django. App tracing needs a separate application deployment.
+
+See the [rollout runbook](docs/monitoring-rollout.md), the [shadow comparison](docs/monitoring-shadow.md) and [OneUptime paging compatibility](monitoring-worker/docs/paging-compatibility.md).
+
 ## Workflows
 
 | Workflow | Starts on | Does |
 |---|---|---|
-| `test.yml` | push, pull request | `npm ci`, typecheck, tests. No secrets. |
+| `test.yml` | push, pull request | Install dependencies, typecheck and test the tool, monitoring Worker and Infra UI. No secrets. |
 | `check.yml` | `repository_dispatch` `infra-check` (`pr`, `head_sha`, `base_sha`) from infra's `dispatch-check`, or by hand | fetches the PR head (`refs/pull/<pr>/head`, must equal `head_sha`) and the base, runs `check --base`, posts or updates the one plan comment (`<!-- infra-actions:plan -->`) on the infra PR, and sets the commit status `infra-actions/check` |
 | `apply.yml` | `repository_dispatch` `infra-apply` (`sha`, `before`) from infra's `dispatch-apply`, or by hand | first (after the seal step) fails unless the repository variable `INFRA_APPLY_ENABLED` is `true` (see "Switch-over"); the commit must be the **head** of infra's `main` (checked before the fetch and again right before the apply, so a stale or out-of-order dispatch applies nothing); `validate --notify apply` with only the Telegram token and chat, then `apply --base <before>`. One concurrency group `infra-apply`, never cancelled. Telegram summary from the tool. Then "Refresh the Infra UI" (below). |
 | `drift.yml` | daily 03:30 UTC, or by hand | ends early with a success while infra's `main` has no `account.yaml` (the message is in the sealed log at https://ci.lascade.com/?repo=infra-actions); otherwise `validate --notify drift` with only the Telegram token and chat, then `drift` on infra's `main`. Telegram summary from the tool. Then "Refresh the Infra UI" (below). |
@@ -388,12 +432,15 @@ Rules kept by all of them (decision 7):
 
 ## Run it locally
 
-You need Node 22 or newer.
+Use Node 22.12 or later in the 22.x series, as in CI. Some root tests import Worker modules, so install the Worker's dependencies before running the root tests.
 
 ```sh
 npm ci
-npm test                 # vitest
+npm ci --prefix monitoring-worker
 npm run typecheck        # tsc --noEmit
+npm test                 # vitest
+npm --prefix monitoring-worker run typecheck
+npm --prefix monitoring-worker test
 npm run build            # -> dist/
 
 node dist/cli.js validate examples/infra
@@ -409,7 +456,7 @@ Without `--out` nothing is written, and a failed run only says so. The report fi
 ## Layout
 
 ```
-schema/              JSON Schemas: droplet, profile, account
+schema/              JSON Schemas: droplet, profile, account, monitoring and agent releases
 src/cli.ts           command line (validate | check | apply | drift)
 src/engine.ts        run order, stages, frozen droplets, apply gating
 src/registry.ts      the modules and their order
@@ -421,6 +468,8 @@ src/firewall/        B3  DigitalOcean firewall plan and opted-in enforcement
 src/droplets/        B4  droplet creation (create-only; tag only legacy droplets)
 src/oneuptime/       B5  OneUptime monitors, on-call policies, members and invites (F1)
 src/sshconfig/       B6  ssh config on the ssh-config branch
+src/monitoring/      monitoring settings, review, agent and Worker plans
+monitoring-worker/   passive edge checks, incident coordination and shadow records
 src/snapshot/        droplet snapshot (snapshot.json) on the snapshot branch
 src/output/          B7  PR comment, log line, Telegram, drift report, load-failure alert
 src/export/          phase D export of the Worker's live state
@@ -468,5 +517,5 @@ A plan is a list of ops:
 - **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`; in Gateway, only rules named `infra-sync: warp …`); everything else is left alone. The one exception is tunnel routes, which have no marker: every route in a tunnel listed in `account.yaml` is the tool's (decision 37), and one no droplet file wants is deleted, behind a per-tunnel delete guard. Tunnels `account.yaml` doesn't list are never read or written. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
 - **Firewall enforcement is opt-in.** Only a droplet with `firewall: enforce` may have a managed firewall created or updated, attached by the ID resolved from its name. Legacy overlap is reported as a warning. Other droplets stay report-only. No firewall is deleted or detached. A tunnel connector may opt in too, but only as an existing connector of its own region: its firewall admits SSH from the region's connectors (itself included), because SSH over WARP reaches it through whichever connector carries the flow.
 - **Frozen droplets** (`frozen: true`) are planned but never applied, except their SSH access (the `ssh-access` tag on the existing target and the people on the existing `ssh-` app; see "SSH access").
-- **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/` and `profiles/`, so a pull request can't make the tool read other files.
+- **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/`, `profiles/`, `monitoring/` and `agent-releases/`, so a pull request can't make the tool read other files.
 - **Never add real data to this repo.**

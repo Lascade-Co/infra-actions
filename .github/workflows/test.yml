@@ -1,4 +1,4 @@
-# Typecheck and unit tests, for the tool and the Infra UI (ui/). No secrets, no infra checkout.
+# Typecheck and synthetic tests for the tool, monitoring Worker and Infra UI. No secrets, no infra checkout.
 name: test
 
 on:
@@ -28,8 +28,14 @@ jobs:
           node-version: 22
           package-manager-cache: false
       - run: npm ci
+      # Some tool tests import Worker modules, which resolve dependencies from this package.
+      - run: npm ci --prefix monitoring-worker
       - run: npm run typecheck
       - run: npm test
+      - run: npm --prefix monitoring-worker run typecheck
+      - run: npm --prefix monitoring-worker test
+      # Fail a broken Worker bundle here. apply.yml does not build it yet: nothing in this build reads it (PR 2 does).
+      - run: npm --prefix monitoring-worker run bundle
       - run: npm ci --prefix ui
       - run: npm --prefix ui run typecheck
       - run: npm --prefix ui test

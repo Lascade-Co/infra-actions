@@ -75,6 +75,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # infra has no branch protection: a pull request into a branch only apply writes
+      # (ssh-config, snapshot, monitoring-state) fails here. The dispatch carries only the base commit, so the branch is read from the API;
+      # if that read fails the check warns and is skipped.
+      - name: The base branch must not be apply-owned
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          PR: ${{ steps.in.outputs.pr }}
+        run: .github/scripts/apply-owned-branch.sh "$PR"
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -122,6 +131,8 @@ jobs:
           ONEUPTIME_API_KEY: ${{ secrets.ONEUPTIME_API_KEY }}
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
+          # The same switch apply reads (a repository variable, not a secret), so the plan shows what apply will do.
+          MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
         run: |
           rc=0
           node dist/cli.js check "$RUNNER_TEMP/infra-head" --base "$RUNNER_TEMP/infra-base" \

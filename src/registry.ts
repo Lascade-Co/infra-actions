@@ -3,9 +3,11 @@
 
 import { checkChange, checkConfig, checkDesired } from "./checks/index.js";
 import { createCloudflareProvider } from "./cloudflare/index.js";
-import type { ApplyResult, PlanOp, Provider, RunContext } from "./core/plan.js";
+import type { ApplyResult, PlanOp, Provider, RunContext, RunResultsWriter } from "./core/plan.js";
 import { createDropletsProvider, type DropletsProvider } from "./droplets/index.js";
 import { createFirewallProvider } from "./firewall/index.js";
+import { createMonitoringProvider } from "./monitoring/index.js";
+import { createProductionInstallerDeps, createProductionMonitoringDeps } from "./monitoring/production.js";
 import { createOneUptimeProvider, sendInvites } from "./oneuptime/index.js";
 import { renderTelegram, sendTelegram } from "./output/index.js";
 import type { Snapshot } from "./snapshot/index.js";
@@ -30,7 +32,8 @@ export interface Modules {
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
    * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
-   * inside it policies before the monitors that page them), sshconfig (last).
+   * inside it policies before the monitors that page them), sshconfig, monitoring (last: report-only
+   * agent plans; its apply refuses every change).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -47,14 +50,23 @@ export interface Modules {
   snapshot?: (ctx: RunContext, snapshot: Snapshot) => Promise<SnapshotWriteResult>;
 }
 
-export function createModules(ctx: RunContext): Modules {
+/**
+ * results: the run's results writer (apply only). Each provider gets only its own publish method; every
+ * other module, monitoring included, reads them through ctx.results (getters only).
+ */
+export function createModules(ctx: RunContext, results?: RunResultsWriter): Modules {
   return {
     droplets: createDropletsProvider(ctx),
     providers: [
       createFirewallProvider(ctx),
-      createCloudflareProvider(ctx),
-      createOneUptimeProvider(ctx),
+      createCloudflareProvider(ctx, {
+        ...(results ? { results: { publishCloudflare: (zones) => results.publishCloudflare(zones) } } : {}),
+        installer: createProductionInstallerDeps(ctx),
+      }),
+      createOneUptimeProvider(ctx, results && { publishOneUptime: (routes) => results.publishOneUptime(routes) }),
       createSshConfigProvider(ctx),
+      // Last, after every route and grant. Read-only Monitoring state; the agent gate stays closed.
+      createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx)),
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },

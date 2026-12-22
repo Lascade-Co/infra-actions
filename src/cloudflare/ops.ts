@@ -18,6 +18,7 @@ import { flattenName } from "../core/naming.js";
 import { LEGACY_INFRA_APP_NAME } from "../core/constants.js";
 import { formatWho } from "../core/values.js";
 import { appDestinations, appDomains, cleanTargetIp, lc, normPolicies, webAppKind } from "./bodies.js";
+import { sshReplacement } from "./installer-access.js";
 import { mergeIngress, rulesFor, type UpsertTarget } from "./ingress.js";
 import type { Plan, Snapshot } from "./plan.js";
 import type { AccessApp, AccessPolicy, DnsRecord, IngressRule, InfraTarget, ReadError, TunnelConfiguration } from "./types.js";
@@ -214,8 +215,10 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
     if (h.hostnameBlocked) continue;
     if (h.app) {
       const fa = h.frozenApp;
+      const full = sshReplacement(h.app.body, h.installer);
       if (h.app.op === "noop") unchanged++;
       else if (fa) {
+        const people = sshReplacement(fa.body, h.installer);
         // Frozen droplet: only the people on its ssh- app change; the rest (service tokens, ...)
         // stays report-only, as a second op.
         add({
@@ -227,10 +230,10 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
             key: h.sshHostname,
             action: "update",
             before: appView(fa.existing),
-            after: j(fa.body),
+            after: j(people.body),
             reason: "the people on the droplet's SSH route changed (its ssh list)",
             droplet: h.name,
-            ids: { id: fa.existingId },
+            ids: { id: fa.existingId, ...people.ids },
             appliesWhenFrozen: true,
           },
         });
@@ -243,10 +246,10 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
               key: `${h.sshHostname} (beyond SSH access)`,
               action: "update",
               before: appView(fa.existing),
-              after: j(h.app.body),
+              after: j(full.body),
               reason: "the SSH route's Access policies changed (service tokens in the ssh list)",
               droplet: h.name,
-              ids: { id: fa.existingId },
+              ids: { id: fa.existingId, ...full.ids },
             },
           });
         }
@@ -261,10 +264,12 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
               key: h.sshHostname,
               action: opAction(h.app.op),
               before: h.app.existing ? appView(h.app.existing) : null,
-              after: j(h.app.body),
-              reason: h.app.op === "create" ? "Access app for the droplet's SSH route" : "the SSH route's Access policies changed (the droplet's ssh list: people or service tokens)",
+              after: j(full.body),
+              reason: h.installer?.policyId && !h.installer.attached ? "SSH: add infra-monitoring (needed by monitoring)"
+                : h.app.op === "create" ? "Access app for the droplet's SSH route" : "the SSH route's Access policies changed (the droplet's ssh list: people or service tokens)",
               droplet: h.name,
               ids: {
+                ...full.ids,
                 ...(h.app.existingId ? { id: h.app.existingId } : {}),
                 ...(h.app.op === "create" ? failRemove(snap, h.tunnelId, h.sshHostname) : {}),
               },
