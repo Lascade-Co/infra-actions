@@ -90,8 +90,9 @@ export type AgentStep = "install" | "upgrade" | "config";
 
 /** A heartbeat older than this is stale, never evidence of anything else. */
 export const HEARTBEAT_FRESH_MS = 5 * 60_000;
-/** Prefix of every held agent change: the production rollout guard has no switch. */
-export const AGENT_GUARD_REASON = "held: the agent transport is not available in this build (rollout guard closed)";
+/** Prefix of every held agent change while the rollout guard is closed: this build has no agent transport, or the
+ * MONITORING_AGENTS_ENABLED switch (read once per run) is not "true". The Cloudflare plan holds a new installer grant with it too. */
+export const AGENT_GUARD_REASON = "held: rollout guard closed: the agent transport is not available in this build, or MONITORING_AGENTS_ENABLED is not \"true\"";
 
 const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
   !!a && !!b && a.version === b.version && a.configHash === b.configHash;

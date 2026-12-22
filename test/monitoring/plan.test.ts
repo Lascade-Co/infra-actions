@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlanOp } from "../../src/core/plan.js";
-import { planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, old, shop, tokenId, workerName } from "./fake-transport.js";
@@ -29,6 +29,9 @@ describe("planAgents", () => {
       after: { service: shop, version: "1.2.3", configHash: expected.configHash, step: "install", grant: true },
     });
     expect(install!.reason).toMatch(/^held: .*transport.*would install agent 1\.2\.3/);
+    // The guard names both things that open it: the agent transport and the MONITORING_AGENTS_ENABLED switch.
+    expect(install!.reason.startsWith(AGENT_GUARD_REASON)).toBe(true);
+    expect(AGENT_GUARD_REASON).toMatch(/^held: .*agent transport.*MONITORING_AGENTS_ENABLED/);
     expect(worker).toMatchObject({ kind: "monitoring-worker", key: shop, action: "report", heldAction: "update", after: { nodes: [shop], steps: ["prepare", "activate"] } });
     expect(plan.ops.every((op) => op.action === "report" && !op.appliesWhenFrozen && !op.sshAccess && !op.ids && !op.pending)).toBe(true);
     const text = JSON.stringify(plan);
