@@ -68,7 +68,8 @@ async function pingHeartbeat(env: Env & OneUptimeEnv): Promise<boolean> {
   const candidateProofs = await Promise.all([sha256(secret), sha256(pathSecret)]);
   if (operatorProofs.some((proof) => candidateProofs.some((candidate) => matches(candidate, proof)))) return false;
   const response = await fetch(url, {
-    headers: { "X-OneUptime-Secret": secret }, signal: AbortSignal.timeout(4000), redirect: "manual",
+    // Not X-OneUptime-Secret: OneUptime strips that name (its project incoming-request secret) before criteria see it.
+    headers: { "X-Lascade-Heartbeat-Secret": secret }, signal: AbortSignal.timeout(4000), redirect: "manual",
   });
   await response.body?.cancel();
   return response.ok;
