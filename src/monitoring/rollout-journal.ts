@@ -603,16 +603,19 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
   }
 
   /** Clear a retirement mark once its withdrawal is verified on the Worker (the service serves a slot with no tombstone
-   * above it). Only the mark the caller read: a mark moved since is left for its own verification. */
+   * above it). Only the mark the caller read: a mark moved since is left for its own verification. "cleared" also when
+   * there is no mark any more (say the retirement was recorded meanwhile). */
   async function clearRetiring(input: { service: string; generation: number }) {
     try {
       const p = structuredClone(input), owner = services.get(p?.service);
       check(owner && number(p.generation, 1));
-      const written = await change(owner, s => {
-        if (s.retiring?.generation !== p.generation) return false;
+      let moved = false;
+      await change(owner, s => {
+        if (!s.retiring) return false;
+        if (s.retiring.generation !== p.generation) { moved = true; return false; }
         delete s.retiring;
       });
-      return written ? "cleared" as const : "not-cleared" as const;
+      return moved ? "not-cleared" as const : "cleared" as const;
     } catch { return "unknown" as const; }
   }
 

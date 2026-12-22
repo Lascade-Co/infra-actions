@@ -1979,7 +1979,7 @@ describe("the production applier", () => {
     }
     const triggers = (ops: readonly PlanOp[]) => ops.filter((op) => op.action !== "report").map((op) => [op.kind, op.key, op.action, op.reason]);
     const journalOf = async (h: Awaited<ReturnType<typeof harness>>) => h.state.read(`rollout/${shop}.json`) as Promise<{
-      agents: Record<string, ApplyEnrollment>; pending?: unknown; committed?: { generation: number } } | undefined>;
+      agents: Record<string, ApplyEnrollment>; pending?: unknown; committed?: { generation: number }; retiring?: { generation: number } } | undefined>;
 
     it("an edge-only service's Worker change deploys with no agent op: the plan's Worker trigger op runs the Worker pass", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
@@ -2279,6 +2279,62 @@ describe("the production applier", () => {
           expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
           // Nothing more is due for it.
           expect(triggers((await h.planApply(sha3, edgeOnly(), edgeOnly(), { mode: "check" })).plan.ops)).toEqual([]);
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("still closing out, reverted, its revert's apply cancelled: an unrelated commit's plan withdraws it from the journal's mark", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.control.clock = true;
+          h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+          expect((await h.planApply(sha2, gone(), edgeOnly())).result!.failed.map((f) => f.op.key)).toEqual([shop]);
+          expect(await journalOf(h)).toMatchObject({ retiring: { generation: high + 1 } });
+          h.control.revokeClosingOut = 0;
+          // The revert (commit 3) is merged, but its apply is cancelled before the monitoring step: nothing runs for it.
+          // Commit 4 changes nothing in monitoring; its base is the revert, so shop looks unchanged.
+          const sha4 = "4".repeat(40);
+          h.events.length = 0;
+          const check = await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check" });
+          expect(triggers(check.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.withdraw]]);
+          expect(h.events).toEqual([]);
+          const r = await h.planApply(sha4, edgeOnly(), edgeOnly());
+          expect(r.result!.failed).toEqual([]);
+          expect(r.result!.applied.map((op) => [op.key, op.reason])).toEqual([[shop, DUE.withdraw]]);
+          // The tombstone is no longer published (the Worker withdraws its close-out on that), the slot serves on, the mark is gone.
+          expect(h.serving().config.tombstones).toEqual([]);
+          expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: high });
+          expect((await journalOf(h))!.retiring).toBeUndefined();
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
+          expect(triggers((await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check" })).plan.ops)).toEqual([]);
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("retired but cancelled before its record, then wanted again: the withdrawal records the retirement and deploys it afresh", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.state.beforeCommit = (staged) => {
+            const t = staged.get(`rollout/${shop}.json`);
+            if (t && !JSON.parse(t).committed) throw new Error("cancelled");
+          };
+          expect((await h.planApply(sha2, gone(), edgeOnly())).result!.failed.map((f) => f.op.key)).toEqual([shop]);
+          delete h.state.beforeCommit;
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 }, retiring: { generation: high + 1 } });
+          expect(await c.status(shop)).toMatchObject({ generation: null, highWater: high + 1 });
+          // The revert's apply never ran; an unrelated commit's plan finds the mark.
+          const sha4 = "4".repeat(40);
+          const r = await h.planApply(sha4, edgeOnly(), edgeOnly());
+          expect(triggers(r.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.withdraw]]);
+          expect(r.result!.failed).toEqual([]);
+          expect(r.result!.applied.map((op) => op.key)).toEqual([shop]);
+          expect(await c.status(shop)).toMatchObject({ generation: high + 2, candidate: null });
+          const j = (await journalOf(h))!;
+          expect(j.retiring).toBeUndefined();
+          expect(j.committed).toMatchObject({ generation: high + 2 });
+          expect(triggers((await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check" })).plan.ops)).toEqual([]);
           expect(h.unexpected).toEqual([]);
         });
       });

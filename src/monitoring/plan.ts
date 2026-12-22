@@ -118,6 +118,9 @@ export const SWITCHED_DUE = "resume the cohort switch an earlier run left unjour
 export const RETIRE_DUE = "retire the service from the Worker";
 /** The Worker pass's note for a retirement it read back from the Worker and recorded in the journal. */
 export const RETIRED_NOTE = "retired";
+/** A service head publishes again whose retirement stalled (the journal's write-ahead mark): its withdrawal row. */
+export const WITHDRAW_DUE = "withdraw the service's stalled retirement from the Worker";
+export const WITHDRAWN_NOTE = "withdrawn";
 /** Why a retirement's revoke did not land: the Worker was still closing out the live writer's open incident. */
 export const RETIRE_CLOSING_OUT = "the Worker's live writer is still closing out its open incident (cancel, note, resolve) " +
   "and still serves it until that drains";

@@ -559,6 +559,7 @@ describe("service rollout journal", () => {
     expect(await reader.clearRetiring({ service, generation: 9 })).toBe("not-cleared");
     expect(await reader.clearRetiring({ service, generation: 11 })).toBe("cleared");
     expect((await open(storage)).retiring.size).toBe(0);
+    expect(await reader.clearRetiring({ service, generation: 11 })).toBe("cleared");
     expect((await open(storage)).committed.get(service)).toBe(activation.hash);
     // Recording the retirement clears it too.
     const again = await open(storage);
