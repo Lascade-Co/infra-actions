@@ -2364,10 +2364,18 @@ describe("the production applier", () => {
           // Commit 4 changes nothing in monitoring; its base is the revert, so shop looks unchanged.
           const sha4 = "4".repeat(40);
           h.events.length = 0;
-          const check = await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check" });
+          // check: the same row, from the journal and the checkout only (no monitoring secret, no Worker call, no write).
+          const files = structuredClone([...h.state.files]);
+          const check = await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check", env: checkEnv });
           expect(triggers(check.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.withdraw]]);
           expect(h.events).toEqual([]);
+          expect([...h.state.files]).toEqual(files);
+          // Drift has no reviewed base: its agent plan is held as a whole, so it has no trigger row (as for every other).
+          expect(triggers((await h.planApply(sha4, edgeOnly(), undefined, { mode: "drift", env: checkEnv })).plan.ops)).toEqual([]);
+          expect(h.events).toEqual([]);
+          expect([...h.state.files]).toEqual(files);
           const r = await h.planApply(sha4, edgeOnly(), edgeOnly());
+          expect(r.ready).toEqual(check.ready);
           expect(r.result!.failed).toEqual([]);
           expect(r.result!.applied.map((op) => [op.key, op.reason])).toEqual([[shop, DUE.withdraw]]);
           // The tombstone is no longer published (the Worker withdraws its close-out on that), the slot serves on, the mark is gone.
