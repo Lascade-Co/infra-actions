@@ -811,6 +811,19 @@ describe("deployment recovery", () => {
     expect(fake.served!.upload.verifiers).toHaveLength(0);
   });
 
+  it("refuses at preflight a hostname another served service still holds, as one retiring later in the same apply would", async () => {
+    // A hostname moved in one commit from a service being retired to another: the main pass runs before the retirement's
+    // own pass, so the old owner still serves the name. The whole pass fails; once the retirement lands, a later apply deploys it.
+    fake.seed(old());
+    const config = next();
+    config.services = config.services.filter((s) => s.service === shop);
+    config.services[0]!.hosts.push(old().services.find((s) => s.service === blog)!.hosts[0]!);
+    expect(await deploy(config)).toMatchObject({ outcome: "failed", reason: "preflight" });
+    expect(puts()).toEqual([]);
+    expect((await deploy({ ...retirement(), tombstones: [{ service: blog, generation: 2 }] })).services.get(blog)?.state).toBe("revoked");
+    expect((await deploy(config)).services.get(shop)).toMatchObject({ state: "prepared", generation: 2 });
+  });
+
   it("never prunes bindings if a revoke has not been verified", async () => {
     fake.seed(old()); fake.falseOK = "revoke";
     expect((await deploy(retirement())).outcome).toBe("failed");
