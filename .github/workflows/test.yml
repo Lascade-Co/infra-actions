@@ -34,7 +34,7 @@ jobs:
       - run: npm test
       - run: npm --prefix monitoring-worker run typecheck
       - run: npm --prefix monitoring-worker test
-      # apply.yml bundles the Worker on every live apply; fail a broken bundle here first.
+      # Fail a broken Worker bundle here. apply.yml does not build it yet: nothing in this build reads it (PR 2 does).
       - run: npm --prefix monitoring-worker run bundle
       - run: npm ci --prefix ui
       - run: npm --prefix ui run typecheck

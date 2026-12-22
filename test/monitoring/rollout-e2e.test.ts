@@ -18,7 +18,9 @@ import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from
 import { installerFile, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import {
   bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, freshInstallerAccess, MONITORING_ENV, removalCleanup, removalStorage,
+  WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
+import { notConfigured } from "../../src/monitoring/index.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
@@ -1392,7 +1394,7 @@ describe("the production applier", () => {
     };
     /** One apply run: the engine's context for the approved head and base, the deps, and applier(). */
     async function run(approvedSha: string, infra: InfraConfig, base: InfraConfig, ops?: readonly PlanOp[], runEnv = env(),
-      arch: "linux-amd64" | null = "linux-amd64") {
+      arch: "linux-amd64" | null = "linux-amd64", seams: ApplierSeams = {}) {
       main = approvedSha;
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
@@ -1403,7 +1405,7 @@ describe("the production applier", () => {
       const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
       const ctx: RunContext = { mode: "apply", account, secrets: new Secrets({}), fetch, allowWrites: true, now: () => new Date(now), sleep,
         run: { approvedSha, head: infra, base }, results };
-      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, transportAvailable: true });
+      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, transportAvailable: true, ...seams });
       expect(deps.missing).toEqual([]);
       const desired = desiredOf(infra);
       // The same inputs, independently: the approved intent over the journal, the single credentialGenerations map
@@ -1466,6 +1468,27 @@ describe("the production applier", () => {
       const { MONITORING_AGENTS_ENABLED: _switch, GITHUB_SHA: _source, ...secretValues } = env();
       for (const value of Object.values(secretValues)) expect(text).not.toContain(value);
       expect(h.github.every((g) => g.startsWith("GET "))).toBe(true);
+    });
+  });
+
+  it("holds every change on a missing Worker bundle, naming it, before any write or Worker call", async () => {
+    await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+      const h = await harness(c);
+      const dir = await mkdtemp(join(tmpdir(), "infra-bundle-"));
+      try {
+        const files = structuredClone([...h.state.files]);
+        // The default uploader, over a bundle path with nothing built there (apply.yml builds none in this build).
+        const { built } = await h.run(sha, head(), head([shop, W1]), undefined, env(), "linux-amd64",
+          { uploader: undefined, bundlePath: join(dir, "worker.js") });
+        expect(built.held).toBe(notConfigured([WORKER_BUNDLE_INPUT]));
+        expect(await built.deps.approvedPlan()).toBeUndefined();
+        expect(h.events).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+        expect([...h.state.files]).toEqual(files);
+        expect(h.serving().config).toEqual(empty);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 

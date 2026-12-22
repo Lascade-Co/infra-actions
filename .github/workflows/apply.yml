@@ -96,7 +96,6 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-          npm --prefix monitoring-worker ci --no-audit --no-fund && npm --prefix monitoring-worker run bundle
 
       - name: The commit must be the head of infra's main
         env:

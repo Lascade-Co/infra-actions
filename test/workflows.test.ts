@@ -80,15 +80,14 @@ describe("test.yml", () => {
     }
   });
 
-  it("bundles the Worker after installing it, with the command apply.yml runs", async () => {
+  it("bundles the Worker after installing it, which apply.yml does not do yet", async () => {
     const all = await steps("test.yml");
     const commands = all.map((s) => s.run);
     const bundle = commands.indexOf("npm --prefix monitoring-worker run bundle");
     expect(bundle).toBeGreaterThan(commands.indexOf("npm ci --prefix monitoring-worker"));
     expect(all[bundle]!.if).toBeUndefined();
     expect(all[bundle]!["continue-on-error"]).toBeUndefined();
-    const applyBuild = (await steps("apply.yml")).find((s) => s.name === "Build")!;
-    expect(applyBuild.run).toContain("npm --prefix monitoring-worker run bundle");
+    expect(JSON.stringify(await steps("apply.yml"))).not.toContain("monitoring-worker");
   });
 
   it("runs synthetic tests on push and PR with read-only permissions and sealed output", async () => {
@@ -124,7 +123,7 @@ const monitoringSecrets = [
 ];
 
 describe("apply.yml", () => {
-  it("passes every monitoring secret and the agents switch to the Apply step only, and bundles the Worker in Build", async () => {
+  it("passes every monitoring secret and the agents switch to the Apply step only, and installs no Worker toolchain", async () => {
     const wf = await workflow("apply.yml");
     const all = wf.jobs.apply!.steps;
     const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
@@ -133,8 +132,11 @@ describe("apply.yml", () => {
     for (const s of all.filter((x) => x !== apply)) {
       expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
     }
+    // Nothing in this build reads the Worker bundle (a missing one holds the applier), so a legacy apply installs and
+    // runs none of monitoring-worker's packages or postinstall scripts. PR 2 adds the step back.
     const build = all.find((s) => s.name === "Build")!;
-    expect(build.run).toContain("npm --prefix monitoring-worker ci --no-audit --no-fund && npm --prefix monitoring-worker run bundle");
+    expect(build.run?.trim().split("\n")).toEqual(["npm ci --no-audit --no-fund", "npm run build"]);
+    expect(JSON.stringify(all)).not.toContain("monitoring-worker");
   });
 
   it("first (after the seal step) refuses unless INFRA_APPLY_ENABLED is true, before any checkout or secret", async () => {

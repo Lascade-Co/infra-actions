@@ -123,6 +123,8 @@ export interface ApplierSeams {
   remote?: (options: SshRemoteOptions) => SshRemote;
   /** Whether the agent transport is open (default: AGENT_TRANSPORT_AVAILABLE). Gates the removal's grant detach. */
   transportAvailable?: boolean;
+  /** Where the default uploader reads the built Worker module (default: WORKER_BUNDLE_PATH). */
+  bundlePath?: string;
 }
 
 /**
@@ -150,7 +152,7 @@ export const APPLIER_HELD = {
   roster: "held: Monitoring state is malformed: the rollout journals do not open for this roster",
   config: "held: the Worker configuration could not be built from desired state",
   transport: "held: MONITORING_SSH_KEY, MONITORING_KNOWN_HOSTS or the Access service token is malformed",
-  uploader: "held: the Worker uploader could not be configured (bundle, account or token)",
+  uploader: "held: the Worker uploader could not be configured (account or token)",
 } as const;
 
 /** MONITORING_CREDENTIAL_KEY: 32 random bytes as unpadded base64url (monitoring-bootstrap). Anything else is missing. */
@@ -454,7 +456,10 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
 
     let uploader = seams.uploader;
     if (!uploader) {
-      const bundle = await workerBundle(env);
+      // Read only here, on an approved apply with every other input: no other run reads it, and apply.yml does not build
+      // it. Absent, it is a named missing input that holds every agent change, never a failure.
+      const bundle = await workerBundle(env, seams.bundlePath);
+      if (!bundle) return hold(notConfigured([WORKER_BUNDLE_INPUT]));
       try {
         uploader = bundle && createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
           apiToken: value("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
@@ -1270,6 +1275,8 @@ export function transportEnrollment(
 
 /** The built Worker module (npm --prefix monitoring-worker run bundle) in the repo this code runs from. */
 export const WORKER_BUNDLE_PATH = fileURLToPath(new URL("../../monitoring-worker/dist/worker.js", import.meta.url));
+/** The bundle's name in a hold reason (notConfigured): its path in this repo. */
+export const WORKER_BUNDLE_INPUT = "monitoring-worker/dist/worker.js";
 
 /** The uploader's bundle: this repo's commit (GITHUB_SHA) and the bundled module. Undefined when either is absent. */
 export async function workerBundle(env: NodeJS.ProcessEnv, path = WORKER_BUNDLE_PATH): Promise<WorkerUploaderDeps["bundle"] | undefined> {
