@@ -57,6 +57,9 @@ interface State {
   cleared?: Pick<PendingActivation, "generation" | "hash">;
   pending?: PendingActivation;
   committed?: PendingActivation;
+  /** Write-ahead: a retirement tombstone at this generation is (about to be) published for the service and is neither
+   * recorded as landed nor verified withdrawn. A plan finds a stalled retirement of a service head publishes again here. */
+  retiring?: { generation: number };
 }
 interface Session {
   service: string;
@@ -140,7 +143,11 @@ const working = (s: State, owner: Session) => [...owner.nodes].filter((node) => 
 
 // Validate both restored and newly written records. All persisted strings are bounded ASCII.
 function validate(s: State, owner: Session) {
-  fields(s, "v", "service", "revision", "agents", "instanceIds", "transitionSha", "prior", "cleared", "pending", "committed");
+  fields(s, "v", "service", "revision", "agents", "instanceIds", "transitionSha", "prior", "cleared", "pending", "committed", "retiring");
+  if (s.retiring !== undefined) {
+    fields(s.retiring, "generation");
+    check(number(s.retiring.generation, 1));
+  }
   check(s.v === 1 && s.service === owner.service && number(s.revision, 1));
   check(Object.prototype.toString.call(s.agents) === "[object Object]");
   if (s.instanceIds === undefined) {
@@ -321,6 +328,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     }
   }
   const observed = new Map<string, ApplyEnrollment>(), committed = new Map<string, string>(), committedContent = new Map<string, string>();
+  const retiring = new Map<string, number>();
   const recordedIds = new Map<string, number>(), retainedOwners = new Map<string, Session[]>();
   for (const owner of services.values()) {
     const s = await read(owner);
@@ -337,6 +345,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     }
     if (s.committed) committed.set(s.service, s.committed.hash);
     if (s.committed?.content) committedContent.set(s.service, s.committed.content);
+    if (s.retiring) retiring.set(s.service, s.retiring.generation);
   }
 
   const journal: ActivationJournal = {
@@ -573,13 +582,44 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
         if (s.pending || !s.committed || s.committed.generation >= p.tombstone) return false;
         if (Object.values(s.agents).some(e => !retainedOnly(e))) return false;
         delete s.committed;
+        delete s.retiring;
       });
       return written ? "retired" as const : "not-retired" as const;
     } catch { return "unknown" as const; }
   }
 
+  /** Write-ahead, before a retirement's tombstone is published: mark the service retiring at that generation (a resumed
+   * retirement moves the mark up to its new tombstone). "marked" also when it already was. Never touches the Worker. */
+  async function markRetiring(input: { service: string; generation: number }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      check(owner && number(p.generation, 1));
+      await change(owner, s => {
+        if (s.retiring?.generation === p.generation) return false;
+        s.retiring = { generation: p.generation };
+      });
+      return "marked" as const;
+    } catch { return "unknown" as const; }
+  }
+
+  /** Clear a retirement mark once its withdrawal is verified on the Worker (the service serves a slot with no tombstone
+   * above it). Only the mark the caller read: a mark moved since is left for its own verification. */
+  async function clearRetiring(input: { service: string; generation: number }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      check(owner && number(p.generation, 1));
+      const written = await change(owner, s => {
+        if (s.retiring?.generation !== p.generation) return false;
+        delete s.retiring;
+      });
+      return written ? "cleared" as const : "not-cleared" as const;
+    } catch { return "unknown" as const; }
+  }
+
   return {
-    adoptSwitched, recordRetired,
+    adoptSwitched, recordRetired, markRetiring, clearRetiring,
+    /** service -> the generation of its write-ahead retirement mark (an opening snapshot). */
+    retiring: retiring as ReadonlyMap<string, number>,
     journal, inventory, observed, committed, clearSwitch,
     /** service -> serviceContent of its committed slot, where the journal recorded one (an opening snapshot). */
     committedContent: committedContent as ReadonlyMap<string, string>,

@@ -540,6 +540,45 @@ describe("service rollout journal", () => {
     expect(await after.commitEdge(readd)).toBe("committed");
   });
 
+  it("marks a retirement write-ahead before its tombstone and clears the mark when recorded or withdrawn", async () => {
+    const storage = local(), session = await open(storage);
+    await session.journal.begin(activation);
+    expect(await session.commitEdge(activation)).toBe("committed");
+    const later = await open(storage, otherSha);
+    expect(later.retiring.size).toBe(0);
+    expect(await later.markRetiring({ service, generation: 9 })).toBe("marked");
+    expect(await later.markRetiring({ service, generation: 9 })).toBe("marked");
+    expect(await later.markRetiring({ service: retired, generation: 9 })).toBe("unknown");
+    expect(await later.markRetiring({ service, generation: 0 })).toBe("unknown");
+    expect((await open(storage)).retiring).toEqual(new Map([[service, 9]]));
+    // Resumed under a higher tombstone: the mark follows it.
+    expect(await later.markRetiring({ service, generation: 11 })).toBe("marked");
+    expect((await open(storage)).retiring).toEqual(new Map([[service, 11]]));
+    // A withdrawal clears only the mark it read.
+    const reader = await open(storage);
+    expect(await reader.clearRetiring({ service, generation: 9 })).toBe("not-cleared");
+    expect(await reader.clearRetiring({ service, generation: 11 })).toBe("cleared");
+    expect((await open(storage)).retiring.size).toBe(0);
+    expect((await open(storage)).committed.get(service)).toBe(activation.hash);
+    // Recording the retirement clears it too.
+    const again = await open(storage);
+    expect(await again.markRetiring({ service, generation: 12 })).toBe("marked");
+    expect(await again.recordRetired({ service, tombstone: 12, worker: { generation: null, highWater: 12, candidate: null } })).toBe("retired");
+    expect((await open(storage)).retiring.size).toBe(0);
+  });
+
+  it("refuses a malformed retirement mark (older versions refuse the field outright: roll forward only)", async () => {
+    for (const retiring of [{ generation: 0 }, { generation: 9, extra: 1 }, { generation: "9" }]) {
+      const storage = local();
+      await (await open(storage)).journal.begin(activation);
+      await storage.transaction(async (tx) => {
+        const raw = structuredClone(await tx.get("rollout-v1")) as Record<string, unknown>;
+        await tx.put("rollout-v1", { ...raw, retiring });
+      });
+      await expect(open(storage)).rejects.toThrow();
+    }
+  });
+
   it("never records a retirement over a pending activation or a live enrollment", async () => {
     const worker = { generation: null, highWater: 9, candidate: null };
     const pending = local(), withPending = await open(pending);
