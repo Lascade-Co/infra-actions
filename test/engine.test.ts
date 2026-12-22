@@ -281,7 +281,7 @@ describe("engine: apply", () => {
     expect(reportPassed(report)).toBe(false);
   });
 
-  it("a deferred error in the plan made again after the droplet changes blocks nothing; a blocking one still stops", async () => {
+  it("a deferred error in the plan made again after the droplet changes blocks nothing (a blocking one still stops: see above)", async () => {
     const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-revocation-unrecorded", message: "contained" };
     const soft = await run("apply", { desiredDiagnostics: (n) => (n === 1 ? [] : [deferred]) });
     expect(soft.calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5", "apply firewall 0", "apply sshconfig 0"]);
