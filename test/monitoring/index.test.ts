@@ -7,7 +7,7 @@ import { Secrets } from "../../src/core/secrets.js";
 import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
 import { AgentTransportDisabledError, createMonitoringProvider, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "../../src/monitoring/index.js";
-import { AGENT_GUARD_REASON, type AgentGate } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, TRANSPORT_CLOSED_HOLD, type AgentGate } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, expected, fixture, now, shop } from "./fake-transport.js";
 
@@ -113,7 +113,9 @@ describe("the monitoring provider's agent gate", () => {
     const r = provider({ gate: open(), transport: false });
     const { observed, plan } = await r.plan();
     expect(changes(plan.ops)).toEqual([]);
-    expect(plan.ops[0]!.reason.startsWith(AGENT_GUARD_REASON)).toBe(true);
+    // A build without the transport says so, never that the switch is off.
+    expect(plan.ops[0]!.reason.startsWith(`held: ${TRANSPORT_CLOSED_HOLD}`)).toBe(true);
+    expect(plan.ops.some((op) => op.reason.includes("MONITORING_AGENTS_ENABLED is not"))).toBe(false);
     await expect(r.p.apply([install], observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
     expect(r.calls).toEqual(["inventory"]);
   });

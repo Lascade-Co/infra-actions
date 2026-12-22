@@ -92,9 +92,7 @@ export function monitoringRelevant(desired: DesiredState, review: readonly Monit
  */
 export const AGENT_TRANSPORT_AVAILABLE: boolean = true;
 
-/** Why every new installer grant is held while AGENT_TRANSPORT_AVAILABLE is false. Names the cause, never a value. */
-export const TRANSPORT_CLOSED_HOLD =
-  "the agent transport is not available in this build (MONITORING_AGENTS_ENABLED has no effect on installer grants until it ships)";
+export { TRANSPORT_CLOSED_HOLD } from "./plan.js";
 
 /** Thrown by apply when it is given a change op with no transport or no applier (a check, a drift, or an apply with an input
  * missing, where the plan holds every agent row): never a silent success. */
@@ -174,7 +172,7 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
       // The open gate: the approved agent plan, asked only when nothing holds every row (its reasons win).
       let gate: AgentGate | undefined;
       if (transport && deps.changes && !holdAll.held) gate = await deps.changes(desired, read).catch((cause: unknown) => ({ held: planUnavailable(cause) }));
-      return { ...base, inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}),
+      return { ...base, ...(transport ? {} : { transportClosed: true as const }), inventory: read.inventory, access: read.access, ...(read.holds?.size ? { holds: read.holds } : {}),
         ...(read.enrolledIn?.size ? { enrolledIn: read.enrolledIn } : {}), ...(gate ? { gate } : {}), ...holdAll };
     },
     diff: (desired, observed) => {

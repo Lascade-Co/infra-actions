@@ -87,8 +87,10 @@ export interface AgentObserved {
    * inventory entry shows (a node enrolled in two services). A hold covers each of them. */
   enrolledIn?: ReadonlyMap<string, readonly string[]>;
   /** The open agent gate of this run, when the transport is available and MONITORING_AGENTS_ENABLED is "true".
-   * Absent: every change is held behind AGENT_GUARD_REASON. */
+   * Absent: every change is held behind AGENT_GUARD_REASON (TRANSPORT_CLOSED_HOLD when transportClosed). */
   gate?: AgentGate;
+  /** This build has no agent transport (AGENT_TRANSPORT_AVAILABLE false, or the seam says so). */
+  transportClosed?: true;
 }
 
 /**
@@ -117,9 +119,12 @@ export type AgentStep = "install" | "upgrade" | "config";
 /** A heartbeat older than this is stale, never evidence of anything else. */
 export const HEARTBEAT_FRESH_MS = 5 * 60_000;
 /** Prefix of every held agent change while the rollout guard is closed: the MONITORING_AGENTS_ENABLED switch (read once
- * per run) is not "true", or (a build without it) there is no agent transport. The Cloudflare plan holds a new installer
- * grant with it too. */
-export const AGENT_GUARD_REASON = "held: rollout guard closed: the agent transport is not available in this build, or MONITORING_AGENTS_ENABLED is not \"true\"";
+ * per run) is not "true". The Cloudflare plan holds a new installer grant with it too. A build without the agent
+ * transport says TRANSPORT_CLOSED_HOLD instead. */
+export const AGENT_GUARD_REASON = "held: rollout guard closed: MONITORING_AGENTS_ENABLED is not \"true\"";
+/** Why every new installer grant and agent change is held while AGENT_TRANSPORT_AVAILABLE is false. Names the cause, never a value. */
+export const TRANSPORT_CLOSED_HOLD =
+  "the agent transport is not available in this build (MONITORING_AGENTS_ENABLED has no effect on installer grants until it ships)";
 
 const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
   !!a && !!b && a.version === b.version && a.configHash === b.configHash;
@@ -166,7 +171,8 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
   const names = new Set(desired.droplets.filter((d) => wanted(d)).map((d) => d.name));
   for (const name of inventory?.keys() ?? []) names.add(name);
   const observe = desired.account.oneuptime?.mode === "observe";
-  const guard = observe ? `${AGENT_GUARD_REASON}; oneuptime.mode observe` : AGENT_GUARD_REASON;
+  const closed = observed.transportClosed ? `held: ${TRANSPORT_CLOSED_HOLD}` : AGENT_GUARD_REASON;
+  const guard = observe ? `${closed}; oneuptime.mode observe` : closed;
   const delta = new Map(review?.map((d) => [d.node, d]));
   const cohorts = new Map<string, string[]>();
 
