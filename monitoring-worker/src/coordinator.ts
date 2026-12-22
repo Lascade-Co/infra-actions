@@ -207,6 +207,12 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
   protected stateLimit(): number { return STATE_LIMIT; }
 
   private own(name: string) { return this.ctx.id.equals(this.env.COORDINATORS.idFromName(name)); }
+  /** A retirement still closing out whose tombstone apply no longer publishes, nor any higher one for the service (it
+   * was re-added unchanged before the revoke landed): withdrawn, so the live writer announces again. */
+  private abandoned(a: Active) {
+    const c = a.closingOut;
+    if (c?.retiring && !trust(this.env).tombstones.some((t) => t.service === a.config.service && t.generation >= c.generation)) delete a.closingOut;
+  }
   private async read() { return (await this.ctx.storage.get<Snapshot>(STORAGE_KEY)) ?? snapshot(); }
   private installed(d: Deployment, deployments = trust(this.env).deployments) {
     return this.own(d.service) && deployments.some((a) => same(a, d));
@@ -405,6 +411,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       if (s.revision !== revision || generation !== (a?.config.generation ?? null) || at < (s.pipeline?.at ?? 0)) return false;
       if (!a) return true;
       if (!this.installed(a.config)) return false;
+      this.abandoned(a);
       s.pipeline = { at, healthy: batch.issues.every(isDataQuality), issues: batch.issues };
       if (hasWeb(a.config)) {
         // A minute newer than the settling margin may still be loading; it is never judged or recorded.
@@ -431,6 +438,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         suspend(s, a); delete s.active; s.revision++;
         return;
       }
+      this.abandoned(a);
       const d = a.config;
       if (a.wakeAt !== null && a.wakeAt <= now) {
         // Fix the retry once; only a lapsed retry that failed again schedules the next one.

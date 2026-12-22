@@ -2261,6 +2261,28 @@ describe("the production applier", () => {
         });
       });
 
+      it("still closing out, then reverted: the next apply stops publishing its tombstone and the service serves on", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.control.clock = true;
+          h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+          expect((await h.planApply(sha2, gone(), edgeOnly())).result!.failed.map((f) => f.op.key)).toEqual([shop]);
+          expect(h.serving().config.tombstones).toEqual([{ service: shop, generation: high + 1 }]);
+          h.events.length = 0;
+          const sha3 = "f".repeat(40);
+          const reverted = await h.planApply(sha3, edgeOnly(), gone());
+          expect(reverted.result!.failed).toEqual([]);
+          expect(workerEvents(h)).toEqual(["worker upload", "worker promote"]);
+          expect(h.serving().config.tombstones).toEqual([]);
+          expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: high });
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
+          // Nothing more is due for it.
+          expect(triggers((await h.planApply(sha3, edgeOnly(), edgeOnly(), { mode: "check" })).plan.ops)).toEqual([]);
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
       it("cancelled with its revoke lost: the row fails; the next apply resumes under a tombstone above the earlier one", async () => {
         await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
           const h = await harness(c);

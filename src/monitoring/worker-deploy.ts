@@ -571,6 +571,10 @@ class Deployment {
       if (!deployed && rollback && !committed) { refuse("uncommitted"); continue; }
       if (deployed) {
         r.generation = active.generation;
+        // A retirement published above the active slot whose revoke never landed (its live writer was still closing out),
+        // now wanted again unchanged: stop publishing its tombstone. The Worker then withdraws the close-out, and a late
+        // revoke under it can no longer land.
+        if (tombstone && tombstone.generation > active.generation) tombstones.delete(service);
         if (status?.candidate) this.withdrawing.add(service);
         if (!rollback || committed) {
           // Only a committed or no-longer-restorable version may release its prior names. A stale

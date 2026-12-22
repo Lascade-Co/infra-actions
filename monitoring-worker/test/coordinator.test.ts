@@ -728,6 +728,27 @@ it("withdraws a retirement still closing out when the same service is prepared a
   });
 });
 
+it("withdraws a retirement still closing out once its tombstone is no longer published (abandoned), not for a higher one (resumed)", async () => {
+  const withTombstone = (generation?: number) => {
+    const b = fixture([target("live")]);
+    const config = JSON.parse(b.MONITORING_CONFIG) as { tombstones: unknown[] };
+    config.tombstones = generation ? [{ service: root, generation }] : [];
+    return { ...b, MONITORING_CONFIG: JSON.stringify(config) };
+  };
+  await runtime({ bindings: fixture([target("live")]) }, async (c) => {
+    await c.activate(); await c.event(host()); await c.control("alarm"); await c.control("alarm");
+    expect((await c.command("revoke", 9)).status).toBe(409);
+    // The next apply resumes it under a higher tombstone: still closing out, and that revoke lands once drained.
+    await c.rebind(withTombstone(10));
+    await c.control("alarm", start + min);
+    expect(await c.status()).toMatchObject({ generation: 1, closingOut: { generation: 9 } });
+    // The service was re-added unchanged instead: apply stops publishing the tombstone and the writer evaluates again.
+    await c.rebind(withTombstone());
+    await c.control("alarm", start + min);
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", closingOut: null });
+  });
+});
+
 it.each(["empty", "partial"] as const)("judges a lagging newest minute only once it settles (%s on its first read)", async (first) => {
   const clock = { now: start };
   // Every other minute is %s at the first cron after it closes and complete at the next one.

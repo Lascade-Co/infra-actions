@@ -824,6 +824,22 @@ describe("deployment recovery", () => {
     expect((await deploy(config)).services.get(shop)).toMatchObject({ state: "prepared", generation: 2 });
   });
 
+  it("stops publishing a retirement's tombstone that never landed once the service is wanted again unchanged", async () => {
+    fake.seed(old()); fake.revokeClosingOut = { [shop]: Number.POSITIVE_INFINITY };
+    const slept: number[] = [];
+    expect((await deploy(retirement(), { sleep: async (ms) => { slept.push(ms); fake.now += ms; } })).services.get(shop))
+      .toMatchObject({ state: "failed", failure: "closing-out" });
+    expect(fake.config().tombstones).toEqual(retirement().tombstones);
+    // Reverted before the revoke landed: the same content is still active, so nothing is prepared, and the tombstone
+    // goes, so the Worker withdraws the close-out and a late revoke can no longer land.
+    const again = await deploy(old());
+    expect(again.services.get(shop)).toMatchObject({ state: "unchanged", generation: 1 });
+    expect(fake.config().tombstones).toEqual([]);
+    expect(puts().filter((p) => p.action !== "revoke")).toEqual([]);
+    // An earlier retirement's tombstone below the active generation stays (high-water reads on re-add).
+    expect((await deploy(old())).outcome).toBe("unchanged");
+  });
+
   it("never prunes bindings if a revoke has not been verified", async () => {
     fake.seed(old()); fake.falseOK = "revoke";
     expect((await deploy(retirement())).outcome).toBe("failed");
