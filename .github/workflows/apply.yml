@@ -12,8 +12,9 @@
 #   - the tip: the dispatched commit must be the current head of infra's main (checked again
 #     right before the apply), so a stale or out-of-order dispatch never applies an older state.
 #
-# Decision 7: the log shows counts and pass/fail only. The report stays in $RUNNER_TEMP (outside
-# the workspace), is never uploaded, cached or put in the job summary, and is deleted at the end.
+# Decision 7: the public log shows nothing of a run. Its sealed log (https://ci.lascade.com/?repo=infra-actions) has the
+# counts, pass/fail and, from the Apply step, why anything failed or was held (--sealed-log). The report stays in
+# $RUNNER_TEMP (outside the workspace), is never uploaded, cached or put in the job summary, and is deleted at the end.
 name: apply
 
 on:
@@ -197,7 +198,7 @@ jobs:
           base=()
           if [ "$HAS_BASE" = true ]; then base=(--base "$RUNNER_TEMP/infra-base"); fi
           node dist/cli.js apply "$RUNNER_TEMP/infra-head" "${base[@]}" \
-            --commit "$SHA" --out "$RUNNER_TEMP/infra-report.md"
+            --commit "$SHA" --out "$RUNNER_TEMP/infra-report.md" --sealed-log
 
       - name: Refresh the Infra UI
         if: always() && steps.fetch.outcome == 'success'

@@ -40,6 +40,8 @@
 // OUTPUT RULE (this repo is public, so are its Actions logs): stdout gets exactly one line of
 // counts and pass/fail; stderr gets at most a generic message. Names, hostnames, IPs, ids and
 // error text go only to the --out / --json files. Secrets come only from environment variables.
+// The one exception is --sealed-log: it also prints errors, failed and held rows and the request trace, names included.
+// Use it only in a step whose shell seals its output (seal-bash, seal-bash-e): that text reaches ci.lascade.com only.
 // Without --out, a failed run says only that the details were not written.
 
 import { realpathSync } from "node:fs";
@@ -47,7 +49,7 @@ import { writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { runEngine, type EngineOptions } from "./engine.js";
 import { Secrets } from "./core/secrets.js";
-import { renderDetail, renderLogLine } from "./output/index.js";
+import { renderDetail, renderLogLine, renderSealedLog } from "./output/index.js";
 import { reportPassed } from "./core/report.js";
 import { runOwners } from "./export/owners.js";
 import { runExport } from "./export/run.js";
@@ -55,7 +57,7 @@ import { runBootstrapCli } from "./monitoring/bootstrap.js";
 import { runClearSwitchCli } from "./monitoring/clear-switch-cli.js";
 
 export const USAGE =
-  "usage: infra <validate|check|apply|drift> <infra-dir> [--out <file>] [--json <file>] [--commit <sha>] [--base <dir>] [--notify <apply|drift>]";
+  "usage: infra <validate|check|apply|drift> <infra-dir> [--out <file>] [--json <file>] [--commit <sha>] [--base <dir>] [--notify <apply|drift>] [--sealed-log]";
 const COMMANDS = ["validate", "check", "apply", "drift"] as const;
 type Command = (typeof COMMANDS)[number];
 
@@ -69,6 +71,8 @@ export interface CliArgs {
   commit?: string;
   base?: string;
   notify?: "apply" | "drift";
+  /** Print the diagnostics to stdout too. Only for a step whose whole output is sealed. */
+  sealedLog?: boolean;
 }
 
 export function parseArgs(argv: readonly string[]): CliArgs | { error: string } {
@@ -76,9 +80,11 @@ export function parseArgs(argv: readonly string[]): CliArgs | { error: string } 
   if (!command || !(COMMANDS as readonly string[]).includes(command)) return { error: USAGE };
   const positional: string[] = [];
   const flags: Record<string, string> = {};
+  let sealedLog = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
-    if (a.startsWith("--")) {
+    if (a === "--sealed-log") sealedLog = true;
+    else if (a.startsWith("--")) {
       const name = a.slice(2);
       if (!["out", "json", "commit", "base", "notify"].includes(name)) return { error: `unknown option --${name}\n${USAGE}` };
       const v = rest[++i];
@@ -101,6 +107,7 @@ export function parseArgs(argv: readonly string[]): CliArgs | { error: string } 
     ...(flags.commit ? { commit: flags.commit } : {}),
     ...(flags.base ? { base: flags.base } : {}),
     ...(flags.notify ? { notify: flags.notify as "apply" | "drift" } : {}),
+    ...(sealedLog ? { sealedLog } : {}),
   };
 }
 
@@ -134,6 +141,7 @@ export async function main(argv: readonly string[], io: CliIO): Promise<number> 
       ...(args.base ? { baseDir: args.base } : {}),
       ...(args.commit ? { infraCommit: args.commit } : {}),
       ...(args.notify ? { notifyLoadFailure: args.notify } : {}),
+      ...(args.sealedLog ? { trace: true } : {}),
       env: io.env,
       fetch: io.fetch,
       ...(io.modules ? { modules: io.modules } : {}),
@@ -143,12 +151,14 @@ export async function main(argv: readonly string[], io: CliIO): Promise<number> 
     if (args.out) await writeFile(args.out, secrets.redact(renderDetail(report)));
     if (args.json) await writeFile(args.json, secrets.redact(JSON.stringify(report, null, 2)) + "\n");
     io.stdout(secrets.redact(renderLogLine(report)));
+    if (args.sealedLog) for (const line of renderSealedLog(report)) io.stdout(secrets.redact(line));
     const passed = reportPassed(report);
     if (!passed && !args.out && !args.json) io.stderr(`infra ${args.command}: details not written; pass --out <file> to see them`);
     return passed ? 0 : 1;
   } catch (e) {
     // Never print the error itself: it may name droplets or hosts. Put it in the detail file.
     const text = e instanceof Error ? `${e.name}: ${e.message}\n${e.stack ?? ""}` : String(e);
+    if (args.sealedLog) for (const line of text.split(/[\r\n]+/)) io.stdout(secrets.redact(`diag: internal error ${line}`));
     if (!args.out) {
       io.stderr(`infra ${args.command}: internal error; pass --out <file> to see the details`);
       return 1;

@@ -98,14 +98,20 @@ function harness() {
         if (state.lostUpload) throw Error("private-error-data");
         return ok({ id: next, metadata: { has_preview: false } });
       }
+      case `POST ${scripts}/deployments?force=true`:
       case `POST ${scripts}/deployments`: {
+        // Cloudflare refuses (10220) to return to a version whose secrets changed since, unless forced.
+        if (String(init.body).includes(old) && !req.endsWith("?force=true")) {
+          return Response.json({ success: false, errors: [{ code: 10220, message: "secrets have changed" }], messages: [], result: null }, { status: 400 });
+        }
         if (new Headers(init.headers).get("content-type") !== "application/json") throw Error("not JSON");
         const payload = JSON.parse(String(init.body));
         state.bodies.push(payload);
         before = serving;
         if (!state.ignorePromotion) serving = payload.versions;
         if (state.lostPromotion) throw Error("private-error-data");
-        return ok(payload);
+        // Never an echo of the request: the first live promotion landed, and its reply did not repeat it as documented.
+        return ok({ id: "00000000-0000-4000-8000-0000000000dd" });
       }
       default: throw Error("fake refused unexpected request");
     }
@@ -163,7 +169,7 @@ describe("approved Worker version transport", () => {
     await expect(uploader.staged(next)).rejects.toThrow("Monitoring Worker uploader");
     await uploader.promote(old, next);
     expect(h.state.allocations()).toEqual(allocation(old));
-    expect(h.writes()).toEqual([`POST ${scripts}/versions?bindings_inherit=strict`, `POST ${scripts}/deployments`, `POST ${scripts}/deployments`]);
+    expect(h.writes()).toEqual([`POST ${scripts}/versions?bindings_inherit=strict`, `POST ${scripts}/deployments`, `POST ${scripts}/deployments?force=true`]);
   });
 
   it.each(["wrong namespace", "migration", "split", "wrong source", "broken pin", "missing journal", "preview", "unknown binding", "redirect", "compatibility flag"])(
@@ -294,6 +300,8 @@ describe("approved Worker version transport", () => {
     await uploader.promote(next, old);
     await uploader.promote(old, next);
     expect(h.state.bodies).toEqual([next, old].map((id) => ({ strategy: "percentage", versions: allocation(id), code_update_strategy: { mode: "immediate" } })));
+    // Only the way back is forced: a new version is never pushed past Cloudflare's own checks.
+    expect(h.requests.filter((r) => r.startsWith("POST") && r.includes("/deployments"))).toEqual([`POST ${scripts}/deployments`, `POST ${scripts}/deployments?force=true`]);
     expect(h.slept).toEqual([]); // Read back at once: nothing to wait for.
   });
 

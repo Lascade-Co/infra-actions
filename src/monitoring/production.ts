@@ -46,7 +46,7 @@ import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBran
 import type { AgentArch, ReleaseManifest } from "./types.js";
 import { desiredEdgeContent, serviceContent, workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
-  ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployEvent, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
@@ -438,6 +438,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     try {
       return await build(run, { approvedSha: approvedRun.approvedSha, head: approvedRun.head, base: approvedRun.base, refs, zones, otlpOrigin, source, cf, now, hold });
     } catch (cause) {
+      ctx.trace?.(`monitoring applier not built: ${cause instanceof Error ? `${cause.name}: ${cause.message}` : "unexpected error"}`);
       return hold(applierFailed(cause));
     }
   }
@@ -599,7 +600,15 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const fence = activationFence(session.journal);
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
-      approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep, propagation };
+      approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep, propagation,
+      log: (event: DeployEvent, counts?: Record<string, number>) => ctx.trace?.(`worker pass: ${event}${counts ? ` ${JSON.stringify(counts)}` : ""}`) };
+    const traced = (pass: DeployResult) => {
+      ctx.trace?.(`worker pass: ${pass.outcome}${pass.reason ? ` (${pass.reason})` : ""}`);
+      for (const [service, r] of pass.services) {
+        ctx.trace?.(`worker pass: ${service} generation ${r.generation} ${r.state}${r.reason ?? r.failure ? ` (${r.reason ?? r.failure})` : ""}, cohort ${r.cohort.length}, held out ${r.heldOut.length}`);
+      }
+      return pass;
+    };
     const resumable = (why: string | undefined) => why === ACTIVATION_PENDING || why === SWITCH_UNJOURNALED;
     // The deployer's hold-out, minus a node held only because its service's activation is pending or its switch unjournaled (the intent gives that
     // reason only to a node in the full installer scope, and never over another): the pass may resend that activation
@@ -663,14 +672,14 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // Write-ahead: each retiring service's journal is marked before its tombstone is published; one the journal could
     // not mark is not retired in this run.
     const mark = async (service: string, generation: number) => (await session.markRetiring({ service, generation })) === "marked";
-    const worker = fence.worker(retiring.size
+    const worker = fence.worker(traced(retiring.size
       ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), async (bumped) => {
         const marked = new Set<string>();
         for (const [svc, r] of retiring) if (bumped.has(svc) && await mark(svc, r.generation)) marked.add(svc);
         return deployMain({ ...proposal, tombstones: [...retiring].filter(([svc]) => marked.has(svc))
           .map(([service, r]) => ({ service, generation: r.generation })) }, receipts);
       })
-      : await deployMain(proposal, receipts));
+      : await deployMain(proposal, receipts)));
     // A row the pass resent and the Worker now reads back active: settle it the same way (only those: a row that did not
     // land before the pass is not waited on twice).
     // A row the evidence check already refused before the pass (landed, members unproven) is not waited on twice.
@@ -696,9 +705,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         const outstanding = await session.journal.pending().then((rows) => rows.map((p) => p.service), () => undefined);
         if (!outstanding) { failed.set(service, "the journal's outstanding activations could not be read"); continue; }
         if (!await mark(service, r.generation)) { failed.set(service, "the journal could not mark the retirement before its tombstone"); continue; }
-        const pass = await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
+        const pass = traced(await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
           holdOut: new Set([...retireHold, ...outstanding]) }).deployWorker(i.source,
-          { v: 1, services: [], tombstones: [{ service, generation: r.generation }] });
+          { v: 1, services: [], tombstones: [{ service, generation: r.generation }] }));
         if (pass.outcome === "failed" || pass.outcome === "refused") {
           failed.set(service, `the Worker pass ${pass.outcome} (${pass.reason ?? pass.services.get(service)?.reason ?? pass.outcome})`);
         } else if (pass.services.get(service)?.failure === "closing-out") failed.set(service, RETIRE_CLOSING_OUT);

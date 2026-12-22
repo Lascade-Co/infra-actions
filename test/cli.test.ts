@@ -105,6 +105,19 @@ describe("cli", () => {
     expect(await readFile(out, "utf8")).toContain("shop.example.com: a revoked installer grant was re-added by hand");
   });
 
+  it("prints the reasons after the counts with --sealed-log, one prefixed line each and no secret", async () => {
+    const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", droplet: "shop.example.com",
+      message: `shop.example.com: re-added by hand\n::add-mask::${SECRETS.CF_API_TOKEN}` };
+    const { io: x, stdout } = io({ modules: fakeModules({ droplets: DROPLETS, cloudflareDiagnostics: [deferred] }).modules });
+    expect(await main(["apply", EXAMPLE_DIR, "--sealed-log"], x)).toBe(1);
+    expect(stdout[0]).toMatch(/^infra apply: FAIL /);
+    const lines = stdout.slice(1);
+    expect(lines.some((l) => l.includes("shop.example.com: re-added by hand"))).toBe(true);
+    // Nothing an API or a file says can start a line, so none can be read as a workflow command.
+    for (const l of lines) expect(l).toMatch(/^diag: [^\r\n]*$/);
+    for (const v of Object.values(SECRETS)) expect(stdout.join("\n")).not.toContain(v);
+  });
+
   it("keeps validation errors out of stdout and stderr", async () => {
     const t = await tempDir();
     try {
@@ -186,6 +199,7 @@ describe("parseArgs", () => {
     });
     // No default report path: files are written only where the command line says.
     expect(parseArgs(["apply", "infra"])).toEqual({ command: "apply", infraDir: "infra" });
+    expect(parseArgs(["apply", "infra", "--sealed-log", "--base", "before"])).toEqual({ command: "apply", infraDir: "infra", base: "before", sealedLog: true });
     expect(parseArgs(["apply", "infra", "--base", "before"])).toEqual({ command: "apply", infraDir: "infra", base: "before" });
   });
   it.each([[[]], [["plan", "x"]], [["check"]], [["check", "a", "b"]], [["check", "a", "--nope", "1"]], [["check", "a", "--out"]], [["drift", "a", "--base", "b"]], [["check", "a", "--commit", "main"]]])(

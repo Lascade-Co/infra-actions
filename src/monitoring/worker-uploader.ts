@@ -134,6 +134,16 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
       ...(body === undefined ? {} : { body }), redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
     return resultOf(response);
   }
+  /** Create a deployment: true when Cloudflare accepted it. The reply's fields are never evidence (the live API did not
+   * repeat the request as documented): the caller proves the switch by reading the active version back. `force`: only the
+   * way back to the version this run replaced, which Cloudflare otherwise refuses (10220) when a secret changed since. */
+  async function deploy(body: string, force: boolean): Promise<boolean> {
+    const response = await fetch(`${base}${script}/deployments${force ? "?force=true" : ""}`, { method: "POST",
+      headers: { authorization: `Bearer ${apiToken}`, accept: "application/json", "content-type": "application/json" },
+      body, redirect: "manual", signal: AbortSignal.timeout(REQUEST_MS) });
+    await response.body?.cancel().catch(() => undefined);
+    return response.ok && !response.redirected;
+  }
   async function privateWorker() {
     // Public workers.dev and preview URLs would expose an unreviewed version.
     const w = await request(`/workers/${WORKER}`);
@@ -302,8 +312,7 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
         const body = JSON.stringify({ strategy: "percentage", versions: [{ percentage: 100, version_id: id }],
           code_update_strategy: { mode: "immediate" } });
         propagation.open();
-        const result = await request(`${script}/deployments`, body);
-        confirmed = result.strategy === "percentage" && allocation(result.versions) === id;
+        confirmed = await deploy(body, id === p.prior.version.versionId);
       } catch { /* Still perform the read-back below. */ }
       // The list can lag the POST: the predecessor (or a failed read) is read again within the window, only when the
       // POST itself was confirmed. Any third version is a real disagreement.
