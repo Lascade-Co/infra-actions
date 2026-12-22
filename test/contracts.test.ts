@@ -41,7 +41,7 @@ describe("contracts", () => {
     };
     const m = createModules(ctx);
     expect(m.droplets.module).toBe("droplets");
-    expect(m.providers.map((p) => p.module)).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig"]);
+    expect(m.providers.map((p) => p.module)).toEqual(["firewall", "cloudflare", "workers", "oneuptime", "sshconfig"]);
   });
 
   it("the droplet file example in README.md is valid", async () => {

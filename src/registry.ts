@@ -11,6 +11,7 @@ import { renderTelegram, sendTelegram } from "./output/index.js";
 import type { Snapshot } from "./snapshot/index.js";
 import { writeSnapshot, type SnapshotWriteResult } from "./snapshot/write.js";
 import { createSshConfigProvider } from "./sshconfig/index.js";
+import { createWorkersProvider } from "./workers/index.js";
 
 export interface Checks {
   checkConfig: typeof checkConfig;
@@ -29,8 +30,9 @@ export interface Modules {
   /**
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
-   * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
-   * inside it policies before the monitors that page them), sshconfig (last).
+   * before any route is published), cloudflare (needs the droplets' IPs), workers (its droplet
+   * callers need the IPs too), oneuptime (sites exist; inside it policies before the monitors that
+   * page them), sshconfig (last).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -53,6 +55,7 @@ export function createModules(ctx: RunContext): Modules {
     providers: [
       createFirewallProvider(ctx),
       createCloudflareProvider(ctx),
+      createWorkersProvider(ctx),
       createOneUptimeProvider(ctx),
       createSshConfigProvider(ctx),
     ] as Array<Provider<unknown>>,
