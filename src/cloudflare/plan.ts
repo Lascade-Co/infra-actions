@@ -21,10 +21,11 @@ import {
   WEB_APP_PREFIX,
   WEB_EXCEPTION_APP_PREFIX,
 } from "../core/constants.js";
-import { pathUnder, resolvePeople, type DesiredAccess, type DesiredDroplet, type DesiredState, type DesiredWeb } from "../core/desired.js";
+import { pathUnder, type DesiredAccess, type DesiredDroplet, type DesiredState, type DesiredWeb } from "../core/desired.js";
 import type { AccountConfig, EnvName, Who } from "../core/model.js";
 import { flattenName } from "../core/naming.js";
-import { canonicalCidr, normPath } from "../core/values.js";
+import { normPath } from "../core/values.js";
+import { dropletCallerAddresses, resolvedWho, unknownTokenProblem } from "../core/who.js";
 import {
   type AppBody,
   appBody,
@@ -1124,15 +1125,6 @@ export function planWeb(
   for (const d of drops) if (d.site) sitesCfg[lc(d.name)] = d.site;
   // Droplet callers (decision 39) name droplet files: every file, whatever its region or zone.
   const dropletFiles = new Map(drops.flatMap((d) => (d.dd ? [[d.dd.name, d.dd] as const] : [])));
-  /** An address DigitalOcean reports, canonical; undefined when there is none or it doesn't parse. */
-  const addr = (v: string | undefined): string | undefined => {
-    if (!v) return undefined;
-    try {
-      return canonicalCidr(v);
-    } catch {
-      return undefined;
-    }
-  };
   const callerWarned = new Set<string>();
   const hostnamesOf = (n: string) => sitesCfg[n]?.extraHostnames ?? [];
 
@@ -1347,18 +1339,12 @@ export function planWeb(
     // before a gating app.
     let callerPending = false;
     const resolve = (a: DesiredAccess): ResolvedWho | string => {
-      const unknown = [...new Set(a.who.flatMap((w) => (w.kind === "token" && !cfg.serviceTokens[w.name] ? [w.name] : [])))];
-      if (unknown.length) return `service token ${unknown.join(", ")} is not in account.cloudflare.service_tokens`;
+      const unknown = unknownTokenProblem(cfg.serviceTokens, a);
+      if (unknown) return unknown;
       const callers = callerAddresses(a);
       // A list left with nobody (its only callers have no address) is still built: accessPolicies
       // makes it Block everyone, which closes the path and takes a dead caller's address out.
-      return {
-        everyone: a.everyone,
-        staff: a.who.some((w) => w.kind === "staff"),
-        emails: resolvePeople(cfg.account, a.who),
-        ips: [...new Set([...a.who.flatMap((w) => (w.kind === "ip" ? [canonicalCidr(w.cidr)] : [])), ...callers.ips])].sort(),
-        tokenIds: [...new Set(a.who.flatMap((w) => (w.kind === "token" ? [lc(cfg.serviceTokens[w.name])] : [])))].sort(),
-      };
+      return resolvedWho(cfg.account, cfg.serviceTokens, a, callers.ips);
     };
     /**
      * The public addresses of a rule's droplet callers (decision 39): IPv4 /32 and, when DigitalOcean
@@ -1372,25 +1358,17 @@ export function planWeb(
         if (w.kind !== "droplet") continue;
         const dd = dropletFiles.get(w.name);
         if (!dd) continue;
-        if (dd.status === "create") {
-          callerPending = true;
-          ips.push(KNOWN_AFTER_CREATE);
-          continue;
-        }
-        const v4 = dd.status === "exists" ? addr(dd.observed?.publicIpv4) : undefined;
-        if (!v4) {
-          const why =
-            dd.status === "missing" ? "its droplet does not exist" : dd.status === "conflict" ? "several droplets have that name" : "DigitalOcean reports no public IPv4 for it";
-          const msg = `${c.name}: web.access "${a.path}": droplet caller ${w.name} has no public address (${why}); it is left out of the bypass`;
+        const found = dropletCallerAddresses(dd);
+        if ("why" in found) {
+          const msg = `${c.name}: web.access "${a.path}": droplet caller ${w.name} has no public address (${found.why}); it is left out of the bypass`;
           if (!callerWarned.has(msg)) {
             callerWarned.add(msg);
             out.warn(msg, c.name);
           }
           continue;
         }
-        ips.push(v4);
-        const v6 = addr(dd.observed?.publicIpv6);
-        if (v6) ips.push(v6);
+        callerPending ||= found.pending;
+        ips.push(...found.ips);
       }
       return { ips };
     };

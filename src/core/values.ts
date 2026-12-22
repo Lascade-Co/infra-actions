@@ -1,5 +1,5 @@
-// Pure parsers for values inside droplet files: ports, CIDRs, paths, `who` entries.
-// Each throws ValueError with a message that names what was wrong (never the file:
+// Pure parsers for values inside droplet and Worker files: ports, CIDRs, paths, `who` entries,
+// access rules and who-lists. A parser throws ValueError with a message that names what was wrong (never the file:
 // the loader adds the file and path).
 
 import type { DesiredAccess } from "./desired.js";

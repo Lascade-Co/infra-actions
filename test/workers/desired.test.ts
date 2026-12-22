@@ -97,7 +97,7 @@ describe("resolveWorkerWho", () => {
     ["token:no-such-token", "no-such-token"],
     ["token:constructor", "constructor"],
     ["droplet:db.example.com", "public IPv4"],
-    ["droplet:worker.example.com", "worker.example.com"],
+    ["droplet:worker.example.com", "worker.example.com has no public address (its droplet does not exist)"],
     ["droplet:tools.example.net", "several droplets"],
     ["droplet:nofile.example.com", "no droplet file"],
   ])("reports %s as a problem rather than leaving it out", (who, text) => {

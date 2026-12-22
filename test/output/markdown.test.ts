@@ -55,6 +55,18 @@ describe("renderPrComment", () => {
     expect(md.indexOf("- **create** Cloudflare worker-domain `www.example.com`")).toBeGreaterThan(at);
   });
 
+  it("lists a frozen Worker's op in the frozen section, not among the changes", () => {
+    const domain = op({ module: "workers", kind: "worker-domain", key: "www.example.com", worker: "site-web" });
+    const r = checkReport();
+    r.plans = [...r.plans, freezeOps({ module: "workers", ops: [domain], unchanged: 0, diagnostics: [] }, new Set(), new Set(["site-web"]))];
+    const md = renderPrComment(r);
+    const frozen = md.indexOf("<details><summary>Frozen droplets and Workers: changes shown, never applied (2)</summary>");
+    expect(frozen).toBeGreaterThan(md.indexOf("### Changes the apply will make (7)"));
+    expect(md.indexOf("worker-domain `www.example.com`: frozen Worker, would create: test")).toBeGreaterThan(frozen);
+    expect(count(md, "worker-domain `www.example.com`")).toBe(1);
+    expect(md).not.toContain("#### Worker site-web");
+  });
+
   it("lists the tunnel routes to delete under their own heading, before the other changes (decision 37)", () => {
     const gone = op({
       kind: "tunnel-ingress",

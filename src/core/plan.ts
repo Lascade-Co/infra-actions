@@ -56,7 +56,7 @@ export type ResourceKind =
 /**
  * - create / update / delete: apply performs it.
  * - report: shown in the plan, never performed (firewall rules for droplets that did not opt in,
- *   changes for a frozen droplet, anything the tool may not touch).
+ *   changes for a frozen droplet or Worker, anything the tool may not touch).
  */
 export type Action = "create" | "update" | "delete" | "report";
 
@@ -126,7 +126,7 @@ export interface ApplyResult {
   module: ModuleName;
   applied: PlanOp[];
   failed: OpFailure[];
-  /** Ops not performed: report ops, frozen droplets, steps after a failure... */
+  /** Ops not performed: report ops, frozen droplets and Workers, steps after a failure... */
   skipped: Array<{ op: PlanOp; reason: string }>;
 }
 
