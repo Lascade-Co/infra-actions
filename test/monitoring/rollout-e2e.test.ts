@@ -1846,6 +1846,53 @@ describe("the production applier", () => {
       });
     });
 
+    it("every node opts out, the retirement stalls closing out, then they opt back in: the whole plan is held; opted out again, it retires and a re-add starts fresh", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        expect((await h.planApply(sha, head(), head(names))).result!.failed).toEqual([]);
+        const high = (await c.status(shop)).highWater;
+        h.control.clock = true;
+        h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+        await h.planApply(sha2, head(names), head());
+        const rollout = () => h.state.read(`rollout/${shop}.json`) as Promise<{ retiring?: unknown; agents: Record<string, { cleanup?: string }> }>;
+        expect(await rollout()).toMatchObject({ retiring: { generation: high + 1 }, agents: { [shop]: { cleanup: "quiescing" } } });
+        h.control.revokeClosingOut = 0;
+        // Opted back in: the root's removal has begun (its counter bumped, its cleanup "quiescing"), so the agent intent
+        // holds the whole monitoring plan ("re-opted-in agent cleanup needs independent reconciliation"). No row, no
+        // withdrawal: the service keeps its tombstone and its writer, and the journal its mark.
+        h.events.length = 0;
+        const back = await h.planApply("3".repeat(40), head(), head(names));
+        expect(back.plan.ops).toEqual([]);
+        expect(back.result).toBeUndefined();
+        expect(h.events.filter((e) => e.startsWith("worker"))).toEqual([]);
+        expect(h.serving().config.tombstones).toEqual([{ service: shop, generation: high + 1 }]);
+        expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: high });
+        expect(await rollout()).toMatchObject({ retiring: { generation: high + 1 } });
+        // The runbook's way out: opt them out again and let the retirement land, then opt them in again.
+        const out = await h.planApply("4".repeat(40), head(names), head());
+        expect(out.result!.failed).toEqual([]);
+        expect(out.result!.applied.map((op) => op.key).sort()).toEqual([...names].sort());
+        expect(await c.status(shop)).toMatchObject({ generation: null, candidate: null });
+        // Its removals finished under a fresh tombstone; the journal still holds the receipt and that retirement's mark,
+        // which the follow-up row records.
+        expect(await rollout()).toMatchObject({ retiring: { generation: high + 2 } });
+        const recorded = await h.planApply("6".repeat(40), head(names), head(names));
+        expect(recorded.plan.ops.map((op) => [op.kind, op.key, op.action, op.reason])).toEqual([["monitoring-worker", shop, "update", DUE.retire]]);
+        expect(recorded.result!.failed).toEqual([]);
+        expect((await rollout()).retiring).toBeUndefined();
+        expect((await rollout() as { committed?: unknown }).committed).toBeUndefined();
+        // Opted in again now, it starts fresh: no withdrawal (no mark), only the first installs, which wait on the
+        // Cloudflare plan re-attaching each node's installer grant (this harness runs no Cloudflare plan), then deploy a
+        // first generation above the tombstone (see the edge-only re-add).
+        const again = await h.planApply("5".repeat(40), head(), head(names), { mode: "check" });
+        expect(again.plan.ops.map((op) => [op.kind, op.key, op.action])).toEqual([
+          ["agent-installation", shop, "report"], ["agent-installation", W1, "report"]]);
+        expect(again.plan.ops.every((op) => op.reason.includes("it installs in the apply whose Cloudflare plan attaches the grant"))).toBe(true);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
     it("with the switch not \"true\": no change op, every row held behind the guard, and a forged op connects nowhere", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);

@@ -304,6 +304,13 @@ served slot, no tombstone above it) and clears the mark; the row is applied only
 after all, apply records it first and deploys the service again in the same run. A failed row reads "not withdrawn:
 <why>; the next apply withdraws it again from the journal's mark".
 
+This holds for an edge-only service. A service with agent nodes cannot be withdrawn this way once its nodes' removals
+have begun (their counters are bumped and the root's cleanup has started). Opting those nodes in again then holds the
+whole monitoring plan ("re-opted-in agent cleanup needs independent reconciliation"), and the plan shows no monitoring
+row for it at all: no withdrawal, no install. The service keeps its tombstone, and its live writer stays closing out.
+Opt the nodes out again, let the retirement land and the removals finish, let the next apply record the retirement,
+then opt them in again: they install afresh under a new first generation.
+
 A service with agent nodes is retired the same way, from its nodes' removals. While its retirement has not landed, no
 node of it is cut off or uninstalled. The root's row says "cleanup pending: the service root's removal retires the
 service", and the run's removals stop there, as after any failed removal. A node whose removal comes before the root's
