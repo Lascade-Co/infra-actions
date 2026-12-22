@@ -226,7 +226,7 @@ Traces stay off during the pilot. A node with traces on is held.
 | What you see | What to do |
 |---|---|
 | `Cause: the installer inventory could not be read (...); its links are kept, not dropped. Fix: restore the read (INFRA_GH_TOKEN, the monitoring-state branch, or the Cloudflare token's Access policy read) and re-run.` | Do what the message says, then re-run. Apply keeps the existing installer links meanwhile. |
-| A node held after an attach, with a reason about saving its record | The attach worked but the record did not save. Remove the grant in the Access dashboard. The next apply attaches it again and records it. |
+| A node held with "attached without its record in Monitoring state" | The node's SSH app carries an `infra-monitoring` grant that Monitoring state has no record of: an attach worked but its record did not save, or someone added the grant by hand. Remove the grant in the Access dashboard. The next apply attaches it again and records it. Meanwhile the node's agent changes stay held, and people and group changes on its SSH app, revocations included, still go through with the grant left exactly as it is. Only when the app is in some other shape (the grant not last, or another link next to it) is the app held as a whole until you clean it up. |
 | Nodes held because no installer policy was found, or several | Apply finds the policy itself: the one reusable account Access policy whose only rule is the `infra-monitoring` service token. Make sure exactly one exists. Do not create a second. |
 | A node held as a replacement | See "Removing a node and replacement nodes". |
 

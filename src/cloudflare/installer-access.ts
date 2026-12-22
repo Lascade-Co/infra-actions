@@ -25,10 +25,18 @@ export interface InstallerAuthority {
   revoked: boolean;
   frozen: boolean;
   policy: AccessPolicy;
-  /** A held record's keep row: people and group writes may proceed with the link exactly as observed (kept, or kept
-   * absent). It never authorizes an attachment, a detach or an adoption. */
+  /** A keep row (a held record's, a revoked node's or an unrecorded link's): people and group writes may proceed with
+   * the link exactly as observed (kept, or kept absent). It never authorizes an attachment, a detach or an adoption. */
   held?: true;
 }
+/**
+ * The keep row of an unrecorded link that is verifiably the installer policy alone on the node's one app (its gate
+ * row): people and group writes on that app proceed with the link kept exactly as observed. It never authorizes an
+ * attach, a detach or an adoption (held), and no record is ever written from it. Undefined otherwise: the plan then
+ * quarantines the app.
+ */
+export const unrecordedKeep = (gate: InstallerAuthority | undefined): InstallerAuthority | undefined => gate && { ...gate, held: true };
+
 /** Must read current approval, ownership, emergency state and account policy, not a cached row. */
 export type ReadInstaller = (node: string) => Promise<InstallerAuthority | undefined>;
 export interface InstallerBinding {
@@ -226,8 +234,18 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
     }
     return manual("emergency revocation; access is not recreated");
   }
-  // Never adopted by shape: a person removes it, then a later apply attaches and records it.
-  if (cfg.installerUnrecorded?.has(node)) return manual("attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it");
+  // Never adopted by shape: a person removes it, then a later apply attaches and records it. Meanwhile it never blocks
+  // people and group changes on the app: when the link is verifiably the installer policy alone, they proceed with the
+  // link left exactly as it is (never adopted, removed or recorded). Only an app whose shape proves less is quarantined.
+  if (cfg.installerUnrecorded?.has(node)) {
+    const unrecorded = "attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it";
+    const keep = unrecordedKeep(cfg.installerUnrecorded.get(node));
+    if (keep && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      return { binding: binding(keep, apps[0]!, true),
+        note: `${INSTALLER_TOKEN} held: ${unrecorded}; its link is kept as it is (pending manual cleanup); people and group changes proceed` };
+    }
+    return manual(unrecorded);
+  }
   const heldRecord = cfg.installerHeldRecords?.get(node);
   if (heldRecord) {
     // A held record (a removal detaching, or a record that does not match) never blocks people and group changes on the

@@ -127,7 +127,8 @@ export interface Cfg {
   installerRevokedKeep?: ReadonlyMap<string, InstallerAuthority>;
   /**
    * Nodes whose SSH app carries an installer link with no record in Monitoring state: held, never adopted. The
-   * row (when the link is verifiably the installer policy alone) only lets the gate check prove the rest of the app.
+   * row (when the link is verifiably the installer policy alone) lets the gate check prove the rest of the app, and
+   * its keep row (unrecordedKeep) lets people and group writes proceed with the link left exactly as it is.
    */
   installerUnrecorded?: ReadonlyMap<string, InstallerAuthority | undefined>;
   /**

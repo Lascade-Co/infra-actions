@@ -17,7 +17,7 @@ import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
 import { freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
 import { StateBranchError, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
-import { desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
+import { apiPolicyDefaults, desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
 
 const A = "a.example.com", SSH_A = "ssh-a.example.com", B = "b.example.com", SSH_B = "ssh-b.example.com";
 const INSTALLER = "00000000-0000-4000-8000-0000000001aa";
@@ -454,6 +454,86 @@ describe("installer grants: emergency revocation", () => {
     expect((await back.apply()).failed).toEqual([]);
     expect(linked(revoked.f)).toBe(true);
     expect(revoked.state.record(A)).toMatchObject({ attached: true, revoked: false });
+  });
+});
+
+describe("installer grants: an unrecorded link never blocks people changes", () => {
+  /** A people revocation on A's SSH app with an unrecorded installer link: it applies, the link stays exactly as it is,
+   * nothing is recorded, the node's monitoring stays held and no run-wide error is raised. */
+  async function revokePeople(f: FakeCloudflare, state: MemState, o: Opts) {
+    const link = structuredClone(live(f).policies!.find((p) => p.id === POLICY));
+    expect(link).toBeDefined();
+    const files = structuredClone([...state.files]);
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    f.ssh[A] = ["dev@example.com"]; // admins removed: a revocation of people's access
+    const r = await run(f, state, o);
+    expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+    expect(notes(r.plan)).toMatch(/attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it; its link is kept as it is .*people and group changes proceed/);
+    expect(r.observed.installer?.view?.unrecorded.has(A)).toBe(true);
+    const [op] = ssh(r.ready);
+    expect(ssh(r.ready)).toHaveLength(1);
+    expect(op!.ids?.["installerAttach"]).toBeUndefined();
+    // The keep row never authorizes an attach (which would record the link): the same write turned into one is refused.
+    const forged = await run(f, state, o);
+    const [attach] = ssh(forged.ready);
+    attach!.ids = { ...attach!.ids, installerAttach: POLICY };
+    forged.ready.splice(0, forged.ready.length, attach!);
+    expect((await forged.apply()).failed.map((x) => x.op)).toEqual([attach]);
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    expect((await r.apply()).failed).toEqual([]);
+    const policies = JSON.stringify(live(f).policies);
+    expect(policies).toContain("dev@example.com");
+    expect(policies).not.toContain("admin@example.com");
+    // The link itself is untouched: never adopted (no record), never removed, never treated as independent.
+    expect(live(f).policies!.filter((p) => p.id === POLICY)).toEqual([link]);
+    expect([...state.files]).toEqual(files);
+    const view = r.observed.installer!.view!;
+    expect(view.revoked.has(A)).toBe(false);
+    expect(installerAccess(view, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.unrecorded });
+    // And the next run converges: nothing left to change, still held, still no error.
+    const again = await run(f, state, o);
+    expect(ssh(again.ready)).toEqual([]);
+    expect(again.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+  }
+
+  it("after a record write that failed right after the attach", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    state.failPut = (p) => p === installerFile(A);
+    expect((await (await run(f, state)).apply()).failed.map((x) => x.error)).toEqual([ATTACH_UNRECORDED]);
+    state.failPut = undefined;
+    expect([linked(f), state.record(A)]).toEqual([true, undefined]);
+    await revokePeople(f, state, {});
+  });
+
+  it.each([
+    ["the switch off", { rollout: false }],
+    ["the agent transport closed (this build)", { transport: false }],
+  ] as const)("after a link added by hand before the opt-in, with %s", async (_, o) => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const app = live(f);
+    app.policies = [...app.policies!, { ...apiPolicyDefaults(), ...structuredClone(f.reusablePolicies[POLICY]), precedence: app.policies!.length + 1 }];
+    await revokePeople(f, state, o);
+  });
+
+  it("an unrecorded link that is not provably the installer policy alone still quarantines the app", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const app = live(f);
+    // Not last: the app is not in the shape a recorded attachment leaves, so the rest of it proves nothing.
+    app.policies = [{ ...apiPolicyDefaults(), ...structuredClone(f.reusablePolicies[POLICY]), precedence: 1 },
+      ...app.policies!.map((p, i) => ({ ...p, precedence: i + 2 }))];
+    f.ssh[A] = ["dev@example.com"];
+    const r = await run(f, state);
+    expect(ssh(r.ready)).toEqual([]);
+    expect(notes(r.plan)).toMatch(/attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it; pending manual cleanup/);
+    expect((await r.apply()).failed).toEqual([]);
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    expect(state.files.size).toBe(0);
   });
 });
 

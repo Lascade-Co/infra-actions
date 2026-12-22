@@ -9,7 +9,7 @@ import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import { StateBranchError, type StateBranch } from "../monitoring/state-branch.js";
 import { applyOps } from "./apply.js";
 import { CfClient } from "./client.js";
-import type { ReadInstaller } from "./installer-access.js";
+import { unrecordedKeep, type ReadInstaller } from "./installer-access.js";
 import { attachmentGone, installerView, RECORD_HOLDS } from "./installer-inventory.js";
 import { toOps } from "./ops.js";
 import { PHASE } from "./ops.js";
@@ -165,7 +165,7 @@ function installerDiagnostics(inst: InstallerObserved | undefined): Diagnostic[]
 /**
  * The trusted row a protected write is checked against (checkInstallerWrite), rebuilt from a fresh read: the
  * node's record, every Access app and the account's reusable policies, classified exactly as the plan was.
- * Undefined for a revoked, unrecorded or held-record node, or one with no row.
+ * Undefined for a node with no row; a revoked, unrecorded or held-record node gets its keep row (or none).
  */
 export function createReadInstaller(
   state: Pick<StateBranch, "read"> | undefined,
@@ -180,7 +180,8 @@ export function createReadInstaller(
       zoneNames: scope.zoneNames, droplets: scope.droplets.filter((d) => d.name === node) });
     // A revoked node authorizes only a people write that keeps the link absent (its keep row, never an attach).
     if (view.revoked.has(node)) return view.revokedKeep.get(node);
-    if (view.unrecorded.has(node)) return undefined;
+    // An unrecorded link authorizes only a people write that keeps it exactly as observed (its keep row, never an attach).
+    if (view.unrecorded.has(node)) return unrecordedKeep(view.unrecorded.get(node));
     // A held record authorizes only a people write that keeps the link as observed (its keep row, never an attach).
     if (view.heldRecords.has(node)) return view.heldRecords.get(node)!.keep;
     return view.inventory.get(node);

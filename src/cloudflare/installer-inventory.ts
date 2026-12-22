@@ -47,7 +47,8 @@ export interface InstallerView {
   /** Records whose attachment was found gone this read, as read: apply marks each revoked. */
   newlyRevoked: Map<string, InstallerRecord>;
   /** Nodes whose SSH app carries an installer link with no record. The row, when the link is verifiably the
-   * installer policy alone on the node's one app, lets the plan prove the remaining gate (never inventory). */
+   * installer policy alone on the node's one app, lets the plan prove the remaining gate (never inventory); its
+   * keep row (unrecordedKeep) lets people and group writes proceed with the link left exactly as it is. */
   unrecorded: Map<string, InstallerAuthority | undefined>;
   /** Records of a node whose name maps to no SSH hostname under the account's zones. */
   unmapped: Set<string>;
