@@ -668,6 +668,35 @@ async function minuteByMinute(c: Parameters<Parameters<typeof runtime>[1]>[0], c
 
 const reasons = (calls: { kind: string; reason?: string }[]) => calls.flatMap((e) => e.kind === "note" ? [e.reason] : []);
 
+it("retiring a live edge-only service freezes its open incident: the revoke suspends the live writer, which calls OneUptime no more", async () => {
+  // What apply's retirement of an edge-only service relies on (the deployer's tombstone and revoke): no close-out of its own.
+  const clock = { now: start };
+  const t = flappingWeb();
+  delete t.nodes[0]!.version;
+  const failing = (_m: number, host: string): Groups => host !== root ? [] : [[503, 20], [200, 1]];
+  await runtime({ bindings: fixture([t]), analytics: lagging(clock, failing, () => [], () => 0) }, async (c) => {
+    await c.prepare();
+    expect((await c.command("activate", 1, root, [])).status).toBe(200);
+    const minutes = async (from: number, to: number) => {
+      for (let i = from; i <= to; i++) {
+        clock.now = start + i * min;
+        await c.control("cron", clock.now);
+        let wake = await c.control("wake", clock.now);
+        for (let n = 0; wake !== null && wake <= clock.now && n < 12; n++) wake = await c.control("alarm", clock.now);
+      }
+    };
+    await minutes(1, 8);
+    expect(c.calls.map((e) => e.kind)).toContain("open");
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", activeSeverity: expect.any(String) });
+    const sent = c.calls.length;
+    expect((await c.command("revoke", 9)).status).toBe(200);
+    expect(await c.status()).toMatchObject({ generation: null, candidate: null, highWater: 9, suspended: true });
+    // The incident stays as it is in OneUptime: nothing resolves or pages it from here.
+    await minutes(9, 20);
+    expect(c.calls.length).toBe(sent);
+  });
+});
+
 it.each(["empty", "partial"] as const)("judges a lagging newest minute only once it settles (%s on its first read)", async (first) => {
   const clock = { now: start };
   // Every other minute is %s at the first cron after it closes and complete at the next one.
