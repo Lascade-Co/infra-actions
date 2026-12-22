@@ -356,6 +356,10 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
       if (!installer || !view || !planned) result = await applyCloudflare(ctx, ops, observed);
       else {
         const cf = cloudflareClient(ctx);
+        // State that cannot be opened here is not contained like a failed record write: with no fresh record read there is
+        // no trusted row for any node (the plan-time rows are never trusted for a protected write), so every protected
+        // write is refused (a blocking failed op) and nothing attaches; the newly revoked nodes are deferred errors as
+        // below. In production this cannot happen once observe opened the branch: the opener returns that same branch.
         const state = await installer.state().catch(() => undefined);
         // Q1: a revocation that cannot be recorded holds only its node. None of its installer link or record writes
         // is made (the plan treats it as revoked already, so none attaches); every other op, people and group

@@ -110,6 +110,8 @@ interface Opts {
   edge?: string[];
   /** The run's installer read, shared with the monitoring inventory (CloudflareInstallerDeps.share). */
   share?: InstallerReadShare;
+  /** Monitoring state opens for observe, then rejects from the given call on (a reader that fails at apply time). */
+  stateRejectsFrom?: number;
 }
 
 /** Observe, plan (frozen as the engine does) and, on request, apply through the production provider. */
@@ -128,7 +130,11 @@ async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {})
   }
   const ctx: RunContext = { ...testContext(f, acct, !o.check), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.run ?? true ? { run: approvedRun } : {}) };
   let stateCalls = 0;
-  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, transportAvailable: o.transport ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; },
+  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, transportAvailable: o.transport ?? true, state: async () => {
+    stateCalls++;
+    if (o.stateRejectsFrom !== undefined && stateCalls >= o.stateRejectsFrom) throw new StateBranchError("unknown", "synthetic: the branch could not be read");
+    return "state" in o ? o.state : state;
+  },
     ...(o.missing ? { missing: o.missing } : {}), ...(o.share ? { share: o.share } : {}) };
   const provider = createCloudflareProvider(ctx, o.deps === false ? {} : { installer: deps });
   const observed: CloudflareObserved = await provider.observe(desired);
@@ -479,6 +485,31 @@ describe("installer grants: emergency revocation", () => {
     expect(done.diagnostics).toBeUndefined();
     expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
     expect(linked(f)).toBe(false);
+  });
+
+  it("Monitoring state that opens for the plan but not at apply time: nothing attaches, the revocation is a deferred error, and protected writes are refused (blocking)", async () => {
+    // Not contained like a failed record write, by design: with no fresh record read there is no trusted row for any
+    // node, and the plan-time rows are never trusted for a protected write. The production opener caches the branch
+    // observe opened (stateOpener), so apply's state() returns that same branch: this path needs a reader that fails
+    // only after succeeding, which production does not have.
+    const { f, state } = await attached(B);
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    f.ssh[A] = ["dev@example.com"];
+    f.ssh[B] = ["dev@example.com"];
+    const r = await run(f, state, { want: [A, B], stateRejectsFrom: 2 });
+    expect([...r.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    const files = structuredClone([...state.files]);
+    const before = { a: structuredClone(live(f)), b: structuredClone(live(f, SSH_B)) };
+    const res = await r.apply();
+    expect(r.stateCalls()).toBe(2);
+    // The revocation is contained as Q1 says (a deferred error naming A).
+    expect(res.diagnostics).toEqual([expect.objectContaining({ deferred: true, code: "cloudflare-revocation-unrecorded", droplet: A })]);
+    // Both protected people writes are refused: no trusted row without the records. A failed op stops the modules after it.
+    expect(res.failed.map((x) => x.error)).toEqual([expect.stringMatching(/^monitoring installer write held/), expect.stringMatching(/^monitoring installer write held/)]);
+    expect(live(f)).toEqual(before.a);
+    expect(live(f, SSH_B)).toEqual(before.b);
+    expect(linked(f, SSH_B)).toBe(true);
+    expect([...state.files]).toEqual(files);
   });
 
   it("apply's own detach (a detaching record) is never an emergency revocation; removal completes by deleting the record, and a re-opt-in attaches afresh", async () => {
