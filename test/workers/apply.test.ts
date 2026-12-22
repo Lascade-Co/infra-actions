@@ -51,16 +51,16 @@ describe("applyWorkers", () => {
   it("logins first, then the hostname, each with its own token and the body as planned", async () => {
     const f = new FakeWorkers();
     // Out of phase order on purpose; within a phase the given order is kept.
-    const ops = [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("access-app", `${HOST}/admin`, { phase: PHASE.open }), make("access-app", HOST)];
+    const ops = [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("access-app", `${HOST}/b`, { phase: PHASE.open }), make("access-app", HOST), make("access-app", `${HOST}/a`)];
     const r = await applyWorkers(ctx(f), ops);
     expect(r.module).toBe("workers");
     expect(r.failed).toEqual([]);
     expect(r.skipped).toEqual([]);
-    expect(keys(r.applied)).toEqual([`access-app ${HOST}/admin`, `access-app ${HOST}`, `worker-domain ${HOST}`]);
+    expect(keys(r.applied)).toEqual([`access-app ${HOST}/b`, `access-app ${HOST}`, `access-app ${HOST}/a`, `worker-domain ${HOST}`]);
     const w = f.writes();
-    expect(w.map((c) => [c.method, c.token])).toEqual([["POST", "access"], ["POST", "access"], ["PUT", "workers"]]);
-    expect(w[0]!.body).toEqual(appBody(`${HOST}/admin`));
-    expect(w[2]!.body).toEqual(putBody());
+    expect(w.map((c) => [c.method, c.token])).toEqual([["POST", "access"], ["POST", "access"], ["POST", "access"], ["PUT", "workers"]]);
+    expect(w[0]!.body).toEqual(appBody(`${HOST}/b`));
+    expect(w[3]!.body).toEqual(putBody());
   });
 
   it("updates and deletes by id, detaching before the login is removed", async () => {
