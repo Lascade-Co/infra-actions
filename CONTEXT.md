@@ -11,6 +11,9 @@ files in the private `infra` repo, plus the staff-only Infra UI that edits those
 `droplets/<name>.yaml` in `infra`: the source of truth for one droplet.
 _Avoid_: droplet config, droplet yaml
 
+**Droplet profile**:
+A recipe for creating a droplet, not for changing an existing one.
+
 **Who-list**:
 A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`, `droplet:<name>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone`, `ip:` or `droplet:`).
 
@@ -61,6 +64,37 @@ _Avoid_: monitoring key, root login
 A monitored droplet name that now points at a different DigitalOcean instance than the one apply recorded installing on. Apply relies on the name: the opt-in carries no instance ID. A replacement's old enrollment is retired and its **Coordinator token** revoked, and it gets a fresh install only after a person records its new host key, which is the identity check.
 _Avoid_: impostor, renamed droplet, re-pin
 
+### Monitoring
+
+**Monitoring profile**:
+A named set of defaults in the same form as a droplet's monitoring settings.
+_Avoid_: profile (alone), monitoring template
+
+**Effective monitoring settings**:
+The settings for a droplet after applying its explicit overrides to the defaults in its **Monitoring profile**.
+
+**infra-agent**:
+The per-node service that collects and diagnoses failures locally, keeps a **Local recording** when enabled, and sends summaries and selected evidence to OneUptime.
+
+**Incident coordinator**:
+The per-service Durable Object that is the only writer of a service's **Grouped incident**.
+_Avoid_: incident manager, alert router
+
+**Grouped incident**:
+One incident with a continuous timeline of related failures, recoveries and recurrences affecting a service.
+_Avoid_: incident episode (a separate OneUptime grouping of multiple incidents)
+
+**Failure episode**:
+One continuous stretch of active failure within a **Grouped incident**; paging and escalation follow it.
+_Avoid_: incident episode, outage (alone)
+
+**Flapping**:
+Several **Failure episodes** within a short window on one **Grouped incident**, treated as Critical even when each recovers quickly.
+
+**Local recording**:
+A rolling history of request statistics and spans kept on the host for on-demand inspection, including requests not sent to OneUptime.
+_Avoid_: flight recorder, trace buffer
+
 ### Infra UI
 
 **Nothing reaches it**:
@@ -70,6 +104,14 @@ _Avoid_: unused, orphan, dead droplet
 ## Relationships
 
 - A **Droplet file** holds several **Who-lists**
+- A **Droplet file** can select a **Monitoring profile** independently of its **Droplet profile**.
+- A **Monitoring profile** and its droplet overrides can enable and tune built-in capabilities only. Neither can supply scripts, new kinds of checks or raw collector or OneUptime configuration.
+- A droplet overrides only the settings it specifies. Turning off host metrics does not turn off other diagnostics from the **Monitoring profile**.
+- An **infra-agent** belongs to a node, not to the Swarm or an application stack. The node need not have joined a Swarm.
+- When the **Effective monitoring settings** require **infra-agent**, the PR shows the installer's derived SSH access without requiring a token entry in the droplet's SSH **Who-list**.
+- An **infra-agent** runs the version pinned in `infra`. Publishing a release makes a version available; only a merged change to the pin deploys it.
+- Failures of several brands during a common service outage belong on the same **Grouped incident**.
+- The Django **Monitoring profile** includes a **Local recording** alongside selective export to OneUptime. A failure does not upload the whole recording.
 - A PR that introduces a **Taken hostname** fails the PR check; one already on `main` is only a warning
 - **Nothing reaches it** is computed from all **Droplet files** together, never stored in one
 
@@ -81,4 +123,6 @@ _Avoid_: unused, orphan, dead droplet
 ## Flagged ambiguities
 
 - "who is notified for health" means the droplet's **Owners**: there is no separate notify list.
+- "Profile" can mean a **Droplet profile** or a **Monitoring profile**. Resolved: use the full name when both are in scope.
+- "On demand" means inspecting the **Local recording** when needed. Resolved: recording is continuous and bounded, not started after a failure.
 - "unused" was used for droplets the files show no traffic to. Resolved: say **Nothing reaches it**, since live traffic is never checked.
