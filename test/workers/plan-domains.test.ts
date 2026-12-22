@@ -10,7 +10,7 @@ import { observeWorkers } from "../../src/workers/observe.js";
 import { PHASE } from "../../src/workers/phase.js";
 import { noLogins, planWorkers } from "../../src/workers/plan.js";
 import { Z_COM, Z_NET } from "../cloudflare/fake.js";
-import { ctxFor, desiredWith, FakeWorkers, worker } from "./fake.js";
+import { ctxFor, desiredWith, FakeWorkers, site, worker } from "./fake.js";
 
 type Logins = NonNullable<Parameters<typeof planWorkers>[3]>;
 type LoginInput = Parameters<Logins>[0];
@@ -204,6 +204,32 @@ describe("moving a hostname between Workers", () => {
     expect(p.ops[0]!.after).toEqual({ ...body(WWW, "other"), override_existing_origin: true });
   });
 
+  // Another problem of the source doesn't stop it: the op is the destination's.
+  it("goes ahead off a held source Worker, after the destination's logins", async () => {
+    f.attach("site-web", WWW);
+    f.attach("site-web", "p.example.com", { enabled: false, previews_enabled: true });
+    const logins = stub({ ops: [login("create", WWW, { worker: "other" })], waitFor: new Map([[WWW, [`access-app ${WWW}`]]]) });
+    const p = await plan({ head: [to, EMPTY], base: [SITE, worker({ name: "other" })], logins });
+    expect(problems(p)).toEqual(["warning worker-preview-domain"]);
+    expect(opKeys(p)).toEqual([`create access-app ${WWW}`, `update worker-domain ${WWW}`]);
+    expect(deps(p.ops[1])).toEqual([`access-app ${WWW}`]);
+  });
+
+  it.each([true, false])("never turns a preview domain into a production one (enabled: %s)", async (enabled) => {
+    f.attach("site-web", WWW, { enabled, previews_enabled: true });
+    const p = await plan({ head: [to, EMPTY], base: [SITE, worker({ name: "other" })] });
+    expect(p.diagnostics).toContainEqual({ level: "error", code: "worker-preview-domain", file: "workers/other.yaml", path: "hostnames[0]", message: expect.any(String) });
+    expect(p.ops).toEqual([]);
+  });
+
+  it("names the other Worker's file only when that file lists the hostname", async () => {
+    f.attach("site-web", WWW);
+    const message = async (head: WorkerFile[]) => (await plan({ head, base: [] })).diagnostics.find((d) => d.code === "worker-hostname-elsewhere")!.message;
+    expect(await message([to, SITE])).toContain("workers/site-web.yaml");
+    expect(await message([to])).not.toContain("workers/site-web.yaml");
+    expect(await message([to, EMPTY])).not.toContain("workers/site-web.yaml");
+  });
+
   it("is refused while the other file still lists it or is frozen, before or after", async () => {
     f.attach("site-web", WWW);
     const refused = { "still listed": [SITE, SITE], "frozen before": [EMPTY, FROZEN], "frozen by this pull request": [worker({ frozen: true }), SITE] };
@@ -292,7 +318,7 @@ describe("the delete guard", () => {
   const names = (n: number) => Array.from({ length: n }, (_, i) => `h${i}.example.com`);
   const attached = (n: number) => {
     for (const h of names(n)) f.attach("site-web", h);
-    return [worker({ hostnames: names(n) })];
+    return [site({ "/": ["staff"] }, { hostnames: names(n) })];
   };
 
   it("is an error above max_worker_deletes, naming the count, the limit and the setting", async () => {
@@ -307,13 +333,59 @@ describe("the delete guard", () => {
     expect(p.ops).toHaveLength(5);
   });
 
-  it("counts login deletions too, with or without a Worker", async () => {
-    const { worker: _, ...unowned } = login("delete", "old.example.com");
-    const base = attached(4);
-    const p = await plan({ head: [EMPTY], base, logins: stub({ ops: [login("delete", "h0.example.com"), unowned] }) });
+  /** Login deletes at these places, as the stub login planner returns them. */
+  const deletes = (keys: string[], over: Partial<PlanOp> = {}) => stub({ ops: keys.map((k) => login("delete", k, over)) });
+  const leftovers = (n: number) => Array.from({ length: n }, (_, i) => `old${i}.example.com`);
+  const actions = (p: ModulePlan) => ({ delete: p.ops.filter((o) => o.action === "delete").length, report: p.ops.filter((o) => o.action === "report").length });
+
+  it("counts the logins a pull request makes unneeded together with its detaches", async () => {
+    const base = attached(3);
+    const p = await plan({ head: [EMPTY], base, logins: deletes(names(3)) });
     expect(problems(p)).toEqual(["error worker-delete-guard"]);
-    const report = await plan({ head: [EMPTY], base, logins: stub({ ops: [login("delete", "h0.example.com"), { ...unowned, action: "report" }] }) });
-    expect(report.diagnostics).toEqual([]);
+  });
+
+  it.each<[string, WorkerFile[], WorkerFile[], string[]]>([
+    ["path rules that went", [site({ "/": ["staff"] })], [site({ "/": ["staff"], "/A/": ["staff"], "/b": ["staff"], "/c": ["everyone"] })], ["/a", "/b", "/c"].map((x) => WWW + x)],
+    ["a root that became open", [site({ "/": ["everyone"] })], [site({ "/": ["staff"] })], [WWW]],
+    ["a hostname that left the files", [EMPTY], [site({ "/": ["staff"], "/a": ["staff"] })], [WWW, `${WWW}/a`]],
+    ["a Worker's file that was removed", [], [EMPTY], ["site-web.team.workers.dev"]],
+  ])("counts %s as caused by the pull request", async (_, head, base, keys) => {
+    if (!head.length) f.workers.shift();
+    f.addWorker("filler");
+    const more = Array.from({ length: 6 - keys.length }, (_x, i) => `h${i}.example.com`);
+    const filler = (hostnames: string[]) => worker({ name: "filler", hostnames, access: [{ pattern: "*", rules: [{ path: "/", who: ["staff"] }] }] });
+    const p = await plan({ head: [...head, filler([])], base: [...base, filler(more)], logins: deletes([...keys, ...more]) });
+    expect(problems(p)).toEqual(["error worker-delete-guard"]);
+  });
+
+  it("never fails on leftover logins: it reports them and asks an admin", async () => {
+    f.attach("site-web", WWW);
+    for (const base of [[SITE], undefined, [FROZEN]]) {
+      const p = await plan({ head: [SITE], base, logins: deletes(leftovers(6)) });
+      expect(p.diagnostics).toEqual([{ level: "warning", code: "worker-leftover-logins", message: expect.stringMatching(/\b6\b.*max_worker_deletes=5/) }]);
+      expect(actions(p)).toEqual({ delete: 0, report: 6 });
+      expect(p.ops[0]).toMatchObject({ heldAction: "delete", reason: expect.stringContaining("stub") });
+    }
+  });
+
+  it("still makes the caused removals when only the leftovers go over the limit", async () => {
+    const p = await plan({ head: [EMPTY], base: attached(2), logins: deletes(leftovers(5), { worker: undefined }) });
+    expect(problems(p)).toEqual(["warning worker-leftover-logins"]);
+    expect(actions(p)).toEqual({ delete: 2, report: 5 });
+    expect(p.ops.filter((o) => o.action === "delete").map((o) => o.key)).toEqual(names(2));
+  });
+
+  it("deletes leftovers as usual within the limit", async () => {
+    const p = await plan({ head: [EMPTY], base: [EMPTY], logins: deletes(leftovers(5)) });
+    expect(p.diagnostics).toEqual([]);
+    expect(actions(p)).toEqual({ delete: 5, report: 0 });
+  });
+
+  it("counts a second login of a place the head still wants as a leftover", async () => {
+    f.attach("site-web", WWW);
+    const file = site({ "/": ["staff"] });
+    const p = await plan({ head: [file], base: [file], logins: deletes(Array(6).fill(WWW)) });
+    expect(problems(p)).toEqual(["warning worker-leftover-logins"]);
   });
 
   it("does not count a frozen Worker's, which apply skips", async () => {
@@ -354,7 +426,7 @@ describe("joining the login planner", () => {
     expect(deps(p.ops.find((o) => o.kind === "worker-domain"))).toEqual([`access-app ${WWW}`]);
   });
 
-  // The engine leaves pending ops out of the apply, and apply takes an absent dep as already done.
+  // The engine leaves pending ops out of the apply, and apply blocks an op whose dep it wasn't given.
   it("leaves the attach pending while one of its logins is", async () => {
     const logins = stub({ ops: [login("create", WWW, { pending: true })], waitFor: new Map([[WWW, [`access-app ${WWW}`]]]) });
     const p = await plan({ head: [SITE], logins });
