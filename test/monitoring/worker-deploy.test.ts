@@ -525,6 +525,29 @@ describe("an unchanged member's beat at activation", () => {
     }
   });
 
+  it("never waits for staleness time cannot fix: a recent beat of another pair fails at once", async () => {
+    const slept: number[] = [];
+    const { run, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    const n = fake.slot(shop).candidate!.entry.nodes.find((x) => x.node === shop)!;
+    expect(fake.beat(shop, shop, 3, { version: n.version!, configHash: "f".repeat(64) }, fake.now, digestOf(shop, shop, 2))).toBe(true);
+    expect(await errorCode(run.activate(worker, switched))).toBe("heartbeat");
+    expect(slept).toEqual([]);
+  });
+
+  it("treats a failed status read while waiting as a missed poll, not a failure", async () => {
+    let polls = 0, late: (() => void) | undefined;
+    const { run, beat, switched } = await reAdded({ sleep: async (ms) => {
+      fake.now += ms;
+      polls++;
+      fake.statusFails = polls === 1; // The first poll's read fails.
+      if (polls === 2) late!();
+    } });
+    late = () => beat(shop);
+    await run.activate(worker, switched);
+    expect(run.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+    expect(polls).toBe(2);
+  });
+
   it("never waits for a cohort member: a stale one fails at once", async () => {
     const slept: number[] = [];
     const { run } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
@@ -1381,6 +1404,26 @@ describe("deployment recovery", () => {
       expect(resent).toMatchObject({ outcome: "deployed" });
       expect(fake.slot(blog).candidate).toBeUndefined();
       expect(fake.pending.size).toBe(0); // The same approval's edge row, settled on the readback.
+    });
+
+    it("contains a resend whose response is lost to its own service: the row kept, and a later run settles it from the readback", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      fake.closingOut = 0;
+      fake.lostReply = "activate"; // The resend lands, and its reply is lost on the way back.
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const contained = await deploy(shopOnly, { ...later, sleep: async (ms) => { fake.now += ms; } });
+      expect(contained.outcome).toBe("deployed");
+      expect(contained.services.get(blog)).toMatchObject({ state: "activation-pending" });
+      expect(contained.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(fake.pending.size).toBe(1);
+      expect(puts().map((p) => p.action)).not.toContain("restore");
+      // The next run of the same approval reads the activation as landed and settles the row.
+      fake.lostReply = undefined;
+      const settled = await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } });
+      expect(settled).toMatchObject({ outcome: "deployed" });
+      expect(fake.pending.size).toBe(0);
+      expect(fake.slot(blog).candidate).toBeUndefined();
     });
 
     it("contains an unresendable pending activation to its own service: the others deploy, its slots carried byte for byte", async () => {

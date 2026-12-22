@@ -22,8 +22,6 @@ type Inventory = AgentApplyDeps["inventory"];
 type Cohort = Parameters<Inventory["commitCohort"]>[0];
 type Transition = NonNullable<ApplyEnrollment["transition"]>;
 
-/** The evidence a person-run clearance is checked against: the node's own transport status and a fresh Worker read. */
-
 const KEY = "rollout-v1";
 // MAX_NODES bounds the roster nodes that can carry work (serving plus retiring). Finished retained-data
 // markers carry none and have their own bound, so they can never crowd out a cohort or a removal.
