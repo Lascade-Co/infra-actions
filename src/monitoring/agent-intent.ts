@@ -67,6 +67,8 @@ export type AgentIntentResult =
 
 /** Every agent change of a service whose Worker activation an earlier run left pending (the journal's pending row):
  * held until the apply's Worker pass resolves it. Names the cause, never a value. */
+/** A member an earlier run switched without journaling the activation: the apply's Worker pass adopts it (U3). */
+export const SWITCH_UNJOURNALED = "switch unresolved: an earlier run switched this node and never journaled its activation; the apply's Worker pass adopts, activates or reports it";
 export const ACTIVATION_PENDING = "activation pending: an earlier run's Worker activation of this service is unresolved; the apply's Worker pass resumes, settles or reports it";
 
 const sha = /^[a-f0-9]{40}$/;
@@ -184,11 +186,11 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
   const heldServices = new Set(pendingServices);
   const retainedData = new Set<string>();
   const forget = new Set<string>();
-  // The pending-activation reason never replaces another one: a node held only for it is one the apply's Worker pass may
-  // resend and settle (production's deployer hold-out leaves exactly those out), so it must never hide a freeze or any
-  // other cause.
+  // The pending-activation and unjournaled-switch reasons never replace another one: a node held only for one of them is
+  // one the apply's Worker pass may resend, adopt and settle (production's deployer hold-out leaves exactly those out),
+  // so they must never hide a freeze or any other cause.
   const hold = (node: string, reason: string, ...services: (string | undefined)[]) => {
-    if (reason !== ACTIVATION_PENDING || !holds.has(node)) holds.set(node, reason);
+    if ((reason !== ACTIVATION_PENDING && reason !== SWITCH_UNJOURNALED) || !holds.has(node)) holds.set(node, reason);
     for (const s of services) if (s) heldServices.add(s);
   };
   const frozen = (node: string) => input.frozen.has(node) || (files.get(node)?.frozen ?? oldFiles.get(node)?.frozen) === true;
@@ -269,9 +271,10 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
       if (enrolled && (!enrolled.managed || enrolled.service !== service || enrolled.unknown || enrolled.transition ||
           (enrolled.cleanup && !retainedOnly(enrolled)))) {
         // A member its service's pending activation switched: that activation is the cause, settled by the Worker pass.
-        const switched = enrolled.managed && enrolled.service === service && !enrolled.unknown && !enrolled.cleanup &&
-          enrolled.transition && pendingServices.has(service);
-        hold(node, !switched ? "agent ownership, service or recovery is unresolved" : outOfScope ? SCOPE : ACTIVATION_PENDING, service, enrolled.service);
+        const switched = enrolled.managed && enrolled.service === service && !enrolled.unknown && !enrolled.cleanup && !enrolled.tombstone &&
+          enrolled.transition;
+        hold(node, !switched ? "agent ownership, service or recovery is unresolved" : outOfScope ? SCOPE
+          : pendingServices.has(service) ? ACTIVATION_PENDING : SWITCH_UNJOURNALED, service, enrolled.service);
         continue;
       }
       if (pendingServices.has(service)) {

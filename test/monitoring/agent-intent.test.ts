@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildDesired } from "../../src/core/desired.js";
-import { ACTIVATION_PENDING, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { planAgents } from "../../src/monitoring/plan.js";
@@ -746,8 +746,11 @@ describe("buildAgentAllowlist", () => {
       f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
       f.pendingServices.add(shop);
       expect(ready(f).holds.get(shop)).toBe(ACTIVATION_PENDING);
-      // Without a pending activation, an unfinished switch stays an unresolved recovery.
+      // Without a pending activation, the switch an earlier run never journaled names that (the Worker pass adopts it).
       f.pendingServices.delete(shop);
+      expect(ready(f).holds.get(shop)).toBe(SWITCH_UNJOURNALED);
+      // An unknown entry (an unverified rollback) stays an unresolved recovery.
+      f.inventory.entries.get(shop)!.unknown = true;
       expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
     });
 

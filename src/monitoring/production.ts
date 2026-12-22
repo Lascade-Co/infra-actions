@@ -26,7 +26,7 @@ import type { InfraConfig } from "../core/model.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
-import { ACTIVATION_PENDING, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
+import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
 import { CleanupError, type AgentApplyDeps, type ApplyEnrollment, type ApprovedAgentPlan, type FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
@@ -550,11 +550,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
       approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
-    // The deployer's hold-out, minus a node held only because its service's activation is pending (the intent gives that
+    const resumable = (why: string | undefined) => why === ACTIVATION_PENDING || why === SWITCH_UNJOURNALED;
+    // The deployer's hold-out, minus a node held only because its service's activation is pending or its switch unjournaled (the intent gives that
     // reason only to a node in the full installer scope, and never over another): the pass may resend that activation
     // (the same slot this approval desires), and the service itself is left out of the proposal.
     const deployHoldOut = new Set([...inputs.holdOut, ...holds.keys(),
-      ...[...intent.holds].filter(([, why]) => why !== ACTIVATION_PENDING).map(([node]) => node)].filter((n) => !removing.has(n)));
+      ...[...intent.holds].filter(([, why]) => !resumable(why)).map(([node]) => node)].filter((n) => !removing.has(n)));
     const resendable = (service: string, entry: ServiceConfig) => {
       const want = config.services.find((x) => x.service === service);
       return !!want && sameContent(entry, want);
@@ -572,7 +573,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       status: operatorStatus(operator), heartbeat, now,
       agents: async (service) => ((await s.read(rolloutFile(service))) as { agents?: Record<string, ApplyEnrollment> } | undefined)?.agents ?? {},
       held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined) ??
-        (intent.holds.get(node) === ACTIVATION_PENDING ? undefined : intent.holds.get(node)),
+        (resumable(intent.holds.get(node)) ? undefined : intent.holds.get(node)),
       settle: (input) => session.settleLanded(input),
       ...(only ? {} : { adopt: { services: roster.map((r) => r.service), approvedSha, resendable,
         begin: (row: PendingActivation, nodes: string[]) => session.adoptSwitched(row, nodes) } }),

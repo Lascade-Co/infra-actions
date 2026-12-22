@@ -1349,7 +1349,8 @@ describe("the production applier", () => {
     const events: string[] = [], unexpected: string[] = [], github: string[] = [];
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
-    const control = { closingOut: false, clock: false };
+    /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
+    const control = { closingOut: false, clock: false, dropActivate: false, dead: false };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1401,6 +1402,7 @@ describe("the production applier", () => {
     const remote = (options: SshRemoteOptions) => {
       given = options;
       return { transportEvidence: (reply: RemoteStatus) => switched.get(reply), async run(node: string, operation: string, payload: Record<string, unknown>) {
+        if (control.dead) throw new Error("cancelled");
         events.push(`ssh ${operation} ${node}`);
         if (operation === "status") return { ok: true, current: running.get(node)?.state };
         if (operation === "remove") { running.delete(node); return retained; }
@@ -1424,9 +1426,15 @@ describe("the production applier", () => {
         return new Response(JSON.stringify({ object: { sha: main } }), { status: 200, headers: { "content-type": "application/json" } });
       }
       if (!url.startsWith("https://monitor.example.test/")) return forbid(`unexpected fetch ${new URL(url).host}`)();
+      if (control.dead) throw new Error("cancelled");
       if (init?.method && init.method !== "GET") {
         const action = JSON.parse(String(init.body)).action;
         // The Worker's live writer is closing out its incidents (the runbook's Rollback step 1): it holds the activation.
+        // The runner is cancelled as it sends the activation: the request never reaches the Worker.
+        if (action === "activate" && control.dropActivate) {
+          events.push("worker activate (lost)");
+          throw new Error("simulated cancellation in flight");
+        }
         if (action === "activate" && control.closingOut) {
           events.push("worker activate (closing out)");
           return new Response(JSON.stringify({ ok: false, reason: "closing-out" }), { status: 409, headers: { "content-type": "application/json" } });
@@ -2032,6 +2040,76 @@ describe("the production applier", () => {
         const j = (await journalOf(h))!;
         expect(j.pending).toBeUndefined();
         expect(j).toMatchObject({ committed: { generation: 1, approvedSha: sha } });
+        for (const n of names) expect(j.agents[n]).toMatchObject({ ready: { active: true }, heartbeat: { authenticated: true } });
+        for (const n of names) expect(j.agents[n]!.transition).toBeUndefined();
+        const after = await h.planApply(sha2, head(), head(), { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("a cohort activation cancelled before it reached the Worker: a later commit's apply activates it on its agents' evidence and settles it", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        h.control.dropActivate = true;
+        const cancelled = await h.planApply(sha, head(), head(names));
+        expect(cancelled.result!.failed.map((f) => [f.op.kind, f.op.key])).toEqual(names.map((n) => ["agent-installation", n]));
+        expect(h.events).toContain("worker activate (lost)");
+        expect((await journalOf(h))!.pending).toMatchObject({ generation: 1, approvedSha: sha });
+        expect((await journalOf(h))!.pending as Record<string, unknown>).not.toHaveProperty("closeOutProofs");
+        h.control.dropActivate = false;
+        h.events.length = 0;
+        const later = await h.planApply(sha2, head(), head());
+        expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
+        expect(later.result!.failed).toEqual([]);
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([]);
+        const j = (await journalOf(h))!;
+        expect(j.pending).toBeUndefined();
+        expect(j).toMatchObject({ committed: { generation: 1 } });
+        for (const n of names) expect(j.agents[n]!.transition).toBeUndefined();
+        const after = await h.planApply(sha2, head(), head(), { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("a cohort switch cancelled before its activation was journaled: a later commit's apply adopts it, activates it and settles it", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        // The runner is cancelled after the agents switched, as the activation's journal write would land: nothing of
+        // that run happens after it.
+        h.state.beforeCommit = (staged) => {
+          const t = staged.get(`rollout/${shop}.json`);
+          if (h.control.dead || (t && JSON.parse(t).pending)) {
+            h.control.dead = true;
+            throw new Error("cancelled");
+          }
+        };
+        const cancelled = await h.planApply(sha, head(), head(names));
+        expect(cancelled.result!.applied).toEqual([]);
+        const stopped = (await journalOf(h))!;
+        expect(stopped.pending).toBeUndefined();
+        for (const n of names) expect(stopped.agents[n]!.transition).toMatchObject({ generation: 1 });
+        delete h.state.beforeCommit;
+        h.control.dead = false;
+        h.events.length = 0;
+        // The next commit names the unjournaled switch; its agents are held as an unresolved recovery.
+        const later = await h.planApply(sha2, head(), head());
+        expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.switched(1)]]);
+        expect(held(later.plan.ops)).toEqual(names);
+        expect(later.result!.failed).toEqual([]);
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([]);
+        const j = (await journalOf(h))!;
+        expect(j.pending).toBeUndefined();
+        expect(j).toMatchObject({ committed: { generation: 1, approvedSha: sha2 } });
         for (const n of names) expect(j.agents[n]).toMatchObject({ ready: { active: true }, heartbeat: { authenticated: true } });
         for (const n of names) expect(j.agents[n]!.transition).toBeUndefined();
         const after = await h.planApply(sha2, head(), head(), { mode: "check" });
