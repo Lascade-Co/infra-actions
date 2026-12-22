@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AccessApp } from "../../src/cloudflare/types.js";
+import type { AccessApp, AccessPolicy, AccessRule } from "../../src/cloudflare/types.js";
 import { workerDriftNotes } from "../../src/workers/drift.js";
 import type { LiveWorker, WorkersObserved } from "../../src/workers/observe.js";
 import { desiredWith, worker } from "./fake.js";
@@ -68,6 +68,36 @@ describe("workerDriftNotes", () => {
     ["a bookmark, which protects nothing", [app([{ type: "public", uri: "alpha.team.workers.dev" }], "bookmark")]],
   ])("does not take %s as a login on it", (_, apps) => {
     expect(open(apps)!.message).toContain("alpha");
+  });
+
+  describe("the policies of the most specific app decide", () => {
+    const policy = (decision: AccessPolicy["decision"], ...include: AccessRule[]): AccessPolicy => ({ name: "p", decision, include });
+    const staff = policy("allow", { email_domain: { domain: "example.com" } });
+    const bypassAll = policy("bypass", { everyone: {} });
+    const exact = [{ type: "public", uri: "alpha.team.workers.dev" }];
+    const wild = [{ type: "public", uri: "*.team.workers.dev" }];
+    const narrower = [{ type: "public", uri: "alpha*.team.workers.dev" }];
+    const byWorker = [{ type: "worker", worker_id: "id-alpha" }];
+    const guarded = (destinations: object[], ...policies: AccessPolicy[]): AccessApp => ({ ...app(destinations), policies });
+    /** Whether alpha, with its workers.dev name on, is warned about. */
+    const warned = (...apps: AccessApp[]) => !!open(apps)?.message.includes("alpha");
+
+    it.each([
+      ["a bypass for everyone on the exact host", true, [guarded(exact, bypassAll)]],
+      ["a bypass for everyone beside a login", true, [guarded(exact, staff, bypassAll)]],
+      ["such a bypass under a wildcard login", true, [guarded(wild, staff), guarded(exact, bypassAll)]],
+      ["such a bypass under a wildcard login, on a longer wildcard", true, [guarded(wild, staff), guarded(narrower, bypassAll)]],
+      ["such a bypass over a Worker destination's login", true, [guarded(byWorker, staff), guarded(wild, bypassAll)]],
+      ["such a bypass on the Worker's destination alone", true, [guarded(byWorker, bypassAll)]],
+      ["one open app of two equally specific ones", true, [guarded(exact, staff), guarded(exact, bypassAll)]],
+      ["a login over a wildcard's bypass", false, [guarded(wild, bypassAll), guarded(exact, staff)]],
+      ["a public login over a Worker destination's bypass", false, [guarded(byWorker, bypassAll), guarded(wild, staff)]],
+      ["a bypass for an IP range only", false, [guarded(exact, policy("bypass", { ip: { ip: "192.0.2.0/24" } }), staff)]],
+      ["everyone let in by a login, not a bypass", false, [guarded(exact, policy("allow", { everyone: {} }))]],
+      ["no policies, which lets nobody in", false, [guarded(exact)]],
+    ])("%s: warns %s", (_, expected, apps) => {
+      expect(warned(...apps)).toBe(expected);
+    });
   });
 
   it("names the Pages projects in one warning, sorted", () => {

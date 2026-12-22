@@ -10,11 +10,13 @@ import { Secrets } from "../../src/core/secrets.js";
 import { applyWorkers } from "../../src/workers/apply.js";
 import { observeWorkers } from "../../src/workers/observe.js";
 import { planWorkers } from "../../src/workers/plan.js";
-import { CF_TOKEN } from "../cloudflare/fake.js";
+import { CF_TOKEN, ETL_TOKEN } from "../cloudflare/fake.js";
 import { type Call, ctxFor, desiredWith, FakeWorkers, site, worker, WORKERS_TOKEN } from "./fake.js";
 
 const WWW = "www.example.com";
 const IP = "ip:203.0.113.0/24";
+/** The share of the larger set of changes that is tried. */
+const SAMPLE = 0.25;
 type Rules = Record<string, string[]>;
 type Fails = (c: Call) => boolean;
 
@@ -29,7 +31,12 @@ const allowedBy = (rules: Rules, path: string): string[] => nearest(Object.entri
 const lets = (a: AccessApp): string[] =>
   (a.policies ?? []).flatMap((p) => {
     if (p.reusable) return ["staff"];
-    return p.include.map((r) => ("everyone" in r ? "everyone" : "ip" in r ? `ip:${(r.ip as { ip: string }).ip}` : JSON.stringify(r)));
+    if (p.decision === "deny") return [];
+    return p.include.map((r) => {
+      if ("everyone" in r) return "everyone";
+      if ("ip" in r) return `ip:${(r.ip as { ip: string }).ip}`;
+      return JSON.stringify(r) === JSON.stringify({ service_token: { token_id: ETL_TOKEN } }) ? "token:etl" : JSON.stringify(r);
+    });
   });
 
 function liveAccess(f: FakeWorkers, path: string): string[] {
@@ -91,7 +98,7 @@ async function change({ from, to, move }: Change, fails: Fails = () => false) {
       expect(waited.every((w) => w !== o && Number(w.ids!.phase) <= Number(o.ids!.phase))).toBe(true);
     }
   }
-  return { f, ...r, access: (p: string) => liveAccess(f, p) };
+  return { f, head, ...r, access: (p: string) => liveAccess(f, p) };
 }
 
 const writesTo = (path: string): Fails => (c) => c.body?.domain === WWW + path;
@@ -154,18 +161,30 @@ describe("moving a hostname to another Worker", () => {
   });
 });
 
-it("holds for every change of three nested paths, whichever call fails", async () => {
-  const lists = [undefined, ["staff"], ["everyone"]];
+/** Numbers from 0 up to 1, the same on every run. */
+function seeded(seed: number): () => number {
+  let x = seed;
+  return () => (x = (x * 48271) % 2147483647) / 2147483647;
+}
+
+it("holds for changes of three nested paths, whichever call fails, and a second run has nothing to do", async () => {
+  // [] lets nobody in. Every pair of files is too slow, so the ones with more than staff and everyone are sampled.
+  const lists = [undefined, ["staff"], ["everyone"], [IP], ["token:etl"], []];
   const files: Rules[] = [["staff"], ["everyone"]].flatMap((root) =>
     lists.flatMap((api) => lists.map((admin) => ({ "/": root, ...(api ? { "/api": api } : {}), ...(admin ? { "/api/admin": admin } : {}) }))),
   );
+  const isPlain = (rules: Rules) => Object.values(rules).every((who) => who[0] === "staff" || who[0] === "everyone");
+  const random = seeded(20261223);
   for (const move of [false, true]) {
     for (const from of files) {
       for (const to of files) {
-        const { f, result } = await change({ from, to, move });
+        if (!(isPlain(from) && isPlain(to)) && random() > SAMPLE) continue;
+        const { f, result, head } = await change({ from, to, move });
         expect(result.failed).toEqual([]);
         for (const p of ["", "/api", "/api/admin"]) expect(liveAccess(f, p)).toEqual(allowedBy(to, p));
-        for (let n = 1; n <= f.writes().length; n++) {
+        const writes = f.writes().length;
+        expect((await run(f, head, head)).plan.ops).toEqual([]);
+        for (let n = 1; n <= writes; n++) {
           let i = 0;
           await change({ from, to, move }, () => ++i === n);
         }

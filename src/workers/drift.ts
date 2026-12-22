@@ -4,20 +4,37 @@ import { appDestinations } from "../cloudflare/bodies.js";
 import type { AccessApp } from "../cloudflare/types.js";
 import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
+import { coversHost } from "./hosts.js";
 import { workersInUse, type LiveWorker, type WorkersObserved } from "./observe.js";
 
-/** A destination without a path whose host is this name, or a wildcard ("*") that matches it. */
-function coversHost(destination: string, host: string): boolean {
-  const parts = destination.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
-  return !destination.includes("/") && new RegExp(`^${parts.join(".*")}$`).test(host);
+/**
+ * How specifically the app covers the Worker's whole workers.dev name; undefined when it doesn't.
+ * Access applies the most specific app: the name itself, then the longest wildcard, then a `worker`
+ * destination (Cloudflare documents that public destinations take precedence over worker ones).
+ */
+function specificity(app: AccessApp, w: LiveWorker): number | undefined {
+  if (app.type !== "self_hosted") return undefined;
+  const host = w.devHost.toLowerCase();
+  // A destination with a path covers only a part of the name.
+  const ranks = appDestinations(app)
+    .filter((d) => !d.includes("/") && coversHost(d, host))
+    .map((d) => (d === host ? Infinity : d.length));
+  // Cloudflare's worker destinations carry a worker_id, which AccessApp leaves out.
+  if ((app.destinations ?? []).some((d) => d.type === "worker" && (d as { worker_id?: string }).worker_id === w.id)) ranks.push(0);
+  return ranks.length ? Math.max(...ranks) : undefined;
 }
 
-/** An app asks for a login on the Worker's workers.dev name: by the name itself, or by the Worker. */
-function guardsDevName(app: AccessApp, w: LiveWorker): boolean {
-  if (app.type !== "self_hosted") return false;
-  // Cloudflare's worker destinations carry a worker_id, which AccessApp leaves out.
-  if ((app.destinations ?? []).some((d) => d.type === "worker" && (d as { worker_id?: string }).worker_id === w.id)) return true;
-  return appDestinations(app).some((d) => coversHost(d, w.devHost.toLowerCase()));
+/** A bypass that includes everyone: no login is asked. An app with no policy lets nobody in. */
+const letsAnyoneIn = (app: AccessApp): boolean => !!app.policies?.some((p) => p.decision === "bypass" && p.include.some((r) => "everyone" in r));
+
+/** The most specific apps on the workers.dev name ask for a login: there is one, and none of them lets anyone in. */
+function guardsDevName(apps: readonly AccessApp[], w: LiveWorker): boolean {
+  const covering = apps.flatMap((app) => {
+    const rank = specificity(app, w);
+    return rank === undefined ? [] : [{ app, rank }];
+  });
+  const best = Math.max(...covering.map((c) => c.rank));
+  return covering.length > 0 && !covering.some((c) => c.rank === best && letsAnyoneIn(c.app));
 }
 
 const list = (names: string[]) => [...names].sort().join(", ");
@@ -32,7 +49,7 @@ export function workerDriftNotes(desired: DesiredState, observed: WorkersObserve
   if (noFile.length) {
     warn("worker-no-file", `Workers with no file in workers/: ${list(noFile.map((w) => w.name))}; the tool decides no hostname or login of theirs`);
   }
-  const open = noFile.filter((w) => w.devOn && !observed.apps.some((a) => guardsDevName(a, w)));
+  const open = noFile.filter((w) => w.devOn && !guardsDevName(observed.apps, w));
   if (open.length) {
     warn("worker-dev-open", `Workers whose workers.dev name is on, with no file and no login on it: ${list(open.map((w) => w.name))}; anyone can reach them there`);
   }
