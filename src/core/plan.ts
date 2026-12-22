@@ -37,8 +37,11 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
  *  github       ssh-config        "<repo>@<branch>:<file>"
- *  monitoring   agent-installation node name (droplet name); report-only, never applied by this build
- *  monitoring   monitoring-worker  service name (its Worker cohort generation); report-only
+ *  monitoring   agent-installation node name (droplet name); the approved agent plan's own change op, or a held report
+ *  monitoring   monitoring-worker  service name (its Worker cohort generation); a report, or an update when only the
+ *                                  applier's Worker pass has work for it (a pending activation, a Worker-only change)
+ *  monitoring   agent-record      node name; a journal-only change the applier makes with no agent op (forget a
+ *                                  retained marker, cancel a tombstone, record a held removal's opt-out)
  */
 export type ResourceKind =
   | "droplet"
@@ -57,7 +60,8 @@ export type ResourceKind =
   | "on-call-policy"
   | "ssh-config"
   | "agent-installation"
-  | "monitoring-worker";
+  | "monitoring-worker"
+  | "agent-record";
 
 /**
  * - create / update / delete: apply performs it.

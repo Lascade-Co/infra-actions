@@ -5,7 +5,7 @@
 // exactly those ops and runs it. Check and drift never build or call the applier.
 import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
-import { createAgentApplier, type AgentApplyDeps } from "./apply-agents.js";
+import { createAgentApplier, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
 import { planAgents, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
@@ -67,6 +67,10 @@ export interface BuiltApplier {
   /** Planned agent change ops (by node) the applier does not run, with why: their node's change differs at apply time,
    * or their service's cohort is held by such a node. Every other planned change op runs. */
   skip?: ReadonlyMap<string, string>;
+  /** The applier-only work still due over the applier's fresh reads, as `${kind}:${key}` of the trigger ops. */
+  due?: ReadonlySet<string>;
+  /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
+  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string }> };
 }
 
 /** Observed agent state plus the reason this run holds every row. Per-node holds are AgentObserved.holds:
@@ -139,6 +143,45 @@ function holdRows(plan: ModulePlan, observed: MonitoringObserved): ModulePlan {
   return { ...plan, ops };
 }
 
+/** Reports each trigger op from the run that did its work: the Worker pass for a monitoring-worker op, applyAgents for
+ * an agent-record op. A trigger op no longer due over the applier's fresh reads is skipped as done already. */
+function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], built: BuiltApplier): ApplyResult {
+  if (!triggers.length) return result;
+  const out: ApplyResult = { ...result, applied: [...result.applied], failed: [...result.failed], skipped: [...result.skipped] };
+  // An applyAgents failure with no node (it refused or stopped before any node: its unnamed report row) stops its
+  // journal-only work too.
+  const runFailure = result.failed.find((f) => f.op.key === UNNAMED_AGENT_OP);
+  for (const op of triggers) {
+    if (built.due && !built.due.has(`${op.kind}:${op.key}`)) {
+      out.skipped.push({ op, reason: "no longer due at apply time: nothing left to do" });
+      continue;
+    }
+    if (op.kind === "monitoring-worker") {
+      const pass = built.pass;
+      const rollout = pass?.services.get(op.key);
+      if (!pass) out.skipped.push({ op, reason: "held: the Worker pass did not run" });
+      else if (pass.outcome === "failed") out.failed.push({ op, error: `the Worker pass failed (${pass.reason ?? "worker"})` });
+      else if (pass.outcome === "refused") out.skipped.push({ op, reason: `held: the Worker pass refused the deployment (${pass.reason ?? rollout?.reason ?? "refused"})` });
+      else if (rollout?.state === "refused") out.skipped.push({ op, reason: `held: the Worker refused this service (${rollout.reason ?? "refused"})` });
+      else if (rollout?.state === "activation-pending") out.failed.push({ op, error: "activation pending: the Worker activation is still unresolved" });
+      else out.applied.push(op);
+      continue;
+    }
+    // agent-record: forget shows as applyAgents' "marker cleared" skip of its report row; replace that with this op.
+    const own = out.failed.findIndex((f) => f.op.key === op.key && f.op.action === "report");
+    if (own >= 0) {
+      out.failed.splice(own, 1, { op, error: out.failed[own]!.error });
+      continue;
+    }
+    if (runFailure) { out.skipped.push({ op, reason: `held: the agent run stopped before it: ${runFailure.error}` }); continue; }
+    const cleared = out.skipped.findIndex((x) => x.op.key === op.key && x.op.action === "report");
+    if (op.action === "delete" && cleared < 0) { out.skipped.push({ op, reason: "held: the marker was not forgotten in this run" }); continue; }
+    if (cleared >= 0 && op.action === "delete") out.skipped.splice(cleared, 1);
+    out.applied.push(op);
+  }
+  return out;
+}
+
 export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps = {}): Provider<MonitoringObserved> {
   const transport = deps.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE;
   /** The desired state of the last plan (diff): after a droplet re-plan, the new one. The applier is built for it. */
@@ -192,11 +235,14 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
       const built = await deps.applier({ desired: planned, ops });
       if (built.held) return { module: "monitoring", applied: [], failed: [], skipped: ops.map((op) => ({ op, reason: built.held! })) };
       // A planned change the applier holds (its node diverged at apply time, or its service's cohort is held) is skipped
-      // with why; applyAgents gets exactly the rest, which are the re-derived approved plan's own ops.
+      // with why; applyAgents gets exactly the rest, which are the re-derived approved plan's own ops. Trigger ops (the
+      // applier-only work: monitoring-worker, agent-record) never reach it: the run did their work; each is reported.
       const skip = built.skip ?? new Map<string, string>();
-      const held = ops.filter((op) => skip.has(op.key)).map((op) => ({ op, reason: skip.get(op.key)! }));
-      const result = await createAgentApplier(built.deps).applyAgents(ops.filter((op) => !skip.has(op.key)), built.remote);
-      return held.length ? { ...result, skipped: [...held, ...result.skipped] } : result;
+      const agent = ops.filter((op) => op.kind === "agent-installation");
+      const triggers = ops.filter((op) => op.kind !== "agent-installation");
+      const held = agent.filter((op) => skip.has(op.key)).map((op) => ({ op, reason: skip.get(op.key)! }));
+      const result = await createAgentApplier(built.deps).applyAgents(agent.filter((op) => !skip.has(op.key)), built.remote);
+      return reportTriggers({ ...result, skipped: [...held, ...result.skipped] }, triggers, built);
     },
   };
 }

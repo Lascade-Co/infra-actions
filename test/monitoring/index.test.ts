@@ -16,7 +16,8 @@ const install: PlanOp = { module: "monitoring", provider: "monitoring", kind: "a
 const open = (ops: PlanOp[] = [install]): AgentGate => ({ ops: new Map(ops.map((op) => [op.key, op])), holds: new Map(), heldServices: new Set() });
 
 /** A provider over the fixture (one node, first install, derived access), with every dep call logged. */
-function provider(o: { gate?: AgentGate | Error; applier?: boolean; held?: string; transport?: boolean; missing?: string[]; legacy?: boolean } = {}) {
+function provider(o: { gate?: AgentGate | Error; applier?: boolean; held?: string; transport?: boolean; missing?: string[]; legacy?: boolean;
+  built?: Pick<BuiltApplier, "due" | "pass"> } = {}) {
   const f = fixture();
   if (o.legacy) {
     const head = config();
@@ -48,7 +49,8 @@ function provider(o: { gate?: AgentGate | Error; applier?: boolean; held?: strin
       const deps: AgentApplyDeps = { mode: "apply", now: () => now, approvedPlan: async () => undefined, recheck: refuse, heartbeat: async () => undefined,
         worker: { services: new Map(), prepared: () => false, activate: refuse, restore: refuse },
         inventory: { save: refuse, commitCohort: refuse, clear: refuse }, cleanup: { quiesce: refuse, revokeNode: refuse, reconcileDerived: refuse } };
-      return { deps, remote: { run: async () => { calls.push("remote"); return { ok: false, code: "failed" }; } }, ...(o.held === undefined ? {} : { held: o.held }) };
+      return { deps, remote: { run: async () => { calls.push("remote"); return { ok: false, code: "failed" }; } }, ...(o.held === undefined ? {} : { held: o.held }),
+        ...o.built };
     } }),
     transportAvailable: o.transport ?? true,
   };
@@ -60,6 +62,56 @@ function provider(o: { gate?: AgentGate | Error; applier?: boolean; held?: strin
   return { f, p, calls, runs, plan };
 }
 const changes = (ops: readonly PlanOp[]) => ops.filter((op) => op.action !== "report");
+
+describe("the applier-only work: trigger ops (U3)", () => {
+  const worker = "resume the activation (synthetic)";
+  const due = { worker: new Map([[shop, worker]]), records: new Map() };
+  const gate = (): AgentGate => ({ ...open([]), due });
+  const pass = (outcome: string, services: [string, { state: string; reason?: string }][] = [], reason?: string) =>
+    ({ outcome, services: new Map(services), ...(reason ? { reason } : {}) });
+
+  it("the plan turns due Worker work into its service's update op (in place of its report row), and apply builds the applier for it", async () => {
+    const r = provider({ gate: gate(), built: { due: new Set([`monitoring-worker:${shop}`]), pass: pass("unchanged") } });
+    const { observed, plan } = await r.plan();
+    const op = changes(plan.ops);
+    expect(op.map((x) => [x.kind, x.key, x.action, x.reason])).toEqual([["monitoring-worker", shop, "update", worker]]);
+    expect(plan.ops.filter((x) => x.kind === "monitoring-worker" && x.key === shop)).toHaveLength(1);
+    const result = await r.p.apply(op, observed);
+    expect(r.calls).toContain("applier");
+    expect(result.applied).toEqual(op);
+    expect(r.calls).not.toContain("remote");
+  });
+
+  it.each([
+    ["the Worker pass failed", pass("failed", [], "journal"), "failed", "the Worker pass failed (journal)"],
+    ["the Worker pass refused", pass("refused", [], "preflight"), "skipped", "held: the Worker pass refused the deployment (preflight)"],
+    ["the Worker refused the service", pass("deployed", [[shop, { state: "refused", reason: "held" }]]), "skipped", "held: the Worker refused this service (held)"],
+    ["its activation is still pending", pass("deployed", [[shop, { state: "activation-pending" }]]), "failed", "activation pending: the Worker activation is still unresolved"],
+    ["the pass did not run", undefined, "skipped", "held: the Worker pass did not run"],
+  ] as const)("reports a Worker trigger op from the run's Worker pass: %s", async (_name, result, outcome, why) => {
+    const r = provider({ gate: gate(), built: { due: new Set([`monitoring-worker:${shop}`]), ...(result ? { pass: result } : {}) } });
+    const { observed, plan } = await r.plan();
+    const got = await r.p.apply(changes(plan.ops), observed);
+    const row = outcome === "failed" ? got.failed.find((f) => f.op.kind === "monitoring-worker")?.error
+      : got.skipped.find((x) => x.op.kind === "monitoring-worker")?.reason;
+    expect(row).toBe(why);
+    expect(got.applied).toEqual([]);
+  });
+
+  it("a trigger op no longer due over the applier's fresh reads is skipped as done, naming that", async () => {
+    const r = provider({ gate: gate(), built: { due: new Set(), pass: pass("unchanged") } });
+    const { observed, plan } = await r.plan();
+    const got = await r.p.apply(changes(plan.ops), observed);
+    expect(got.skipped.filter((x) => x.op.kind === "monitoring-worker").map((x) => x.reason)).toEqual(["no longer due at apply time: nothing left to do"]);
+  });
+
+  it("the switch off or the transport closed plans no trigger op, so the applier never runs", async () => {
+    for (const r of [provider({ built: { due: new Set() } }), provider({ gate: gate(), transport: false })]) {
+      const { plan } = await r.plan();
+      expect(changes(plan.ops)).toEqual([]);
+    }
+  });
+});
 
 describe("the monitoring provider's agent gate", () => {
   it("open: the plan's change op is the approved plan's own, and apply builds the applier for exactly that op, after its plan", async () => {

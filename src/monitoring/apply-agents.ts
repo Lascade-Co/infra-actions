@@ -172,7 +172,9 @@ const remoteCode = (reply: RemoteStatus) => {
     default: return "failed";
   }
 };
-const report = (node = "unverified-agent-operation"): PlanOp => ({ module: "monitoring", provider: "monitoring",
+/** The key of applyAgents' report row for a failure or skip that names no node. */
+export const UNNAMED_AGENT_OP = "unverified-agent-operation";
+const report = (node = UNNAMED_AGENT_OP): PlanOp => ({ module: "monitoring", provider: "monitoring",
   kind: "agent-installation", key: node, action: "report", before: null, after: null, reason: "agent operation not performed" });
 const opFor = (node: string, action: PlanOp["action"], before: Json, after: Json): PlanOp => ({ ...report(node),
   droplet: node, action, before, after, reason: "approved agent change" });

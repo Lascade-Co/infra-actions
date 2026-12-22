@@ -107,7 +107,28 @@ export type AgentGate =
     holds: ReadonlyMap<string, string>;
     /** Services whose cohort the approved plan holds as a whole. */
     heldServices: ReadonlySet<string>;
+    /** Work only the applier's run performs, outside these ops: each becomes a change op that triggers it. */
+    due?: AgentDue;
   };
+
+/** Work only the applier's run performs that no agent change op triggers (production dueWork). */
+export interface AgentDue {
+  /** Service -> why the Worker pass has work for it (a pending activation, a Worker-only change). */
+  worker: ReadonlyMap<string, string>;
+  /** Node -> the journal-only change applyAgents makes for it with no op. */
+  records: ReadonlyMap<string, { action: "update" | "delete"; reason: string }>;
+}
+
+/** The due work as change ops: a monitoring-worker update per service (replacing its report row), an agent-record op
+ * per node. Applying one builds the applier, whose run does the work; apply reports each from that run's result. */
+function withDue(plan: ModulePlan, due: AgentDue | undefined): ModulePlan {
+  if (!due || (!due.worker.size && !due.records.size)) return plan;
+  const ops = plan.ops.filter((op) => !(op.kind === "monitoring-worker" && due.worker.has(op.key)));
+  const base = { provider: "monitoring", module: "monitoring", before: null, after: null } as const;
+  for (const [service, reason] of due.worker) ops.push({ ...base, kind: "monitoring-worker", key: service, action: "update", reason });
+  for (const [node, { action, reason }] of due.records) ops.push({ ...base, kind: "agent-record", key: node, droplet: node, action, reason });
+  return { ...plan, ops };
+}
 
 /** Every agent row while the approved agent plan's change ops differ from the ones this plan would make. */
 export const PLAN_MISMATCH = "held: the planned agent changes do not match the approved agent plan";
@@ -171,7 +192,7 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
   // one of gate.ops (never another), so the missing ones are exactly the approved changes not emitted.
   const emitted = new Set(plan.ops.filter((op) => op.action !== "report").map((op) => op.key));
   const missing = [...gate.ops.values()].filter((op) => !emitted.has(op.key));
-  if (!missing.length) return plan;
+  if (!missing.length) return withDue(plan, gate.due);
   const services = new Set(missing.map(serviceOfOp));
   if (services.has(undefined)) return planRows(desired, { ...observed, gate: { held: PLAN_MISMATCH } });
   const holds = new Map(gate.holds);
@@ -191,7 +212,7 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
   if (again.ops.filter((op) => op.action !== "report").length !== narrowed.ops.size) {
     return planRows(desired, { ...observed, gate: { held: PLAN_MISMATCH } });
   }
-  return again;
+  return withDue(again, gate.due);
 }
 
 function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {

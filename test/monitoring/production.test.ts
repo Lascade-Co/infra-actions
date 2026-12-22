@@ -19,12 +19,12 @@ import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import {
-  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
   TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
-import { access, config, desiredOf, enrolled, expected, fixture, now, shop, tokenId, workerName } from "./fake-transport.js";
+import { access, config, desiredOf, enrolled, expected, fixture, now, sha, shop, tokenId, workerName } from "./fake-transport.js";
 import { INSTALLER_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 
 const run = promisify(execFile);
@@ -1031,5 +1031,42 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
     const none = createProductionInstallerDeps(ctx("apply", gh.fetch), {});
     expect(none.missing).toBe("INFRA_GH_TOKEN");
     expect(gh.calls).toEqual([]);
+  });
+});
+
+describe("dueWork: the applier-only work no agent change op triggers (U3)", () => {
+  type Intent = Parameters<typeof dueWork>[0]["intent"];
+  const intent = (o: { ops?: PlanOp[]; held?: string[]; forget?: string[]; wanted?: string[]; inventory?: [string, ApplyEnrollment][];
+    changes?: [string, unknown][] } = {}) => ({
+    ops: o.ops ?? [], heldServices: new Set(o.held ?? []), holds: new Map(),
+    approvedPlan: { sha, oneUptimeObserve: false, forget: new Set(o.forget ?? []), wanted: new Set(o.wanted ?? []), inventory: new Map(o.inventory ?? []),
+      changes: new Map(o.changes ?? []) },
+  }) as unknown as Intent;
+  const head = config(1), off = config(1);
+  delete off.droplets[0]!.file.monitoring;
+  const W = workerName(1);
+  const tomb = { managed: true, service: shop, credentialGeneration: 0, tombstone: true } as const;
+  const op = { module: "monitoring", provider: "monitoring", kind: "agent-installation", key: shop, droplet: shop, action: "create",
+    before: null, after: { service: shop }, reason: "approved agent change" } as PlanOp;
+
+  it("names each kind of due work, and nothing else", () => {
+    const pending = [{ service: "other.example.com", generation: 3, hash: "a".repeat(64), previous: 2, previousHash: "b".repeat(64), approvedSha: sha }];
+    const due = dueWork({ intent: intent({ forget: [W], wanted: [shop], inventory: [[shop, { ...enrolled(), ...tomb }], ["c.example.com", { ...tomb, service: "c.example.com" }]],
+      changes: [["c.example.com", { kind: "remove", held: true }]] }), base: off, head, pending, committed: new Map() });
+    expect(due.worker).toEqual(new Map([["other.example.com", DUE.pending(3)], [shop, DUE.worker]]));
+    expect(due.records).toEqual(new Map([[W, { action: "delete", reason: DUE.forget }], [shop, { action: "update", reason: DUE.cancel }]]));
+    // A held removal already recording its tombstone is not due again; one with no tombstone yet is.
+    const fresh = dueWork({ intent: intent({ inventory: [["c.example.com", { managed: true, service: "c.example.com", credentialGeneration: 0 }]],
+      changes: [["c.example.com", { kind: "remove", held: true }]] }), head, committed: new Map([[shop, "a".repeat(64)]]), pending: [] });
+    expect(fresh.records).toEqual(new Map([["c.example.com", { action: "update", reason: DUE.optOut }]]));
+  });
+
+  it("a service with an agent change op, or a held service, has no Worker trigger: the change carries it, or the hold names it", () => {
+    for (const i of [intent({ ops: [op] }), intent({ held: [shop] })]) {
+      expect(dueWork({ intent: i, base: off, head, pending: [], committed: new Map() }).worker).toEqual(new Map());
+    }
+    // An unchanged agent service with a committed receipt has nothing due; a retirement (removed from head) is due.
+    expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map([[shop, DUE.retire]]));
   });
 });

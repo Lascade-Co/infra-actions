@@ -36,9 +36,9 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
   type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { PLAN_MISMATCH, retainedOnly, type AgentAccess, type AgentGate } from "./plan.js";
+import { describeOp, PLAN_MISMATCH, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
-import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
+import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
@@ -386,7 +386,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       holds: read.holds ?? new Map(), approvedSha: source.sha, head: source.head, ...(source.base ? { base: source.base } : {}),
       roster: "plan" });
     if (r.status === "held") return { held: r.reason };
-    return { ops: new Map(r.intent.ops.map((op) => [op.key, op])), holds: r.intent.holds, heldServices: r.intent.heldServices };
+    return { ops: new Map(r.intent.ops.map((op) => [op.key, op])), holds: r.intent.holds, heldServices: r.intent.heldServices,
+      due: r.due(r.intent) };
   }
   const gate = switchOn ? { changes } : {};
 
@@ -457,6 +458,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (!settled) return hold(APPLIER_HELD.ops);
     const { intent, skip } = settled;
     const approved = intent.approvedPlan;
+    // The applier-only work still due over these fresh reads: a planned trigger op no longer in it is skipped as done.
+    const still = r.due(intent);
+    const due = new Set([...[...still.worker.keys()].map((k) => `monitoring-worker:${k}`), ...[...still.records.keys()].map((k) => `agent-record:${k}`)]);
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
     // removal is never held here (a gone droplet's or an emergency-revoked node's cut-off needs no route).
@@ -552,7 +556,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         serving: () => uploader.serving(), operator, rolloutEnabled: true, transportAvailable: seams.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE,
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
-    return { deps, remote, ...(skip.size ? { skip } : {}) };
+    return { deps, remote, due, pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services },
+      ...(skip.size ? { skip } : {}) };
   }
 
   return { missing, inventory, applier, ...gate, ...transport };
@@ -623,6 +628,8 @@ async function approvedIntent(o: {
   roster: Omit<RolloutService, "storage">[]; session?: Awaited<ReturnType<typeof openRolloutJournal>>;
   /** The same derivation over the same reads, with more nodes held (frozen). Never reopens the journal. */
   rederive(holds: ReadonlyMap<string, string>): { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent };
+  /** The work only the applier's run performs for this derivation, outside its agent change ops. */
+  due(intent: ReadyIntent): AgentDue;
 }> {
   const { desired, approvedSha } = o;
   const roster = await journalRoster(o.state, desired);
@@ -637,7 +644,8 @@ async function approvedIntent(o: {
   }
   const entries = session?.observed ?? new Map<string, ApplyEnrollment>();
   const instanceIds = session?.instanceIds ?? new Map<string, number>();
-  const pendingServices = new Set(session ? (await session.journal.pending()).map((p) => p.service) : []);
+  const pendingRows = session ? await session.journal.pending() : [];
+  const pendingServices = new Set(pendingRows.map((p) => p.service));
   const inputs = rolloutInputs(desired, { inventory: entries });
   const { credentialGenerations } = inputs;
   const allowlist = trustedAllowlist({ desired, entries, instanceIds, credentialGenerations, access: o.access, arch: releaseArch(o.head.agentReleases) });
@@ -649,17 +657,65 @@ async function approvedIntent(o: {
   };
   const first = derive(o.holds);
   if (first.status === "held") return first;
-  return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, ...(session ? { session } : {}) };
+  const due = (intent: ReadyIntent) => dueWork({ intent, ...(o.base ? { base: o.base } : {}), head: o.head, pending: pendingRows,
+    committed: session?.committed ?? new Map() });
+  return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, due, ...(session ? { session } : {}) };
 }
 
-/** A planned or approved agent change in words: its action and step ("create (install 1.2.3)"). */
-function describeOp(op: PlanOp | undefined): string {
-  if (!op) return "no change";
-  const after = op.after as { step?: unknown; version?: unknown } | null;
-  return typeof after?.step === "string" ? `${op.action} (${after.step}${typeof after.version === "string" ? ` ${after.version}` : ""})` : op.action;
+/** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
+export const DUE = {
+  pending: (generation: number) => `resume the Worker activation an earlier run left pending (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
+  worker: "deploy the reviewed Worker change: no agent change in this service",
+  first: "deploy the service's first Worker generation: it has no agent",
+  retire: "retire the service's Worker generation: no agent change in this service",
+  forget: "forget the retained-data marker: the instance it was kept on is gone",
+  cancel: "cancel the pending removal: the node is opted in again",
+  optOut: "record the reviewed opt-out: its removal is held (see its row)",
+} as const;
+
+/**
+ * The work only the applier's run performs that no agent change op triggers: the Worker pass for a service with a
+ * pending activation (recovery and resend), a reviewed Worker change with no agent change in its service (an edge-only
+ * service, a service-level setting, a retirement), and an edge-only service never committed yet; and the journal-only
+ * changes applyAgents makes with no op (forget a retained marker, cancel a re-opted-in node's tombstone, record a held
+ * removal's opt-out). Readable in check: journal rows, committed receipts and the two checkouts, no Worker read.
+ */
+export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: InfraConfig; pending: readonly PendingActivation[];
+  committed: ReadonlyMap<string, string> }): AgentDue {
+  const { intent } = o;
+  const worker = new Map<string, string>();
+  for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
+  // A service with an agent change op has its Worker step carried by that change.
+  const carried = new Set(intent.ops.map(serviceOfOp));
+  const byService = (config: InfraConfig | undefined) => {
+    const out = new Map<string, { nodes: unknown[]; agents: boolean }>();
+    for (const n of config ? resolveMonitoring(config).nodes.values() : []) {
+      const x = out.get(n.service) ?? out.set(n.service, { nodes: [], agents: false }).get(n.service)!;
+      x.nodes.push(n);
+      x.agents ||= n.needsAgent;
+    }
+    return out;
+  };
+  const before = byService(o.base), after = byService(o.head);
+  for (const service of [...new Set([...before.keys(), ...after.keys()])].sort(byCodePoint)) {
+    if (worker.has(service) || carried.has(service) || intent.heldServices.has(service)) continue;
+    const b = before.get(service), a = after.get(service);
+    const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
+    if (key(b) !== key(a)) worker.set(service, a ? DUE.worker : DUE.retire);
+    else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
+  }
+  const records = new Map<string, { action: "update" | "delete"; reason: string }>();
+  const plan = intent.approvedPlan, changed = new Set(intent.ops.map((op) => op.key));
+  for (const node of plan.forget ?? []) if (!changed.has(node)) records.set(node, { action: "delete", reason: DUE.forget });
+  for (const node of plan.wanted) {
+    if (!changed.has(node) && !records.has(node) && plan.inventory.get(node)?.tombstone) records.set(node, { action: "update", reason: DUE.cancel });
+  }
+  for (const [node, c] of plan.changes) {
+    if (c.kind === "remove" && c.held && !plan.inventory.get(node)?.tombstone) records.set(node, { action: "update", reason: DUE.optOut });
+  }
+  return { worker, records };
 }
-const serviceOfOp = (op: PlanOp): string | undefined =>
-  ((op.after as { service?: unknown } | null)?.service ?? (op.before as { service?: unknown } | null)?.service) as string | undefined;
+
 
 /**
  * Reconciles the planned agent change ops with the approved agent plan re-derived at apply time, node by node.
@@ -804,7 +860,10 @@ async function journalRoster(state: StateBranch, desired: DesiredState): Promise
       ids.set(node, f.ids[node]);
     }
   }
-  return [...new Set([...files.keys(), ...owner.values()])].sort(byCodePoint).map((service) => {
+  // Every desired monitored service has a journal, an edge-only one (no agent node) too: its zero-cohort activation is
+  // journaled write-ahead and settled there (commitEdge), like any other.
+  const monitored = desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : []));
+  return [...new Set([...files.keys(), ...owner.values(), ...monitored])].sort(byCodePoint).map((service) => {
     const nodes = [...owner].filter(([, s]) => s === service).map(([node]) => node).sort(byCodePoint);
     return { service, nodes, instanceIds: new Map(nodes.map((node) => [node, ids.get(node) as number])) };
   });
