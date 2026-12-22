@@ -17,16 +17,17 @@ import { canonicalJson, configHash } from "../../src/monitoring/canonical.js";
 import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from "../../src/monitoring/credentials.js";
 import { installerFile, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import {
-  bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, freshInstallerAccess, MONITORING_ENV, removalCleanup, removalStorage,
+  APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, freshInstallerAccess, MONITORING_ENV, removalCleanup, removalStorage,
   WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
-import { notConfigured } from "../../src/monitoring/index.js";
+import { createMonitoringProvider, notConfigured } from "../../src/monitoring/index.js";
+import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import type { SshRemote, SshRemoteOptions } from "../../src/monitoring/remote.js";
 import type { StateBranch, StateTx } from "../../src/monitoring/state-branch.js";
-import { planAgents, type AgentAccess, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, planAgents, type AgentAccess, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
 import { AGENT_REPOSITORY, createReleaseVerifier } from "../../src/monitoring/release.js";
 import { createSshRemote, type ProcessRunner } from "../../src/monitoring/remote.js";
 import { REMOTE_SCRIPT } from "../../src/monitoring/remote-script.js";
@@ -1390,7 +1391,7 @@ describe("the production applier", () => {
         events.push(`ssh ${operation} ${node}`);
         if (operation === "status") return { ok: true, current: running.get(node)?.state };
         if (operation === "remove") { running.delete(node); return retained; }
-        if (operation !== "install") return forbid(`unexpected ${operation}`)();
+        if (operation !== "install" && operation !== "upgrade") return forbid(`unexpected ${operation}`)();
         const input = JSON.parse(String(payload["config"])) as { credentialGeneration: number };
         const credentials = await options.enrollment!(node, input.credentialGeneration, String(payload["configHash"]));
         expect(payload["arch"]).toBe("linux-amd64");
@@ -1443,7 +1444,38 @@ describe("the production applier", () => {
       const built = await deps.applier!({ desired, ops: ops ?? intent.ops });
       return { built, intent, desired };
     }
-    return { state, events, unexpected, github, run, given: () => given, serving: () => serving, running, cfApps };
+    /**
+     * One run through the real path, as the engine runs the monitoring module: observe, plan, then (apply only) the
+     * provider's apply with the plan's own change ops. No intent is built by hand. check and drift get ctx.proposed.
+     * `between` runs after the plan and before the apply (what the modules before monitoring change in the same run).
+     */
+    async function planApply(approvedSha: string, infra: InfraConfig, base: InfraConfig | undefined, o: {
+      mode?: "apply" | "check" | "drift"; env?: Record<string, string>; seams?: ApplierSeams; between?: () => Promise<void> | void;
+    } = {}) {
+      const mode = o.mode ?? "apply";
+      main = approvedSha;
+      const account = structuredClone(infra.account);
+      account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
+      const results = new RunResults();
+      results.publishOneUptime(new Map());
+      results.publishCloudflare(zones);
+      const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
+      const review = base ? previewMonitoring(base, infra) : undefined;
+      const ctx: RunContext = { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep,
+        ...(review ? { monitoringReview: () => review } : {}),
+        ...(mode === "apply" ? { run: { approvedSha, head: infra, ...(base ? { base } : { baseUnavailable: "none" as const }) }, results }
+          : { proposed: { sha: approvedSha, head: infra, ...(base ? { base } : {}) } }) };
+      const deps = createProductionMonitoringDeps(ctx, o.env ?? env(), { state: async () => state, cf, uploader, remote, transportAvailable: true, ...o.seams });
+      const provider = createMonitoringProvider(ctx, deps);
+      const desired = desiredOf(infra);
+      const observed = await provider.observe(desired);
+      const plan = provider.diff(desired, observed);
+      const ready = plan.ops.filter((op) => op.action !== "report");
+      await o.between?.();
+      const result = mode === "apply" && ready.length ? await provider.apply(ready, observed) : undefined;
+      return { plan, ready, observed, result, deps, provider };
+    }
+    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps };
   }
 
   it("holds every install when the pinned release manifest lists two architectures: no change, no write", async () => {
@@ -1570,6 +1602,214 @@ describe("the production applier", () => {
       expect(entryOf(gen1, 1, W1).verifier).toMatch(/^[0-9a-f]{64}$/);
       expect(entryOf(after, 2, shop)).toEqual(entryOf(gen1, 1, shop));
       expect(await h.state.read(installerFile(W1))).toBeUndefined();
+    });
+  });
+
+  describe("through the real plan and apply: the plan's own change ops, no intent built by hand", () => {
+    const changeRows = (ops: readonly PlanOp[]) => ops.filter((op) => op.action !== "report").map((op) => [op.key, op.action]);
+    const installEvents = (names: readonly string[]) => [...names.map((n) => `commit credentials/${n}.json`), "worker upload", "worker promote",
+      "worker prepare", ...names.flatMap((n) => [`ssh status ${n}`, `ssh install ${n}`]), "worker activate"];
+
+    it("installs a first cohort: check plans the same change ops apply runs, and check writes nothing", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        const infra = head(), base = head(names);
+        const files = structuredClone([...h.state.files]);
+        const check = await h.planApply(sha, infra, base, { mode: "check" });
+        expect(check.deps.applier).toBeUndefined();
+        expect(changeRows(check.plan.ops)).toEqual(names.map((n) => [n, "create"]));
+        expect(check.result).toBeUndefined();
+        expect([...h.state.files]).toEqual(files);
+        expect(h.events).toEqual([]);
+
+        const r = await h.planApply(sha, infra, base);
+        expect(r.ready).toEqual(check.ready);
+        // Each change op is exactly the applier's: only its keys, its before/after (no grant, access or tombstone).
+        for (const op of r.ready) {
+          expect(Object.keys(op).sort()).toEqual(["action", "after", "before", "droplet", "key", "kind", "module", "provider", "reason"]);
+          expect(Object.keys(op.after as object).sort()).toEqual(["configHash", "service", "step", "version"]);
+        }
+        const worker = r.plan.ops.find((op) => op.kind === "monitoring-worker")!;
+        expect(worker).toMatchObject({ action: "report", after: { nodes: names, steps: ["prepare", "activate"] } });
+        expect(worker.heldAction).toBeUndefined();
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual(names);
+        expect(h.events).toEqual(installEvents(names));
+        expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
+        expect(h.unexpected).toEqual([]);
+
+        // The next run (main now has the opt-in on both sides) plans no change, so the applier is never built.
+        h.events.length = 0;
+        const again = await h.planApply(sha2, infra, infra);
+        expect(again.ready).toEqual([]);
+        expect(again.result).toBeUndefined();
+        expect(h.events).toEqual([]);
+      });
+    });
+
+    it("upgrades the cohort to a newly reviewed release", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        expect((await h.planApply(sha, head(), head(names))).result!.failed).toEqual([]);
+        const installed = new Map([...h.running].map(([n, r]) => [n, r.state.configHash]));
+        h.events.length = 0;
+        const infra = head();
+        infra.agentReleases["1.2.4"] = { version: "1.2.4", sha256: { "linux-amd64": "d".repeat(64) } };
+        infra.account.monitoring = { ...infra.account.monitoring!, agent: { version: "1.2.4" } };
+        const r = await h.planApply(sha2, infra, head());
+        expect(changeRows(r.plan.ops)).toEqual(names.map((n) => [n, "update"]));
+        expect(r.ready.map((op) => (op.after as { step: string }).step)).toEqual(["upgrade", "upgrade"]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual(names);
+        for (const n of names) {
+          expect(h.running.get(n)!.state.version).toBe("1.2.4");
+          expect(h.running.get(n)!.state.configHash).not.toBe(installed.get(n));
+        }
+        expect(h.events).toContain("worker activate");
+        expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("removes an opted-out node: the plan's delete op, then bump, cut-off, SSH remove, grant detach, record delete", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
+        h.events.length = 0;
+        const r = await h.planApply(sha2, head([W1]), head());
+        expect(changeRows(r.plan.ops)).toEqual([[W1, "delete"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual([W1]);
+        expect(h.events).toEqual([`commit credentials/${W1}.json`, "worker upload", "worker promote", "worker prepare", "worker activate",
+          `ssh remove ${W1}`, `commit ${installerFile(W1)}`, `access detach app-${label(W1)}`, `commit ${installerFile(W1)} + rollout/${shop}.json`]);
+        expect(await h.state.read(installerFile(W1))).toBeUndefined();
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("retires the service when every node opts out: every counter bump, then the Worker's retirement, then each removal", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        expect((await h.planApply(sha, head(), head(names))).result!.failed).toEqual([]);
+        const agents = new Map([...h.running].map(([n, r]) => [n, structuredClone(r)]));
+        const high = (await c.status(shop)).highWater;
+        h.events.length = 0;
+        const r = await h.planApply(sha2, head(names), head());
+        expect(changeRows(r.plan.ops)).toEqual(names.map((n) => [n, "delete"]));
+        expect(r.plan.ops.find((op) => op.kind === "monitoring-worker")).toMatchObject({ action: "report", after: { nodes: [], removed: names, steps: ["retire"] } });
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual(names);
+        // The applier's build bumps every node's counter before the retiring pass revokes the service.
+        const revoke = h.events.indexOf("worker revoke");
+        expect(revoke).toBeGreaterThan(-1);
+        for (const n of names) expect(h.events.indexOf(`commit credentials/${n}.json`)).toBeLessThan(revoke);
+        for (const n of names) {
+          expect(h.events.indexOf(`ssh remove ${n}`)).toBeGreaterThan(revoke);
+          expect(h.events).toContain(`access detach app-${label(n)}`);
+          expect(await h.state.read(installerFile(n))).toBeUndefined();
+        }
+        expect(await c.status(shop)).toMatchObject({ generation: null, candidate: null, highWater: high + 1 });
+        // The retired service accepts no heartbeat from a removed agent's token (the same beat it accepted while installed).
+        expect(h.running.size).toBe(0);
+        for (const n of names) {
+          h.running.set(n, agents.get(n)!);
+          expect((await h.beat(n)).status).not.toBe(200);
+          h.running.delete(n);
+        }
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("with the switch not \"true\": no change op, every row held behind the guard, and a forged op connects nowhere", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        for (const value of [undefined, "false", "TRUE", "1"]) {
+          const off = env();
+          if (value === undefined) delete off["MONITORING_AGENTS_ENABLED"];
+          else off["MONITORING_AGENTS_ENABLED"] = value;
+          const files = structuredClone([...h.state.files]);
+          const r = await h.planApply(sha, head(), head([shop, W1]), { env: off });
+          expect(r.deps.changes).toBeUndefined();
+          expect(r.ready).toEqual([]);
+          for (const op of r.plan.ops) expect(op.reason.startsWith(AGENT_GUARD_REASON)).toBe(true);
+          // A change op that did not come from the plan: the applier holds it before any read, write or connection.
+          const forged: PlanOp = { module: "monitoring", provider: "monitoring", kind: "agent-installation", key: shop, droplet: shop, action: "create",
+            before: null, after: { service: shop, version: "1.2.3", configHash: "c".repeat(64), step: "install" }, reason: "forged" };
+          expect(await r.provider.apply([forged], r.observed)).toEqual({ module: "monitoring", applied: [], failed: [],
+            skipped: [{ op: forged, reason: APPLIER_HELD.switchOff }] });
+          expect(h.given()).toBeUndefined();
+          expect(h.events).toEqual([]);
+          expect([...h.state.files]).toEqual(files);
+        }
+      });
+    });
+
+    it("a held node gets no change op, and holds its whole service: no change op at all, nothing written", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        // W1's grant record is lost while its link stays: an unrecorded link, held by the installer inventory.
+        await h.state.transaction(async (tx) => tx.delete(installerFile(W1)));
+        h.events.length = 0;
+        const files = structuredClone([...h.state.files]);
+        const r = await h.planApply(sha, head(), head([shop, W1]));
+        expect(r.ready).toEqual([]);
+        const rows = r.plan.ops.filter((op) => op.kind === "agent-installation");
+        expect(rows.map((op) => [op.key, op.action, op.heldAction])).toEqual([[shop, "report", "create"], [W1, "report", undefined]]);
+        expect(rows[0]!.reason).toMatch(/^held: its service's cohort is held by the approved agent plan: would install/);
+        expect(r.result).toBeUndefined();
+        expect(h.events).toEqual([]);
+        expect([...h.state.files]).toEqual(files);
+      });
+    });
+
+    it("the applier reads installer access afresh: a link removed between the plan and the apply holds every change, before any write", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const files = structuredClone([...h.state.files]);
+        const r = await h.planApply(sha, head(), head([shop, W1]), { between: () => {
+          // An emergency revocation in the dashboard after the plan: W1's link is gone.
+          const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+          app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+        } });
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "create"]]);
+        expect(r.result).toEqual({ module: "monitoring", applied: [], failed: [], skipped: r.ready.map((op) => ({ op, reason: APPLIER_HELD.ops })) });
+        expect(h.given()).toBeUndefined();
+        expect(h.events).toEqual([]);
+        expect([...h.state.files]).toEqual(files);
+      });
+    });
+
+    it("a first install with no grant yet: the apply that attaches it installs nothing, and the next apply installs", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        // No grant anywhere yet: no record, no link (the Cloudflare module attaches and records it in the same apply).
+        const links = new Map(h.cfApps.map((a) => [a.id!, structuredClone(a.policies!)]));
+        for (const app of h.cfApps) app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+        await h.state.transaction(async (tx) => { for (const n of names) await tx.delete(installerFile(n)); });
+        h.events.length = 0;
+        const attach = async () => {
+          for (const app of h.cfApps) app.policies = structuredClone(links.get(app.id!)!);
+          await h.state.transaction(async (tx) => {
+            for (const n of names) await tx.put(installerFile(n), { v: 1, node: n, appId: `app-${label(n)}`, policyId: POLICY_ID, principalId: tokenId, attached: true, revoked: false });
+          });
+          h.events.length = 0;
+        };
+        const first = await h.planApply(sha, head(), head(names), { between: attach });
+        expect(first.ready).toEqual([]);
+        for (const op of first.plan.ops.filter((x) => x.kind === "agent-installation")) {
+          expect(op.reason).toMatch(/no installer grant on the node yet: the apply that attaches it installs nothing, the next one installs: would install/);
+        }
+        expect(first.result).toBeUndefined();
+        expect(h.given()).toBeUndefined();
+        const next = await h.planApply(sha, head(), head(names));
+        expect(changeRows(next.plan.ops)).toEqual(names.map((n) => [n, "create"]));
+        expect(next.result!.failed).toEqual([]);
+        expect(h.events).toEqual(installEvents(names));
+      });
     });
   });
 });
