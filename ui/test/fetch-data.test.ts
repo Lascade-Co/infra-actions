@@ -116,6 +116,35 @@ describe("buildData", () => {
     expect(f).not.toHaveBeenCalled();
   });
 
+  it("keeps only flat monitoring profiles and release manifests in examples and archives", async () => {
+    const dir = join(tmp, "monitoring-examples");
+    const wanted = { "monitoring/django.yaml": "name: django\n", "agent-releases/1.0.0.yaml": "version: 1.0.0\n" };
+    const entries = Object.entries({
+      ...wanted,
+      "monitoring/readme.txt": "",
+      "monitoring/.local.yaml": "",
+      "monitoring/tmp/other.yaml": "",
+      "agent-releases/build.zip": "",
+      "agent-releases/latest.yaml": "",
+      "agent-releases/temp/1.1.0.yaml": "",
+    });
+    for (const [path, text] of entries) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    }
+    const archive = rawTar(entries.map(([path, text]) => [`org-infra-abc123/${path}`, text]));
+    expect((await buildData({}, vi.fn(), dir)).files).toEqual(wanted);
+    expect((await buildData(env, fakeFetch({ tarball: archive }).fn, examples)).files).toEqual(wanted);
+  });
+
+  it("rejects links and oversized monitoring files in the archive without printing names", async () => {
+    const t = rawTar([
+      ["repo/monitoring/django.yaml", "whatever", "2"],
+      ["repo/agent-releases/1.0.0.yaml", "x".repeat(256 * 1024 + 1)],
+    ]);
+    await expect(buildData(env, fakeFetch({ tarball: t }).fn, examples)).rejects.toThrow("reading the infra tarball failed (1 link, 1 file over 262144 bytes)");
+  });
+
   it("reads tarball, commit and snapshot on main", async () => {
     const { fn, calls } = fakeFetch();
     const d = await buildData(env, fn, examples);

@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { applyCloudflare, createCloudflareProvider, observeCloudflare, planCloudflare } from "../../src/cloudflare/index.js";
 import { KNOWN_AFTER_CREATE } from "../../src/core/constants.js";
 import { WriteNotAllowedError } from "../../src/core/http.js";
-import { isChange } from "../../src/core/plan.js";
+import { isChange, RunResults } from "../../src/core/plan.js";
 import {
   changes,
   defaultDeny,
@@ -429,6 +429,41 @@ describe("apply from ops alone", () => {
     expect(r.errors.some((e) => e.includes(Z_NET))).toBe(true);
     expect(r.plan.ops.some((o) => o.action === "delete")).toBe(false);
     expect(f.targets.some((t) => t.hostname === "click.example.com")).toBe(true);
+  });
+
+  it("the provider publishes its observed zones to the run's results only after an apply with no failed op", async () => {
+    const f = exampleFixture();
+    const results = new RunResults();
+    const p = createCloudflareProvider(testContext(f), { results });
+    const desired = desiredFor(f);
+    const obs = await p.observe(desired);
+    const plan = p.diff(desired, obs);
+    expect(results.cloudflareZones()).toBeUndefined();
+    const calls = f.calls.length;
+    expect((await p.apply(changes(plan), obs)).failed).toEqual([]);
+    const zones = obs.zones.map(({ id, name }) => ({ id, name }));
+    expect(results.cloudflareZones()).toEqual(zones);
+    // No request beyond the apply's own: the zones are the ones observed.
+    const listsZones = (c: { method: string; path: string }) => c.method === "GET" && c.path.endsWith("/zones");
+    expect(f.calls.slice(0, calls).some(listsZones)).toBe(true);
+    expect(f.calls.slice(calls).some(listsZones)).toBe(false);
+    results.cloudflareZones()![0]!.id = "tampered";
+    expect(results.cloudflareZones()).toEqual(zones);
+    // A new observe withdraws them; so does an apply with a failed op.
+    const again = await p.observe(desiredFor(f));
+    expect(results.cloudflareZones()).toBeUndefined();
+    const next = p.diff(desiredFor(f), again);
+    expect(results.cloudflareZones()).toBeUndefined();
+    expect((await p.apply(changes(next), again)).failed).toEqual([]);
+    expect(results.cloudflareZones()).toEqual(zones);
+    // Fresh changes whose writes all fail (a client that refuses writes): never published.
+    const g = exampleFixture();
+    const refusing = createCloudflareProvider({ ...testContext(g, testAccount(), false), mode: "apply" }, { results });
+    const o2 = await refusing.observe(desiredFor(g));
+    const p2 = refusing.diff(desiredFor(g), o2);
+    expect(changes(p2).length).toBeGreaterThan(0);
+    expect((await refusing.apply(changes(p2), o2)).failed.length).toBeGreaterThan(0);
+    expect(results.cloudflareZones()).toBeUndefined();
   });
 
   it("the provider wires observe, diff and apply with the token from the environment", async () => {

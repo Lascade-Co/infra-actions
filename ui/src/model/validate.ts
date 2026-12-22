@@ -2,6 +2,7 @@
 import { checkConfig } from "../../../src/checks/index.js";
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
 import { loadInfraFiles, type InfraFiles } from "../../../src/core/loader.js";
+import { monitoringViews, type MonitoringView } from "./monitoring";
 
 export const NO_PROFILE_HINT = "Without a profile, this droplet must already exist in DigitalOcean.";
 
@@ -25,6 +26,7 @@ export interface EditCheck {
    */
   status: "errors" | "checks-waiting" | "file-checks-pass";
   hints: string[];
+  monitoring: MonitoringView[];
 }
 
 const keyOf = (d: Diagnostic): string => [d.level, d.code, d.file, d.path, d.message].join("\u0000");
@@ -37,12 +39,14 @@ export function checkEdit(files: InfraFiles, path: string, text: string | null, 
 
   let load: Diagnostic[];
   let checks: Diagnostic[] = [];
+  let monitoring: MonitoringView[] = [];
   let ran = false;
   try {
     const loaded = loadInfraFiles(edited);
     load = loaded.diagnostics;
     if (loaded.config) {
       checks = checkConfig(loaded.config);
+      if (text !== null && !path.startsWith("profiles/")) monitoring = monitoringViews(loaded.config, path);
       ran = true;
     }
   } catch (e) {
@@ -61,5 +65,5 @@ export function checkEdit(files: InfraFiles, path: string, text: string | null, 
   const blocking = ran ? [] : load.filter((d) => d.level === "error");
   const status =
     forFile.some((d) => d.level === "error") || elsewhere.length > 0 ? "errors" : ran ? "file-checks-pass" : "checks-waiting";
-  return { load, checks, forFile, elsewhere, blocking, status, hints };
+  return { load, checks, forFile, elsewhere, blocking, status, hints, monitoring };
 }

@@ -42,7 +42,7 @@
 html, body, #app { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--f-ui); font-size: 14px; }
 body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--surface); }
-button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mono { font-family: var(--f-mono); font-size: 12px; }
 
 /* map screen */
@@ -178,12 +178,21 @@ a.go:hover, button.go:hover { text-decoration: underline; }
 .stat span { font-size: 11.5px; color: var(--muted); }
 .stat.w b { color: var(--warn); }
 
+/* Share the same read-only rows in the editor and narrow map inspector. */
+.monitoring { min-width: 0; overflow-wrap: anywhere; font: 13px/1.45 var(--f-ui); }
+.monitoring:not(details) { display: grid; gap: 6px; margin-block: 8px; }
+.monitoring summary { cursor: pointer; color: var(--accent); padding: 4px 0; }
+.monitoring details[open] > summary { margin-bottom: 4px; }
+.monitoring .monitoring-settings { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); margin-top: 8px; }
+.monitoring-settings dd { display: flex; flex-wrap: wrap; gap: 0 6px; }
+
 /* editor form (Form.tsx). Classes are f-* so they never meet the map's .chips/.chip. */
 .form { max-width: 760px; margin: 0 auto; padding: 16px; display: grid; gap: 8px; box-sizing: border-box; }
 .f-fields { display: grid; }
 .f-row { display: grid; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--line); min-width: 0; }
 .f-group .f-fields > .f-row, .f-access > .f-row { border-bottom: 0; padding: 6px 0; }
-.f-group > .f-ctl { padding-left: 12px; border-left: 2px solid var(--line); min-width: 0; }
+.f-ctl { min-width: 0; }
+.f-group > .f-ctl { padding-left: 12px; border-left: 2px solid var(--line); }
 .f-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
 .f-label { font: 600 12.5px var(--f-mono); overflow-wrap: anywhere; }
 .f-row.bad > .f-head .f-label { color: var(--warn); }
@@ -297,7 +306,7 @@ textarea.f-in { resize: vertical; line-height: 1.45; }
 /* app shell (app.tsx): top bar over one scrolling main area; the map fills it without scrolling */
 .app { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
 .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; padding: 8px max(16px, env(safe-area-inset-right, 0px)) 8px max(16px, env(safe-area-inset-left, 0px)); background: var(--surface); border-bottom: 1px solid var(--line); position: relative; z-index: 6; }
-.top-nav { display: flex; gap: 2px; min-width: 0; }
+.top-nav { display: flex; flex-wrap: wrap; gap: 2px; min-width: 0; }
 .top-nav a { font: 600 13px var(--f-ui); color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 7px; white-space: nowrap; }
 .top-nav a:hover { color: var(--fg); background: var(--surface-2); }
 .top-nav a[aria-current="page"] { color: var(--accent); background: var(--accent-soft); }

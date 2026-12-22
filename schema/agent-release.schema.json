@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/agent-release.schema.json",
+  "title": "Agent release",
+  "description": "Approved infra-agent binary digests in agent-releases/<version>.yaml. No download location or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "sha256"],
+  "properties": {
+    "version": {"$ref": "#/definitions/version", "description": "Exact stable version X.Y.Z matching the filename stem."},
+    "sha256": {
+      "description": "Approved digests by Linux architecture.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "linux-amd64": {"$ref": "#/definitions/digest", "description": "SHA-256 digest of the Linux AMD64 binary."},
+        "linux-arm64": {"$ref": "#/definitions/digest", "description": "SHA-256 digest of the Linux ARM64 binary."}
+      },
+      "minProperties": 1
+    }
+  },
+  "definitions": {
+    "version": {
+      "description": "Stable version X.Y.Z without a v prefix, leading zeroes or latest.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "maxLength": 32
+    },
+    "digest": {
+      "description": "Exactly 64 lowercase hexadecimal SHA-256 digits.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

@@ -1,6 +1,7 @@
 // The registry's provider order, and what it means for an apply: the firewall goes before
 // Cloudflare, so a firewall that fails to apply stops the run before any route is published.
 import { describe, expect, it } from "vitest";
+import { buildDesired } from "../src/core/desired.js";
 import { loadInfraFiles } from "../src/core/loader.js";
 import type { Provider, RunContext } from "../src/core/plan.js";
 import { reportPassed } from "../src/core/report.js";
@@ -33,8 +34,23 @@ const noFetch: EngineOptions["fetch"] = async () => {
 };
 
 describe("registry order", () => {
-  it("droplets first, then firewall before cloudflare, then oneuptime and sshconfig", async () => {
-    expect(await realOrder()).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig"]);
+  it("droplets first, then firewall before cloudflare, then oneuptime, sshconfig and monitoring last", async () => {
+    expect(await realOrder()).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig", "monitoring"]);
+  });
+
+  it("the registered monitoring provider plans nothing for a legacy checkout and refuses every change", async () => {
+    const config = loadInfraFiles(await exampleFiles()).config!;
+    const ctx: RunContext = {
+      mode: "apply", account: config.account, secrets: new Secrets({ MONITORING_SSH_KEY: "synthetic" }), allowWrites: true,
+      fetch: async () => { throw new Error("no network"); }, now: () => new Date(0), sleep: async () => {},
+    };
+    const monitoring = createModules(ctx).providers.at(-1)!;
+    const desired = buildDesired(config, config.droplets.map(({ file }, i) => observedDroplet(file.name, { id: i + 1 })));
+    const observed = await monitoring.observe(desired);
+    expect(monitoring.diff(desired, observed)).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
+    await expect(monitoring.apply([], observed)).resolves.toMatchObject({ applied: [], failed: [] });
+    const op = { provider: "monitoring", module: "monitoring", kind: "agent-installation", key: "shop.example.com", action: "create", before: null, after: {}, reason: "forged" } as const;
+    await expect(monitoring.apply([op], observed)).rejects.toThrow(/disabled/);
   });
 
   it.each(["failure", "pending"] as const)("stops before Cloudflare publishes anything when the firewall has a %s", async (caseType) => {

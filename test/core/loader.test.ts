@@ -32,6 +32,10 @@ describe("loader: the example checkout", () => {
     ]);
     expect(Object.keys(c.profiles).sort()).toEqual(["ubuntu-4", "ubuntu-6"]);
     expect(c.profiles["ubuntu-6"]!.userDataText.startsWith("#cloud-config")).toBe(true);
+    expect(c.monitoringProfiles).toEqual({});
+    expect(c.agentReleases).toEqual({});
+    expect(Object.hasOwn(c.account, "monitoring")).toBe(false);
+    expect(c.droplets.every(({ file }) => !Object.hasOwn(file, "monitoring"))).toBe(true);
   });
 
   it("parses and normalises values", async () => {
@@ -302,6 +306,66 @@ describe("loader: droplet files", () => {
   });
 
   describe("YAML", () => {
+    it.each([
+      ["YAML 1.1 implicit", "%YAML 1.1\n---\nname: x.example.com\n<<: { ssh: [staff] }\n"],
+      ["explicit tag", "name: x.example.com\n!!merge <<: { ssh: [staff] }\n"],
+    ])("keeps the %s merge for a legacy-only droplet", async (_kind, text) => {
+      const res = await loadWith({ [D("x.example.com")]: text });
+      expect(res.diagnostics).toEqual([]);
+      expect(res.config?.droplets.find(({ source }) => source === D("x.example.com"))?.file).toMatchObject({ ssh: ["staff"] });
+    });
+
+    it.each([
+      ["YAML 1.1 merge", "%YAML 1.1\n---\nname: x.example.com\n<<: { ssh: [staff] }\ndescription: monitoring\n"],
+      ["explicit merge", "name: x.example.com\n!!merge <<: { ssh: [staff] }\ndescription: monitoring\n"],
+      ["unknown tag", "name: x.example.com\nssh: [staff]\ndescription: !label monitoring\n"],
+      ["merged sequence key", "name: x.example.com\n!!merge <<: { [ssh]: [staff], description: monitoring }\n"],
+      ["shared merge sequence", "%YAML 1.1\n---\nname: x.example.com\n<<: [{ <<: &s [{ ssh: [staff] }] }, { <<: *s, description: monitoring }]\n"],
+    ])("does not opt in via a description with a legacy %s", async (_kind, text) => {
+      const res = await loadWith({ [D("x.example.com")]: text });
+      expect(res.diagnostics).toEqual([]);
+      const file = res.config!.droplets.find(({ source }) => source === D("x.example.com"))!.file;
+      expect(file).toMatchObject({ ssh: ["staff"], description: "monitoring" });
+      expect(file).not.toHaveProperty("monitoring");
+    });
+
+    it.each([
+      "[monitoring]: django\n!!merge <<: { description: legacy }\n",
+      "!!merge <<: { [monitoring, other]: django }\n",
+      "description: &k !!binary bW9uaXRvcmluZw==\n*k : django\n",
+    ])("does not treat a key that converts to a different name as monitoring: %s", async (body) => {
+      // Conversion should report the unresolved alias, not a monitoring-only tag error.
+      const res = await loadWith({ [D("x.example.com")]: `name: x.example.com\nssh: *missing\n${body}` });
+      expect(only(res.diagnostics)).toMatchObject({ code: "yaml", message: expect.stringContaining("Unresolved alias") });
+    });
+
+    it("reports a merge source that merges itself instead of following it forever", async () => {
+      const res = await loadWith({ [D("x.example.com")]: "%YAML 1.1\n---\nname: x.example.com\nssh: [staff]\n<<: &loop { <<: *loop }\n" });
+      expect(res.config).toBeUndefined();
+      expect(only(res.diagnostics)).toMatchObject({ code: "yaml", file: D("x.example.com") });
+    });
+
+    it("reports a legacy merge chain deeper than the stack instead of throwing", async () => {
+      const chain = Array.from({ length: 10_000 }, (_, i) => `- &a${i + 1} {<<: *a${i}}\n`).join("");
+      const res = await loadWith({ [D("x.example.com")]: `%YAML 1.1\n---\nname: x.example.com\nssh: [staff]\nchain:\n- &a0 { description: legacy }\n${chain}<<: *a10000\n` });
+      expect(res.config).toBeUndefined();
+      expect(only(res.diagnostics)).toMatchObject({ code: "yaml", file: D("x.example.com") });
+    });
+
+    it("reaches conversion's alias limit for a heavily shared merge sequence", async () => {
+      // Fits under 256 KiB, but rescanning the sequence for every source takes 360 million steps.
+      const sequence = Array(30_000).fill("*m").join(", ");
+      const sources = Array(12_000).fill("{<<: *s}").join(", ");
+      const text = `%YAML 1.1\n---\nname: x.example.com\nssh: [staff]\nm: &m { description: legacy }\ns: &s [${sequence}]\n<<: [${sources}]\n`;
+      const files = await exampleWith({ [D("x.example.com")]: text });
+      const started = performance.now();
+      const res = loadInfraFiles(files);
+      const elapsed = performance.now() - started;
+      expect(only(res.diagnostics)).toMatchObject({ code: "yaml", file: D("x.example.com"), message: expect.stringContaining("Excessive alias count") });
+      // ~0.2 s when each source is read once; the quadratic walk took ~80 s. Kept under Vitest's 5 s timeout.
+      expect(elapsed).toBeLessThan(4000);
+    });
+
     it("rejects duplicate keys with the line", async () => {
       const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nenv: staging\nssh: [admins]\n" });
       expect(only(res.diagnostics)).toMatchObject({ code: "yaml", file: D("x.example.com"), line: 3 });
@@ -410,6 +474,15 @@ describe("loader: profiles", () => {
 });
 
 describe("loader: account.yaml", () => {
+  it("does not opt in via a merged group named monitoring", async () => {
+    const files = await exampleFiles();
+    const acc = files["account.yaml"]!.replace("groups:\n", "groups:\n  !!merge <<: { monitoring: [ops@example.com] }\n");
+    const res = loadInfraFiles({ ...files, "account.yaml": acc });
+    expect(res.diagnostics).toEqual([]);
+    expect(res.config!.account.groups.monitoring).toEqual(["ops@example.com"]);
+    expect(res.config!.account).not.toHaveProperty("monitoring");
+  });
+
   it("requires every env region to have a tunnel", async () => {
     const files = await exampleFiles();
     const acc = files["account.yaml"]!.replace("staging: blr1", "staging: sfo3");

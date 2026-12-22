@@ -18,6 +18,7 @@ import {
   userIdsByEmail,
 } from "../../src/oneuptime/members.js";
 import { exampleWith, observedDroplet } from "../helpers.js";
+import { desiredService } from "./fake-all.js";
 import { SECRETS_ENV } from "./fake-oneuptime.js";
 import { BASE, fakePeople, type FakePeople, TEAM_OWNERS, TEAM_VIEWERS } from "./fake-policies-members.js";
 
@@ -57,10 +58,33 @@ describe("members: observe and derived views", () => {
     expect(fake.calls.length).toBe(2);
   });
 
+  it("holds a contradictory user relation instead of inviting or paging the wrong identity", async () => {
+    const m = readMembers([
+      { _id: "row", teamId: "team", userId: "one", hasAcceptedInvitation: true, user: { _id: "another", email: "dev@example.com" } },
+    ]);
+    expect(m.unreadable).toBe(1);
+    expect(planMembers(await desiredService("live"), m).ops).toEqual([]);
+  });
+
   it("counts rows without a readable email", () => {
     const m = readMembers([{ _id: "a", teamId: "t", userId: "u", hasAcceptedInvitation: true, user: {} }]);
     expect(m.unreadable).toBe(1);
     expect(projectPeople(m).size).toBe(0);
+  });
+
+  it("needs the service audience and admins without a legacy monitor; never invites for the linked worker separately", async () => {
+    const d = await desiredService();
+    expect(neededPeople(d)).toEqual([
+      { email: "admin@example.com", droplets: [], admin: true },
+      { email: "dev@example.com", droplets: ["shop.example.com"], admin: false },
+      { email: "ops@example.com", droplets: [], admin: true },
+    ]);
+    const fake = fakePeople();
+    fake.addMember("dev@example.com", { accepted: false });
+    const plan = planMembers(d, await observeMembers(ctxFor(d, fake)));
+    expect(plan.ops.map((o) => o.key)).toEqual(["admin@example.com", "ops@example.com"]);
+    expect(plan.diagnostics.map((x) => [x.level, x.code])).toEqual([["warning", "oneuptime-invite-pending"]]);
+    expect(fake.writes()).toEqual([]);
   });
 
   it("needs every owner of a monitored droplet plus admins", async () => {

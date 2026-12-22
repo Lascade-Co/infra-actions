@@ -25,6 +25,8 @@ import { pathUnder, resolvePeople, type DesiredAccess, type DesiredDroplet, type
 import type { AccountConfig, EnvName, Who } from "../core/model.js";
 import { flattenName } from "../core/naming.js";
 import { canonicalCidr, normPath } from "../core/values.js";
+import { couldBeInstaller, installerDecision, provenSshGate, suspectInstaller, type InstallerAuthority, type InstallerBinding } from "./installer-access.js";
+import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import {
   type AppBody,
   appBody,
@@ -108,6 +110,43 @@ export interface Cfg {
   tunnelsByRegion: Record<string, string>;
   /** account.yaml groups and email_domain (who-lists). */
   account: AccountConfig;
+  /**
+   * Monitoring rollout approval for newly derived installer grants: exactly MONITORING_AGENTS_ENABLED === "true",
+   * read once per run by the production provider. Never set from account.yaml (cfgFrom leaves it unset).
+   */
+  installerRollout?: "approved";
+  /** Trusted per-node controller data only: the installer grant records in Monitoring state plus a fresh Access
+   * read (installer-inventory.ts), supplied by the production provider. cfgFrom leaves it unset. */
+  installerInventory?: ReadonlyMap<string, InstallerAuthority>;
+  /**
+   * Nodes whose installer access an operator revoked (an emergency revocation: recorded, or the recorded
+   * attachment found gone). The plan never adds the derived grant back for them.
+   */
+  installerRevoked?: ReadonlySet<string>;
+  /** Keep rows for revoked nodes: people writes proceed with the installer link kept absent. */
+  installerRevokedKeep?: ReadonlyMap<string, InstallerAuthority>;
+  /**
+   * Nodes whose SSH app carries an installer link with no record in Monitoring state: held, never adopted. The
+   * row (when the link is verifiably the installer policy alone) lets the gate check prove the rest of the app, and
+   * its keep row (unrecordedKeep) lets people and group writes proceed with the link left exactly as it is.
+   */
+  installerUnrecorded?: ReadonlyMap<string, InstallerAuthority | undefined>;
+  /**
+   * Nodes whose record is held as it is (detaching, or not naming the one account policy and the node's one SSH
+   * app): never a trusted row, never attached from. The reason names no value; the gate row as for unrecorded.
+   */
+  installerHeldRecords?: ReadonlyMap<string, { reason: string; gate?: InstallerAuthority; keep?: InstallerAuthority }>;
+  /** Why no new derived grant may be attached this run (the agent transport is closed in this build, or an apply input
+   * is missing). Names only, never values. */
+  installerHold?: string;
+  /**
+   * Monitoring is on but the installer inventory could not be read (records, the account's policies or the state
+   * itself): why, names only. Every SSH app whose links could be the installer grant (an unexpanded link, one
+   * listing the installer principal, or the historical name) then counts as having installer evidence: such a link
+   * is never dropped by a legacy replacement (which a later readable run would mistake for an emergency
+   * revocation) or adopted. Other apps plan as before.
+   */
+  installerUnread?: string;
 }
 
 /** A droplet as the planner sees it (the Worker's Droplet, built from a droplet file). */
@@ -211,6 +250,8 @@ export interface HostPlan {
   access?: { before: SshAccessView; after: SshAccessView };
   /** Set when something on the ssh- hostname belongs to someone else or cannot be read: then only the target is managed. */
   hostnameBlocked?: string;
+  /** Separate from inline ssh-list policies; toOps attaches the verified reusable policy by ID only. */
+  installer?: InstallerBinding;
   app?: { op: Op; existingId?: string; existing?: AccessApp; body: AppBody };
   ingressService: string;
   dns?: { op: Op; existingId?: string; existing?: DnsRecord; body: DnsBody };
@@ -544,11 +585,73 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   // allow.tunnel route hostnames in planRoutes, every other hostname in planWeb.
   const sshIngressIn = (tc: TunnelConfiguration) => hostnamesIn(tc.config).filter((h) => h.startsWith("ssh-"));
 
+  // Quarantine before target matching or stale deletion. A disabled region, rename, duplicate or
+  // missing file must not strand a cleanup or silently transfer access to another machine. There
+  // is no automatic destroyed-host exception: an operator must dispose of the attachment/route.
+  const installerHolds = new Set<string>();
+  const heldApps = new Set<string>();
+  const bindings = new Map<string, InstallerBinding>();
+  const candidates = new Map(unique.map((c) => [c.sshHostname, c]));
+  const quarantine = (host: string, reason: string, node?: string) => {
+    if (!installerHolds.has(host)) diag("warning", "cloudflare-installer-held", `${node ?? host}: ${reason}`, node);
+    installerHolds.add(host);
+    heldHostnames.add(host);
+    if (node) heldNames.add(node);
+  };
+  const stale = "installer attachment or route is ambiguous; pending manual cleanup, including destroyed hosts";
+  for (const [node, row] of cfg.installerInventory ?? []) {
+    if (candidates.get(row.host)?.name !== node || foreignAppHosts.has(row.host)) quarantine(row.host, stale, node);
+  }
+  // Positive installer evidence only: monitoring intent, trusted inventory or a cleanup tombstone
+  // (the historical installer name counts on its own). Legacy nodes plan as before.
+  // A tombstone outlives the droplet file, so map revoked node names to their ssh- hostnames too.
+  const evidenceHosts = new Set(Array.from(cfg.installerInventory?.values() ?? [], (row) => row.host));
+  for (const name of cfg.installerRevoked ?? []) {
+    const f = flattenName(lc(name), zoneNames);
+    if (f.ok) evidenceHosts.add(f.sshHostname);
+  }
+  const installerId = lc(cfg.serviceTokens[INSTALLER_TOKEN]) || undefined;
+  const unreadEvidence = (apps: readonly AccessApp[]) => !!cfg.installerUnread && apps.some((a) => couldBeInstaller(a, installerId));
+  const known = (c: (typeof unique)[number] | undefined) => !!c && (!!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
+    !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name) || !!cfg.installerUnrecorded?.has(c.name) ||
+    !!cfg.installerHeldRecords?.has(c.name));
+  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (known(c) || unreadEvidence(ownedAppByHost.get(c.sshHostname) ?? []));
+  for (const a of snap.apps) {
+    const evidence = appDomains(a).some((h) => evidenceHosts.has(h) || known(candidates.get(h))) || unreadEvidence([a]);
+    if (!suspectInstaller(a, evidence)) continue;
+    const domains = appDomains(a);
+    if (!isOwnedApp(a) && !domains.some((h) => h.startsWith("ssh-"))) continue;
+    if (isOwnedApp(a) && domains.length === 1 && candidates.has(domains[0]!)) continue;
+    heldApps.add(a.id);
+    for (const host of domains.length ? domains : ["unknown SSH app"]) quarantine(host, stale);
+  }
+  for (const c of unique) {
+    const apps = ownedAppByHost.get(c.sshHostname) ?? [];
+    const decision = installerDecision(cfg, c.name, c.sshHostname, c.frozen, !!c.drop.dd?.derivedInstaller, c.tokenIds, apps, nodeEvidence(c));
+    if (decision.block) quarantine(c.sshHostname, decision.block, c.name);
+    if (decision.binding) bindings.set(c.name, decision.binding);
+    if (decision.note) {
+      const warning = decision.note.includes("manual cleanup") || decision.note.includes("not in account.yaml");
+      diag(warning ? "warning" : "info", warning ? "cloudflare-installer-held" : "cloudflare-installer-grant", `${c.name}: ${decision.note}`, c.name);
+    }
+  }
+  const blockedIps = new Set<string>();
+  for (const t of ownedTargets) {
+    const f = flattenName(lc(t.hostname), zoneNames);
+    if (!f.ok || !installerHolds.has(f.sshHostname)) continue;
+    heldNames.add(lc(t.hostname));
+    if (t.ip?.ipv4?.ip_addr) blockedIps.add(t.ip.ipv4.ip_addr);
+  }
+
   const claimedTargetIds = new Set<string>(); // owned targets matched to a droplet this run (by name or, after a rename, by IP)
   // 4. Per-host plan
   const hosts: HostPlan[] = [];
   for (const c of unique) {
     const nameKey = lc(c.name);
+    if (installerHolds.has(c.sshHostname) || blockedIps.has(c.privateIp)) {
+      hold(c.name);
+      continue;
+    }
     // Target conflicts: a target the tool does not own with the same hostname or IP.
     const clash = foreignTargets.find((t) => lc(t.hostname) === nameKey || (!c.pending && t.ip?.ipv4?.ip_addr === c.privateIp));
     if (clash) {
@@ -622,17 +725,21 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
       continue;
     }
 
-    const aBody = appBody(h, c.sshEmails, c.tokenIds, c.env, c.staffDomain);
     const existingA = ownedAppByHost.get(h)?.[0];
+    const aBody = appBody(h, c.sshEmails, c.tokenIds, c.env, c.staffDomain);
     if (!existingA) hp.app = { op: "create", body: aBody };
     else {
-      const same = sameSshApp(existingA, aBody, h);
+      const pin = bindings.get(c.name);
+      if (pin) hp.installer = pin;
+      // Never pass expanded reusable rules to the legacy inline policy builders (even frozen).
+      const local = pin?.attached ? { ...existingA, policies: existingA.policies!.slice(0, -1) } : existingA;
+      const same = (!pin?.policyId || pin.attached) && sameSshApp(local, aBody, h);
       hp.app = same
         ? { op: "noop", existingId: existingA.id, existing: existingA, body: aBody }
-        : { op: "update", existingId: existingA.id, existing: existingA, body: { ...aBody, policies: withPolicyIds(aBody.policies, existingA.policies) } };
+        : { op: "update", existingId: existingA.id, existing: existingA, body: { ...aBody, policies: withPolicyIds(aBody.policies, local.policies?.filter((p) => !p.reusable)) } };
       // Frozen: only the people on its ssh- app change (the rest stays report-only).
-      const listOnly = c.frozen && !same ? sshListOnlyAppBody(existingA, c.sshEmails, c.staffDomain) : undefined;
-      if (listOnly && normPolicies(listOnly.policies) !== normPolicies(existingA.policies)) {
+      const listOnly = c.frozen && !same ? sshListOnlyAppBody(local, c.sshEmails, c.staffDomain) : undefined;
+      if (listOnly && normPolicies(listOnly.policies) !== normPolicies(local.policies)) {
         hp.frozenApp = { existingId: existingA.id, existing: existingA, body: listOnly };
       }
     }
@@ -795,14 +902,32 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     }
   }
 
-  // SSH routes with no Access app on their name (deleted out-of-band?): unprotected until repaired.
-  // A warning, not an error: an error would block the very apply that repairs it. A route under
-  // someone else's Access app is held (a conflict above), not unprotected.
+  // A quarantined host bypasses normal app repair. A pending teardown is not a gate: neither
+  // deleting its ingress nor creating an inline policy is authorized. Without an independently
+  // verified replacement, block the run and surface the exposure even if its tunnel fell out of
+  // the mapping (a surviving DNS record can still point at it). A path-only app is insufficient.
+  const expectedGates = new Map(Array.from(cfg.installerInventory?.values() ?? [], (row) => [row.host, row]));
+  // An unrecorded link that is verifiably the installer policy alone leaves a provable gate: held, not unprotected.
+  for (const row of cfg.installerUnrecorded?.values() ?? []) if (row && !expectedGates.has(row.host)) expectedGates.set(row.host, row);
+  for (const { gate } of cfg.installerHeldRecords?.values() ?? []) if (gate && !expectedGates.has(gate.host)) expectedGates.set(gate.host, gate);
+  for (const host of installerHolds) {
+    if (provenSshGate(host, snap.apps, expectedGates.get(host))) continue;
+    const routed = Object.values(snap.tunnels).some((tc) => !isErr(tc) && sshIngressIn(tc).includes(host));
+    if (!routed && !dnsByName.has(host)) continue;
+    // While the inventory is unread no host has a trusted gate row: name that cause and how to clear it.
+    const unread = cfg.installerUnread && !expectedGates.has(host)
+      ? ` Cause: the installer inventory could not be read (${cfg.installerUnread}); its links are kept, not dropped. Fix: restore the read (INFRA_GH_TOKEN, the monitoring-state branch, or the Cloudflare token's Access policy read) and re-run.`
+      : "";
+    diag("error", "cloudflare-installer-unprotected", `${host}: missing or unverifiable Access gate; treat the SSH route as unprotected and potentially reachable. Immediate manual remediation required. Blocking the run does not protect the host.${unread}`, candidates.get(host)?.name);
+  }
+
+  // Ordinary SSH routes with no Access app on their name: unprotected until repaired. A warning,
+  // not an error, for a gate the normal apply can repair. Quarantines are handled above.
   const goneSsh = new Set(staleIngress.map((x) => `${x.tunnelId} ${x.hostname}`));
   for (const [tid, tc] of Object.entries(snap.tunnels)) {
     if (isErr(tc)) continue;
     for (const h of sshIngressIn(tc)) {
-      if (ownedHostnames.has(h) || foreignAppHosts.has(h)) continue;
+      if (installerHolds.has(h) || ownedHostnames.has(h) || foreignAppHosts.has(h)) continue;
       const next = goneSsh.has(`${tid} ${h}`)
         ? "removing it"
         : wantedHost.get(h)?.tunnelId === tid
@@ -815,6 +940,7 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   const staleApps: AccessApp[] = [];
   for (const a of ownedApps) {
     const ds = appDomains(a);
+    if (heldApps.has(a.id) || ds.some((h) => installerHolds.has(h))) continue;
     if (!ds.some(keepHost)) {
       staleApps.push(a);
       continue;

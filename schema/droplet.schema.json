@@ -86,6 +86,10 @@
     "tunnel": {
       "description": "Declares this droplet the Cloudflare tunnel connector (cloudflared) for the DigitalOcean region named here, e.g. nyc1. Leave out on droplets that only sit behind a tunnel. Not the same as allow.tunnel, which lists tunnel routes to this droplet.",
       "$ref": "#/definitions/region"
+    },
+    "monitoring": {
+      "description": "Opt in to new monitoring with a profile name or per-node overrides. Omit for existing monitoring only.",
+      "$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/dropletBlock"
     }
   },
   "allOf": [

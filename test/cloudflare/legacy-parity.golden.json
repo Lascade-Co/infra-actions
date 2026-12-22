@@ -1,0 +1,932 @@
+{
+  "ops": [
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "infra-app",
+      "key": "infra-sync: SSH b0868bb58d16",
+      "action": "create",
+      "before": null,
+      "after": {
+        "name": "infra-sync: SSH b0868bb58d16",
+        "type": "infrastructure",
+        "target_criteria": [
+          {
+            "port": 22,
+            "protocol": "SSH",
+            "include": {
+              "tags": {
+                "ssh-access": [
+                  "b0868bb58d16"
+                ]
+              }
+            }
+          }
+        ],
+        "policies": [
+          {
+            "name": "infra-sync: ssh-access",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "dev@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "connection_rules": {
+              "ssh": {
+                "usernames": [
+                  "ubuntu"
+                ]
+              }
+            },
+            "precedence": 1
+          }
+        ]
+      },
+      "reason": "SSH access set: admin@example.com, dev@example.com, ops@example.com as ubuntu, on frozen.example.net, tools.example.org",
+      "ids": {
+        "phase": "0"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "infra-target",
+      "key": "frozen.example.net",
+      "action": "update",
+      "before": {
+        "hostname": "frozen.example.net",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.0.15"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "01c1bf867da0"
+        }
+      },
+      "after": {
+        "hostname": "frozen.example.net",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.0.15"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "b0868bb58d16"
+        }
+      },
+      "reason": "frozen: only SSH access changes are applied: the droplet's SSH access set changed (the ssh-access tag selects its Access app)",
+      "droplet": "frozen.example.net",
+      "ids": {
+        "id": "target#1",
+        "phase": "1",
+        "deps": "[\"infra-app infra-sync: SSH b0868bb58d16\"]"
+      },
+      "appliesWhenFrozen": true,
+      "sshAccess": {
+        "before": {
+          "emails": [
+            "admin@example.com",
+            "ops@example.com"
+          ],
+          "usernames": [
+            "ubuntu"
+          ]
+        },
+        "after": {
+          "emails": [
+            "admin@example.com",
+            "dev@example.com",
+            "ops@example.com"
+          ],
+          "usernames": [
+            "ubuntu"
+          ]
+        }
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "infra-target",
+      "key": "tools.example.org",
+      "action": "update",
+      "before": {
+        "hostname": "tools.example.org",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.1.13"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "01c1bf867da0"
+        }
+      },
+      "after": {
+        "hostname": "tools.example.org",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.1.13"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "b0868bb58d16"
+        }
+      },
+      "reason": "the droplet's SSH access set changed (the ssh-access tag selects its Access app)",
+      "droplet": "tools.example.org",
+      "ids": {
+        "id": "target#2",
+        "phase": "1",
+        "deps": "[\"infra-app infra-sync: SSH b0868bb58d16\"]"
+      },
+      "sshAccess": {
+        "before": {
+          "emails": [
+            "admin@example.com",
+            "ops@example.com"
+          ],
+          "usernames": [
+            "ubuntu"
+          ]
+        },
+        "after": {
+          "emails": [
+            "admin@example.com",
+            "dev@example.com",
+            "ops@example.com"
+          ],
+          "usernames": [
+            "ubuntu"
+          ]
+        }
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "access-app",
+      "key": "ssh-api.example.net",
+      "action": "update",
+      "before": {
+        "name": "infra-sync: ssh-api.example.net",
+        "type": "self_hosted",
+        "destinations": [
+          "ssh-api.example.net"
+        ],
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ci-deploy (staging)",
+            "decision": "non_identity",
+            "include": [
+              {
+                "service_token": {
+                  "token_id": "00000000-0000-4000-8000-000000000102"
+                }
+              }
+            ],
+            "precedence": 1
+          },
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 2
+          },
+          {
+            "name": "manual etl access",
+            "decision": "non_identity",
+            "include": [
+              {
+                "service_token": {
+                  "token_id": "00000000-0000-4000-8000-000000000104"
+                }
+              }
+            ],
+            "precedence": 3
+          }
+        ]
+      },
+      "after": {
+        "name": "infra-sync: ssh-api.example.net",
+        "type": "self_hosted",
+        "domain": "ssh-api.example.net",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ci-deploy (staging)",
+            "decision": "non_identity",
+            "include": [
+              {
+                "service_token": {
+                  "token_id": "00000000-0000-4000-8000-000000000102"
+                }
+              }
+            ],
+            "precedence": 1,
+            "id": "pol#3"
+          },
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 2,
+            "id": "pol#4"
+          }
+        ]
+      },
+      "reason": "the SSH route's Access policies changed (the droplet's ssh list: people or service tokens)",
+      "droplet": "api.example.net",
+      "ids": {
+        "id": "app#5",
+        "phase": "2"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "access-app",
+      "key": "ssh-frozen.example.net",
+      "action": "update",
+      "before": {
+        "name": "infra-sync: ssh-frozen.example.net",
+        "type": "self_hosted",
+        "destinations": [
+          "ssh-frozen.example.net"
+        ],
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1
+          }
+        ]
+      },
+      "after": {
+        "name": "infra-sync: ssh-frozen.example.net",
+        "type": "self_hosted",
+        "domain": "ssh-frozen.example.net",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "id": "pol#6",
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "dev@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1
+          }
+        ]
+      },
+      "reason": "frozen: only SSH access changes are applied: the people on the droplet's SSH route changed (its ssh list)",
+      "droplet": "frozen.example.net",
+      "ids": {
+        "id": "app#7",
+        "phase": "2",
+        "deps": "[\"infra-target frozen.example.net\"]"
+      },
+      "appliesWhenFrozen": true
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "access-app",
+      "key": "ssh-tools.example.org",
+      "action": "update",
+      "before": {
+        "name": "infra-sync: ssh-tools.example.org",
+        "type": "self_hosted",
+        "destinations": [
+          "ssh-tools.example.org"
+        ],
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1
+          },
+          {
+            "reusable_policy": "00000000-0000-4000-8000-0000000002a2",
+            "precedence": 2
+          }
+        ]
+      },
+      "after": {
+        "name": "infra-sync: ssh-tools.example.org",
+        "type": "self_hosted",
+        "domain": "ssh-tools.example.org",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "dev@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1,
+            "id": "pol#8"
+          }
+        ]
+      },
+      "reason": "the SSH route's Access policies changed (the droplet's ssh list: people or service tokens)",
+      "droplet": "tools.example.org",
+      "ids": {
+        "id": "app#9",
+        "phase": "2",
+        "deps": "[\"infra-target tools.example.org\"]"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "access-app",
+      "key": "ssh-web1.example.com",
+      "action": "update",
+      "before": {
+        "name": "infra-sync: ssh-web1.example.com",
+        "type": "self_hosted",
+        "destinations": [
+          "ssh-web1.example.com"
+        ],
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1
+          },
+          {
+            "reusable_policy": "00000000-0000-4000-8000-0000000002a1",
+            "precedence": 2
+          }
+        ]
+      },
+      "after": {
+        "name": "infra-sync: ssh-web1.example.com",
+        "type": "self_hosted",
+        "domain": "ssh-web1.example.com",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1,
+            "id": "pol#10"
+          }
+        ]
+      },
+      "reason": "the SSH route's Access policies changed (the droplet's ssh list: people or service tokens)",
+      "droplet": "web1.example.com",
+      "ids": {
+        "id": "app#11",
+        "phase": "2"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "dns-record",
+      "key": "CNAME ssh-old.example.com",
+      "action": "delete",
+      "before": {
+        "type": "CNAME",
+        "name": "ssh-old.example.com",
+        "content": "00000000-0000-4000-8000-0000000000a1.cfargotunnel.com",
+        "proxied": true,
+        "ttl": 1,
+        "comment": "managed-by:infra-sync"
+      },
+      "after": null,
+      "reason": "no droplet file has this SSH route any more",
+      "ids": {
+        "zone": "zone-com",
+        "id": "dns#12",
+        "phase": "5"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "tunnel-ingress",
+      "key": "00000000-0000-4000-8000-0000000000a1 ssh-old.example.com",
+      "action": "delete",
+      "before": {
+        "rules": [
+          {
+            "hostname": "ssh-old.example.com",
+            "service": "ssh://10.0.0.14:22"
+          }
+        ]
+      },
+      "after": null,
+      "reason": "no droplet file declares the route ssh-old.example.com; every route in this tunnel is the tool's (decision 37)",
+      "ids": {
+        "tunnel": "00000000-0000-4000-8000-0000000000a1",
+        "phase": "6",
+        "deps": "[\"dns-record CNAME ssh-old.example.com\"]"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "access-app",
+      "key": "ssh-old.example.com",
+      "action": "delete",
+      "before": {
+        "name": "infra-sync: ssh-old.example.com",
+        "type": "self_hosted",
+        "destinations": [
+          "ssh-old.example.com"
+        ],
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1
+          },
+          {
+            "reusable_policy": "00000000-0000-4000-8000-0000000002a1",
+            "precedence": 2
+          }
+        ]
+      },
+      "after": null,
+      "reason": "no droplet file has this SSH route any more",
+      "ids": {
+        "id": "app#13",
+        "phase": "11",
+        "deps": "[\"tunnel-ingress 00000000-0000-4000-8000-0000000000a1 ssh-old.example.com\",\"dns-record CNAME ssh-old.example.com\"]"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "infra-target",
+      "key": "old.example.com",
+      "action": "delete",
+      "before": {
+        "hostname": "old.example.com",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.0.14"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "01c1bf867da0"
+        }
+      },
+      "after": null,
+      "reason": "no droplet file has this droplet any more",
+      "ids": {
+        "id": "target#14",
+        "phase": "14",
+        "deps": "[\"tunnel-ingress 00000000-0000-4000-8000-0000000000a1 ssh-old.example.com\",\"dns-record CNAME ssh-old.example.com\",\"access-app ssh-old.example.com\"]"
+      }
+    },
+    {
+      "provider": "cloudflare",
+      "module": "cloudflare",
+      "kind": "dns-record",
+      "key": "A vpc-old.example.com",
+      "action": "delete",
+      "before": {
+        "type": "A",
+        "name": "vpc-old.example.com",
+        "content": "10.0.0.14",
+        "proxied": false,
+        "ttl": 60,
+        "comment": "managed-by:infra-sync"
+      },
+      "after": null,
+      "reason": "no droplet file has this private name any more",
+      "ids": {
+        "zone": "zone-com",
+        "id": "dns#15",
+        "phase": "16"
+      }
+    }
+  ],
+  "diagnostics": [],
+  "applied": 12,
+  "failed": [],
+  "skipped": [],
+  "writes": [
+    {
+      "method": "POST",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps",
+      "body": {
+        "name": "infra-sync: SSH b0868bb58d16",
+        "type": "infrastructure",
+        "target_criteria": [
+          {
+            "port": 22,
+            "protocol": "SSH",
+            "include": {
+              "tags": {
+                "ssh-access": [
+                  "b0868bb58d16"
+                ]
+              }
+            }
+          }
+        ],
+        "policies": [
+          {
+            "name": "infra-sync: ssh-access",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "dev@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "connection_rules": {
+              "ssh": {
+                "usernames": [
+                  "ubuntu"
+                ]
+              }
+            },
+            "precedence": 1
+          }
+        ]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/infrastructure/targets/target#1",
+      "body": {
+        "hostname": "frozen.example.net",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.0.15"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "b0868bb58d16"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/infrastructure/targets/target#2",
+      "body": {
+        "hostname": "tools.example.org",
+        "ip": {
+          "ipv4": {
+            "ip_addr": "10.0.1.13"
+          }
+        },
+        "tags": {
+          "managed-by": "infra-sync",
+          "ssh-access": "b0868bb58d16"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps/app#5",
+      "body": {
+        "name": "infra-sync: ssh-api.example.net",
+        "type": "self_hosted",
+        "domain": "ssh-api.example.net",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ci-deploy (staging)",
+            "decision": "non_identity",
+            "include": [
+              {
+                "service_token": {
+                  "token_id": "00000000-0000-4000-8000-000000000102"
+                }
+              }
+            ],
+            "precedence": 1,
+            "id": "pol#3"
+          },
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 2,
+            "id": "pol#4"
+          }
+        ]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps/app#7",
+      "body": {
+        "name": "infra-sync: ssh-frozen.example.net",
+        "type": "self_hosted",
+        "domain": "ssh-frozen.example.net",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "id": "pol#6",
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "dev@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1
+          }
+        ]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps/app#9",
+      "body": {
+        "name": "infra-sync: ssh-tools.example.org",
+        "type": "self_hosted",
+        "domain": "ssh-tools.example.org",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "dev@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1,
+            "id": "pol#8"
+          }
+        ]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps/app#11",
+      "body": {
+        "name": "infra-sync: ssh-web1.example.com",
+        "type": "self_hosted",
+        "domain": "ssh-web1.example.com",
+        "app_launcher_visible": false,
+        "session_duration": "24h",
+        "allow_authenticate_via_warp": true,
+        "policies": [
+          {
+            "name": "infra-sync: ssh-admins",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "admin@example.com"
+                }
+              },
+              {
+                "email": {
+                  "email": "ops@example.com"
+                }
+              }
+            ],
+            "precedence": 1,
+            "id": "pol#10"
+          }
+        ]
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/client/v4/zones/zone-com/dns_records/dns#12"
+    },
+    {
+      "method": "PUT",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/cfd_tunnel/00000000-0000-4000-8000-0000000000a1/configurations",
+      "body": {
+        "config": {
+          "ingress": [
+            {
+              "hostname": "ssh-frozen.example.net",
+              "service": "ssh://10.0.0.15:22"
+            },
+            {
+              "hostname": "ssh-quiet.example.org",
+              "service": "ssh://10.0.0.16:22"
+            },
+            {
+              "hostname": "ssh-web1.example.com",
+              "service": "ssh://10.0.0.11:22"
+            },
+            {
+              "service": "http_status:404"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps/app#13"
+    },
+    {
+      "method": "DELETE",
+      "path": "/client/v4/accounts/0123456789abcdef0123456789abcdef/infrastructure/targets/target#14"
+    },
+    {
+      "method": "DELETE",
+      "path": "/client/v4/zones/zone-com/dns_records/dns#15"
+    }
+  ]
+}

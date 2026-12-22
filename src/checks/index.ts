@@ -12,6 +12,8 @@ import type { DropletEntry, DropletFile, InfraConfig, WhoEntry } from "../core/m
 import { flattenName, isOneLevel } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
+import { checkMonitoringChange } from "../monitoring/checks.js";
+import { resolveMonitoring } from "../monitoring/resolve.js";
 
 const fileOf = (name: string): string => `${DROPLETS_DIR}/${name}.yaml`;
 
@@ -192,6 +194,8 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
 
   // ---------- monitors: owners and monitored paths ----------
   out.push(...checkMonitoring(config));
+  // New monitoring opts in independently of the legacy monitors and OneUptime gate.
+  out.push(...resolveMonitoring(config).diagnostics);
 
   // ---------- swarm ----------
   for (const [cluster, members] of swarmClusters(config.droplets.map((e) => ({ entry: e, spec: e.file })))) {
@@ -620,7 +624,7 @@ function whoNamesDroplet(v: string, name: string): boolean {
  *  - a changed profile on an existing droplet: info (create-only; nothing happens).
  */
 export function checkChange(base: InfraConfig, head: InfraConfig, desired?: DesiredState): Diagnostic[] {
-  const out: Diagnostic[] = [];
+  const out = checkMonitoringChange(base, head);
   const headByName = new Map(head.droplets.map((e) => [e.file.name, e]));
 
   for (const b of base.droplets) {

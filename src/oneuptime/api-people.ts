@@ -110,9 +110,10 @@ export interface TeamMemberRow {
 export function readTeamMember(r: Row): TeamMemberRow | undefined {
   const id = rowId(r);
   const user = obj(r["user"]);
-  const userId = str(r["userId"]) ?? rowId(user);
+  const relatedId = rowId(user);
+  const userId = str(r["userId"]) ?? relatedId;
   const teamId = str(r["teamId"]);
-  if (!id || !userId || !teamId) return undefined;
+  if (!id || !userId || !teamId || (relatedId && userId !== relatedId)) return undefined;
   const email = str(user["email"])?.trim().toLowerCase();
   const name = str(user["name"]);
   return { id, teamId, userId, accepted: bool(r["hasAcceptedInvitation"]), ...(email ? { email } : {}), ...(name ? { name } : {}) };
@@ -180,7 +181,7 @@ export interface PolicyFields {
 export const policyData = (p: PolicyFields): Record<string, Json> => ({
   name: p.name,
   description: p.description,
-  repeatPolicyIfNoOneAcknowledges: true,
+  repeatPolicyIfNoOneAcknowledges: p.repeatTimes > 0,
   repeatPolicyIfNoOneAcknowledgesNoOfTimes: p.repeatTimes,
 });
 

@@ -1,12 +1,7 @@
-// F1.2b: one OneUptime on-call policy per owner set (decisions 27, 30). See "Members, invites and
-// on-call policies" in README.md. Endpoints and wire shapes live in ./api-people.ts.
-//
-// A policy pages its owner set at once (rule 1), then `admins` (rule 2) when nobody acknowledged
-// within ESCALATE_AFTER_MINUTES, and repeats the chain REPEAT_TIMES more times. Rule 2 is left out
-// when the owners include every admin. The tool owns a policy through the marker as the first
-// word of its description, followed by the owner set id; it creates and updates owned policies
-// (their fields, escalation rules and rule users), reports owned policies no droplet needs, and
-// never touches or deletes any other policy.
+// Legacy monitors and Critical share one policy per owner set (decisions 27, 30).
+// Opted-in services also need non-repeating Major and Minor policies, with distinct
+// ownership markers. Only owned policies, rules and rule users are reconciled;
+// unused policies are reported, never deleted. Wire shapes live in ./api-people.ts.
 
 import { DNS_COMMENT_MARKER } from "../core/constants.js";
 import type { DesiredState } from "../core/desired.js";
@@ -32,10 +27,13 @@ import {
   ruleUserData,
 } from "./api-people.js";
 import { adminEmails, isMonitored, type MembersObserved, userIdsByEmail } from "./members.js";
-import type { OneUptimeRefs } from "./refs.js";
+import type { EffectiveNode } from "../monitoring/resolve.js";
+import type { Severity } from "../monitoring/types.js";
+import type { NamedSeverity } from "./api.js";
+import { monitoringLookup, policyKeys, type OneUptimeRefs } from "./refs.js";
 
 const MODULE = "oneuptime" as const;
-/** Plan op kind of a policy (key: the owner set id). */
+/** Plan op kind of a policy (key: the owner set id, plus a suffix for Major/Minor). */
 export const POLICY_KIND = "on-call-policy" satisfies ResourceKind;
 
 /**
@@ -48,36 +46,43 @@ export const ESCALATE_AFTER_MINUTES = 15;
 export const REPEAT_TIMES = 3;
 export const RULE_NAMES = { owners: "Owners", admins: "Admins" } as const;
 
-export const policyName = (setId: string): string => `infra-sync: owners ${setId}`;
+export function monitoringPolicySet(node: EffectiveNode): Record<Severity, string> {
+  return policyKeys(node.ownerSetId);
+}
 
-export function policyDescription(setId: string, owners: readonly string[], withAdmins: boolean): string {
-  const then = withAdmins ? `; then admins after ${ESCALATE_AFTER_MINUTES} min` : "";
-  return `${DNS_COMMENT_MARKER} ${setId} pages ${owners.join(", ")}${then} (edits made here are overwritten)`;
+const escalationMinutes = (severity: Severity) => severity === "major" ? 30 : ESCALATE_AFTER_MINUTES;
+export const policyName = (key: string): string => `infra-sync: owners ${key}`;
+
+export function policyDescription(setId: string, owners: readonly string[], withAdmins: boolean, severity: Severity = "critical"): string {
+  const marker = severity === "critical" ? DNS_COMMENT_MARKER : `${DNS_COMMENT_MARKER}:${severity}`;
+  const then = withAdmins ? `; then admins after ${escalationMinutes(severity)} min` : "";
+  return `${marker} ${setId} pages ${owners.join(", ")}${then} (edits made here are overwritten)`;
 }
 
 // ---------- ownership ----------
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** The marker as the description's first word ("managed-by:infra-sync2" is not ours), as monitors. */
-const OWNED_RE = new RegExp(`^${escapeRe(DNS_COMMENT_MARKER)}(?:\\s+(\\S+))?(?:\\s|$)`);
+const OWNED_RE = new RegExp(`^${escapeRe(DNS_COMMENT_MARKER)}(?::(major|minor))?(?:\\s+(\\S+))?(?:\\s|$)`);
 const SET_ID_RE = /^[0-9a-f]{12}$/;
 const NAME_RE = /^infra-sync: owners ([0-9a-f]{12})$/;
 
 /**
- * undefined when the tool doesn't own the policy; else its owner set id (the word after the
- * marker, else from the name), or "" when an owned policy has none.
+ * undefined for a foreign policy, "" for a missing id, otherwise its managed key.
+ * Only the original marker can fall back to the legacy name.
  */
 export function ownedSetId(description: string | undefined, name: string): string | undefined {
   const m = OWNED_RE.exec(description ?? "");
   if (!m) return undefined;
-  if (m[1] && SET_ID_RE.test(m[1])) return m[1];
-  return NAME_RE.exec(name)?.[1] ?? "";
+  const [, variant, id] = m;
+  if (id && SET_ID_RE.test(id)) return variant === "major" || variant === "minor" ? policyKeys(id)[variant] : id;
+  return variant ? "" : NAME_RE.exec(name)?.[1] ?? "";
 }
 
 // ---------- observe ----------
 
 export interface OwnedPolicy extends PolicyRow {
-  /** Owner set id; "" when the description and name carry none. */
+  /** Managed key (legacy set id or a severity variant); "" when none. */
   setId: string;
   rules: RuleRow[];
   ruleUsers: RuleUserRow[];
@@ -126,20 +131,27 @@ export function readPolicies(policies: Record<string, unknown>[], rules: Record<
 
 export interface MutableOneUptimeRefs extends OneUptimeRefs {
   /** Records a policy apply just created (applyPolicies calls it). */
-  recordPolicy(ownerSetId: string, policyId: string): void;
+  recordPolicy(key: string, policyId: string): void;
 }
 
-/** Refs from observed members and policies; the first owned policy (by id) of a set wins, as in the plan. */
-export function buildRefs(members: MembersObserved, policies: PoliciesObserved): MutableOneUptimeRefs {
+/** Legacy monitors keep the first owned policy (by id); coordinator routes reject duplicates. */
+export function buildRefs(
+  members: MembersObserved, policies: PoliciesObserved,
+  severities: readonly NamedSeverity[] = [], alertSeverities: readonly NamedSeverity[] = [],
+): MutableOneUptimeRefs {
   const users = userIdsByEmail(members);
   const bySet = new Map<string, string>();
-  for (const p of policies.owned) if (p.setId && !bySet.has(p.setId)) bySet.set(p.setId, p.id);
+  const ambiguous = new Set<string>();
+  const recordPolicy = (key: string, id: string) => {
+    if (bySet.has(key)) ambiguous.add(key);
+    else bySet.set(key, id);
+  };
+  for (const p of policies.owned) if (p.setId) recordPolicy(p.setId, p.id);
   return {
     policyIdForSet: (setId) => bySet.get(setId),
     userIdForEmail: (email) => users.get(email.trim().toLowerCase()),
-    recordPolicy: (setId, policyId) => {
-      if (!bySet.has(setId)) bySet.set(setId, policyId);
-    },
+    monitoringIds: monitoringLookup(severities, (key) => ambiguous.has(key) ? undefined : bySet.get(key), alertSeverities),
+    recordPolicy,
   };
 }
 
@@ -201,25 +213,36 @@ function changedFields(before: PolicyView, after: PolicyView): string[] {
 
 interface SetWant {
   setId: string;
+  severity?: Severity;
   owners: string[];
   droplets: string[];
 }
 
-/** Owner sets of monitored droplets, by set id. */
+/** One policy per managed key, even when multiple roots share an audience. */
 export function wantedSets(desired: DesiredState): Map<string, SetWant> {
   const out = new Map<string, SetWant>();
   for (const d of desired.droplets) {
     if (!isMonitored(d) || !d.ownerSetId) continue;
-    const s = out.get(d.ownerSetId);
-    if (s) s.droplets.push(d.name);
-    else out.set(d.ownerSetId, { setId: d.ownerSetId, owners: [...d.ownerEmails], droplets: [d.name] });
+    const root = d.monitoring?.service === d.name ? d.monitoring : undefined;
+    const setId = root?.ownerSetId ?? d.ownerSetId;
+    const keys = policyKeys(setId);
+    const levels: Severity[] = root ? ["critical", "major", "minor"] : ["critical"];
+    for (const severity of levels) {
+      const key = keys[severity];
+      const s = out.get(key);
+      if (s) s.droplets.push(d.name);
+      else out.set(key, { setId, severity, owners: [...d.ownerEmails], droplets: [d.name] });
+    }
   }
   return out;
 }
 
 /** The policy as the tool wants it, with the people who are no project member yet left out. */
 export function wantedPolicy(set: SetWant, admins: readonly string[], users: ReadonlyMap<string, string>): { view: PolicyView; missing: string[] } {
-  const withAdmins = admins.some((a) => !set.owners.includes(a));
+  const severity = set.severity ?? "critical";
+  const escalation = severity === "major" ? admins.filter((a) => !set.owners.includes(a)) : admins;
+  const withAdmins = severity !== "minor" && escalation.some((a) => !set.owners.includes(a));
+  const delay = escalationMinutes(severity);
   const missing = new Set<string>();
   const known = (emails: readonly string[]) =>
     [...emails].sort().filter((e) => {
@@ -227,14 +250,14 @@ export function wantedPolicy(set: SetWant, admins: readonly string[], users: Rea
       missing.add(e);
       return false;
     });
-  const rules: RuleView[] = [{ order: 1, name: RULE_NAMES.owners, escalateAfterInMinutes: ESCALATE_AFTER_MINUTES, users: known(set.owners) }];
-  if (withAdmins) rules.push({ order: 2, name: RULE_NAMES.admins, escalateAfterInMinutes: ESCALATE_AFTER_MINUTES, users: known(admins) });
+  const rules: RuleView[] = [{ order: 1, name: RULE_NAMES.owners, escalateAfterInMinutes: delay, users: known(set.owners) }];
+  if (withAdmins) rules.push({ order: 2, name: RULE_NAMES.admins, escalateAfterInMinutes: delay, users: known(escalation) });
   return {
     view: {
-      name: policyName(set.setId),
-      description: policyDescription(set.setId, set.owners, withAdmins),
-      repeat: true,
-      repeatTimes: REPEAT_TIMES,
+      name: policyName(policyKeys(set.setId)[severity]),
+      description: policyDescription(set.setId, set.owners, withAdmins, severity),
+      repeat: severity === "critical",
+      repeatTimes: severity === "critical" ? REPEAT_TIMES : 0,
       rules,
     },
     missing: [...missing].sort(),
@@ -259,7 +282,7 @@ function idsFor(after: PolicyView, users: ReadonlyMap<string, string>, current?:
 }
 
 /**
- * Pure: one policy per owner set of a monitored droplet (key: the set id). Creates and updates
+ * Pure: one policy per managed key (legacy/Critical, Major and Minor). Creates and updates
  * owned policies; reports owned policies no droplet needs, owned duplicates and owned policies
  * whose rules were renumbered by hand. Foreign policies never appear. Owners and admins who are
  * no project member yet are left out of the rules (warning); a later apply adds them. Nothing is
