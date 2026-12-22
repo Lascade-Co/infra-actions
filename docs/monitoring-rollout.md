@@ -270,6 +270,8 @@ Traces stay off during the pilot. A node with traces on is held.
 | A node's row says "no installer grant on the node yet" | This run's Cloudflare plan attaches no grant for the node (the attach is held, or the node is not ready for one). The install is planned in the apply that attaches it. |
 | A node's row says "activation pending" | An earlier run's Worker activation of this service is unresolved. The plan's "Monitoring Worker cohorts" row for the service makes apply resume it (see "If an agent rollout stops midway"). The service's agent changes wait until it is resolved. |
 | A "Monitoring Worker cohorts" row fails with "activation pending: still unresolved after this run (...)" or "switch unresolved: ... (...)" | The journal still has the service's activation pending, or a switch an earlier run never journaled, after the run. The text in brackets says why. Every apply retries it by itself and fails the row (and the run) until it is resolved; other services go ahead. See "If an agent rollout stops midway" for each reason and the one or two that need a person. |
+| A "Monitoring Worker cohorts" row fails with "not deployed: the earlier run's activation never landed and the Worker serves the previous config; ..." | The earlier run's candidate was withdrawn before it activated, so the pending row was cleared and the reviewed config is not live. Run apply again (dispatch it by hand if no push follows); it plans the change afresh. |
+| A "Monitoring Worker cohorts" row fails with "the Worker refused this service's resent activation (activation-refused): ..." | The Worker definitely refused the resend (for example a member rebooted while it waited), and the row was cleared. Run apply again: it plans the change afresh, or resumes the cohort's switch from fresh evidence. |
 | A node's row says "switch unresolved: an earlier run switched this node and never journaled its activation" | An earlier run was stopped after this node's switch started and before the activation was journaled. The plan's "Monitoring Worker cohorts" row for the service makes apply adopt and finish it (see "If an agent rollout stops midway"). The service's agent changes wait until it is resolved. |
 | Every agent row held with "rollout guard closed" or "monitoring is not configured: ..." | The switch is not exactly `true`, or an apply input is missing (the reason names it). The plan has no agent change, so nothing is written and no SSH connection is made. |
 
@@ -394,11 +396,11 @@ credentials until you have reconciled both the serving Worker slot and the servi
 readback alone is not enough. Never undo an emergency access revocation. Keep legacy monitoring available while the
 rollout is on hold.
 
-| Apply message | What to establish before another change |
+| Apply message | What happens next |
 |---|---|
-| `transport reported unchanged` | The agent already matched the target, but this run cannot prove who switched it or when. Check the whole service, including any sibling nodes that switched earlier in the run. |
-| `Worker service activation is pending` | Read back the actual serving generation and its configuration hash. A lost response is not evidence of a failed activation. |
-| `cohort commit is unknown` | Reopen the durable journal and check whether the entire group committed. Do not clear an individual node's record to force a retry. |
+| `transport reported unchanged` | The agent already matched the target, but this run cannot prove who switched it or when. The run keeps every journal entry of the service. The next apply resumes the service's switch as in the table below, from fresh evidence of every member, siblings that switched earlier included; it never takes this run's word for it. |
+| `Worker service activation is pending` | A lost response is not evidence of a failed activation. The next apply reads back the serving generation and its configuration hash itself and resumes as below. Do not deploy the Worker by hand. |
+| `cohort commit is unknown` | The next apply reopens the journal: a cohort that committed shows as settled; one that did not is settled from the Worker's readback and fresh heartbeats, as below. Do not clear an individual node's record to force a retry. |
 
 **What the next apply does by itself.** A row in the journal's `pending` slot makes the next plan show a "Monitoring
 Worker cohorts" row for the service ("resume the Worker activation an earlier run left pending"), and so does a switch
@@ -431,10 +433,16 @@ reason. The other services go ahead, and the run still fails.
 | Reason in the row | What to do |
 |---|---|
 | "the activation has not landed, and this commit no longer wants its slot: ..." | A commit after the one that started it changed the service's monitoring before the activation landed, so apply will not send the old activation. Revert that later change to the service's monitoring in a pull request, so that the head of main wants exactly the pending config again. Its apply sends and commits the pending activation. Then re-apply the change in a new pull request. |
+| "an earlier run's switch is unresolved: this commit does not want its candidate" | The adopt counterpart of the row above: an earlier run switched the cohort and never journaled it, and a later commit changed the service's monitoring. Do the same: revert that later change in a pull request so the head of main wants exactly the switched candidate again; its apply adopts, activates and commits the switch. Then re-apply the change in a new pull request. |
 | "`<node>` has no heartbeat of its candidate", or "the switched members do not match the activation's cohort" | The run was cancelled during an install: the node never proved the new release, so apply neither finishes the switch nor rolls the node back. Keep the service on hold (its agent changes are held already) and keep legacy monitoring on. Do not edit `monitoring-state` by hand. Escalate to the owner: an automatic return to the old release is not built yet. |
+| "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared" | The members switched (or started to) to a candidate the Worker no longer holds, so no activation can match their switch. Apply cannot settle it, and no commit can bring that candidate back. Treat it exactly as the install-cancel row above. |
+| "the activation has not landed: a member's switch predates its candidate", or "an earlier run's switch is unresolved: a member's switch predates its candidate" | The switch time apply journaled (the runner's clock) is earlier than the time the Worker prepared the candidate (Cloudflare's clock), so apply cannot prove the switch was to this candidate and never sends it. The journaled times do not change, so a later apply cannot settle this row either: treat it exactly as the install-cancel row above. To keep it from recurring, check the runner's clock is synchronized before the next rollout: a runner clock behind Cloudflare's by more than the seconds between preparation and switch causes it. |
+| "the journal did not settle it (...)" or "an earlier run's switch is unresolved: the journal did not adopt it (...)" | Monitoring state changed between apply's checks and its write, or the write's reply was lost ("unknown"). Nothing else was written. The next apply reads the journal afresh: a write that did land shows the row settled; otherwise it checks again. If the same text repeats on every apply, the service's node rows name the entry that disagrees (a hold, an unknown state); deal with that. |
+| "the activation has not landed" (with nothing after it), or "(verification)" | The Worker serves neither the journaled slot nor its predecessor with that candidate: something changed the Worker outside apply. Apply leaves that service exactly as it is. Find the change in the Cloudflare audit log, then roll the monitoring Worker back in the Cloudflare dashboard (Workers, Deployments) to the version deployed before it. The next apply reads it back and resumes. Never deploy the Worker by hand otherwise. |
 | "`<node>` is held (...)" | Clear that hold (unfreeze the droplet, restore its installer access, and so on). The next apply settles the row. Never undo an emergency revocation to do so. |
 | "`<node>` has no fresh authenticated heartbeat of its candidate", or "`<node>`'s own status does not show its candidate running on the heartbeat's boot" | The agent is down, restarting or on another release. Get it running and reporting (check it on the node). The next apply settles the row. |
 | "the Worker status could not be read" or "Monitoring state could not be read" | A read failed. The next apply tries again. |
+| An activation still closing out (Rollback step 1) whose resend is held again | OneUptime is still unreachable. The row fails and the journal keeps the switch; other services' Worker changes go ahead. Acknowledge the incident in OneUptime; the next apply after OneUptime answers resends and commits it. |
 
 A node whose row says "agent state unknown after an unverified rollback: check the node by hand" is not part of this:
 an earlier run tried to roll it back and could not prove the result. It stays held, as before.
@@ -455,6 +463,11 @@ For a **completed** cutover, undo the change in this order:
 2. Then restore or re-enable the service's old monitor and confirm it pages again. Do these two steps back to back, with
    someone watching the service by hand in between, because for a short time nothing is paging. Setting shadow first is
    deliberate: it guarantees the two systems never page for the same symptom.
+
+**The action itself: roll forward, never back.** Once any activation has been journaled by this version of the action,
+do not move the infra repo's pin of the action back to an older one. Journal rows now record each slot's content, and
+older versions refuse to read such a row: they hold every monitoring row and write nothing (other modules' applies,
+people and group Access changes included, still run). Fix forward with a newer pin instead.
 
 For an agent regression, revert the version pin so the previous reviewed release and its matching config return, and
 wait for a fresh heartbeat that reports the expected version and config hash. An old heartbeat proves nothing.
