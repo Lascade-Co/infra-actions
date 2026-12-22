@@ -1818,12 +1818,21 @@ describe("the production applier", () => {
         h.events.length = 0;
         h.control.clock = true;
         h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+        h.state.beforeCommit = (staged) => {
+          const t = staged.get(`rollout/${shop}.json`);
+          if (t && JSON.parse(t).retiring && !h.events.includes("journal mark")) h.events.push("journal mark");
+        };
         const r = await h.planApply(sha2, head(names), head());
+        delete h.state.beforeCommit;
         // Contained to the service: its slot still serves. The root's removal (first in plan order) waits on the retirement
         // and the run stops there, so no node is cut off, prepared without or uninstalled. (A node whose removal ran before
         // the root's would wait on its own guard: see removal cleanup's unit test.)
         expect(r.result!.applied).toEqual([]);
         expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, "cleanup pending: the service root's removal retires the service"]]);
+        // Write-ahead: the journal's mark is committed before the version with the tombstone is uploaded.
+        expect(h.events.indexOf("journal mark")).toBeGreaterThan(-1);
+        expect(h.events.indexOf("journal mark")).toBeLessThan(h.events.indexOf("worker upload"));
+        expect(await h.state.read(`rollout/${shop}.json`)).toMatchObject({ retiring: { generation: high + 1 } });
         expect(h.events.filter((e) => e === "worker prepare" || e.startsWith("ssh remove"))).toEqual([]);
         expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: high });
         // Once the writer has drained, the next apply retires the service and removes both nodes.
@@ -2244,9 +2253,19 @@ describe("the production applier", () => {
           const high = await deployed(h, c);
           h.control.clock = true;
           h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+          h.events.length = 0;
+          h.state.beforeCommit = (staged) => {
+            const t = staged.get(`rollout/${shop}.json`);
+            if (t && JSON.parse(t).retiring && !h.events.includes("journal mark")) h.events.push("journal mark");
+          };
           const r = await h.planApply(sha2, gone(), edgeOnly());
+          delete h.state.beforeCommit;
           expect(r.result!.applied).toEqual([]);
           expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, RETIRE_FAILED(RETIRE_CLOSING_OUT)]]);
+          // Write-ahead: the journal's mark is committed before the tombstone's version is uploaded.
+          expect(h.events.indexOf("journal mark")).toBeGreaterThan(-1);
+          expect(h.events.indexOf("journal mark")).toBeLessThan(h.events.indexOf("worker upload"));
+          expect(await journalOf(h)).toMatchObject({ retiring: { generation: high + 1 } });
           // The tombstone is published; the slot and its bindings stay while the writer drains; nothing is recorded.
           expect(h.serving().config.tombstones).toEqual([{ service: shop, generation: high + 1 }]);
           expect(h.serving().config.services.map((x) => x.service)).toEqual([shop]);
@@ -2310,6 +2329,29 @@ describe("the production applier", () => {
           expect((await journalOf(h))!.retiring).toBeUndefined();
           expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
           expect(triggers((await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check" })).plan.ops)).toEqual([]);
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("a stalled retirement wanted again while its root is frozen: a held row names the withdrawal and the hold", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.control.clock = true;
+          h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+          expect((await h.planApply(sha2, gone(), edgeOnly())).result!.failed.map((f) => f.op.key)).toEqual([shop]);
+          h.control.revokeClosingOut = 0;
+          const frozenHead = edgeOnly();
+          (frozenHead.droplets.find((d) => d.file.name === shop)!.file as { frozen?: boolean }).frozen = true;
+          h.events.length = 0;
+          const r = await h.planApply("4".repeat(40), frozenHead, edgeOnly());
+          expect(triggers(r.plan.ops)).toEqual([]);
+          expect(r.plan.ops.filter((op) => op.kind === "monitoring-worker").map((op) => [op.key, op.action, op.reason]))
+            .toEqual([[shop, "report", DUE.withdrawHeld(`${shop} is held (monitoring cohort member is frozen or not provisioned)`)]]);
+          expect(r.result).toBeUndefined();
+          expect(workerEvents(h)).toEqual([]);
+          expect(h.serving().config.tombstones).toEqual([{ service: shop, generation: high + 1 }]);
+          expect(await journalOf(h)).toMatchObject({ retiring: { generation: high + 1 } });
           expect(h.unexpected).toEqual([]);
         });
       });

@@ -628,8 +628,8 @@ For a **completed** cutover, undo the change in this order:
    deliberate: it guarantees the two systems never page for the same symptom.
 
 **The action itself: roll forward, never back.** Once any activation has been journaled by this version of the action,
-do not move the infra repo's pin of the action back to an older one. Journal rows now record each slot's content, and
-older versions refuse to read such a row: they hold every monitoring row and write nothing (other modules' applies,
+do not move the infra repo's pin of the action back to an older one. Journal rows now record each slot's content (and,
+while a retirement is under way, its write-ahead mark), and older versions refuse to read such a row: they hold every monitoring row and write nothing (other modules' applies,
 people and group Access changes included, still run). Fix forward with a newer pin instead.
 
 For an agent regression, revert the version pin so the previous reviewed release and its matching config return, and
