@@ -2261,11 +2261,10 @@ describe("the production applier", () => {
       });
     });
 
-    /** What the next apply's Worker pass says once a first install's candidate was withdrawn (restored): the withdrawn slot
-     * still binds the node's verifier, so keys() refuses to bind it again ("credentials"), seen as a cohort mismatch. */
-    const UNBINDABLE = "the prepared service cohort does not match the approved agent plan";
+    // A slot that never activated (a withdrawn or replaced candidate) still binds the node's verifier until the next upload
+    // drops it. The deployer lets the new generation bind that same verifier, so each case below installs again.
 
-    it("pins a deployer gap that predates the clearance: after a failed first install compensates in-run, the next apply refuses credentials", async () => {
+    it("after a failed first install compensates in-run, the next apply installs the node on a new generation", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         const infra = head([W1]);
@@ -2276,8 +2275,10 @@ describe("the production applier", () => {
         expect(await c.status(shop)).toMatchObject({ generation: null, highWater: 1, candidate: null });
         expect((await journalOf(h))!.agents[shop]!.transition).toBeUndefined();
         const again = await h.planApply(sha2, infra, infra);
-        expect(again.result!.failed.map((f) => f.error)).toEqual([UNBINDABLE]);
-        expect(again.result!.applied).toEqual([]);
+        expect(again.result!.failed).toEqual([]);
+        expect(again.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
+        expect(await c.status(shop)).toMatchObject({ generation: 2, highWater: 2, candidate: null });
+        expect(h.running.get(shop)!.state.version).toBe("1.2.3");
         expect(h.unexpected).toEqual([]);
       });
     });
@@ -2347,7 +2348,7 @@ describe("the production applier", () => {
       });
     });
 
-    it("a person clears a never-switched node whose candidate the Worker withdrew (\"does not hold its candidate prepared\")", async () => {
+    it("a person clears a never-switched node whose candidate the Worker withdrew (\"does not hold its candidate prepared\"); the next apply installs it", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         const infra = head([W1]);
@@ -2363,12 +2364,14 @@ describe("the production applier", () => {
         expect(stuck.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("the Worker does not hold its candidate prepared")]);
         expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
         expect((await journalOf(h))!.agents[shop]!.transition).toBeUndefined();
-        // The next plan schedules the install afresh, as after an in-run compensation. Its apply then meets the same
-        // deployer gap that compensation does (pinned above): the withdrawn slot still binds the node's verifier.
+        // The next plan schedules the install afresh, as after an in-run compensation, and its apply installs it on a new
+        // generation (the withdrawn slot's binding leaves with it).
         const check = await h.planApply(sha2, infra, infra, { mode: "check" });
         expect(changeRows(check.plan.ops)).toEqual([[shop, "create"]]);
         const again = await h.planApply(sha2, infra, infra);
-        expect(again.result!.failed.map((f) => f.error)).toEqual([UNBINDABLE]);
+        expect(again.result!.failed).toEqual([]);
+        expect(again.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
+        expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
         expect((await journalOf(h))!.agents[shop]!.transition).toBeUndefined();
         expect(h.unexpected).toEqual([]);
       });
@@ -2377,7 +2380,7 @@ describe("the production applier", () => {
     it.each([
       ["a first install, then a commit with another agent release: green on a new generation", "first", "release", 2],
       ["an upgrade, then a commit with a third release: green on a new generation", "upgrade", "release", 3],
-      ["a first install, then a commit adding a member (the node's own config unchanged): the pinned gap", "first", "joins", null],
+      ["a first install, then a commit adding a member (the node's own config unchanged): green on a new generation", "first", "joins", 2],
     ] as const)("after a person clears %s", async (_name, path, change, generation) => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
@@ -2404,21 +2407,21 @@ describe("the production applier", () => {
         expect(await c.status(shop)).toMatchObject({ candidate: { generation: path === "upgrade" ? 2 : 1 } });
         const next = change === "joins" ? head() : release(path === "upgrade" ? release(head([W1]), "1.2.4") : head([W1]), "1.2.5");
         const again = await h.planApply("f".repeat(40), next, infra);
-        if (generation === null) {
-          // shop's verifier is still bound in the prepared candidate's slot, so the new generation cannot bind it again.
-          expect(again.result!.failed.map((f) => f.error)).toEqual([UNBINDABLE]);
-          expect(await c.status(shop)).toMatchObject({ generation: null, candidate: { generation: 1 } });
+        expect(again.result!.failed).toEqual([]);
+        expect(await c.status(shop)).toMatchObject({ generation, candidate: null });
+        if (change === "joins") {
+          // shop's verifier was bound in the replaced candidate's slot; the new generation binds the same one.
+          expect(again.result!.applied.map((op) => op.key)).toEqual([shop, W1]);
+          expect(h.running.get(shop)!.state.version).toBe("1.2.3");
         } else {
-          expect(again.result!.failed).toEqual([]);
           expect(again.result!.applied.map((op) => op.key)).toEqual([shop]);
           expect(h.running.get(shop)!.state.version).toBe("1.2.5");
-          expect(await c.status(shop)).toMatchObject({ generation, candidate: null });
         }
         expect(h.unexpected).toEqual([]);
       });
     });
 
-    it("a person clears a never-switched upgrade whose candidate the Worker withdrew; the next apply meets the same pinned gap", async () => {
+    it("a person clears a never-switched upgrade whose candidate the Worker withdrew; the next apply upgrades on a new generation", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         const base = head([W1]);
@@ -2443,9 +2446,10 @@ describe("the production applier", () => {
         const check = await h.planApply(sha3, infra, infra, { mode: "check" });
         expect(changeRows(check.plan.ops)).toEqual([[shop, "update"]]);
         const again = await h.planApply(sha3, infra, infra);
-        expect(again.result!.failed.map((f) => f.error)).toEqual([UNBINDABLE]);
-        expect(h.running.get(shop)!.state.version).toBe("1.2.3");
-        expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
+        expect(again.result!.failed).toEqual([]);
+        expect(again.result!.applied.map((op) => op.key)).toEqual([shop]);
+        expect(h.running.get(shop)!.state.version).toBe("1.2.4");
+        expect(await c.status(shop)).toMatchObject({ generation: 3, candidate: null });
         expect(h.unexpected).toEqual([]);
       });
     });

@@ -418,8 +418,16 @@ class Deployment {
     this.deps.log?.("worker-uploaded", { services: w.config.services.length });
   }
 
-  private async keys(entry: ServiceConfig, active?: ServiceConfig, rollback?: ServiceConfig) {
-    const bound = this.current.verifiers;
+  /**
+   * `superseded`: this service's slots newer than the Worker's active generation, which this deployment drops (a prepared
+   * candidate it replaces, or one the Worker withdrew). None of them is active or a rollback target, so their bindings
+   * leave the uploaded config with them, and a digest bound only there may be bound again to the new generation (the
+   * Worker's trust() still requires the same identity). Every other binding, the active and rollback slots' and other
+   * services', keeps refusing a digest the node does not carry from it.
+   */
+  private async keys(entry: ServiceConfig, active: ServiceConfig | undefined, rollback: ServiceConfig | undefined, superseded: readonly ServiceConfig[]) {
+    const all = this.current.verifiers;
+    const bound = all.filter((k) => !superseded.some((s) => sameSlot(k, s)));
     const keys: VerifierMaterial[] = [];
     for (const n of entry.nodes) {
       if (!n.version) continue;
@@ -431,7 +439,7 @@ class Deployment {
       const agent = active?.nodes.some((p) => p.node === n.node && p.version);
       const slot = active?.nodes.some((p) => sameAgent(p, n)) ? active
         : agent && rollback?.nodes.some((p) => sameAgent(p, n)) ? rollback : undefined;
-      const sha256 = slot ? bound.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
+      const sha256 = slot ? all.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
         : await this.deps.credentials.verifier(entry.service, n.node, entry.generation, n.configHash).catch(() => undefined);
       if (!isDigest(sha256) || (!slot && bound.some((k) => k.sha256 === sha256))) return;
       keys.push({ service: entry.service, generation: entry.generation, node: n.node, sha256 });
@@ -580,7 +588,10 @@ class Deployment {
       const maximum = Math.max(high, tombstone?.generation ?? 0, ...slots.map((s) => s.generation));
       const entry = replay ?? { ...wanted, generation: Math.max(next.generation, maximum + 1) };
       if (!generation(entry.generation)) { refuse("generation"); continue; }
-      const material = replay ? verifiers.filter((k) => sameSlot(k, replay)) : await this.keys(entry, active, rollback);
+      // Slots that never became active: newer than the Worker's active generation (none, before a first activation).
+      const floor = status ? status.generation ?? 0 : Infinity;
+      const superseded = slots.filter((s) => s !== active && s !== rollback && s.generation > floor);
+      const material = replay ? verifiers.filter((k) => sameSlot(k, replay)) : await this.keys(entry, active, rollback, superseded);
       if (!material) { refuse("credentials"); continue; }
       if (status?.candidate && status.candidate.generation !== entry.generation) this.withdrawing.add(service);
       services = services.filter((s) => s.service !== service || s === active);

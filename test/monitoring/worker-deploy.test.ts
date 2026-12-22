@@ -428,6 +428,50 @@ describe("reverting an agent pair", () => {
   });
 });
 
+describe("a slot that never activated", () => {
+  /** shop active at generation 1, and a generation 2 slot the Worker prepared and then withdrew (never activated). */
+  function withdrawn() {
+    const original = old(), dead = next().services.find((s) => s.service === shop)!;
+    fake.seed({ ...original, services: [...original.services, dead] });
+    fake.slots.set(shop, { highWater: 2, active: original.services.find((s) => s.service === shop)! });
+    return { original, dead };
+  }
+  /** A store keyed by configHash, as the coordinator's: the same node config gets the same token. */
+  const sameToken = (bound: Map<string, string>) => ({ verifier: async (service: string, node: string, generation: number, configHash: string) =>
+    bound.get(configHash) ?? digestOf(service, node, generation) });
+
+  it("lets a new generation bind the verifier a withdrawn slot still holds, and drops that slot's bindings", async () => {
+    const { dead } = withdrawn();
+    const bound = new Map(dead.nodes.filter((n) => n.version).map((n) => [n.configHash, digestOf(shop, n.node, 2)]));
+    const result = await deploy(next(), { credentials: sameToken(bound) });
+    expect(result.services.get(shop)).toMatchObject({ state: "prepared", generation: 3 });
+    const keys = fake.served!.upload.verifiers.filter((k) => k.service === shop);
+    expect(keys.filter((k) => k.generation === 2)).toEqual([]);
+    for (const n of dead.nodes.filter((x) => x.version)) {
+      // The active slot keeps its own bindings; the new generation binds the withdrawn slot's verifier.
+      expect(keys.filter((k) => k.node === n.node).map((k) => [k.generation, k.sha256])).toEqual([[1, digestOf(shop, n.node, 1)], [3, digestOf(shop, n.node, 2)]]);
+    }
+  });
+
+  it("never lets a changed node take the active slot's verifier, a withdrawn slot or not", async () => {
+    withdrawn();
+    const result = await deploy(next(), { credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
+    expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
+    expect(fake.uploads).toHaveLength(0);
+  });
+
+  it("never lets a re-added node take the revoked verifier its activated rollback slot still binds", async () => {
+    const original = old(), installed = original.services.find((s) => s.service === shop)!;
+    const removal: ServiceConfig = { ...structuredClone(installed), generation: 2, nodes: installed.nodes.filter((n) => n.node !== worker) };
+    fake.seed({ ...original, services: [...original.services, removal] });
+    expect(fake.slot(shop).active?.generation).toBe(2);
+    const committed = new Map([[shop, fake.installed.get(fake.slot(shop).active!)!]]);
+    const result = await deploy(old(), { committed, credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
+    expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
+    expect(fake.uploads).toHaveLength(0);
+  });
+});
+
 describe("node clock skew", () => {
   it.each([
     [30_000, "activated"],
