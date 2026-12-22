@@ -1530,7 +1530,7 @@ describe("the production applier", () => {
       const dir = await mkdtemp(join(tmpdir(), "infra-bundle-"));
       try {
         const files = structuredClone([...h.state.files]);
-        // The default uploader, over a bundle path with nothing built there (apply.yml builds none in this build).
+        // The default uploader, over a bundle path with nothing built there (the bundle step did not run).
         const { built } = await h.run(sha, head(), head([shop, W1]), undefined, env(), "linux-amd64",
           { uploader: undefined, bundlePath: join(dir, "worker.js") });
         expect(built.held).toBe(notConfigured([WORKER_BUNDLE_INPUT]));

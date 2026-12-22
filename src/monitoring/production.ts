@@ -459,8 +459,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
 
     let uploader = seams.uploader;
     if (!uploader) {
-      // Read only here, on an approved apply with every other input: no other run reads it, and apply.yml does not build
-      // it. Absent, it is a named missing input that holds every agent change, never a failure.
+      // Read only here, on an approved apply with every other input: no other run reads it. apply.yml builds it (the
+      // "Bundle the monitoring Worker" step). Absent, it is a named missing input that holds every agent change, never a failure.
       const bundle = await workerBundle(env, seams.bundlePath);
       if (!bundle) return hold(notConfigured([WORKER_BUNDLE_INPUT]));
       try {

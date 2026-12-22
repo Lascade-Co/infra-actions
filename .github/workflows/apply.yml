@@ -97,6 +97,14 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
+      # The Worker module the monitoring applier uploads (monitoring-worker/dist/worker.js; without it every agent
+      # change is held). Only esbuild runs: the deploy uses this repo's own uploader, never wrangler, so the
+      # Worker's packages are installed without running any install script. No secret here.
+      - name: Bundle the monitoring Worker
+        run: |
+          npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund
+          npm --prefix monitoring-worker run bundle
+
       - name: The commit must be the head of infra's main
         env:
           GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
