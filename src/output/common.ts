@@ -26,6 +26,7 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "access-app": "Site Access apps",
   "tunnel-ingress": "Tunnel routes",
   "dns-record": "DNS records",
+  "worker-domain": "Worker hostnames",
   "waf-rule": "WAF custom rules",
   "gateway-rule": "Gateway WARP rules",
   "team-member": "OneUptime invites",
@@ -65,7 +66,7 @@ export const ONEUPTIME_PEOPLE_CODES: ReadonlySet<string> = new Set([
 
 /** Report-only ops split the way people read them. */
 export const isFirewallReport = (op: PlanOp): boolean => op.action === "report" && op.module === "firewall" && op.kind === "firewall-rule";
-export const isFrozenReport = (op: PlanOp): boolean => op.action === "report" && !isFirewallReport(op) && op.reason.startsWith("frozen droplet");
+export const isFrozenReport = (op: PlanOp): boolean => op.action === "report" && !isFirewallReport(op) && (op.reason.startsWith("frozen droplet") || op.reason.startsWith("frozen Worker"));
 export const isOtherReport = (op: PlanOp): boolean => op.action === "report" && !isFirewallReport(op) && !isFrozenReport(op);
 
 /** Stages that failed or aren't implemented: errors. */
@@ -114,13 +115,18 @@ export function groupBy<T>(xs: readonly T[], key: (x: T) => string): Map<string,
   return m;
 }
 
-/** Ops per droplet (sorted by name), then the ones not tied to a droplet under "". */
+/** Ops per droplet (sorted by name), then per Worker, then the ones tied to neither under "". */
 export function byDroplet(ops: readonly PlanOp[]): Array<[string, PlanOp[]]> {
-  const g = groupBy(ops, (op) => op.droplet ?? "");
-  const named = [...g].filter(([k]) => k).sort(([a], [b]) => a.localeCompare(b));
+  // A Worker's key has a space, so it never meets a droplet name.
+  const g = groupBy(ops, (op) => (op.worker ? `${WORKER_GROUP}${op.worker}` : (op.droplet ?? "")));
+  const rank = (k: string) => (k.startsWith(WORKER_GROUP) ? 1 : 0);
+  const named = [...g].filter(([k]) => k).sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
   const shared = g.get("");
   return shared ? [...named, ["", shared]] : named;
 }
+
+/** Prefix of a Worker's key in byDroplet ("Worker <name>"). */
+export const WORKER_GROUP = "Worker ";
 
 /** Ops per kind, in KIND_LABEL order. */
 export function byKind(ops: readonly PlanOp[]): Array<[ResourceKind, PlanOp[]]> {

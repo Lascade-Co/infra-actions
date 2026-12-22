@@ -7,10 +7,13 @@
 
 import { DEFAULT_HEALTH_PATH, DEFAULT_HEALTH_PATH_DEPLOY, DEFAULT_WEB_ORIGIN, FIREWALL_TAGS, HEALTH_BYPASS_PATH } from "./constants.js";
 import type { Diagnostic } from "./diagnostics.js";
-import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntry } from "./model.js";
+import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntry, WorkerEntry } from "./model.js";
 import { flattenName, peopleSetId } from "./naming.js";
 import type { ObservedDroplet } from "./observed.js";
-import { isPersonEntry, normPath, parseWhoList } from "./values.js";
+import { desiredAccess, normPath, parseWhoList, resolvePeople } from "./values.js";
+import { desiredWorkers, type DesiredWorker } from "../workers/desired.js";
+
+export { desiredAccess, resolvePeople };
 
 /**
  * - exists:   a droplet with this name exists; the file manages it (adopted or created earlier)
@@ -20,7 +23,7 @@ import { isPersonEntry, normPath, parseWhoList } from "./values.js";
  */
 export type DropletStatus = "exists" | "create" | "missing" | "conflict";
 
-/** One web.access rule with its who-list parsed. */
+/** One access rule (web.access, or a Worker file's) with its who-list parsed. */
 export interface DesiredAccess {
   /** As written ("/", "/admin", "/healthcheck/"): Access app names embed it. */
   path: string;
@@ -158,21 +161,15 @@ export interface DesiredState {
    * lowercased. Absent when there is no base checkout to compare with.
    */
   introducedHostnames?: ReadonlySet<string>;
+  /** One per Worker file, sorted by name. */
+  workers: DesiredWorker[];
+  /** The base checkout's Worker files as written. Absent when there is no base checkout. */
+  baseWorkers?: WorkerEntry[];
 }
 
 /** Only legacy droplets are created with the environment's firewall tag. */
 export function desiredTags(spec: DropletFile): string[] {
   return spec.env && !spec.firewall ? [FIREWALL_TAGS[spec.env]] : [];
-}
-
-/** People in a who-list: groups expanded, emails lowercased, deduplicated, sorted. */
-export function resolvePeople(account: AccountConfig, who: readonly WhoEntry[]): string[] {
-  const out = new Set<string>();
-  for (const w of who) {
-    if (w.kind === "email") out.add(w.email.toLowerCase());
-    else if (w.kind === "group" && Object.hasOwn(account.groups, w.name)) for (const e of account.groups[w.name]!) out.add(e.toLowerCase());
-  }
-  return [...out].sort();
 }
 
 /** A droplet's ssh list with its groups expanded: lowercase emails, deduplicated, sorted. */
@@ -189,16 +186,7 @@ const HEALTH_NORM = `/${HEALTH_BYPASS_PATH}`;
 export function desiredWeb(spec: DropletFile): DesiredWeb | undefined {
   const w = spec.web;
   if (!w) return undefined;
-  const access: DesiredAccess[] = w.access.map((r) => {
-    const who = parseWhoList(r.who);
-    return {
-      path: r.path,
-      norm: normPath(r.path),
-      who,
-      everyone: who.length === 1 && who[0]!.kind === "everyone",
-      needsLogin: who.some(isPersonEntry),
-    };
-  });
+  const access = desiredAccess(w.access);
   const root = access.find((a) => a.norm === "");
   const publicHealthcheck = access.some((a) => a.norm === HEALTH_NORM && a.everyone);
   return {
@@ -366,5 +354,5 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
   });
 
   const unmanaged = observed.filter((d) => !fileNames.has(d.name)).sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id);
-  return { account, profiles: config.profiles, droplets, unmanaged, diagnostics };
+  return { account, profiles: config.profiles, droplets, unmanaged, diagnostics, workers: desiredWorkers(config) };
 }

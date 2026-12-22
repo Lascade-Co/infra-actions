@@ -100,19 +100,33 @@ export const isFrozenSshChange = (op: PlanOp): boolean =>
   op.appliesWhenFrozen === true && op.provider === "cloudflare" && op.action === "update" && (op.kind === "infra-target" || op.kind === "access-app");
 
 /**
- * Ops for a frozen droplet become report ops: shown in the plan, never applied. The one exception
- * is its SSH access (isFrozenSshChange): applied, with the reason saying so.
+ * Ops for a frozen droplet or Worker become report ops: shown in the plan, never applied. The one
+ * exception is a frozen droplet's SSH access (isFrozenSshChange): applied, with the reason saying
+ * so. An op with `worker` set follows the Worker rule only.
  */
-export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>): ModulePlan {
-  if (!frozen.size) return plan;
+export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>, frozenWorkers: ReadonlySet<string> = new Set()): ModulePlan {
+  if (!frozen.size && !frozenWorkers.size) return plan;
+  const report = (op: PlanOp, what: string): PlanOp => ({ ...op, action: "report", reason: `frozen ${what}, would ${op.action}: ${op.reason}` });
   return {
     ...plan,
     ops: plan.ops.map((op) => {
-      if (!op.droplet || !frozen.has(op.droplet) || op.action === "report") return op;
+      if (op.action === "report") return op;
+      if (op.worker) return frozenWorkers.has(op.worker) ? report(op, "Worker") : op;
+      if (!op.droplet || !frozen.has(op.droplet)) return op;
       if (isFrozenSshChange(op)) return { ...op, reason: `${FROZEN_SSH_REASON}: ${op.reason}` };
-      return { ...op, action: "report" as const, reason: `frozen droplet, would ${op.action}: ${op.reason}` };
+      return report(op, "droplet");
     }),
   };
+}
+
+/**
+ * The Workers that are frozen: by their head file, or, for a Worker the head has no file for, by
+ * its base file (so removing a frozen Worker's file changes nothing).
+ */
+function frozenWorkerNames(head: InfraConfig, base: InfraConfig | undefined): Set<string> {
+  const inHead = new Set(head.workers.map((w) => w.file.name));
+  const removed = (base?.workers ?? []).filter((w) => !inHead.has(w.file.name));
+  return new Set([...head.workers, ...removed].filter((w) => w.file.frozen).map((w) => w.file.name));
 }
 
 /** Reason prefix of a OneUptime change shown, but not applied, in `oneuptime.mode: observe`. */
@@ -336,11 +350,15 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     if (!obs.ok) return undefined;
     lastObserved = obs.value.droplets;
     const desired = buildDesired(config, obs.value.droplets);
-    if (base) desired.introducedHostnames = introducedHostnames(base, config);
+    if (base) {
+      desired.introducedHostnames = introducedHostnames(base, config);
+      desired.baseWorkers = base.workers;
+    }
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
+    const frozenWorkers = frozenWorkerNames(config, base);
     const droplets: Planned = { provider: modules.droplets, observed: obs.value };
     const dp = await stages.run("plan droplets", () => modules.droplets.diff(desired, obs.value));
-    if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen), config.account);
+    if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen, frozenWorkers), config.account);
     const others: Planned[] = [];
     for (const provider of modules.providers) {
       const p: Planned = { provider };
@@ -356,7 +374,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       if (o.ok) {
         p.observed = o.value;
         const d = await stages.run(`plan ${provider.module}`, () => provider.diff(desired, o.value));
-        if (d.ok) p.plan = observeModeOps(freezeOps(d.value, frozen), config.account);
+        if (d.ok) p.plan = observeModeOps(freezeOps(d.value, frozen, frozenWorkers), config.account);
       } else {
         stages.skip(`plan ${provider.module}`, "observe failed");
       }

@@ -113,7 +113,7 @@ describe("PR comment: OneUptime section", () => {
     // Nothing of OneUptime is cut; the firewall detail is what gives way.
     for (let i = 0; i < 45; i++) expect(md).toContain(`\`brand-${i}.example.net/healthz\``);
     expect(md).toContain("#### On-call policies (30)");
-    expect(md).toContain("<details><summary>Frozen droplets: changes shown, never applied (1)</summary>");
+    expect(md).toContain("<details><summary>Frozen droplets and Workers: changes shown, never applied (1)</summary>");
     expect(md).toContain("`loose-19.example.com`");
   });
 });

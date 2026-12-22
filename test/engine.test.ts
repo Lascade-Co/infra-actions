@@ -1,11 +1,14 @@
+import { cp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../src/core/constants.js";
-import { reportPassed } from "../src/core/report.js";
-import type { ModulePlan, PlanOp } from "../src/core/plan.js";
+import { planOf, reportPassed } from "../src/core/report.js";
+import type { DesiredState } from "../src/core/desired.js";
+import type { ModulePlan, PlanOp, Provider } from "../src/core/plan.js";
 import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
 import { renderLogLine } from "../src/output/index.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
-import { EXAMPLE_DIR, observedDroplet } from "./helpers.js";
+import { EXAMPLE_DIR, observedDroplet, tempDir } from "./helpers.js";
 
 const EXISTING = [
   observedDroplet("shop.example.com", { id: 1, privateIpv4: "10.0.0.11" }),
@@ -381,5 +384,73 @@ describe("freezeOps: the SSH access exception (option b)", () => {
     ]);
     expect(out[0]!.reason).toBe("frozen: only SSH access changes are applied: r");
     expect(out[2]!.reason).toBe("frozen droplet, would update: r");
+  });
+});
+
+describe("engine: Workers", () => {
+  /** Runs with the example checkout as base and, as head, a copy whose site-web file is `head` (null: removed). */
+  async function runWorkers(baseFile: string | null, headFile: string | null, withBase = true) {
+    const t = await tempDir();
+    try {
+      const write = async (dir: string, text: string | null) => {
+        await cp(EXAMPLE_DIR, dir, { recursive: true });
+        const file = join(dir, "workers", "site-web.yaml");
+        if (text === null) await rm(file);
+        else await writeFile(file, text);
+        return dir;
+      };
+      const head = await write(join(t.dir, "head"), headFile);
+      const base = await write(join(t.dir, "base"), baseFile);
+      const f = fakeModules({ droplets: EXISTING });
+      const seen: DesiredState[] = [];
+      const report = await runEngine({
+        mode: "check",
+        infraDir: head,
+        ...(withBase ? { baseDir: base } : {}),
+        env: {},
+        fetch: noFetch,
+        modules: (ctx) => {
+          const stub: Provider<unknown> = {
+            module: "workers",
+            observe: async () => ({}),
+            diff: (desired) => {
+              seen.push(desired);
+              const op: PlanOp = { provider: "cloudflare", module: "workers", kind: "worker-domain", key: "www.example.com", action: "delete", before: {}, after: null, reason: "r", worker: "site-web" };
+              return { module: "workers", ops: [op], unchanged: 0, diagnostics: [] };
+            },
+            apply: async (ops) => ({ module: "workers", applied: ops, failed: [], skipped: [] }),
+          };
+          return { ...f.modules(ctx), providers: [stub] };
+        },
+        now: () => new Date("2026-11-19T00:00:00Z"),
+        sleep: async () => {},
+      });
+      return { desired: seen[0]!, op: planOf(report, "workers")!.ops[0]! };
+    } finally {
+      await t.cleanup();
+    }
+  }
+  const FILE = 'name: site-web\nowners: [admins]\nhostnames: [www.example.com]\naccess:\n  "*":\n    /: [everyone]\n';
+  const FROZEN = `${FILE}frozen: true\n`;
+
+  it("gives providers the base's Workers, a removed one included", async () => {
+    const { desired, op } = await runWorkers(FILE, null);
+    expect(desired.workers).toEqual([]);
+    expect(desired.baseWorkers?.map((w) => w.file.name)).toEqual(["site-web"]);
+    expect(op.action).toBe("delete");
+  });
+
+  it("has no base Workers without a base checkout", async () => {
+    const { desired } = await runWorkers(FILE, FILE, false);
+    expect(desired.baseWorkers).toBeUndefined();
+  });
+
+  it.each([
+    ["frozen in the head", FILE, FROZEN, "report"],
+    ["removed, frozen in the base", FROZEN, null, "report"],
+    ["unfrozen by the head", FROZEN, FILE, "delete"],
+  ])("freezes a Worker %s by what its file says now", async (_name, baseFile, headFile, action) => {
+    const { op } = await runWorkers(baseFile, headFile);
+    expect(op.action).toBe(action);
   });
 });

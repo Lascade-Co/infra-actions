@@ -14,7 +14,7 @@ import type { CredentialStatus } from "./report.js";
 export type ProviderName = "digitalocean" | "cloudflare" | "oneuptime" | "github";
 
 /** Which module produced an op (a provider can be planned by more than one module). */
-export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | "sshconfig";
+export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | "sshconfig" | "workers";
 
 /**
  * Object kinds, per provider. `key` conventions (stable, unique per kind):
@@ -29,6 +29,7 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   dns-record        "<type> <name>"
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
+ *  cloudflare   worker-domain     hostname (a Worker's custom domain)
  *  oneuptime    monitor           "<hostname><path>" (a site monitor) or "health:<droplet>" (a health: monitor)
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
@@ -46,6 +47,7 @@ export type ResourceKind =
   | "dns-record"
   | "waf-rule"
   | "gateway-rule"
+  | "worker-domain"
   | "monitor"
   | "team-member"
   | "on-call-policy"
@@ -74,6 +76,8 @@ export interface PlanOp {
   reason: string;
   /** The droplet file this op stems from, if any (grouping in the PR comment, frozen droplets). */
   droplet?: string;
+  /** The Worker file this op stems from, if any (grouping in the PR comment, frozen Workers). */
+  worker?: string;
   /** Provider ids apply needs (record id, app id...). Not shown to people. */
   ids?: Record<string, string>;
   /** True while a value in `after` is KNOWN_AFTER_CREATE; apply re-plans before performing it. */
