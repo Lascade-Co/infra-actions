@@ -13,11 +13,11 @@
 import { WAF_RULE_DESCRIPTION } from "../core/constants.js";
 import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import { flattenName } from "../core/naming.js";
+import { flattenName, zoneOf } from "../core/naming.js";
 import type { Json, PlanOp } from "../core/plan.js";
-import { isReservedName, lc } from "./bodies.js";
+import { appDestinations, isOwnedWorkerApp, isReservedName, lc } from "./bodies.js";
 import type { WebSitePlan } from "./plan.js";
-import type { CloudflareObserved, ReadError, WafRule } from "./types.js";
+import type { AccessApp, CloudflareObserved, ReadError, WafRule } from "./types.js";
 
 /**
  * The path test, on the raw path (before Cloudflare's URL normalization; the query string is not
@@ -85,8 +85,18 @@ const oneLevel = (h: string, zone: string) => !h.slice(0, h.length - zone.length
  *    builds a path login app on.
  *  - Never a frozen droplet's (frozen: no change), and only names a site can have (in an account
  *    zone, one level under it, not ssh-/vpc-).
+ * Worker hostnames (at any depth and the bare zone name too, in observed zones only):
+ *  - in an unfrozen Worker file: when its rules have such a path, going by the file alone;
+ *  - otherwise (gone from the files, or a frozen Worker's): while a live Worker login on one of its
+ *    paths lets people in, so a login that is kept keeps the block. Not one this change removes
+ *    (in an unfrozen base file and in no head file).
  */
-export function loginPathHosts(desired: DesiredState, sites: readonly WebSitePlan[], zoneNames: readonly string[]): Map<string, string[]> {
+export function loginPathHosts(
+  desired: DesiredState,
+  sites: readonly WebSitePlan[],
+  zoneNames: readonly string[],
+  apps: readonly AccessApp[],
+): Map<string, string[]> {
   const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
   const hosts = new Set<string>();
   for (const d of desired.droplets) {
@@ -105,8 +115,25 @@ export function loginPathHosts(desired: DesiredState, sites: readonly WebSitePla
     if (!f.ok || !oneLevel(h, f.zone)) continue;
     byZone.set(f.zone, [...(byZone.get(f.zone) ?? []), h]);
   }
+  for (const h of workerLoginHosts(desired, apps)) {
+    const zone = zoneOf(h, zoneNames);
+    if (zone && HOST_RE.test(h)) byZone.set(zone, [...new Set([...(byZone.get(zone) ?? []), h])]);
+  }
   for (const list of byZone.values()) list.sort();
   return byZone;
+}
+
+/** The Worker hostnames of the rule (see loginPathHosts). */
+function workerLoginHosts(desired: DesiredState, apps: readonly AccessApp[]): string[] {
+  const byFile = desired.workers.filter((w) => !w.frozen).flatMap((w) => w.hosts);
+  const inFile = new Set(byFile.map((h) => h.hostname));
+  const inAnyFile = new Set(desired.workers.flatMap((w) => w.hosts.map((h) => h.hostname)));
+  const removed = new Set((desired.baseWorkers ?? []).flatMap((e) => (e.file.frozen ? [] : e.file.hostnames.filter((h) => !inAnyFile.has(h)))));
+  const live = apps
+    .filter((a) => isOwnedWorkerApp(a) && a.policies?.some((p) => p.decision === "allow"))
+    .flatMap((a) => appDestinations(a).filter((d) => d.includes("/")).map((d) => d.split("/")[0]!))
+    .filter((h) => !inFile.has(h) && !removed.has(h));
+  return [...byFile.filter((h) => h.access.some((a) => a.norm !== "" && a.needsLogin)).map((h) => h.hostname), ...live];
 }
 
 export interface WafPlan {
@@ -125,7 +152,7 @@ export function planWaf(
   const diagnostics: Diagnostic[] = [];
   let unchanged = 0;
   const zoneNames = observed.zones.map((z) => lc(z.name));
-  const wanted = loginPathHosts(desired, sites, zoneNames);
+  const wanted = loginPathHosts(desired, sites, zoneNames, observed.apps);
   const readErrors = new Map<string, string[]>();
   const del = opts.deletionsAllowed ? ("delete" as const) : ("report" as const);
   const delReason = (why: string) => (opts.deletionsAllowed ? why : `${why}; not deleted this run: ${opts.deletionBlockReason}`);

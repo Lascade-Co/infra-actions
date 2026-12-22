@@ -260,7 +260,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(md).toMatch(/<details><summary>`db\.example\.com`: \d+ to allow<\/summary>/);
     // Decision 21: the zone's WAF rule, with its hosts as the detail.
     expect(md).toContain('- **create** Cloudflare waf-rule `example.com`: block percent-encoded');
-    expect(md).toContain('`→ {"hosts":["shop.example.com"]}`');
+    expect(md).toContain('`→ {"hosts":["shop.example.com","www.example.com"]}`');
     expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
     expect(w.gh.snapshotPuts()).toBe(0);
   });

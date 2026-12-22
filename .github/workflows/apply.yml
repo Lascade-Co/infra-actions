@@ -148,6 +148,7 @@ jobs:
           SHA: ${{ steps.in.outputs.sha }}
           HAS_BASE: ${{ steps.in.outputs.before != '' }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_WORKERS_TOKEN: ${{ secrets.CF_WORKERS_TOKEN }}
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
           INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
           ONEUPTIME_API_KEY: ${{ secrets.ONEUPTIME_API_KEY }}
