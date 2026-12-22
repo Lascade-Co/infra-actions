@@ -403,7 +403,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
    * candidate), with each switched member's verified candidate pair, readiness and fresh authenticated heartbeat
    * (matchesCohort). An edge activation has no member. Only the exact journaled pending row is settled.
    */
-  async function settleLanded(input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: unknown };
+  async function settleLanded(input: { row: PendingActivation; worker: { generation: number | null; activeHash: string | null; candidate: unknown };
     members: Cohort["members"] }) {
     try {
       const row = structuredClone(input.row), members = structuredClone(input.members), owner = services.get(row?.service);

@@ -1144,6 +1144,22 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
         heartbeat: { ...pair, bootId: "boot-1", at: 5_001, authenticated: true } } }] }]);
   });
 
+  it("hands the journal the Worker's status read again after the evidence, never a readback built from the row", async () => {
+    // The Worker moved on while the members were checked (a later candidate prepared): the journal gets that readback.
+    const reads = [status(), status({ highWater: 5, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 4_000, heartbeats: {} } })];
+    const settled: { worker: unknown }[] = [];
+    const out = await resumeActivations({ pending: [row], serving, status: async () => reads.shift(), heartbeat: async () => beat() as never,
+      agents: async () => ({ [node]: agent() }), held: () => undefined, now: () => 5_000, approval: { sha, resendable: () => false },
+      settle: async (input) => { settled.push(input); return "not-committed"; } });
+    expect(settled.map((x) => x.worker)).toEqual([{ generation: 4, activeHash: hash, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 4_000, heartbeats: {} } }]);
+    expect(out.notes.get(service)).toBe("the journal did not settle it (not-committed)");
+    // No second read: nothing is settled.
+    const none = await resumeActivations({ pending: [row], serving, status: (() => { let n = 0; return async () => (n++ ? undefined : status()); })(),
+      heartbeat: async () => beat() as never, agents: async () => ({ [node]: agent() }), held: () => undefined, now: () => 5_000,
+      approval: { sha, resendable: () => false }, settle: async () => { throw new Error("must not settle"); } });
+    expect(none.notes.get(service)).toBe("the Worker status could not be read");
+  });
+
   it("settles a landed upgrade over a predecessor slot, its cohort the nodes new since that slot", async () => {
     const oldPair = { version: "1.2.2", configHash: "b".repeat(64) };
     const before = { ...slot, generation: 3, nodes: [{ node, ...oldPair }] };

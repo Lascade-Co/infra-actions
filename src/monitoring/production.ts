@@ -889,7 +889,8 @@ export async function resumeActivations(o: {
   heartbeat: AgentApplyDeps["heartbeat"];
   agents: (service: string) => Promise<Readonly<Record<string, ApplyEnrollment>>>;
   held: (node: string) => string | undefined;
-  settle: (input: { row: PendingActivation; worker: { generation: number; activeHash: string; candidate: null }; members: Member[] }) => Promise<string>;
+  /** worker: the Worker's own status, read again after the members' evidence; the journal checks it is exactly the row's slot. */
+  settle: (input: { row: PendingActivation; worker: { generation: number | null; activeHash: string | null; candidate: unknown }; members: Member[] }) => Promise<string>;
   now: () => number;
   /** This approval, and whether it desires exactly a given slot: only then is a not-landed activation sent or adopted. */
   approval: { sha: string; resendable: (service: string, entry: ServiceConfig) => boolean };
@@ -967,7 +968,11 @@ export async function resumeActivations(o: {
     const members = await prove(service, slot, row.previous, landed ? raw?.["heartbeats"] : st.candidate!.heartbeats, row.generation, !landed);
     if (typeof members === "string") { notes.set(service, members); continue; }
     if (landed) {
-      const result = await o.settle({ row, worker: { generation: row.generation, activeHash: row.hash, candidate: null }, members }).catch(() => "unknown");
+      // The evidence took time: read the Worker again, and let the journal check that very readback.
+      const again = parseStatus(await o.status(service).catch(() => undefined));
+      if (!again) { notes.set(service, "the Worker status could not be read"); continue; }
+      const worker = { generation: again.generation, activeHash: again.activeHash, candidate: again.candidate };
+      const result = await o.settle({ row, worker, members }).catch(() => "unknown");
       notes.set(service, result === "committed" ? "settled" : `the journal did not settle it (${result})`);
       continue;
     }
