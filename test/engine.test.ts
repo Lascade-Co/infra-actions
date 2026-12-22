@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../src/core/constants.js";
 import * as loader from "../src/core/loader.js";
+import { DEFERRABLE_CODES, hasBlockingErrors } from "../src/core/diagnostics.js";
 import { reportPassed } from "../src/core/report.js";
 import { RunResults, type ModulePlan, type PlanOp, type Provider } from "../src/core/plan.js";
 import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
@@ -296,6 +297,20 @@ describe("engine: apply", () => {
     expect(report.diagnostics).toContainEqual(deferred);
     expect(report.applied.find((a) => a.module === "cloudflare")!.failed).toEqual([]);
     expect(reportPassed(report)).toBe(false);
+  });
+
+  it("only the two contained codes may be deferred: a deferred error with any other code blocks like any error", async () => {
+    const stray = { level: "error" as const, deferred: true as const, code: "cloudflare-dependent", message: "not a contained failure" };
+    const planned = await run("apply", { cloudflareDiagnostics: [stray] });
+    expect(planned.calls.filter((c) => c.startsWith("apply"))).toEqual([]);
+    expect(planned.report.stages.find((s) => s.stage === "apply")!.error).toMatch(/^the plan has errors/);
+    const raised = await run("apply", { applyDiagnostics: { cloudflare: [stray] } });
+    expect(raised.calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5"]);
+    expect(hasBlockingErrors([stray])).toBe(true);
+    expect(hasBlockingErrors([{ ...stray, code: DEFERRABLE_CODES.revocationUnrecorded }])).toBe(false);
+    expect(hasBlockingErrors([{ ...stray, code: DEFERRABLE_CODES.installerReadded }])).toBe(false);
+    // A warning is never an error, deferred or not.
+    expect(hasBlockingErrors([{ ...stray, level: "warning" }])).toBe(false);
   });
 
   it("a blocking error a module raises during apply (with nothing failed) still stops the modules after it", async () => {

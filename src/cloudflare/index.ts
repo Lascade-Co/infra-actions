@@ -1,7 +1,7 @@
 // B1: Cloudflare reconcile (ported from the infra-sync Worker). See README.md in this folder.
 
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
-import type { Diagnostic } from "../core/diagnostics.js";
+import { DEFERRABLE_CODES, type Diagnostic } from "../core/diagnostics.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
 import { monitoringRelevant, TRANSPORT_CLOSED_HOLD } from "../monitoring/index.js";
 import { installerFile, parseInstallerRecord, putAttachedRecord, putRevokedRecord, readInstallerRecords, type InstallerRecord } from "../monitoring/installer-records.js";
@@ -159,7 +159,7 @@ function installerCfg(inst: InstallerObserved | undefined): Partial<Cfg> {
 
 /** The deferred security finding of a revoked installer grant re-added by hand (InstallerView.readded). */
 export const INSTALLER_READDED = "security finding: its revoked installer grant was re-added by hand in Cloudflare Access. Apply leaves the link as it is and never uses it: the node stays revoked (no SSH, no agent changes) and people and group changes on its app proceed. Remove the link in Cloudflare Access, then find out who re-added it";
-export const INSTALLER_READDED_CODE = "cloudflare-installer-readded";
+export const INSTALLER_READDED_CODE = DEFERRABLE_CODES.installerReadded;
 
 function installerDiagnostics(inst: InstallerObserved | undefined, sourceOf: ReadonlyMap<string, string>): Diagnostic[] {
   if (!inst) return [];
@@ -205,7 +205,7 @@ export function createReadInstaller(
 
 /** The deferred error of a node whose emergency revocation could not be recorded: only that node is held. */
 export const REVOCATION_UNRECORDED = "emergency revocation of installer access not yet recorded in Monitoring state; recorded on the next run";
-export const REVOCATION_UNRECORDED_CODE = "cloudflare-revocation-unrecorded";
+export const REVOCATION_UNRECORDED_CODE = DEFERRABLE_CODES.revocationUnrecorded;
 
 /**
  * Marks each attachment the plan found gone as revoked, in one transaction, before any other write. The apps are

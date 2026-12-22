@@ -16,11 +16,11 @@
 //        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
 //        monitoring module (last) to read. check and drift get neither.
 //   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
-//        last observed droplets: drift whenever the droplets were observed, apply only when the
-//        run passed, check never. A failed write is a warning; it never fails the run.
+//        last observed droplets: drift whenever the droplets were observed, apply only when nothing
+//        blocked the run (a deferred-only failure still writes it), check never. A failed write is a warning; it never fails the run.
 //   apply and drift: always end with the Telegram summary (also when apply was blocked).
 //   check with account.oneuptime.mode apply: after the plan, send the planned OneUptime invites
-//        through the invite-only client (decision 23), only when the check otherwise passed.
+//        through the invite-only client (decision 23), only when nothing but deferred errors failed the check.
 //
 // OneUptime writes are gated here, not in the module (F1.3). With `oneuptime.mode: observe` every
 // OneUptime change becomes a report op (observeModeOps), the module's apply is never called and no
@@ -524,8 +524,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
 
   // 4b. The check's one write (decision 23): invite the owners the plan says are missing, through
   //     the invite-only client, before the merge makes their monitors live. Only in
-  //     oneuptime.mode apply (in observe the invites are report ops), and only when the check
-  //     otherwise passed: an invitation email can't be taken back.
+  //     oneuptime.mode apply (in observe the invites are report ops), and only when nothing but
+  //     deferred errors failed the check: an invitation email can't be taken back.
   //     Where and whom it invites is never up to the pull request: the mode, team, OneUptime
   //     project and email domain come from the base checkout's account.yaml (--base), and the run
   //     invites nobody when the pull request changes any of them (inviteSettingsChange). Owners
@@ -575,8 +575,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   }
 
   // 4c. The droplet snapshot for the Infra UI: every observed droplet, written to the snapshot
-  //     branch when the droplets changed. check never writes it; apply only when the run passed;
-  //     drift whenever the droplets were observed. No observed droplets (a failed observe, or an
+  //     branch when the droplets changed. check never writes it; apply only when nothing blocked
+  //     the run (deferred errors do not); drift whenever the droplets were observed. No observed droplets (a failed observe, or an
   //     empty list) means no write. A failure is a warning and never fails the run (the stage is
   //     skipped, not failed).
   if (modules.snapshot) {
