@@ -458,9 +458,9 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         return true;
       }
       if (p.provider.module === "monitoring" && !ready.length && !notReady.length) {
-        // Agent changes are held report ops in this build. A legacy run (no op at all) records
-        // nothing; any change op would still reach the module's apply, which refuses it.
-        if (p.plan.ops.length) stages.skip("apply monitoring", "monitoring agent changes are held: this build has no agent transport");
+        // No agent change op (every row held or a report): the module's apply, which builds the applier, is never
+        // called. A legacy run (no op at all) records nothing.
+        if (p.plan.ops.length) stages.skip("apply monitoring", "no monitoring agent change to apply: every agent row is held or a report");
         return true;
       }
       if (oneuptime) ouWindow = "write";

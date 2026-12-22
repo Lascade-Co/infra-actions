@@ -82,15 +82,15 @@ export function monitoringRelevant(desired: DesiredState, review: readonly Monit
 }
 
 /**
- * Whether this build has the agent transport: the one source of truth for "transport closed". PR 2 (Task 9) flips it
- * here when it ships the transport, and nowhere else. While it is false:
- * - the monitoring module's plan holds every agent change and its apply refuses every op (AgentTransportDisabledError);
- * - the Cloudflare provider holds every new installer grant attach (TRANSPORT_CLOSED_HOLD), whatever
+ * Whether this build has the agent transport: the one source of truth for "transport closed". Open since PR 2 (Task 9)
+ * shipped the transport: MONITORING_AGENTS_ENABLED is then the only switch. Were it false:
+ * - the monitoring module's plan would hold every agent change and its apply refuse every op (AgentTransportDisabledError);
+ * - the Cloudflare provider would hold every new installer grant attach (TRANSPORT_CLOSED_HOLD), whatever
  *   MONITORING_AGENTS_ENABLED says (createProductionInstallerDeps passes it as CloudflareInstallerDeps.transportAvailable);
- * - the applier's removal cleanup never detaches an installer grant (RemovalCleanupOptions.transportAvailable).
+ * - the applier's removal cleanup would never detach an installer grant (RemovalCleanupOptions.transportAvailable).
  * People and group Access changes never depend on it.
  */
-export const AGENT_TRANSPORT_AVAILABLE: boolean = false;
+export const AGENT_TRANSPORT_AVAILABLE: boolean = true;
 
 /** Why every new installer grant is held while AGENT_TRANSPORT_AVAILABLE is false. Names the cause, never a value. */
 export const TRANSPORT_CLOSED_HOLD =

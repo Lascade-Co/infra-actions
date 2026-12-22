@@ -122,7 +122,7 @@ async function plan(mode: RunMode, files: Record<string, unknown> | undefined, e
 
 const agentRows = (ops: readonly PlanOp[]) => ops.filter((op) => op.module === "monitoring");
 
-describe("production monitoring deps: gate closed", () => {
+describe("production monitoring deps: the switch and missing inputs", () => {
   it("check mode builds no applier and opens state read-only", async () => {
     const files = { "README.md": "state\n", [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
     for (const mode of ["check", "drift"] as const) {
@@ -201,19 +201,30 @@ describe("production monitoring deps: gate closed", () => {
     for (const op of agentRows(apply.plan.ops)) expect(op.reason).toBe(`monitoring is not configured: ${BOOTSTRAP_FILE}`);
   });
 
-  it("apply with all inputs still throws AgentTransportDisabledError when given an op", async () => {
+  it("apply with all inputs and the switch off: no change op, and a forged op is held by the applier before any read or write", async () => {
     const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv());
     expect(r.deps.missing).toEqual([]);
+    expect(r.deps.changes).toBeUndefined();
     expect(r.observed.held).toBeUndefined();
     const rows = agentRows(r.plan.ops);
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((op) => op.action === "report")).toBe(true);
     await expect(r.provider.apply([], r.observed)).resolves.toEqual({ module: "monitoring", applied: [], failed: [], skipped: [] });
-    await expect(r.provider.apply([{ ...rows[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
-    // The applier is built (apply, nothing missing) but the gated apply never calls it: no write, no Worker call.
-    expect(r.deps.applier).toBeTypeOf("function");
-    expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
-    expect(r.gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
+    const calls = [...r.gh.calls], cfCalls = [...r.gh.cfCalls];
+    const forged = { ...rows[0]!, action: "create" as const };
+    await expect(r.provider.apply([forged], r.observed)).resolves.toEqual({ module: "monitoring", applied: [], failed: [],
+      skipped: [{ op: forged, reason: APPLIER_HELD.switchOff }] });
+    expect(r.gh.calls).toEqual(calls);
+    expect(r.gh.cfCalls).toEqual(cfCalls);
+  });
+
+  it("apply with an input missing offers no applier: any op still throws AgentTransportDisabledError", async () => {
+    const env: Record<string, string> = { ...allEnv(), MONITORING_AGENTS_ENABLED: "true" };
+    delete env["MONITORING_SSH_KEY"];
+    const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, env);
+    expect(r.deps.applier).toBeUndefined();
+    expect(agentRows(r.plan.ops).every((op) => op.action === "report")).toBe(true);
+    await expect(r.provider.apply([{ ...agentRows(r.plan.ops)[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
   });
 
   it("holds every row, without failing observe, when state cannot be read or a file is malformed, naming only the error class", async () => {
@@ -973,9 +984,9 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
     }
   });
 
-  it("carries this build's closed agent transport (AGENT_TRANSPORT_AVAILABLE), whatever the switch says", () => {
+  it("carries this build's open agent transport (AGENT_TRANSPORT_AVAILABLE), whatever the switch says", () => {
     const gh = fakeGitHub({});
-    expect(AGENT_TRANSPORT_AVAILABLE).toBe(false);
+    expect(AGENT_TRANSPORT_AVAILABLE).toBe(true);
     for (const env of [{}, { MONITORING_AGENTS_ENABLED: "true" }, { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" }]) {
       expect(createProductionInstallerDeps(ctx("apply", gh.fetch), env).transportAvailable).toBe(AGENT_TRANSPORT_AVAILABLE);
     }

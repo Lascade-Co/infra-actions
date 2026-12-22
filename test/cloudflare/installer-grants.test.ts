@@ -166,8 +166,9 @@ describe("installer grants: the rollout switch", () => {
     expect(state.files.size).toBe(0);
   });
 
-  it("switch on but the agent transport closed (this build): no attach, no record write, the grant held with the cause named", async () => {
-    expect(AGENT_TRANSPORT_AVAILABLE).toBe(false);
+  it("switch on but the agent transport closed (a build without it): no attach, no record write, the grant held with the cause named", async () => {
+    // This build has the transport (PR 2); the closed branch stays, reached through CloudflareInstallerDeps.transportAvailable.
+    expect(AGENT_TRANSPORT_AVAILABLE).toBe(true);
     for (const check of [false, true]) {
       const f = fake();
       const state = new MemState();

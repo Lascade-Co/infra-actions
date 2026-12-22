@@ -541,7 +541,7 @@ describe("engine: monitoring agents (offline, report-only)", () => {
       expect(report.applied.flatMap((a) => a.applied)).not.toContainEqual(expect.objectContaining({ provider: "monitoring" }));
       if (mode === "apply") {
         expect(reportPassed(report)).toBe(true);
-        expect(report.stages.find((s) => s.stage === "apply monitoring")).toEqual({ stage: "apply monitoring", status: "skipped", error: "monitoring agent changes are held: this build has no agent transport" });
+        expect(report.stages.find((s) => s.stage === "apply monitoring")).toEqual({ stage: "apply monitoring", status: "skipped", error: "no monitoring agent change to apply: every agent row is held or a report" });
       } else expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
       expect(report.applied.some((a) => a.module === "monitoring")).toBe(false);
     } finally {
@@ -612,6 +612,20 @@ describe("engine: run inputs for the monitoring module", () => {
     expect(r.ctx.results).toBeUndefined();
     expect(r.seen.map((x) => x.at)).toEqual(["observe"]);
     expect(r.seen[0]).toEqual({ at: "observe", run: undefined, results: undefined });
+  });
+
+  it.each(["check", "drift"] as const)("%s gets the proposed commit and its checkouts (read-only planning) only with a full commit SHA", async (mode) => {
+    const r = await runWith(mode, { infraCommit: SHA, ...(mode === "check" ? { baseDir: EXAMPLE_DIR } : {}) });
+    const proposed = r.ctx.proposed!;
+    expect(proposed.sha).toBe(SHA);
+    expect(proposed.head.droplets).toHaveLength(r.report.dropletFiles!);
+    expect(proposed.base === undefined).toBe(mode === "drift");
+    expect(Object.isFrozen(proposed)).toBe(true);
+    for (const infraCommit of [undefined, "abc1234", "A".repeat(40)]) {
+      expect((await runWith(mode, infraCommit === undefined ? {} : { infraCommit })).ctx.proposed).toBeUndefined();
+    }
+    // apply never gets it: its commit is the approval (ctx.run).
+    expect((await runWith("apply", { infraCommit: SHA })).ctx.proposed).toBeUndefined();
   });
 });
 

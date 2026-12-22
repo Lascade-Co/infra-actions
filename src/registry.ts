@@ -33,8 +33,8 @@ export interface Modules {
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
    * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
-   * inside it policies before the monitors that page them), sshconfig, monitoring (last: report-only
-   * agent plans; its apply refuses every change).
+   * inside it policies before the monitors that page them), sshconfig, monitoring (last: agent changes, held
+   * unless MONITORING_AGENTS_ENABLED is "true"; its apply builds the agent applier for the planned changes only).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -68,7 +68,7 @@ export function createModules(ctx: RunContext, results?: RunResultsWriter): Modu
       }),
       createOneUptimeProvider(ctx, results && { publishOneUptime: (routes) => results.publishOneUptime(routes) }),
       createSshConfigProvider(ctx),
-      // Last, after every route and grant. Read-only Monitoring state; the agent gate stays closed.
+      // Last, after every route and grant. Observe reads Monitoring state read-only; only apply's applier writes it.
       createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, process.env, { installerReads })),
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
