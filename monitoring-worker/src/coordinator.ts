@@ -126,6 +126,16 @@ function handoff(from: Active, to: Active, now: number) {
   // advancing the incident clock or manufacturing evidence for a paused agent.
   applyTransition(to, reduceEdgeBatch(merged, { recent: [], baseline: [] }, root(to.config).settings, nodeSettings(to.config)));
 }
+/** Whether a closing-out writer still has its closed incident's work (cancel, note, resolve) to send. */
+const draining = (a: Active) => a.outbox.some((i) => i.effect.generation <= a.closingOut!.incident);
+/** A drained close-out completes: announcements held for later generations are never sent, and the writer's state is
+ * retired (it announces nothing more). Shared by the live-to-shadow switch and the reviewed retirement. */
+function completeCloseOut(a: Active) {
+  const { incident } = a.closingOut!;
+  a.outbox = a.outbox.filter((i) => i.effect.generation <= incident);
+  a.state = retire(a.state);
+  delete a.closingOut;
+}
 function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof proofMap>) {
   const d = s.candidate!;
   const c = d.config;
@@ -136,13 +146,7 @@ function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof 
     if (n.version) applyTransition(a, enroll(a.state, n.node, d.heartbeats[n.node]!.at, n.settings));
   }
   const old = s.active;
-  if (old?.closingOut) {
-    // The close-out drained; announcements held for later generations were never sent.
-    const { incident } = old.closingOut;
-    old.outbox = old.outbox.filter((i) => i.effect.generation <= incident);
-    old.state = retire(old.state);
-    delete old.closingOut;
-  }
+  if (old?.closingOut) completeCloseOut(old);
   if (old) handoff(old, a, now);
   suspend(s, s.previous);
   s.previous = compact(s.active);
@@ -242,12 +246,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
             applyTransition(a, closeOut(a.state, now, root(a.config).settings, "monitoring_removed"));
             return "closing-out";
           }
-          const { incident } = a.closingOut;
-          if (a.outbox.some((i) => i.effect.generation <= incident)) return "closing-out";
-          // Announcements held for later generations are never sent.
-          a.outbox = a.outbox.filter((i) => i.effect.generation <= incident);
-          a.state = retire(a.state);
-          delete a.closingOut;
+          if (draining(a)) return "closing-out";
+          completeCloseOut(a);
         }
         suspend(s, s.active); suspend(s, s.previous);
         delete s.active; delete s.candidate; delete s.previous;
@@ -300,9 +300,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       const a = s.active;
       if (a?.closingOut) {
         // The same request completes the switch once the closed-out incident's work has drained.
-        const { incident } = a.closingOut;
         if (a.closingOut.generation !== generation) return 409;
-        if (a.outbox.some((i) => i.effect.generation <= incident)) return "closing-out";
+        if (draining(a)) return "closing-out";
       } else if (a && unresolved(a)) {
         // Only a ready live-to-shadow switch closes out; any other switch over live work is refused.
         if (config.mode !== "shadow") return 409;

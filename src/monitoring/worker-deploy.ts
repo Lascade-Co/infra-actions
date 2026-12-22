@@ -610,20 +610,13 @@ class Deployment {
       let status = await this.read(service);
       if (status.highWater < generation) {
         await this.approve();
-        let code = await this.client.command(service, generation, "revoke");
-        status = await this.read(service);
-        this.changed = true;
         // A live writer with an open incident first closes it out (cancel, note, resolve) and still serves meanwhile:
-        // resend the same revoke, as an activation's close-out is resent, for at most the bounded wait.
-        const deadline = this.deps.now() + CLOSE_OUT_WAIT_MS;
-        const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-        for (let waited = 0; code === CLOSING_OUT && status.highWater < generation && waited < CLOSE_OUT_WAIT_MS &&
-          this.deps.now() < deadline; waited += CLOSE_OUT_RETRY_MS) {
-          await sleep(CLOSE_OUT_RETRY_MS);
-          await this.approve();
-          code = await this.client.command(service, generation, "revoke");
-          status = await this.read(service);
-        }
+        // the same revoke is resent, as an activation's close-out is, for at most the bounded wait.
+        const sent = await this.whileClosingOut(() => this.client.command(service, generation, "revoke"), () => this.read(service),
+          (after) => after.highWater < generation);
+        const code = sent.code;
+        status = sent.after;
+        this.changed = true;
         if (code === CLOSING_OUT && status.highWater < generation) {
           // Contained to its service: its slot, tombstone and bindings stay while it drains; the next apply resends it.
           const rollout = this.rollouts.get(service)!;
@@ -681,17 +674,24 @@ class Deployment {
    * by both elapsed time (slow requests) and attempts (a clock that does not advance). */
   private async dispatch(intent: PendingActivation, expected: ActivationProof[]) {
     const { service, generation } = intent;
+    return this.whileClosingOut(() => this.client.command(service, generation, "activate", expected),
+      () => this.read(service).catch(() => undefined),
+      (after) => after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash);
+  }
+  /** Send a command; while the Worker answers it closing-out and the readback still `waiting`, resend it every
+   * CLOSE_OUT_RETRY_MS with the approval rechecked, bounded by both elapsed time (slow requests) and attempts (a clock
+   * that does not advance). Shared by an activation's and a retirement's close-out. */
+  private async whileClosingOut<T>(send: () => Promise<number | typeof CLOSING_OUT>, read: () => Promise<T>, waiting: (after: T) => boolean) {
     const deadline = this.deps.now() + CLOSE_OUT_WAIT_MS;
-    let code = await this.client.command(service, generation, "activate", expected);
-    let after = await this.read(service).catch(() => undefined);
-    const untouched = () => after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash;
+    let code = await send();
+    let after = await read();
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-    for (let waited = 0; code === CLOSING_OUT && untouched() && waited < CLOSE_OUT_WAIT_MS && this.deps.now() < deadline;
+    for (let waited = 0; code === CLOSING_OUT && waiting(after) && waited < CLOSE_OUT_WAIT_MS && this.deps.now() < deadline;
       waited += CLOSE_OUT_RETRY_MS) {
       await sleep(CLOSE_OUT_RETRY_MS);
       await this.approve();
-      code = await this.client.command(service, generation, "activate", expected);
-      after = await this.read(service).catch(() => undefined);
+      code = await send();
+      after = await read();
     }
     return { code, after };
   }
