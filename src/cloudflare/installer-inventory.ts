@@ -19,8 +19,9 @@ import { flattenName } from "../core/naming.js";
 import { canonicalJson } from "../monitoring/canonical-json.js";
 import type { InstallerRecord } from "../monitoring/installer-records.js";
 import type { AgentAccess } from "../monitoring/plan.js";
+import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import { appDestinations, appDomains, isOwnedApp, lc } from "./bodies.js";
-import { installerPolicyShape, ruleToken, type InstallerAuthority } from "./installer-access.js";
+import { installerPolicyShape, ruleToken, verifiedInstallerApp, type InstallerAuthority } from "./installer-access.js";
 import type { AccessApp, AccessPolicy } from "./types.js";
 
 export interface InstallerInputs {
@@ -286,6 +287,9 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   const d = i.droplets?.find((x) => x.name === node);
   // The shared opt-out definition (an edge-only node no longer wants an agent): its removal must be able to finish.
   const wanted = !i.droplets || !optedOut(d);
+  // The checkout lists the installer token in the node's ssh list: an independent grant the Cloudflare plan counts as
+  // overlapping the attachment (installerDecision), even before it is live.
+  const listed = !!d?.sshTokens?.includes(INSTALLER_TOKEN);
   // No app of any kind on the hostname, in a complete read: nothing can grant access there.
   const bare = !!host && bareHost(i.apps, host);
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };
@@ -313,7 +317,10 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
     // A rotated principal, an unreadable app, a link that is not exactly the installer policy, or a recorded
     // attachment that is neither present nor affirmatively gone: unknown, held.
     if (row.principalId !== principal || !ps || (link.length && !derived) || (row.attached && !derived)) return { hold: INSTALLER_HOLDS.unverified };
-    if (derived && independent) return { hold: INSTALLER_HOLDS.overlap };
+    if (derived && (independent || listed)) return { hold: INSTALLER_HOLDS.overlap };
+    // The node's one owned SSH app must be in the shape the plan verifies before it may write it: an app the Cloudflare
+    // plan quarantines (edited by hand, say) is unverified here too.
+    if (!host || apps.length !== 1 || apps[0]!.id !== row.appId || !verifiedInstallerApp(row, node, host, apps[0]!)) return { hold: INSTALLER_HOLDS.unverified };
     return { access: { derived, independent } };
   }
   // No record: no derived grant. Known only for a node with exactly one SSH app.

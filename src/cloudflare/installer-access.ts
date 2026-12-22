@@ -189,6 +189,10 @@ function verified(auth: InstallerAuthority, node: string, host: string, app: Acc
     local.every((p) => p.id !== auth.policyId && knownLocal(p));
 }
 
+/** The plan's own check of a trusted row against the node's one owned SSH app (installerDecision quarantines an app that
+ * fails it). The monitoring inventory holds such a node too, so the two never disagree on it. */
+export const verifiedInstallerApp = (auth: InstallerAuthority, node: string, host: string, app: AccessApp): boolean => verified(auth, node, host, app);
+
 /**
  * The PUT body that removes exactly this recorded attachment from the node's SSH app, for apply's own removal
  * (monitoring cleanup). `auth` is the attached row; the app must be in exactly the shape a recorded attachment

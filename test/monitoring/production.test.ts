@@ -380,7 +380,9 @@ describe("production monitoring deps: gate closed", () => {
     const SSH = `ssh-${shop}`, POLICY = "00000000-0000-4000-8000-0000000001bb";
     const link = { id: POLICY, name: "shared agent access", decision: "non_identity", reusable: true, include: [{ service_token: { token_id: tokenId } }] };
     const people = { id: "pol-people", name: "infra-sync: ssh-admins", decision: "allow", include: [{ email: { email: "admin@example.com" } }], precedence: 1 };
-    const app = (...policies: unknown[]) => ({ id: "app-shop", name: `infra-sync: ${SSH}`, type: "self_hosted", domain: SSH, policies });
+    // The shape the Cloudflare plan builds and verifies (installer-access.ts verified): an app in any other shape is held.
+    const app = (...policies: unknown[]) => ({ id: "app-shop", name: `infra-sync: ${SSH}`, type: "self_hosted", domain: SSH,
+      app_launcher_visible: false, session_duration: "24h", allow_authenticate_via_warp: true, policies });
     const record = (over: Record<string, unknown> = {}) => ({ v: 1, node: shop, appId: "app-shop", policyId: POLICY, principalId: tokenId, attached: true, revoked: false, ...over });
     const base = { "README.md": "state\n", [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
     const row = (r: Awaited<ReturnType<typeof plan>>) => agentRows(r.plan.ops).find((op) => op.key === shop)!;

@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { ATTACH_UNCONFIRMED, ATTACH_UNRECORDED } from "../../src/cloudflare/apply.js";
 import { cloudflareClient, createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
-import { INSTALLER_HOLDS, installerAccess, InstallerReadShare, installerView, RECORD_HOLDS, type InstallerView } from "../../src/cloudflare/installer-inventory.js";
+import { INSTALLER_HOLDS, installerAccess, InstallerReadShare, installerView, RECORD_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
 import { optedOut, type DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, InfraConfig } from "../../src/core/model.js";
@@ -623,11 +623,15 @@ describe("installer grants: one opted-out definition (an agent node switched to 
   });
 });
 
-describe("installer grants: monitoring and Cloudflare classify the same read", () => {
+describe("installer grants: monitoring and the Cloudflare plan agree on a node's installer access", () => {
   type Says = "trusted" | "revoked" | "held" | "unknown" | "none";
-  /** Cloudflare's classification of A, from what its observe read. */
-  const cfSays = (v: InstallerView | undefined): Says => !v ? "unknown" : v.revoked.has(A) ? "revoked"
-    : v.unrecorded.has(A) || v.heldRecords.has(A) || v.unmapped.has(A) ? "held" : v.inventory.get(A)?.attached ? "trusted" : "none";
+  /** What the Cloudflare plan itself decided for A (installerDecision, written apart from installerAccess): its installer
+   * notes and quarantine for A, or the run-wide unread warning. */
+  const planSays = (p: ModulePlan): Says => {
+    const n = p.diagnostics.filter((d) => d.code.startsWith("cloudflare-installer") && (d.droplet === A || d.message.startsWith(`${SSH_A}:`) || !d.droplet))
+      .map((d) => d.message).join("\n");
+    return /installer inventory unavailable/.test(n) ? "unknown" : /emergency revocation/.test(n) ? "revoked" : /held/.test(n) ? "held" : "trusted";
+  };
   /** The monitoring inventory's view of A: its access entry and hold. */
   const monSays = (access: { derived: boolean; block?: string } | undefined, hold: string | undefined): Says =>
     hold === INSTALLER_HOLDS.unreadable ? "unknown" : access?.block === "revoked" ? "revoked" : hold ? "held" : access?.derived ? "trusted" : "none";
@@ -641,7 +645,7 @@ describe("installer grants: monitoring and Cloudflare classify the same read", (
     const deps = createProductionMonitoringDeps(ctx, { INFRA_GH_TOKEN: "synthetic-infra-gh-token" }, { state: async () => state, cf: cloudflareClient(ctx), installerReads: share });
     // A rejected inventory read holds every monitoring row (the provider's stateUnreadable): unknown access.
     const inv = await deps.inventory!([A], r.desired).catch(() => undefined);
-    return [cfSays(r.observed.installer?.view), inv ? monSays(inv.access.get(A), inv.holds?.get(A)) : "unknown"];
+    return [planSays(r.plan), inv ? monSays(inv.access.get(A), inv.holds?.get(A)) : "unknown"];
   }
 
   const removeLink = (f: FakeCloudflare) => { live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 })); };
@@ -664,6 +668,10 @@ describe("installer grants: monitoring and Cloudflare classify the same read", (
       f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined));
     }, ({ f }) => { f.failers.length = 0; }],
     ["a link removed between the two modules' reads", "trusted", () => {}, ({ f }) => removeLink(f)],
+    // The plan decides overlap from the checkout's ssh list; the live app does not list the token yet.
+    ["an independent grant added in the checkout next to the attachment", "held", ({ f }) => { f.ssh[A] = ["admins", `token:${INSTALLER_TOKEN}`]; }],
+    // The plan verifies the whole app before it may write it; the link alone is still the installer policy.
+    ["an app edited by hand out of the recorded shape", "held", ({ f }) => { live(f).session_duration = "12h"; }],
   ];
   it.each(cases)("%s: both say %s", async (_, says, setup, between) => {
     const w = await attached();
