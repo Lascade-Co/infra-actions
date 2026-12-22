@@ -549,7 +549,7 @@ export function renderApplySummary(r: RunReport): string {
   if (stop) doc.always("", `**${stop.partial ? "Stopped part-way" : "Nothing was applied"}:** ${mdText(stop.reason)}.`);
   oneUptimeNote(doc, r);
 
-  const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
+  const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}${f.op.worker ? ` (${WORKER_GROUP}${code(f.op.worker)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
   errorsSection(doc, r, failedItems);
   warningsSections(doc, r);
   opsByDroplet(doc, "Applied", applied, { provider: true });

@@ -1,12 +1,12 @@
 # checks (B2): rules beyond the schema
 
-These checks are pure functions that return `Diagnostic[]`. They never throw for a broken rule, never do I/O and never call apply code. Each diagnostic gets a stable `code`, the `file` (`droplets/<name>.yaml`), the dotted `path` and the `droplet`, so the PR comment can point at the exact line. Errors make `check` fail and stop `apply`. Warnings and info are shown in the plan.
+These checks are pure functions that return `Diagnostic[]`. They never throw for a broken rule, never do I/O and never call apply code. Each diagnostic gets a stable `code`, the `file` (`droplets/<name>.yaml` or `workers/<name>.yaml`), the dotted `path` and, for a droplet file, the `droplet`, so the PR comment can point at the exact line. Errors make `check` fail and stop `apply`. Warnings and info are shown in the plan.
 
 ## What the loader already does (don't repeat it)
 
 `src/core/loader.ts` handles everything inside a single file:
 
-- the layout;
+- the layout: `workers/` is optional and, when present, a folder that holds only `<worker name>.yaml` files (lowercase, `.yaml`, no subdirectories); a file named `workers` is an error too, or every Worker file would seem to be gone (`layout`). A `README.md` or `.gitkeep` under `droplets/`, `profiles/` or `workers/` is ignored;
 - YAML (one document per file, no duplicate keys);
 - the JSON Schema;
 - name = file name;
@@ -42,6 +42,14 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **CI and `/healthcheck/`.** A droplet with `web:` whose `ssh` has a `token:ci-*` entry and whose `web.access` has no `/healthcheck/` gets a warning: CI's post-deploy check would get the login.
 - **404 on extra hostnames.** On a site whose `"/"` is `[everyone]` and that has extra hostnames, a path open without a login under a path that needs one gets a warning: the tunnel's 404 rule covers it too there.
 
+**Worker files** (`workers/<name>.yaml`; `checkConfig`, offline):
+
+- **Hostnames.** Each is in an account zone (`not-in-zone`); the bare zone name and names at any depth are allowed. None starts with `ssh-` or `vpc-` (`reserved-name`). None is claimed twice: by a droplet's name, site hostname or tunnel route, or by another Worker file, where the later file by name is reported (`hostname-claimed`).
+- **Access patterns** (`workers.ts`). Every hostname has a matching pattern (`worker-hostname-no-access`), and every pattern is the most specific match of at least one hostname (`worker-pattern-unused`).
+- **Who-lists.** `owners:` and every path of `access` are checked like a droplet's `owners:` and `web.access`, with the same codes (`external_people` and `droplet:` callers included). The loader checks `access` paths as it does `web.access` paths.
+
+Problems that need the live account (a hostname attached elsewhere, a route, a taken name) are the `workers` module's: see [`src/workers/README.md`](../workers/README.md).
+
 **`checkDesired(desired)`** runs after the droplets are observed:
 
 - **Swarm members share one region.** A public advertise address can't be seen from the API; say so in the docs, don't guess.
@@ -66,15 +74,17 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 |---|---|---|
 | `naming`, `name-collision` | error | `name` |
 | `not-in-zone`, `not-one-level` | error | `name` (with `web`), `web.hostnames[i]`, `allow.tunnel[i].route` |
-| `hostname-claimed` | error | each claimer except a droplet's own name |
+| `hostname-claimed` | error | each claimer except a droplet's own name; a Worker file's `hostnames[i]` |
+| `not-in-zone`, `reserved-name`, `worker-hostname-no-access` (Worker files) | error | `hostnames[i]` |
+| `worker-pattern-unused` | error | `access["<pattern>"]` |
 | `unknown-profile` | error | `profile` |
-| `unknown-droplet` | error | `allow.droplet[i].from`, `web.access["<path>"][i]` (`droplet:`) |
-| `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]` |
+| `unknown-droplet` | error | `allow.droplet[i].from`, `web.access["<path>"][i]` (`droplet:`), a Worker file's `access["<pattern>"]["<path>"][i]` |
+| `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]` |
 | `udp-with-service-token` | error | `allow.tunnel[i].port` |
 | `route-unused`, `route-missing` (loader) | error | `allow.tunnel[i].route`, `allow.tunnel[i]` |
 | `tunnel-external-person` | error | `allow.tunnel[i].who[j]` |
-| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
-| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
+| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
+| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
 | `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`, `droplet:`) |
 | `owners-missing` | error with the `oneuptime` section, else warning | `owners` |
 | `monitor-health-weak` | error with the `oneuptime` section, else warning | `monitors[i]` or `web.health_path` |

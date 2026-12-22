@@ -61,13 +61,14 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     }
   };
   const [zones, workers, scripts, domains, apps, pages] = await Promise.all([
-    cf.listZones(),
+    cf.listZones(true),
     api.listWorkers(),
     api.listScripts(),
     api.listDomains(),
-    cf.listAccessApps(),
+    cf.listAccessApps(true),
     ctx.mode === "drift" ? readPages() : undefined,
   ]);
+  if (!zones.length) throw new Error("Cloudflare returned zero zones; refusing to plan");
 
   const routes = new Map(scripts.map((s) => [s.id, (s.routes ?? []).map((r) => r.pattern)]));
   const attached = new Set(domains.map((d) => d.hostname));
@@ -82,14 +83,11 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
 
   return {
     zones,
-    workers: workers.map((w) => ({
-      id: w.id,
-      name: w.name,
-      devHost: new URL(w.subdomain.url).host,
-      devOn: w.subdomain.enabled,
-      previewsOn: w.subdomain.previews_enabled,
-      routes: routes.get(w.name) ?? [],
-    })),
+    workers: workers.map((w) => {
+      const sub = w.subdomain;
+      if (!sub?.url) throw new Error(`Worker ${w.name} has no workers.dev url (subdomain.url); refusing to plan`);
+      return { id: w.id, name: w.name, devHost: new URL(sub.url).host, devOn: sub.enabled, previewsOn: sub.previews_enabled, routes: routes.get(w.name) ?? [] };
+    }),
     domains,
     apps,
     records: Object.fromEntries(records),
