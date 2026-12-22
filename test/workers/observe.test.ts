@@ -135,6 +135,34 @@ describe("observeWorkers", () => {
     await expect(observeWorkers(ctxFor(f), one)).rejects.toThrow("HTTP 500");
   });
 
+  it("looks up wildcards only for a hostname that loses its file, up to the first that exists", async () => {
+    const f = new FakeWorkers();
+    f.addWorker("site-web");
+    for (const h of ["a.b.example.com", "listed.example.com", "stays.example.com"]) f.ownLogin(h);
+    f.attach("site-web", "a.b.example.com");
+    f.attach("site-web", "stays.example.com"); // no file of the base listed it, so nothing detaches it
+    const names: string[] = [];
+    const ctx: RunContext = {
+      ...ctxFor(f),
+      fetch: async (input, init) => {
+        const name = new URL(input).searchParams.get("name.exact");
+        if (name) names.push(name);
+        return f.fetch(input, init);
+      },
+    };
+    const desired = desiredWith({ workers: [worker({ hostnames: ["listed.example.com"] })], base: [worker({ hostnames: ["a.b.example.com", "listed.example.com"] })] });
+    await observeWorkers(ctx, desired);
+    expect(names.sort()).toEqual(["*.b.example.com", "*.example.com", "a.b.example.com", "listed.example.com"]);
+
+    f.addDns({ id: "dns-wild", zone_id: Z_COM, name: "*.b.example.com", type: "A", content: "192.0.2.1" });
+    names.length = 0;
+    const o = await observeWorkers(ctx, desired);
+    expect(names.sort()).toEqual(["*.b.example.com", "a.b.example.com", "listed.example.com"]);
+    expect(o.records["*.b.example.com"]).toMatchObject([{ id: "dns-wild" }]);
+    f.failWhen((c) => c.path.endsWith("/dns_records"));
+    await expect(observeWorkers(ctx, desired)).rejects.toThrow("HTTP 500");
+  });
+
   it("passes a preview-only domain through and looks up no record for it", async () => {
     const f = new FakeWorkers();
     const d = f.attach("site-web", "b.example.com", { enabled: false, previews_enabled: true });

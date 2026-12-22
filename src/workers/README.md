@@ -18,7 +18,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 
 ## Reads
 
-Zones, Workers, scripts (for routes), custom domains, Access apps, and the DNS records of each hostname with no custom domain that a file wants or that has one of the tool's logins (names in no zone of the account aside); `drift` also lists the Pages projects. Every read is strict: hostnames are detached and logins deleted from what these lists say, so a failed read, an answer with no list in it, one with fewer items than its total, or zero zones fails the module. A complete but empty list of Workers, scripts, domains or apps does mean "none". Only a failed read of the Pages projects is kept, and reported. A Worker without a `subdomain.url` is no failure: with a file it is held (`worker-no-dev-name`), without one it is skipped, and a login on a `workers.dev` name that starts with its name is never deleted.
+Zones, Workers, scripts (for routes), custom domains, Access apps, and the DNS records of each hostname with no custom domain that a file wants. Those of a hostname no file lists are read too when it has one of the tool's logins and no custom domain, or one this run may detach, and so are the wildcards over it, up to the first that exists (names in no zone of the account aside); `drift` also lists the Pages projects. Every read is strict: hostnames are detached and logins deleted from what these lists say, so a failed read, an answer with no list in it, one with fewer items than its total, or zero zones fails the module. A complete but empty list of Workers, scripts, domains or apps does mean "none". Only a failed read of the Pages projects is kept, and reported. A Worker without a `subdomain.url` is no failure: with a file it is held (`worker-no-dev-name`), without one it is skipped, and a login on a `workers.dev` name that starts with its name is never deleted.
 
 ## Ownership
 
@@ -28,8 +28,8 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 
 - Every op has `provider: "cloudflare"`, `module: "workers"` and `worker`, which is what freezing goes by. Two have none, so freezing never applies to them: the previews login, and the delete of a login whose Worker isn't known. `after` is the exact request body; apply builds nothing itself.
 - A problem with a hostname or a Worker is an error on the pull request that introduces it (unless the Worker is frozen), and a warning after, since an error on `main` would block every other change. A who-list that can't be resolved is always a warning. Either way the Worker is held: it gets no op this run, and neither does an op that waits for one of those.
-- A login of a hostname no file lists goes only when nothing answers there any more: no Worker (custom domain, route or `workers.dev` name) and no A, AAAA or CNAME record of anything else. When the hostname is in no zone of the account that can't be checked, so the login is kept.
-- A detach held back with its Worker is the error `worker-removal-held` on the pull request that asks for it, because it is planned only from the base and would never be planned again. Not when the Worker already has an error, or is frozen now.
+- A login of a hostname no file lists goes only when nothing it protects answers there after this plan: no Worker (custom domain, route or `workers.dev` name) and no proxied A, AAAA or CNAME record of anything else. The name's own records decide (the Worker's own aside, since they go with the detach) or, when it has none, the closest wildcard's. A DNS-only record never counts, because its traffic doesn't pass Access, but it hides a wildcard like any other. When the hostname is in no zone of the account that can't be checked, so the login is kept.
+- An attach, move or detach that a pull request asks for, dropped because its Worker is held by a warning, is the error `worker-change-held`. Without it the pull request would pass and the change not happen; a lost detach or move isn't planned again either. Not when the Worker already has an error, or is frozen.
 - `worker-previews-taken` is an error only when the base checkout has `protect_worker_previews` off, that is, on the pull request that turns it on.
 - A hostname moved between two files is one `update`, never a detach and an attach, and only its body has `override_existing_origin`. A create never has it: Cloudflare's 409 is what stops the tool taking a name attached after the plan.
 - A domain with preview URLs on is never touched.
@@ -71,7 +71,7 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
 | `removed-worker-exists` | error; warning when the base file is frozen | yes |
-| `worker-removal-held` | error | it is held already |
+| `worker-change-held` | error | it is held already |
 | `worker-login-kept`, `worker-leftover-logins` | warning | no |
 | `worker-previews-taken` | error when the pull request turns the flag on, else warning | no (no previews op) |
 | `worker-delete-guard` | error | no |

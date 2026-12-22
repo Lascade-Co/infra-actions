@@ -18,7 +18,7 @@ import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
 import { resolveWorkerWho } from "./desired.js";
 import { hostPart, servesHost } from "./hosts.js";
-import { answersElsewhere, type LiveWorker, type WorkersObserved } from "./observe.js";
+import { answersElsewhere, type LiveWorker, recordsBehind, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
 
 export interface LoginInput {
@@ -251,13 +251,19 @@ export function planLogins(input: LoginInput): LoginPlan {
 
   const devHosts = new Map(observed.workers.flatMap((w) => (w.devHost ? [[lc(w.devHost), w.name] as const] : [])));
   const isDevName = (host: string) => host.endsWith(".workers.dev");
-  /** Why something other than a Worker may answer on `host`, which has no custom domain and is in no file. */
+  /**
+   * Why something other than a Worker may answer on `host`, which no file lists, once it has no
+   * custom domain. Only a proxied record counts (or one that doesn't say): DNS-only traffic never
+   * passes Access, so a login does nothing for it.
+   */
   const elsewhere = (host: string): string | undefined => {
     if (isDevName(host)) return undefined;
-    const records = observed.records[host];
-    if (!records) return "it is in no zone of the account, so what answers there can't be checked";
-    const found = records.filter(answersElsewhere);
-    return found.length ? `something other than a Worker answers there (${found.map((r) => `DNS record ${r.type} -> ${r.content}`).join(", ")})` : undefined;
+    const behind = recordsBehind(observed.records, host);
+    if (!behind) return "it is in no zone of the account, so what answers there can't be checked";
+    const found = behind.records.filter((r) => answersElsewhere(r) && r.proxied !== false);
+    if (!found.length) return undefined;
+    const list = found.map((r) => `${r.type} ${behind.name} -> ${r.content}`).join(", ");
+    return behind.name === host ? `something other than a Worker answers there (DNS record ${list})` : `a wildcard record answers there without a Worker (${list})`;
   };
   /** The Worker that still answers on `host` after this plan. */
   const servedBy = (host: string): string | undefined =>
@@ -321,7 +327,7 @@ export function planLogins(input: LoginInput): LoginPlan {
     }
     const detached = detaching.has(host);
     const worker = workerOf(host);
-    const other = detached ? undefined : elsewhere(host);
+    const other = elsewhere(host);
     if (other) {
       report("warning", "worker-login-kept", `the login on ${key} is kept: no file asks for it, but ${other}. If nothing needs the login, delete it in Cloudflare.`, worker);
       continue;

@@ -1024,6 +1024,43 @@ access:
     expect(workerLogins(w)).not.toContain(login(DOCS));
   });
 
+  it("detaches a hostname but keeps its login when a proxied wildcard record then answers for it", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: TWO_HOSTS } });
+    const w = await settled(base);
+    const wild = { id: "dns-wild", name: "*.example.com", type: "A", content: "198.51.100.7", proxied: true };
+    w.cf.dns["zone-com"]!.push(wild);
+    const r = await go(w, "apply", head, base);
+    expect(reportPassed(r)).toBe(true);
+    expect(w.cfWrites).toEqual(["DELETE domain docs.example.com"]);
+    expect(codes(r)).toContain("warning worker-login-kept");
+    // Still so in the next merge, whose base no longer lists the hostname.
+    expect(changesOf(await go(w, "apply", head, head))).toEqual([]);
+    expect(workerLogins(w)).toContain(login("docs.example.com"));
+
+    // DNS-only traffic never passes the login.
+    wild.proxied = false;
+    expect(reportPassed(await go(w, "apply", head, head))).toBe(true);
+    expect(workerLogins(w)).not.toContain(login("docs.example.com"));
+  });
+
+  it("a hostname added to a Worker that an older warning holds fails its pull request, and a droplet-only one passes", async () => {
+    const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
+    const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
+    const added = file.replace(/hostnames: \[/, "hostnames: [docs.example.com, ");
+    expect(added).not.toBe(file);
+    const { base, head } = await checkouts({ head: { [SITE_FILE]: added } });
+    const w = await settled(base);
+    w.cf.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: "www.example.com/partners", policies: [] });
+    const relevant = (r: RunReport) => codes(r).filter((c) => c.includes("hostname-taken") || c.startsWith("error"));
+    expect(relevant(await go(w, "check", head, base))).toEqual(["warning hostname-taken", "error worker-change-held"]);
+
+    await writeFile(join(head, SITE_FILE), file);
+    await writeFile(join(head, "droplets/shop.example.com.yaml"), shop.replace("    /internal: [staff]\n", "    /internal: [staff]\n    /reports: [staff]\n"));
+    const dropletOnly = await go(w, "check", head, base);
+    expect(reportPassed(dropletOnly)).toBe(true);
+    expect(relevant(dropletOnly)).toEqual(["warning hostname-taken"]);
+  });
+
   it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {
     const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
     const w = await settled(base);

@@ -464,7 +464,7 @@ describe("joining the login planner", () => {
   });
 });
 
-describe("a removal its Worker's problem holds back", () => {
+describe("a change its Worker's problem holds back", () => {
   const taken = () => record("CNAME", "new.example.com");
   const withNew = (over: Partial<WorkerFile> = {}) => worker({ hostnames: ["new.example.com"], ...over });
 
@@ -473,18 +473,36 @@ describe("a removal its Worker's problem holds back", () => {
     taken();
     const base = [withNew({ hostnames: ["new.example.com", WWW] })];
     const p = await plan({ head: [withNew()], base });
-    expect(problems(p)).toEqual(["warning hostname-taken", "error worker-removal-held"]);
+    expect(problems(p)).toEqual(["warning hostname-taken", "error worker-change-held"]);
     expect(p.diagnostics[1]).toMatchObject({ file: "workers/site-web.yaml", message: expect.stringMatching(/www\.example\.com.*hostname-taken/) });
     expect(p.ops).toEqual([]);
     // Merged, and without a base.
     for (const later of [[withNew()], undefined]) expect(problems(await plan({ head: [withNew()], base: later }))).toEqual(["warning hostname-taken"]);
   });
 
+  it.each<[string, () => void]>([
+    ["an attach", () => {}],
+    ["a move", () => f.attach("other", WWW)],
+  ])("is an error for %s too, only on the pull request that asks for it", async (_what, set) => {
+    set();
+    taken();
+    const other = (hostnames: string[]) => worker({ name: "other", hostnames });
+    const head = [withNew({ hostnames: ["new.example.com", WWW] }), other([])];
+    const base = [withNew(), other(f.domains.length ? [WWW] : [])];
+    const p = await plan({ head, base });
+    expect(problems(p)).toEqual(["warning hostname-taken", "error worker-change-held"]);
+    expect(p.diagnostics[1]!.message).toMatch(/www\.example\.com.*hostname-taken/);
+    expect(p.ops.filter((o) => o.worker === "site-web")).toEqual([]);
+    for (const later of [head, undefined]) expect(problems(await plan({ head, base: later })).filter((x) => x.startsWith("error"))).toEqual([]);
+    const frozen = [withNew({ hostnames: ["new.example.com", WWW], frozen: true }), other([])];
+    expect(problems(await plan({ head: frozen, base })).filter((x) => x.startsWith("error"))).toEqual([]);
+  });
+
   it("names a login problem too", async () => {
     f.attach("site-web", WWW);
     const problem = { level: "warning", code: "worker-access-unresolved", message: "stub", file: "workers/site-web.yaml" } as const;
     const logins = stub({ held: new Set(["site-web"]), diagnostics: [{ ...problem, code: "worker-login-kept" }, problem] });
-    const held = (await plan({ head: [EMPTY], base: [SITE], logins })).diagnostics.find((d) => d.code === "worker-removal-held")!;
+    const held = (await plan({ head: [EMPTY], base: [SITE], logins })).diagnostics.find((d) => d.code === "worker-change-held")!;
     expect(held.message).toContain("worker-access-unresolved");
     expect(held.message).not.toContain("worker-login-kept");
   });

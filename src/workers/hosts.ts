@@ -13,3 +13,9 @@ export const hostPart = (s: string): string => s.toLowerCase().replace(/^[^/]*:\
 
 /** An Access destination or a route pattern applies to some path of the hostname. */
 export const servesHost = (pattern: string, host: string): boolean => coversHost(hostPart(pattern), host);
+
+/** The DNS wildcards over a name, the closest first: *.b.example.com, *.example.com, ... for a.b.example.com. */
+export function wildcardsOver(host: string): string[] {
+  const labels = host.split(".");
+  return labels.slice(1).map((_, i) => `*.${labels.slice(i + 1).join(".")}`);
+}

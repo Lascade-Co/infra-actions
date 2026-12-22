@@ -35,9 +35,6 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
 }
 
-/** Warnings about a Worker that don't hold it. */
-const NOT_HOLDING = new Set(["worker-login-kept", "worker-hostname-unlisted"]);
-
 export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
   const head = new Map(desired.workers.map((w) => [w.name, w]));
   const base = new Map((desired.baseWorkers ?? []).map((w) => [w.file.name, w]));
@@ -199,20 +196,25 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   const all = [...login.ops, ...ops];
   const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
   const dropped = new Set(all.filter(isHeld).map(refOf));
-  // A detach is planned only from the base, so one held back now would never be planned again.
+  const changesHeld: Diagnostic[] = [];
+  // An older problem is a warning, so without this the pull request would pass and its change not happen.
   for (const op of ops) {
     const worker = op.worker!;
-    if (op.action !== "delete" || !isHeld(op) || isFrozen(worker)) continue;
+    // Detaches are planned only from the base, so one is always this pull request's.
+    const asked = op.action === "delete" ? !isFrozen(worker) : level(worker, op.key) === "error";
+    if (!asked || !isHeld(op)) continue;
     const source = head.get(worker)?.source ?? base.get(worker)!.source;
-    const holding = diagnostics.filter((d) => d.file === source && !NOT_HOLDING.has(d.code));
+    const holding = diagnostics.filter((d) => d.file === source && d.code !== "worker-login-kept");
     if (holding.some((d) => d.level === "error")) continue; // it fails the pull request already
-    diagnostics.push({
+    const verb = op.action === "delete" ? "detached" : op.action === "create" ? "attached" : domains.get(op.key)?.service === worker ? "switched on" : "moved";
+    changesHeld.push({
       level: "error",
-      code: "worker-removal-held",
+      code: "worker-change-held",
       file: source,
-      message: `${op.key} can't be detached: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first: once this is merged, no later run detaches the hostname`,
+      message: `${op.key} can't be ${verb}: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first${op.action === "delete" || verb === "moved" ? ": once this is merged, no later run makes this change" : ""}`,
     });
   }
+  diagnostics.push(...changesHeld);
   let kept = all.filter((op) => !isHeld(op) && !depsOf(op).some((ref) => dropped.has(ref)));
 
   // 6. The delete guard. Only what this pull request causes can fail it: any other login delete is a

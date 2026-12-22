@@ -217,7 +217,11 @@ describe("deleting logins", () => {
     const head = [worker()];
     const based = await plan(f, { head, base: [site({ "/": ["staff"] })], detaching: [WWW] });
     expect(op(based, "delete", WWW).worker).toBe("site-web");
-    const attached = await plan(f, { head, detaching: [WWW] });
+    // The base file is there while the records are read, as whenever something is detached.
+    const desired = desiredWith({ workers: head, base: [site({ "/": ["staff"] })] });
+    const observed = await observeWorkers(ctxFor(f), desired);
+    delete desired.baseWorkers;
+    const attached = planLogins({ desired, observed, detaching: new Set([WWW]), level: () => "warning" });
     expect(op(attached, "delete", WWW).worker).toBe("other");
     const none = op(attached, "delete", "gone.example.com");
     expect(none).not.toHaveProperty("worker");
@@ -235,9 +239,68 @@ describe("deleting logins", () => {
     expect(p.diagnostics).toMatchObject([{ level: "warning", code: "worker-login-kept", file: "workers/site-web.yaml", message: expect.stringContaining("x.example.net") }]);
   });
 
-  it("deletes it when only mail, text or a custom domain's own record is left", async () => {
+  describe("a wildcard record", () => {
+    const at = (name: string, type = "A", over: object = {}) => f.addDns({ id: `dns-${name}`, zone_id: "zone-com", name, type, content: "192.0.2.9", proxied: true, ...over });
+    const base = (hostname: string) => [site({ "/": ["staff"] }, { hostnames: [hostname] })];
+    /** The hostname's login is kept once no file lists it; detached first when it is attached. */
+    async function kept(hostname: string, attached: boolean) {
+      f.ownLogin(DEV);
+      f.ownLogin(hostname);
+      if (attached) f.attach("site-web", hostname);
+      const p = await plan(f, { head: [worker()], base: base(hostname), detaching: attached ? [hostname] : [] });
+      if (p.ops.length) expect(opKeys(p)).toEqual([`delete access-app ${hostname}`]);
+      else expect(p.diagnostics).toMatchObject([{ code: "worker-login-kept", message: expect.stringMatching(/wildcard.*\*\./) }]);
+      return !p.ops.length;
+    }
+
+    describe.each([["unattached", false], ["detached in this plan", true]] as const)("and a hostname %s", (_what, attached) => {
+      it.each(["A", "AAAA", "CNAME"])("keeps the login when a proxied %s one answers", async (type) => {
+        at("*.example.com", type);
+        expect(await kept(WWW, attached)).toBe(true);
+      });
+
+      it("counts as proxied unless it says otherwise; a DNS-only one lets the login go", async () => {
+        at("*.example.com", "A", { proxied: undefined });
+        expect(await kept(WWW, attached)).toBe(true);
+        f.dns = {};
+        f.apps = [];
+        f.domains = [];
+        at("*.example.com", "A", { proxied: false });
+        expect(await kept(WWW, attached)).toBe(false);
+      });
+
+      it.each<[string, string, object]>([["TXT", "TXT", {}], ["DNS-only", "A", { proxied: false }]])("goes by the closest one, a %s one too", async (_kind, type, over) => {
+        at("*.example.com");
+        at("*.b.example.com", type, over);
+        expect(await kept("a.b.example.com", attached)).toBe(false);
+      });
+
+      it("reaches names several levels down", async () => {
+        at("*.example.com");
+        expect(await kept("a.b.example.com", attached)).toBe(true);
+      });
+
+      it.each<[string, string, object]>([["TXT", "TXT", {}], ["DNS-only A", "A", { proxied: false }]])("is hidden by the name's own %s record", async (_kind, type, over) => {
+        at("*.example.com");
+        at(WWW, type, over);
+        expect(await kept(WWW, attached)).toBe(false);
+      });
+
+      it.each<[string, string, string, object]>([
+        ["the bare zone name", "example.com", "*.example.com", {}],
+        ["a name beside it", WWW, "*.docs.example.com", {}],
+        ["a hostname when it is a Worker's", WWW, "*.example.com", { meta: { origin_worker_id: "w" } }],
+      ])("doesn't answer for %s", async (_name, hostname, name, over) => {
+        at(name, "A", over);
+        expect(await kept(hostname, attached)).toBe(false);
+      });
+    });
+  });
+
+  it("deletes it when only mail, text, a DNS-only or a custom domain's own record is left", async () => {
     f.ownLogin(DEV);
     f.ownLogin(WWW);
+    answer("A", { proxied: false });
     answer("MX");
     answer("TXT");
     answer("AAAA", { meta: { origin_worker_id: "gone" } });
