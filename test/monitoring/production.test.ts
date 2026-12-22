@@ -19,7 +19,7 @@ import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import {
   APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
-  MALFORMED_CREDENTIALS, mainProposal, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
+  MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
   TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
@@ -711,7 +711,7 @@ describe("production monitoring deps: the applier", () => {
     f.desired = desiredOf(f.head);
     const gh = fakeGitHub({ [BOOTSTRAP_FILE]: { ...bootstrap, operatorDigests: digests }, [`rollout/${shop}.json`]: rollout({}) });
     const deps = createProductionMonitoringDeps(withResults(ctxOf("apply", f.head, gh.fetch, f.observed.review)), env);
-    // No architecture source yet: the intent holds every install, so a planned install is not an approved change.
+    // The planned install is not the approved plan's (the fixture's installer access is people-only: no install is approved).
     const result = await deps.applier!({ desired: f.desired, ops: [op(shop)] });
     expect(result.held).toBe(APPLIER_HELD.ops);
     expect(gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
@@ -767,6 +767,19 @@ describe("production monitoring deps: the applier's trusted inputs", () => {
       [W1, { instanceId: 2, arch: "linux-amd64", credentialGeneration: 4, access: access.derived }],
       [W2, { instanceId: 3, access: access.derived }],
     ])]]));
+  });
+
+  it("takes each node's architecture from its pinned release manifest only when that lists exactly one", () => {
+    const f = fixture();
+    const d = desiredOf(f.head).droplets[0]!;
+    const manifest = (sha256: Record<string, string>) => ({ "1.2.3": { version: "1.2.3", sha256 } as never });
+    expect(releaseArch(manifest({ "linux-amd64": "c".repeat(64) }))(d)).toBe("linux-amd64");
+    expect(releaseArch(manifest({ "linux-arm64": "c".repeat(64) }))(d)).toBe("linux-arm64");
+    expect(releaseArch(manifest({ "linux-amd64": "c".repeat(64), "linux-arm64": "d".repeat(64) }))(d)).toBeUndefined();
+    expect(releaseArch(manifest({}))(d)).toBeUndefined();
+    expect(releaseArch({})(d)).toBeUndefined();
+    expect(releaseArch({ "1.2.4": { version: "1.2.4", sha256: { "linux-amd64": "c".repeat(64) } } })(d)).toBeUndefined();
+    expect(releaseArch(manifest({ "linux-amd64": "c".repeat(64) }))({ ...d, monitoring: undefined } as never)).toBeUndefined();
   });
 
   it("never overrides a live ID with a recorded one: an opted-in replacement stays unproven and held", () => {

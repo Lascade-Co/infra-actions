@@ -1391,7 +1391,8 @@ describe("the production applier", () => {
       return c.mf.dispatchFetch(url, init);
     };
     /** One apply run: the engine's context for the approved head and base, the deps, and applier(). */
-    async function run(approvedSha: string, infra: InfraConfig, base: InfraConfig, ops?: readonly PlanOp[], runEnv = env()) {
+    async function run(approvedSha: string, infra: InfraConfig, base: InfraConfig, ops?: readonly PlanOp[], runEnv = env(),
+      arch: "linux-amd64" | null = "linux-amd64") {
       main = approvedSha;
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
@@ -1402,7 +1403,7 @@ describe("the production applier", () => {
       const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
       const ctx: RunContext = { mode: "apply", account, secrets: new Secrets({}), fetch, allowWrites: true, now: () => new Date(now), sleep,
         run: { approvedSha, head: infra, base }, results };
-      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, arch: () => "linux-amd64" });
+      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote });
       expect(deps.missing).toEqual([]);
       const desired = desiredOf(infra);
       // The same inputs, independently: the approved intent over the journal, the single credentialGenerations map
@@ -1411,7 +1412,7 @@ describe("the production applier", () => {
         instanceIds: new Map(names.map((n, i) => [n, i + 1])) }]);
       const { credentialGenerations } = rolloutInputs(desired, { inventory: session.observed });
       const targets = new Map(names.map((n, i) => [n, { instanceId: i + 1, access: access.derived,
-        ...(desired.droplets.find((d) => d.name === n)?.monitoring ? { arch: "linux-amd64" as const, credentialGeneration: credentialGenerations.get(n) } : {}) }]));
+        ...(desired.droplets.find((d) => d.name === n)?.monitoring ? { ...(arch ? { arch } : {}), credentialGeneration: credentialGenerations.get(n) } : {}) }]));
       const intent = reconstructAgentIntent({ approvedSha, base, head: { sha: approvedSha, config: infra }, desired,
         inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist: new Map([[shop, targets]]),
         credentialGenerations, frozen: new Set(), pendingServices: new Set((await session.journal.pending()).map((p) => p.service)) });
@@ -1421,6 +1422,22 @@ describe("the production applier", () => {
     }
     return { state, events, unexpected, github, run, given: () => given, serving: () => serving, running, cfApps };
   }
+
+  it("holds every install when the pinned release manifest lists two architectures: no change, no write", async () => {
+    await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+      const h = await harness(c);
+      const infra = head(), base = head([shop, W1]);
+      for (const config of [infra, base]) config.agentReleases["1.2.3"]!.sha256["linux-arm64"] = "d".repeat(64);
+      // The independent intent: no trusted architecture for either node.
+      const { built, intent } = await h.run(sha, infra, base, [], env(), null);
+      expect(intent.ops).toEqual([]);
+      expect(intent.holds).toEqual(new Map([[shop, "agent release or architecture is unverified"], [W1, "agent release or architecture is unverified"]]));
+      expect(built.held).toBeUndefined();
+      expect(await built.deps.approvedPlan()).toEqual(intent.approvedPlan);
+      expect(h.events).toEqual([]);
+      expect(h.serving().config).toEqual(empty);
+    });
+  });
 
   it("installs a new cohort end to end through applier(): upload and promote, prepare, SSH install with the derived credentials, beat, activate", async () => {
     await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {

@@ -38,7 +38,7 @@ import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote
 import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
-import type { AgentArch } from "./types.js";
+import type { AgentArch, ReleaseManifest } from "./types.js";
 import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
   ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
@@ -121,17 +121,25 @@ export interface ApplierSeams {
   uploader?: WorkerUploader;
   /** The SSH transport (default: createSshRemote). Given exactly the options production would use. */
   remote?: (options: SshRemoteOptions) => SshRemote;
-  /** Each agent node's CPU architecture (default: none, see AGENT_ARCH). */
+  /** Each agent node's CPU architecture (default: releaseArch over the approved checkout's release manifests). */
   arch?: (droplet: DesiredDroplet) => AgentArch | undefined;
 }
 
 /**
- * The agent architecture of a node. No trusted source exists yet: neither desired nor observed state, nor the
- * account file, records one. Without one, every install is held by the intent ("agent release or architecture is
- * unverified"); removals need none. (The remote script also refuses a binary for another architecture before any
- * switch, as "unverified".)
+ * Each agent node's architecture, from the reviewed release manifest it is pinned to (agent-releases/<v>.yaml in the
+ * approved checkout): the manifest's one architecture when it lists exactly one. With none or several, or no manifest
+ * for the node's version, undefined: the intent holds the install ("agent release or architecture is unverified");
+ * removals need none. The remote script also refuses a binary for another architecture before any switch.
  */
-export const AGENT_ARCH: (droplet: DesiredDroplet) => AgentArch | undefined = () => undefined;
+export function releaseArch(releases: Readonly<Record<string, ReleaseManifest>>): (droplet: DesiredDroplet) => AgentArch | undefined {
+  return (droplet) => {
+    const version = droplet.monitoring?.version;
+    const manifest = version !== undefined && Object.hasOwn(releases, version) ? releases[version] : undefined;
+    const arches = manifest ? Object.keys(manifest.sha256) : [];
+    const [arch] = arches;
+    return arches.length === 1 && (arch === "linux-amd64" || arch === "linux-arm64") ? arch : undefined;
+  };
+}
 
 /** The applier's hold reasons, value-free. */
 export const APPLIER_HELD = {
@@ -422,7 +430,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const inputs = rolloutInputs(desired, { inventory: session.observed });
     const { credentialGenerations } = inputs;
     const allowlist = trustedAllowlist({ desired, entries: session.observed, instanceIds: session.instanceIds, credentialGenerations,
-      access: read.access, arch: seams.arch ?? AGENT_ARCH });
+      access: read.access, arch: seams.arch ?? releaseArch(i.head.agentReleases) });
     // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
     const intent = reconstructAgentIntent({ approvedSha, base: i.base, head: { sha: approvedSha, config: i.head }, desired,
       inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist, credentialGenerations,
