@@ -1592,6 +1592,26 @@ describe("the production applier", () => {
       });
     });
 
+    // docs/monitoring-rollout.md, "Apply problems and their fixes": which `before` starts the held apply again.
+    it("apply started again: held with no base or the old one, done with the head as its own base; an opt-out needs its opt-in in the base", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const claimed = { ...head([shop, W1]), workers: claiming().workers };
+        for (const [base, why] of [[undefined, "base unknown: the run was given no base checkout"], [claimed, APPLIER_HELD.origin]] as const) {
+          const r = await h.planApply(sha, head(), base);
+          expect(r.ready).toEqual([]);
+          expect(r.plan.ops.filter((op) => op.kind === "agent-installation").map((op) => op.reason)).toEqual([expect.stringContaining(why), expect.stringContaining(why)]);
+        }
+        expect(h.operatorCalls).toEqual([]);
+        const again = await h.planApply(sha, head(), head());
+        expect(again.result!.failed).toEqual([]);
+        expect(again.result!.applied.map((op) => [op.key, op.action])).toEqual([[shop, "create"], [W1, "create"]]);
+        const optOut = await h.planApply(sha2, head([W1]), head([W1]));
+        expect(optOut.ready).toEqual([]);
+        expect(optOut.plan.ops.find((op) => op.key === W1)!.reason).toContain("no reviewed removal");
+      });
+    });
+
     it("the same run without the claim reads the Worker with the token (the control)", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
@@ -2244,6 +2264,28 @@ describe("the production applier", () => {
           expect(await c.status(shop)).toMatchObject({ generation: high + 2, candidate: null });
           expect(await journalOf(h)).toMatchObject({ committed: { generation: high + 2 } });
           expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("waits while a Worker file of the base claims the operator API's hostname, sending no token; the next apply retires it", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.operatorCalls.length = 0;
+          const base = edgeOnly();
+          base.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", owners: ["admins"], hostnames: ["monitor.example.test"], access: [], frozen: false } }];
+          const files = structuredClone([...h.state.files]);
+          expect((await h.planApply(sha2, gone(), base)).ready).toEqual([]);
+          // An op planned some other way meets the applier's own check.
+          const op: PlanOp = { provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: shop, action: "update", before: null, after: null, reason: DUE.retire };
+          expect((await h.run(sha2, gone(), base, [op])).built.held).toBe(APPLIER_HELD.origin);
+          expect(h.operatorCalls).toEqual([]);
+          expect(h.events).toEqual([]);
+          expect([...h.state.files]).toEqual(files);
+          const next = await h.planApply(sha2, gone(), gone());
+          expect(next.result!.applied.map((x) => [x.key, x.reason])).toEqual([[shop, DUE.retire]]);
+          expect(h.operatorCalls.length).toBeGreaterThan(0);
+          expect(await c.status(shop)).toMatchObject({ generation: null, highWater: high + 1 });
         });
       });
 
