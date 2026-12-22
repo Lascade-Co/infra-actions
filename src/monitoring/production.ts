@@ -1,14 +1,15 @@
 // Production dependencies of the monitoring provider. Built once per run with no I/O: Monitoring
-// state is opened on first use, read-only. The agent gate stays closed in this build: no applier is
-// built and the provider's apply refuses every agent op (index.ts).
+// state is opened on first use, read-only. The agent gate stays closed in this build: the applier
+// is built (applier below) but the provider's apply still refuses every agent op (index.ts), so
+// nothing calls it outside tests until the gate opens.
 //
 // Check and drift get a read-only inventory and nothing else: no monitoring secret is read. Apply
 // also names every absent input (names only, never values); while any is absent, every agent row is
-// held with that list.
+// held with that list and no applier is offered.
 //
-// The helpers below are the pieces of the applier's dependencies that need no run data: heartbeat
-// polling, the approval recheck, bump-first revocation and retirement, the transport's enrollment
-// adapter, the credential key and the Worker bundle.
+// The helpers below are the pieces of the applier's dependencies: heartbeat polling, the approval
+// recheck, bump-first revocation and retirement, the transport's enrollment adapter, the credential
+// key, the Worker bundle, single-node removal and the applier itself.
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -20,25 +21,31 @@ import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, in
 import type { AccessApp } from "../cloudflare/types.js";
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
-import type { RunContext } from "../core/plan.js";
+import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
-import type { AgentApplyDeps, ApplyEnrollment, FreshAgentAccess } from "./apply-agents.js";
+import { buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
+import type { AgentApplyDeps, ApplyEnrollment, ApprovedAgentPlan, FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
-import { canonicalJson } from "./canonical.js";
-import { parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
-import type { MonitoringDeps, MonitoringInventory } from "./index.js";
-import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
+import { canonicalJson, configHash } from "./canonical.js";
+import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
+import { withVerifiedAgent } from "./download.js";
+import { BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type MonitoringDeps, type MonitoringInventory } from "./index.js";
+import { HEARTBEAT_DEADLINE_MS, type Remote } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
 import { retainedOnly, type AgentAccess } from "./plan.js";
-import type { SshRemoteOptions } from "./remote.js";
+import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin } from "./resolve.js";
-import { openRolloutJournal, type RolloutStorage } from "./rollout-journal.js";
-import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, type StateBranch } from "./state-branch.js";
-import type { ServiceConfig, WorkerConfigV1 } from "./worker-config.js";
-import { ACTIVATION_WINDOW_MS, type DeployResult, type PendingActivation, type ServingWorker } from "./worker-deploy.js";
-import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
-import type { WorkerUploaderDeps } from "./worker-uploader.js";
+import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
+import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
+import type { AgentArch } from "./types.js";
+import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
+import {
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, rolloutInputs, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
+  type WorkerUploader,
+} from "./worker-deploy.js";
+import { MAX_CLOCK_SKEW_MS, trust } from "./worker-contract.js";
+import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
 export const MONITORING_ENV = [
@@ -76,14 +83,67 @@ const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 
 const exactKeys = (x: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(x).length === keys.length && keys.every((k) => Object.hasOwn(x, k));
 
+/** What the applier is built for: the engine's full, unfiltered desired state of this run and the module's planned ops. */
+export interface ApplierRun {
+  desired: DesiredState;
+  ops: readonly PlanOp[];
+}
+/** The applier's dependencies and transport for one run (createAgentApplier(deps).applyAgents(ops, remote)). */
+export interface BuiltApplier {
+  deps: AgentApplyDeps;
+  remote: Remote;
+  /**
+   * Set when this run may change nothing, with the reason (names and classes only, never a value). Then no Worker,
+   * state or Access write and no SSH connection was made: deps yield no approved plan (applyAgents skips every op),
+   * the Worker result is inert and the remote refuses every operation.
+   */
+  held?: string;
+}
+
 export type ProductionMonitoringDeps = MonitoringDeps & {
-  /** The agent applier's dependencies. Not built yet. ctx.run (approved commit, head and base) and ctx.results
-   * (OneUptime routes, Cloudflare zones) now reach apply, and the roster comes from rolloutServices; the
-   * Worker deployment, installer access and Remote do not yet. Until it is built, no agent op can run. */
-  applier?: () => Promise<AgentApplyDeps>;
+  /** The agent applier, offered in apply only and only while nothing is missing. Calling it may write (the run's
+   * own Worker pass, credential records): only the gated apply path may call it, and today none does (index.ts). */
+  applier?: (run: ApplierRun) => Promise<BuiltApplier>;
   /** Absent apply inputs, by name. Empty in check and drift. */
   missing: readonly string[];
 };
+
+/**
+ * Network edges the applier can be given instead of its production defaults, for tests that fake only the network.
+ * Production passes none.
+ */
+export interface ApplierSeams {
+  /** Monitoring state, read and written (default: the infra repo's monitoring-state branch over ctx.fetch). */
+  state?: () => Promise<StateBranch | undefined>;
+  /** The Cloudflare account's Access apps and policies (default: cloudflareClient(ctx), which needs CF_API_TOKEN). */
+  cf?: Pick<CfClient, "listAccessApps" | "listAccessPolicies" | "updateApp">;
+  /** The Worker version transport (default: createWorkerUploader over the Cloudflare API and the bundled module). */
+  uploader?: WorkerUploader;
+  /** The SSH transport (default: createSshRemote). Given exactly the options production would use. */
+  remote?: (options: SshRemoteOptions) => SshRemote;
+  /** Each agent node's CPU architecture (default: none, see AGENT_ARCH). */
+  arch?: (droplet: DesiredDroplet) => AgentArch | undefined;
+}
+
+/**
+ * The agent architecture of a node. No trusted source exists yet: neither desired nor observed state, nor the
+ * account file, records one. Without one, every install is held by the intent ("agent release or architecture is
+ * unverified"); removals need none. (The remote script also refuses a binary for another architecture before any
+ * switch, as "unverified".)
+ */
+export const AGENT_ARCH: (droplet: DesiredDroplet) => AgentArch | undefined = () => undefined;
+
+/** The applier's hold reasons, value-free. */
+export const APPLIER_HELD = {
+  switchOff: "held: the agent rollout switch is off (MONITORING_AGENTS_ENABLED is not \"true\")",
+  results: "held: the Cloudflare zones or OneUptime routes this run verified are unavailable",
+  ops: "held: the planned agent changes do not match the approved agent plan",
+  tokens: "held: the operator tokens do not match the Worker bootstrap record",
+  roster: "held: Monitoring state is malformed: the rollout journals do not open for this roster",
+  config: "held: the Worker configuration could not be built from desired state",
+  transport: "held: MONITORING_SSH_KEY, MONITORING_KNOWN_HOSTS or the Access service token is malformed",
+  uploader: "held: the Worker uploader could not be configured (bundle, account or token)",
+} as const;
 
 /** MONITORING_CREDENTIAL_KEY: 32 random bytes as unpadded base64url (monitoring-bootstrap). Anything else is missing. */
 export function decodeCredentialKey(text: string | undefined): Uint8Array | undefined {
@@ -201,7 +261,7 @@ export function createProductionInstallerDeps(ctx: RunContext, env: NodeJS.Proce
     ...(token ? {} : { missing: "INFRA_GH_TOKEN" }) };
 }
 
-export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): ProductionMonitoringDeps {
+export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env, seams: ApplierSeams = {}): ProductionMonitoringDeps {
   const secrets = new Secrets(env);
   const apply = ctx.mode === "apply";
   const missing: string[] = [];
@@ -217,7 +277,10 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   if (!token) return { missing };
 
   // Opened on first use, read-only in every mode: observing never writes. A failed open is retried by a later read.
-  const state = stateOpener(ctx, token, false);
+  const state = seams.state ?? stateOpener(ctx, token, false);
+  /** The Cloudflare account for installer access; undefined without its token. */
+  const cfAccount = (): Pick<CfClient, "listAccessApps" | "listAccessPolicies" | "updateApp"> | undefined =>
+    seams.cf ?? (ctx.secrets.has("CF_API_TOKEN") ? cloudflareClient(ctx) : undefined);
 
   // Reads the rollout journal of every service in Monitoring state (rolloutServices), so a tombstone in a
   // service named by neither checkout is found too. Only called when monitoring is on either side
@@ -267,8 +330,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     let apps, policies;
     try {
       if (s) records = (await readInstallerRecords(s)).records;
-      if (!ctx.secrets.has("CF_API_TOKEN")) throw new Error("no Cloudflare token");
-      const cf = cloudflareClient(ctx);
+      const cf = cfAccount();
+      if (!cf) throw new Error("no Cloudflare token");
       apps = await cf.listAccessApps();
       policies = await cf.listAccessPolicies();
     } catch {
@@ -289,7 +352,422 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     return access;
   }
 
-  return { missing, inventory };
+  if (!apply || missing.length) return { missing, inventory };
+
+  // ---------- the applier (apply only, nothing missing) ----------
+  // Writable Monitoring state, opened on the applier's first call only.
+  const ghToken: string = token;
+  const writable = seams.state ?? stateOpener(ctx, ghToken, true);
+  const value = (name: MonitoringEnvName) => secrets.require(name);
+
+  async function applier(run: ApplierRun): Promise<BuiltApplier> {
+    const now = () => ctx.now().getTime();
+    const hold = (why: string) => heldApplier(ctx.mode, now, why);
+    // Nothing is read or written unless the run was approved, the switch is on, the reviewed base loaded and this
+    // run's earlier providers verified their results.
+    const approvedRun = ctx.run;
+    if (!approvedRun) return hold(NO_APPROVED_RUN);
+    if (env["MONITORING_AGENTS_ENABLED"] !== "true") return hold(APPLIER_HELD.switchOff);
+    if (!approvedRun.base) return hold(`held: ${BASE_UNKNOWN[approvedRun.baseUnavailable ?? "none"]}`);
+    const refs = ctx.results?.oneuptimeRefs(), zones = ctx.results?.cloudflareZones();
+    if (!refs || !zones) return hold(APPLIER_HELD.results);
+    const absent: string[] = [];
+    // The agent appends /otlp itself: its OTLP origin is the OneUptime instance's origin.
+    const otlpOrigin = httpsOrigin(ctx.account.oneuptime?.url);
+    if (!otlpOrigin) absent.push("account.oneuptime.url");
+    const source = env["GITHUB_SHA"];
+    if (typeof source !== "string" || !SHA.test(source)) absent.push("GITHUB_SHA");
+    const cf = cfAccount();
+    if (!cf) absent.push("CF_API_TOKEN");
+    if (absent.length || !otlpOrigin || !source || !cf) return hold(notConfigured(absent));
+    try {
+      return await build(run, { approvedSha: approvedRun.approvedSha, head: approvedRun.head, base: approvedRun.base, refs, zones, otlpOrigin, source, cf, now, hold });
+    } catch (cause) {
+      return hold(applierFailed(cause));
+    }
+  }
+
+  async function build(run: ApplierRun, i: {
+    approvedSha: string; head: NonNullable<RunContext["run"]>["head"]; base: NonNullable<NonNullable<RunContext["run"]>["base"]>;
+    refs: NonNullable<ReturnType<NonNullable<RunContext["results"]>["oneuptimeRefs"]>>; zones: NonNullable<ReturnType<NonNullable<RunContext["results"]>["cloudflareZones"]>>;
+    otlpOrigin: string; source: string; cf: Pick<CfClient, "listAccessApps" | "listAccessPolicies" | "updateApp">; now: () => number;
+    hold: (why: string) => BuiltApplier;
+  }): Promise<BuiltApplier> {
+    const { desired } = run;
+    const { approvedSha, hold, now, cf } = i;
+    const s = await writable();
+    const bootstrap = s && await readBootstrap(s);
+    if (!s || !bootstrap) return hold(notConfigured([BOOTSTRAP_FILE]));
+    const readToken = value("MONITORING_OPERATOR_READ_TOKEN"), writeToken = value("MONITORING_OPERATOR_TOKEN");
+    if (sha256(readToken) !== bootstrap.operatorDigests.read || sha256(writeToken) !== bootstrap.operatorDigests.write) return hold(APPLIER_HELD.tokens);
+
+    // The observe-time reader again, fresh: per-node holds (malformed state, traces, installer) and installer access.
+    const read = await inventory(desired.droplets.filter((d) => d.monitoring).map((d) => d.name).sort(), desired);
+    if (read.missing?.length) return hold(notConfigured(read.missing));
+    const holds = read.holds ?? new Map<string, string>();
+
+    // One rollout journal session over the complete roster: every rollout/<service>.json service (so pending() covers
+    // services gone from both checkouts) plus every desired agent service, with removalStorage.
+    const roster = await journalRoster(s, desired);
+    if (!roster) return hold(APPLIER_HELD.roster);
+    let session: Awaited<ReturnType<typeof openRolloutJournal>>;
+    try {
+      session = await openRolloutJournal(approvedSha, roster.map((r) => ({ ...r, storage: removalStorage(s, r.service) })));
+    } catch {
+      return hold(APPLIER_HELD.roster);
+    }
+    const pendingServices = new Set((await session.journal.pending()).map((p) => p.service));
+
+    // The single credentialGenerations map: the Worker config, the intent and the credential store all use it.
+    const inputs = rolloutInputs(desired, { inventory: session.observed });
+    const { credentialGenerations } = inputs;
+    const allowlist = trustedAllowlist({ desired, entries: session.observed, instanceIds: session.instanceIds, credentialGenerations,
+      access: read.access, arch: seams.arch ?? AGENT_ARCH });
+    // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
+    const intent = reconstructAgentIntent({ approvedSha, base: i.base, head: { sha: approvedSha, config: i.head }, desired,
+      inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist, credentialGenerations,
+      frozen: new Set(holds.keys()), pendingServices });
+    if (intent.status !== "ready") return hold(`held: ${intent.reason}`);
+    if (!sameChanges(run.ops, intent.ops)) return hold(APPLIER_HELD.ops);
+    const approved = intent.approvedPlan;
+
+    // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
+    // removal is never held here (a gone droplet's or an emergency-revoked node's cut-off needs no route).
+    const removing = new Set([...approved.changes].flatMap(([node, c]) => (c.kind === "remove" && !c.held ? [node] : [])));
+    const holdOut = new Set([...inputs.holdOut, ...holds.keys(), ...intent.holds.keys()].filter((n) => !removing.has(n)));
+
+    const origin = monitoringWorkerOrigin(ctx.account)!;
+    // A held node is never issued a credential: the store derives none for it.
+    const store = await openCredentialStore({ state: s, key: decodeCredentialKey(value("MONITORING_CREDENTIAL_KEY"))!,
+      otlpToken: value("MONITORING_OTLP_TOKEN"), coordinatorOrigin: origin, otlpOrigin: i.otlpOrigin,
+      credentialGenerations: new Map([...credentialGenerations].filter(([node]) => !holdOut.has(node))) });
+
+    let uploader = seams.uploader;
+    if (!uploader) {
+      const bundle = await workerBundle(env);
+      try {
+        uploader = bundle && createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
+          apiToken: value("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
+          journal: versionJournal(s), preflight: workerPreflight });
+      } catch { /* held below */ }
+      if (!uploader) return hold(APPLIER_HELD.uploader);
+    }
+
+    const zoneNames = desired.account.cloudflare.zones;
+    const serviceOf = new Map(desired.droplets.flatMap((d) => (d.monitoring?.needsAgent ? [[d.name, d.monitoring.service] as const] : [])));
+    let remote: SshRemote;
+    try {
+      remote = (seams.remote ?? createSshRemote)({ targets: sshTargets(desired, session.observed, zoneNames),
+        knownHosts: value("MONITORING_KNOWN_HOSTS"), sshKey: value("MONITORING_SSH_KEY"), accessClientId: value("MONITORING_ACCESS_ID"),
+        accessClientSecret: value("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent, enrollment: transportEnrollment(store, serviceOf) });
+    } catch {
+      return hold(APPLIER_HELD.transport);
+    }
+
+    // The run's own Worker pass: approved deploys only; every other agent entry, a held node's or a not yet quiesced
+    // removal's, carried from the active slot as it is; retirement only with every node's counter bump committed first.
+    const operator = { origin, readToken, fetch: ctx.fetch };
+    const serving = await uploader.serving().catch(() => undefined);
+    const slots = await readWorkerSlots(serving, operatorStatus(operator));
+    let config: WorkerConfigV1;
+    try {
+      const generations = new Map([...new Set(desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : [])))]
+        .map((service) => [service, slots.get(service)?.active ?? 1]));
+      config = workerConfig(desired, i.refs, { zones: i.zones, generations, credentialGenerations });
+    } catch (e) {
+      if (e instanceof WorkerConfigError) return hold(APPLIER_HELD.config);
+      throw e;
+    }
+    const proposal = mainProposal({ desired: config, serving, active: new Map([...slots].map(([svc, x]) => [svc, x.active])), approved,
+      heldServices: intent.heldServices });
+    const retiring = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
+      heldServices: intent.heldServices, holdOut, enrolled: session.observed });
+
+    const mainHead = infraMainHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch });
+    const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
+      operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
+      approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
+    const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>) =>
+      createWorkerDeployer({ ...deployDeps, committed, holdOut }).deployWorker(i.source, desiredConfig);
+    const worker = retiring.size
+      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deploy({ ...proposal,
+        tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) }, session.committed))
+      : await deploy(proposal, session.committed);
+
+    const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
+    // Frozen: a service with an activation outstanding from before this run (the intent already holds it), or one a
+    // different approval began since. This run's own activation (begun by worker.activate, cleared by the cohort
+    // commit) is not a freeze: the recheck between the two must see the cohort as it is.
+    const ownActivation = (p: PendingActivation) => p.approvedSha === approvedSha && !pendingServices.has(p.service);
+    const fresh = productionRecheck({ env, head: mainHead, pending: async () => (await session.journal.pending()).filter((p) => !ownActivation(p)),
+      roster: new Map(roster.map((r) => [r.service, r.nodes])),
+      access: freshInstallerAccess({ state: s, cf, principalId, zoneNames, droplets: desired.droplets }) });
+    const heldNodes = [...holds.keys()];
+    const deps: AgentApplyDeps = {
+      mode: ctx.mode,
+      approvedPlan: async () => approved,
+      // A held node is frozen for every step, whatever the fresh read says.
+      recheck: async (nodes) => {
+        const r = await fresh(nodes);
+        return { ...r, frozen: new Set([...r.frozen, ...heldNodes]) };
+      },
+      now,
+      transportEvidence: (reply) => remote.transportEvidence(reply),
+      heartbeat: operatorHeartbeat({ ...operator, now, sleep: ctx.sleep }),
+      worker,
+      inventory: session.inventory,
+      cleanup: removalCleanup({ credentials: store, deploy, committed: () => committedReceipts(s), held: holdOut,
+        serving: () => uploader.serving(), operator, rolloutEnabled: true,
+        installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
+    };
+    return { deps, remote };
+  }
+
+  return { missing, inventory, applier };
+}
+
+/** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */
+export const SSH_USER = "ubuntu";
+
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The https origin of a URL, or undefined. */
+function httpsOrigin(url: string | undefined): string | undefined {
+  if (typeof url !== "string" || !URL.canParse(url)) return undefined;
+  const u = new URL(url);
+  return u.protocol === "https:" ? u.origin : undefined;
+}
+
+/** Why the applier could not be built: a value-free class only. */
+const applierFailed = (cause: unknown): string =>
+  `held: the agent applier could not be built (${cause instanceof StateBranchError ? `Monitoring state ${cause.code}` : "unexpected error"})`;
+
+/** An applier that changes nothing: no approved plan, an inert Worker result, a remote that refuses every operation. */
+function heldApplier(mode: RunContext["mode"], now: () => number, held: string): BuiltApplier {
+  const refuse = async (): Promise<never> => { throw new Error(held); };
+  return {
+    held,
+    remote: { run: async () => ({ ok: false, code: "failed" }) },
+    deps: {
+      mode, now, approvedPlan: async () => undefined, recheck: refuse, heartbeat: async () => undefined,
+      worker: { services: new Map(), prepared: () => false, activate: refuse, restore: refuse },
+      inventory: { save: refuse, commitCohort: refuse, clear: refuse },
+      cleanup: { quiesce: refuse, revokeNode: refuse, reconcileDerived: refuse },
+    },
+  };
+}
+
+/**
+ * The deployer's and uploader's preflight: the Worker's own trust() over the exact bindings, with each service at one
+ * or two slots (the active one, plus a prepared candidate or the rollback slot a later pass releases). trust() itself
+ * refuses a third.
+ */
+export function workerPreflight(bindings: Record<string, string>): boolean {
+  try {
+    const slots = new Map<string, number>();
+    for (const d of trust(bindings).deployments) slots.set(d.service, (slots.get(d.service) ?? 0) + 1);
+    return [...slots.values()].every((n) => n === 1 || n === 2);
+  } catch {
+    return false;
+  }
+}
+
+/** The fields applyAgents matches a planned op on (apply-agents.ts KEYS). */
+const OP_KEYS = new Set(["module", "provider", "kind", "key", "droplet", "action", "before", "after", "reason"]);
+/**
+ * True when the planned agent changes (agent-installation ops other than reports) are exactly the approved plan's ops,
+ * as applyAgents will match them: anything else would prepare a Worker cohort the applier then refuses.
+ */
+export function sameChanges(planned: readonly PlanOp[], approved: readonly PlanOp[]): boolean {
+  const view = (op: PlanOp) => canonicalJson({ provider: op.provider, module: op.module, kind: op.kind, key: op.key,
+    droplet: op.droplet ?? op.key, action: op.action, before: op.before, after: op.after });
+  const changes = planned.filter((op) => op.kind === "agent-installation" && op.action !== "report");
+  if (changes.some((op) => Object.keys(op).some((k) => !OP_KEYS.has(k)))) return false;
+  const got = changes.map(view).sort(), want = approved.map(view).sort();
+  return got.length === want.length && got.every((v, n) => v === want[n]);
+}
+
+/**
+ * The rollout journal roster (storage aside): each node in exactly one service. A node's live enrollment wins (its
+ * recorded instance ID, so a replacement is held by the intent, never rebound here); then a desired agent node not
+ * enrolled anywhere (its live instance ID; none: left out, nothing can bind it); then a finished retained-data marker
+ * (its recorded ID). Undefined when a node is live-enrolled in two services.
+ */
+async function journalRoster(state: StateBranch, desired: DesiredState): Promise<Omit<RolloutService, "storage">[] | undefined> {
+  const files = new Map<string, { agents: Record<string, ApplyEnrollment>; ids: Record<string, unknown> }>();
+  for (const service of await rolloutServices(state)) {
+    const raw = await state.read(rolloutFile(service));
+    const f = plain(raw) ? raw : {};
+    files.set(service, { agents: (plain(f["agents"]) ? f["agents"] : {}) as Record<string, ApplyEnrollment>, ids: plain(f["instanceIds"]) ? f["instanceIds"] : {} });
+  }
+  const owner = new Map<string, string>(), ids = new Map<string, unknown>();
+  for (const [service, f] of files) {
+    for (const [node, e] of Object.entries(f.agents)) {
+      if (retainedOnly(e)) continue;
+      if (owner.has(node)) return undefined;
+      owner.set(node, service);
+      ids.set(node, f.ids[node]);
+    }
+  }
+  for (const d of desired.droplets) {
+    const service = d.monitoring?.needsAgent ? d.monitoring.service : undefined;
+    if (!service || owner.has(d.name) || d.status !== "exists" || d.observed === undefined) continue;
+    owner.set(d.name, service);
+    ids.set(d.name, d.observed.id);
+  }
+  for (const [service, f] of files) {
+    for (const [node, e] of Object.entries(f.agents)) {
+      if (!retainedOnly(e) || owner.has(node)) continue;
+      owner.set(node, service);
+      ids.set(node, f.ids[node]);
+    }
+  }
+  return [...new Set([...files.keys(), ...owner.values()])].sort(byCodePoint).map((service) => {
+    const nodes = [...owner].filter(([, s]) => s === service).map(([node]) => node).sort(byCodePoint);
+    return { service, nodes, instanceIds: new Map(nodes.map((node) => [node, ids.get(node) as number])) };
+  });
+}
+
+/**
+ * The intent's trusted scope. Opted-in nodes: buildAgentAllowlist (each node's live instance ID) merged with its
+ * architecture, its entry in the single credentialGenerations map and its installer access. A node enrolled but no
+ * longer opted in (a reviewed removal, whose droplet may be gone): its enrolled service and its RECORDED instance ID,
+ * never the current one, so a same-name droplet with a new instance is not proven and stays held.
+ */
+export function trustedAllowlist(o: {
+  desired: DesiredState;
+  entries: ReadonlyMap<string, ApplyEnrollment>;
+  instanceIds: ReadonlyMap<string, number>;
+  credentialGenerations: ReadonlyMap<string, number>;
+  access: ReadonlyMap<string, AgentAccess>;
+  arch: (droplet: DesiredDroplet) => AgentArch | undefined;
+}): Map<string, Map<string, TrustedAgentTarget>> {
+  const byName = new Map(o.desired.droplets.map((d) => [d.name, d]));
+  const live = new Map(o.desired.droplets.flatMap((d) => (d.observed ? [[d.name, { id: d.observed.id, status: d.observed.status }] as const] : [])));
+  const out = new Map<string, Map<string, TrustedAgentTarget>>();
+  const scope = (service: string) => out.get(service) ?? out.set(service, new Map()).get(service)!;
+  for (const [service, targets] of buildAgentAllowlist(o.desired, live)) {
+    for (const [node, t] of targets) {
+      const arch = o.arch(byName.get(node)!), credentialGeneration = o.credentialGenerations.get(node), access = o.access.get(node);
+      scope(service).set(node, { ...t, ...(arch ? { arch } : {}), ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
+        ...(access ? { access } : {}) });
+    }
+  }
+  for (const [node, e] of o.entries) {
+    const recorded = o.instanceIds.get(node);
+    if (byName.get(node)?.monitoring || recorded === undefined || [...out.values()].some((m) => m.has(node))) continue;
+    const access = o.access.get(node);
+    scope(e.service).set(node, { instanceId: recorded, ...(access ? { access } : {}) });
+  }
+  return out;
+}
+
+/** SSH routes: each desired agent node's ssh hostname, plus every enrolled node with work left (a tombstone), by its
+ * desired ssh hostname or, its file gone, the name the account's zones give it. */
+function sshTargets(desired: DesiredState, entries: ReadonlyMap<string, ApplyEnrollment>, zoneNames: readonly string[]): Map<string, string> {
+  const byName = new Map(desired.droplets.map((d) => [d.name, d]));
+  const targets = new Map<string, string>();
+  for (const d of desired.droplets) if (d.monitoring?.needsAgent && d.sshHostname) targets.set(d.name, d.sshHostname);
+  for (const [node, e] of entries) {
+    if (targets.has(node) || retainedOnly(e)) continue;
+    const host = byName.get(node)?.sshHostname ?? sshHost(node, zoneNames);
+    if (host) targets.set(node, host);
+  }
+  return targets;
+}
+
+/** Each serving service's active slot generation (null: none) and high-water mark, from the operator status. A service
+ * whose status is unreadable is left out: its active slot is unknown. */
+async function readWorkerSlots(serving: ServingWorker | undefined, status: (service: string) => Promise<Record<string, unknown> | undefined>) {
+  const out = new Map<string, { active: number | null; highWater: number }>();
+  for (const service of [...new Set(serving?.config.services.map((s) => s.service) ?? [])].sort(byCodePoint)) {
+    const x = await status(service);
+    const generation = x?.["generation"], highWater = x?.["highWater"];
+    if (x?.["installed"] !== true || typeof highWater !== "number" || !Number.isSafeInteger(highWater) || highWater < 0 ||
+        !(generation === null || (positive(generation) && generation <= highWater))) continue;
+    out.set(service, { active: generation as number | null, highWater });
+  }
+  return out;
+}
+
+/**
+ * The run's own Worker pass, before the applier. Per desired service not held by the intent:
+ * - a node with an approved deploy change takes its new entry (the intent's exact configHash);
+ * - every other agent entry in the active slot is carried as it is (a held node's, an unchanged one's, a removal's not
+ *   yet quiesced: only quiesce drops an agent node, after its counter bump);
+ * - an agent node the active slot lacks is never added without an approved change (a removed node is never re-added);
+ * - edge-only entries follow desired state.
+ * Root first, then by name (as workerConfig orders them), so an unchanged service compares equal to its active slot.
+ * A service whose active slot is unknown, or that would have no root, is left out: the deployer leaves it as it is.
+ */
+export function mainProposal(o: {
+  desired: WorkerConfigV1;
+  serving: ServingWorker | undefined;
+  /** service -> its active generation (null: none). Absent with slots: unknown. */
+  active: ReadonlyMap<string, number | null>;
+  approved: Pick<ApprovedAgentPlan, "changes">;
+  heldServices: ReadonlySet<string>;
+}): WorkerConfigV1 {
+  const services: ServiceConfig[] = [];
+  for (const next of o.desired.services) {
+    const { service } = next;
+    if (o.heldServices.has(service)) continue;
+    const slots = o.serving?.config.services.filter((s) => s.service === service) ?? [];
+    if (slots.length && !o.active.has(service)) continue;
+    const g = o.active.get(service) ?? null;
+    const active = g === null ? undefined : slots.find((s) => s.generation === g);
+    if (g !== null && !active) continue;
+    const prior = new Map(active?.nodes.map((n) => [n.node, n]) ?? []);
+    const nodes: WorkerNode[] = [];
+    for (const n of next.nodes) {
+      const change = o.approved.changes.get(n.node), kept = prior.get(n.node);
+      prior.delete(n.node);
+      const approved = !!n.version && change?.kind === "deploy" && change.config.service === service && change.config.node === n.node &&
+        configHash(change.config) === n.configHash;
+      if (approved) nodes.push(n);
+      else if (kept?.version) nodes.push(kept);
+      else if (!n.version) nodes.push(n);
+      else if (kept) nodes.push(kept);
+    }
+    for (const kept of prior.values()) if (kept.version) nodes.push(kept);
+    if (!nodes.some((n) => n.node === service)) continue;
+    nodes.sort((a, b) => (a.node === service ? -1 : b.node === service ? 1 : byCodePoint(a.node, b.node)));
+    services.push({ ...next, generation: active?.generation ?? next.generation, nodes });
+  }
+  return { v: 1, services, tombstones: [] };
+}
+
+/**
+ * Services the run's own pass retires: in the serving Worker, gone from desired state, not held, and every agent node of
+ * them (in a slot or enrolled) an admitted removal, held by nothing. Each gets a tombstone above the high-water mark and
+ * any earlier tombstone; the caller bumps every listed node's counter first (bumpBeforeRetire). A service whose status
+ * was unreadable is left as it is.
+ */
+export function retiringServices(o: {
+  serving: ServingWorker | undefined;
+  desired: WorkerConfigV1;
+  highWater: ReadonlyMap<string, number>;
+  approved: Pick<ApprovedAgentPlan, "changes">;
+  heldServices: ReadonlySet<string>;
+  holdOut: ReadonlySet<string>;
+  enrolled: ReadonlyMap<string, ApplyEnrollment>;
+}): Map<string, { nodes: string[]; generation: number }> {
+  const out = new Map<string, { nodes: string[]; generation: number }>();
+  if (!o.serving) return out;
+  const kept = new Set(o.desired.services.map((s) => s.service));
+  const removal = (node: string) => { const c = o.approved.changes.get(node); return c?.kind === "remove" && !c.held && !o.holdOut.has(node); };
+  for (const service of [...new Set(o.serving.config.services.map((s) => s.service))].sort(byCodePoint)) {
+    const high = o.highWater.get(service);
+    if (kept.has(service) || o.heldServices.has(service) || o.holdOut.has(service) || high === undefined) continue;
+    const inSlots = o.serving.config.services.filter((s) => s.service === service).flatMap((s) => s.nodes.filter((n) => n.version).map((n) => n.node));
+    const enrolled = [...o.enrolled].filter(([, e]) => e.service === service && !retainedOnly(e)).map(([node]) => node);
+    const nodes = [...new Set([...inSlots, ...enrolled])].sort(byCodePoint);
+    if (!nodes.length || !nodes.every(removal)) continue;
+    const prior = o.serving.config.tombstones.filter((t: Tombstone) => t.service === service).map((t) => t.generation);
+    out.set(service, { nodes, generation: Math.max(high, ...prior) + 1 });
+  }
+  return out;
 }
 
 // ---------- applier pieces that need no run data ----------
