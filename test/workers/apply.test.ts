@@ -45,11 +45,18 @@ const ctx = (f: FakeWorkers, secrets: Record<string, string> = { CF_API_TOKEN: C
   secrets: new Secrets(secrets),
 });
 
+/** The fake with the Worker the ops attach to. */
+function fake(): FakeWorkers {
+  const f = new FakeWorkers();
+  f.addWorker("site-web");
+  return f;
+}
+
 const keys = (ops: PlanOp[]) => ops.map((o) => `${o.kind} ${o.key}`);
 
 describe("applyWorkers", () => {
   it("logins first, then the hostname, each with its own token and the body as planned", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     // Out of phase order on purpose; within a phase the given order is kept.
     const ops = [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("access-app", `${HOST}/b`, { phase: PHASE.open }), make("access-app", HOST), make("access-app", `${HOST}/a`)];
     const r = await applyWorkers(ctx(f), ops);
@@ -64,7 +71,7 @@ describe("applyWorkers", () => {
   });
 
   it("updates and deletes by id, detaching before the login is removed", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const d = f.attach("site-web", HOST);
     const gone = f.ownLogin(HOST);
     const kept = f.ownLogin("docs.example.com");
@@ -84,7 +91,7 @@ describe("applyWorkers", () => {
   });
 
   it("does not attach a hostname whose login failed, nor run what waits for that, but runs the rest", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const old = f.attach("site-web", "old.example.com");
     f.failWhen((c) => c.method === "POST" && c.body?.domain === HOST);
     const r = await applyWorkers(ctx(f), [
@@ -104,7 +111,7 @@ describe("applyWorkers", () => {
   });
 
   it("keeps the login when the detach fails", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const d = f.attach("site-web", HOST);
     const app = f.ownLogin(HOST);
     f.failWhen((c) => c.method === "DELETE" && c.path.includes("/workers/domains/"));
@@ -118,7 +125,7 @@ describe("applyWorkers", () => {
   });
 
   it("does not take over a hostname attached to another Worker since the plan", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     f.attach("other-worker", HOST);
     const r = await applyWorkers(ctx(f), [make("worker-domain", HOST)]);
     expect(r.failed.map((x) => x.error)).toEqual([expect.stringContaining("HTTP 409")]);
@@ -126,7 +133,7 @@ describe("applyWorkers", () => {
   });
 
   it("sends override_existing_origin when the plan has it", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const d = f.attach("other-worker", HOST);
     const body = putBody(HOST, { override_existing_origin: true });
     const r = await applyWorkers(ctx(f), [make("worker-domain", HOST, { action: "update", id: d.id, after: body })]);
@@ -136,7 +143,7 @@ describe("applyWorkers", () => {
   });
 
   it("skips report and pending ops, and everything that waits for one", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const r = await applyWorkers(ctx(f), [
       make("access-app", HOST, { pending: true }),
       make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }),
@@ -155,7 +162,7 @@ describe("applyWorkers", () => {
   });
 
   it("skips an op whose dependency is not part of this apply", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const r = await applyWorkers(ctx(f), [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] })]);
     expect(r.applied).toEqual([]);
     expect(r.skipped.map((s) => s.reason)).toEqual([`not done: access-app ${HOST} is not part of this apply (fail closed)`]);
@@ -163,7 +170,7 @@ describe("applyWorkers", () => {
   });
 
   it("does not attach a hostname whose pending login the engine filtered out", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const planned = [make("access-app", HOST, { pending: true }), make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("worker-domain", "docs.example.com")];
     // As applyOne in engine.ts calls it.
     const r = await applyWorkers(ctx(f), planned.filter((op) => isChange(op) && !op.pending));
@@ -176,7 +183,7 @@ describe("applyWorkers", () => {
     ["all succeed", false, [HOST]],
     ["one fails", true, []],
   ])("waits for every op sharing a kind and key: %s", async (_, fails, attached) => {
-    const f = new FakeWorkers();
+    const f = fake();
     const first = f.ownLogin(HOST);
     const second = f.ownLogin(HOST);
     // The first of the two fails: a later success must not make the dependency done.
@@ -190,7 +197,7 @@ describe("applyWorkers", () => {
   });
 
   it("redacts secrets in an error", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     f.failWhen((c) => (c.method === "PUT" ? { status: 400, body: { success: false, errors: [{ code: 1, message: `bad token ${WORKERS_TOKEN}` }] } } : false));
     const r = await applyWorkers(ctx(f), [make("worker-domain", HOST)]);
     expect(r.failed[0]!.error).toContain("bad token ***");
@@ -198,13 +205,13 @@ describe("applyWorkers", () => {
   });
 
   it("changes logins without CF_WORKERS_TOKEN", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const r = await applyWorkers(ctx(f, { CF_API_TOKEN: CF_TOKEN }), [make("access-app", HOST), make("worker-domain", "docs.example.com", { pending: true })]);
     expect(keys(r.applied)).toEqual([`access-app ${HOST}`]);
   });
 
   it("writes nothing when a hostname has to change and CF_WORKERS_TOKEN is missing", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const run = applyWorkers(ctx(f, { CF_API_TOKEN: CF_TOKEN }), [make("access-app", HOST), make("worker-domain", HOST)]);
     await expect(run).rejects.toThrow(MissingSecretError);
     await expect(run).rejects.toThrow("CF_WORKERS_TOKEN");
@@ -220,13 +227,13 @@ describe("applyWorkers", () => {
     ["an app update with no id", make("access-app", HOST, { action: "update" }), "no id"],
     ["an app delete with no id", make("access-app", HOST, { action: "delete" }), "no id"],
   ])("throws on %s before writing anything", async (_, bad, message) => {
-    const f = new FakeWorkers();
+    const f = fake();
     await expect(applyWorkers(ctx(f), [make("access-app", "docs.example.com", { phase: PHASE.open }), bad])).rejects.toThrow(message);
     expect(f.writes()).toEqual([]);
   });
 
   it("writes nothing in a read-only run", async () => {
-    const f = new FakeWorkers();
+    const f = fake();
     const r = await applyWorkers({ ...ctx(f), allowWrites: false }, [make("access-app", HOST), make("worker-domain", "docs.example.com")]);
     expect(r.failed.map((x) => x.error)).toEqual([expect.stringContaining("read-only"), expect.stringContaining("read-only")]);
     expect(f.writes()).toEqual([]);
