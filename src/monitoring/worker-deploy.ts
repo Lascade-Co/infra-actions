@@ -101,6 +101,9 @@ export interface DeployDeps {
   holdOut?: ReadonlySet<string>;
   /** Durable installer journal: only a committed active slot hash releases its rollback pair for replacement. */
   committed?: ReadonlyMap<string, string>;
+  /** Whether this approval desires exactly the given pending slot's content: only then may it resend a closing-out
+   * activation that an earlier approval journaled (its own are always resent). Absent: only its own. */
+  resendable?(service: string, entry: ServiceConfig): boolean;
   now(): number;
   /** Waits between close-out retries. Defaults to a real timer. */
   sleep?(ms: number): Promise<void>;
@@ -465,15 +468,20 @@ class Deployment {
       // prepared candidate (verified above). A different approval or candidate, or a service or node held
       // out since, stays a refusal to proceed.
       const hold = this.deps.holdOut ?? new Set<string>();
-      if (!active && status.candidate?.hash === intent.hash && intent.approvedSha === this.deps.approval.sha &&
+      const approved = intent.approvedSha === this.deps.approval.sha || this.deps.resendable?.(service, structuredClone(entry)) === true;
+      if (!active && status.candidate?.hash === intent.hash && approved &&
           !hold.has(service) && !entry.nodes.some((n) => hold.has(n.node)) &&
           Array.isArray(intent.closeOutProofs) &&
           isCommand({ v: 1, service, generation: target, action: "activate", proofs: intent.closeOutProofs })) {
         this.resends.push(change);
       }
     }
-    // A candidate GET is not a fence against a late activation. Leave every binding in place.
-    if ([...this.recovery.values()].some((c) => c.rollout.state === "activation-pending" && !this.resends.includes(c))) fail("activation-pending");
+    // A candidate GET is not a fence against a late activation. Leave every binding of that service in place: a service
+    // the proposal leaves out (the caller holds it) is carried byte for byte, its slots and verifiers, while the others
+    // deploy; asked to change it, the whole deployment stops.
+    const unresolved = [...this.recovery.values()].filter((c) => c.rollout.state === "activation-pending" && !this.resends.includes(c));
+    const proposed = new Set(names(this.desired));
+    if (unresolved.some((c) => proposed.has(c.entry.service))) fail("activation-pending");
     return settled;
   }
 
@@ -779,7 +787,10 @@ class Deployment {
       for (const change of this.resends) {
         await this.resend(change);
         const { entry, previous, intent } = change;
-        if (cohortOf(entry, this.current.config.services.find((s) => s.service === entry.service && s.generation === previous)).length) continue;
+        // A host cohort is settled by its installer's evidence, and another approval's row by the caller's settleLanded
+        // (on the Worker's readback): never committed here.
+        if (cohortOf(entry, this.current.config.services.find((s) => s.service === entry.service && s.generation === previous)).length ||
+            intent!.approvedSha !== this.deps.approval.sha) continue;
         // An edge-only activation has no installer commit: settle it in publish, as a verified edge.
         this.edges.push(intent!);
         this.committed.set(entry.service, intent!.hash);

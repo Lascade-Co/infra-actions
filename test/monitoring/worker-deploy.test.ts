@@ -1219,15 +1219,54 @@ describe("deployment recovery", () => {
       expect(puts().map((p) => p.action)).not.toContain("restore");
     });
 
-    it("never resends under a different approval: the pending activation stays a refusal to proceed", async () => {
+    const later = { approval: { sha: "e".repeat(40), head: async () => "e".repeat(40) } };
+    it("never resends under a different approval that does not desire that same slot: the pending activation stays a refusal to proceed", async () => {
       fake.seed(empty());
       const sent = await timedOut(edge, []);
       fake.closingOut = 0;
-      const moved = await deploy(edge(), { approval: { sha: "e".repeat(40), head: async () => "e".repeat(40) },
-        sleep: async (ms) => { fake.now += ms; } });
-      expect(moved).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      for (const resendable of [undefined, () => false]) {
+        const moved = await deploy(edge(), { ...later, ...(resendable ? { resendable } : {}), sleep: async (ms) => { fake.now += ms; } });
+        expect(moved).toMatchObject({ outcome: "failed", reason: "activation-pending" });
+      }
       expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent);
       expect(fake.pending.size).toBe(1);
+    });
+
+    it("resends under a later approval that desires the very same slot, and leaves its settlement to the caller (another approval's row)", async () => {
+      fake.seed(empty());
+      const sent = await timedOut(edge, []);
+      fake.closingOut = 0;
+      const asked: string[] = [];
+      const moved = await deploy({ ...empty() }, { ...later, sleep: async (ms) => { fake.now += ms; },
+        resendable: (service, entry) => { asked.push(service); return entry.service === blog; } });
+      expect(asked).toEqual([blog]);
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent + 1);
+      expect(fake.slot(blog).candidate).toBeUndefined();
+      expect(moved.services.get(blog)).toMatchObject({ state: "activated" });
+      // The row is another approval's: the deployer never commits it itself (settleLanded does, on its readback).
+      expect(fake.pending.size).toBe(1);
+      expect(moved.outcome).not.toBe("failed");
+    });
+
+    it("contains an unresendable pending activation to its own service: the others deploy, its slots carried byte for byte", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      fake.closingOut = 0;
+      const before = fake.config().services.filter((s) => s.service === blog);
+      const keys = (service: string) => fake.served!.upload.verifiers.filter((k: VerifierMaterial) => k.service === service);
+      const blogKeys = keys(blog);
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const contained = await deploy(shopOnly, { ...later, sleep: async (ms) => { fake.now += ms; } });
+      expect(contained.outcome).toBe("deployed");
+      expect(contained.services.get(blog)).toMatchObject({ state: "activation-pending" });
+      expect(contained.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(fake.config().services.filter((s) => s.service === blog)).toEqual(before);
+      expect(keys(blog)).toEqual(blogKeys);
+      expect(fake.slot(blog).candidate).toBeDefined();
+      expect(fake.pending.size).toBe(1);
+      expect(puts().map((p) => p.action)).not.toContain("restore");
+      // Asked to change the pending service itself, the whole pass still refuses.
+      expect(await deploy(edge(), { ...later, sleep: async (ms) => { fake.now += ms; } })).toMatchObject({ outcome: "failed", reason: "activation-pending" });
     });
 
     it("clears the row on a definite refusal of the resend (a node rebooted while waiting), so later runs proceed", async () => {
