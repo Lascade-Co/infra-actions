@@ -1249,6 +1249,7 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     ["the Worker holds no candidate", { status: status({ generation: null, activeHash: null }) }, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared"],
     ["the candidate is another slot", { status: preparedStatus({ candidate: { generation: 4, hash: "f".repeat(64), preparedAt: 900, heartbeats: {} } }) },
       "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared"],
+    ["the Worker status cannot be read", { status: { installed: false } }, "an earlier run's switch is unresolved: the Worker status could not be read"],
     ["a member is held", { held: "frozen" }, `an earlier run's switch is unresolved: ${node} is held (frozen)`],
     ["the journal refuses", { begin: "not-begun" }, "an earlier run's switch is unresolved: the journal did not adopt it (not-begun)"],
   ] as const)("never adopts when %s", async (_name, o, why) => {
@@ -1272,7 +1273,7 @@ describe("resumeActivations: a landed activation settled on affirmative evidence
     ["a candidate is still prepared", { status: status({ highWater: 5, candidate: { generation: 5, hash: "f".repeat(64), preparedAt: 1, heartbeats: {} } }) }, "the activation has not landed"],
     ["another generation is active", { status: status({ generation: 3, activeHash: "e".repeat(64) }) }, "the activation has not landed"],
     ["the active hash differs", { status: status({ activeHash: "f".repeat(64) }) }, "the activation has not landed"],
-    ["the serving bindings are unknown", { serving: undefined }, "the activation has not landed"],
+    ["the serving bindings are unknown", { serving: undefined }, "the serving Worker could not be read"],
     ["the serving slot hashes otherwise", { serving: { ...(serving as object), verifiers: [] } }, "the activation has not landed"],
     ["a member is held", { held: "frozen" }, `${node} is held (frozen)`],
     ["a member's last beat is of another pair", { status: status({ heartbeats: { [node]: { ...pair, configHash: "0".repeat(64), bootId: "boot-1", at: 2_000, features: [] } } }) }, `${node} has no heartbeat of its candidate`],

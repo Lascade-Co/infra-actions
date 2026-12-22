@@ -955,7 +955,8 @@ export async function resumeActivations(o: {
     const st = parseStatus(raw);
     if (!st) { notes.set(service, "the Worker status could not be read"); continue; }
     const slot = slotOf(service, row.generation);
-    if (!o.serving || !slot || slotHash(o.serving, slot) !== row.hash) { notes.set(service, "the activation has not landed"); continue; }
+    if (!o.serving) { notes.set(service, "the serving Worker could not be read"); continue; }
+    if (!slot || slotHash(o.serving, slot) !== row.hash) { notes.set(service, "the activation has not landed"); continue; }
     const landed = st.generation === row.generation && st.activeHash === row.hash && st.candidate === null;
     const prepared = st.candidate?.generation === row.generation && st.candidate.hash === row.hash &&
       st.generation === row.previous && st.activeHash === row.previousHash;
@@ -992,7 +993,11 @@ export async function resumeActivations(o: {
     const st = parseStatus(raw);
     const generation = [...generations][0]!;
     const slot = slotOf(service, generation), active = slotOf(service, st?.generation ?? null);
-    if (!st || generations.size !== 1 || !o.serving || !slot || st.candidate?.generation !== generation ||
+    if (!st || !o.serving) {
+      notes.set(service, `an earlier run's switch is unresolved: ${!st ? "the Worker status" : "the serving Worker"} could not be read`);
+      continue;
+    }
+    if (generations.size !== 1 || !o.serving || !slot || st.candidate?.generation !== generation ||
         st.candidate.hash !== slotHash(o.serving, slot) || (st.generation !== null && (!active || slotHash(o.serving, active) !== st.activeHash))) {
       notes.set(service, "an earlier run's switch is unresolved: the Worker does not hold its candidate prepared");
       continue;
