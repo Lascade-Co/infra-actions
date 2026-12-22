@@ -119,8 +119,10 @@ export interface AgentDue {
   /** Service -> why the Worker pass has work for it (a pending activation, a Worker-only change). */
   worker: ReadonlyMap<string, string>;
   /** Node -> the journal-only change applyAgents makes for it with no op. */
-  records: ReadonlyMap<string, { action: "update" | "delete"; reason: string }>;
+  records: ReadonlyMap<string, { action: "update" | "delete"; record: AgentRecordWork; reason: string }>;
 }
+/** A journal-only change: forget a retained-data marker, cancel a tombstone, record a held removal's opt-out. */
+export type AgentRecordWork = "forget" | "cancel" | "opt-out";
 
 /** The due work as change ops: a monitoring-worker update per service (replacing its report row), an agent-record op
  * per node. Applying one builds the applier, whose run does the work; apply reports each from that run's result. */
@@ -129,7 +131,9 @@ function withDue(plan: ModulePlan, due: AgentDue | undefined): ModulePlan {
   const ops = plan.ops.filter((op) => !(op.kind === "monitoring-worker" && due.worker.has(op.key)));
   const base = { provider: "monitoring", module: "monitoring", before: null, after: null } as const;
   for (const [service, reason] of due.worker) ops.push({ ...base, kind: "monitoring-worker", key: service, action: "update", reason });
-  for (const [node, { action, reason }] of due.records) ops.push({ ...base, kind: "agent-record", key: node, droplet: node, action, reason });
+  for (const [node, { action, record, reason }] of due.records) {
+    ops.push({ ...base, kind: "agent-record", key: node, droplet: node, action, after: { record }, reason });
+  }
   return { ...plan, ops };
 }
 

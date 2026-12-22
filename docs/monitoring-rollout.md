@@ -32,12 +32,14 @@ as above and the next apply installs it. A node whose grant the run does not att
 says "no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant".
 
 **Work with no agent change still runs.** Some work is done only by apply's monitoring step: resuming a Worker
-activation an earlier run left pending, deploying a Worker change of a service with no agent change (an edge-only
-service, a check threshold, a mode change), forgetting the retained-data marker of a gone node, cancelling the removal of
-a node opted in again, and recording a held removal's opt-out. The plan shows each as a change row of its own, naming its
-cause: a "Monitoring Worker cohorts" row per service, a "Monitoring agent records" row per node. That row is what
-makes apply run the step. A row whose work was already done by the time apply acts is skipped with "no longer due at
-apply time".
+activation an earlier run left pending, deploying the Worker change of an edge-only service (one with no agent node:
+its first deploy, a check threshold), forgetting the retained-data marker of a gone node, cancelling the removal of a
+node opted in again, and recording a held removal's opt-out. The plan shows each as a change row of its own, naming its
+cause: a "Monitoring Worker cohorts" row per service, a "Monitoring agent records" row per node. That row is what makes
+apply run the step. Apply reports each row from what the run left, read back afterwards (the journal, the Worker pass):
+a row is applied only when the work shows as done. A row whose work was already done by the time apply acts is skipped
+with "no longer due at apply time: nothing left to do"; one whose service or node is held by then is skipped with that
+hold. An edge-only service that opts out is not retired from the Worker by apply (no row is planned for it).
 
 Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
 `service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
@@ -262,6 +264,7 @@ Traces stay off during the pilot. A node with traces on is held.
 | Every agent change skipped with "held: the planned agent changes do not match the approved agent plan" | A difference apply could not tie to a node. Nothing was written. Run apply again. |
 | A node's row says "no installer grant on the node yet" | This run's Cloudflare plan attaches no grant for the node (the attach is held, or the node is not ready for one). The install is planned in the apply that attaches it. |
 | A node's row says "activation pending" | An earlier run's Worker activation of this service is unresolved. The plan's "Monitoring Worker cohorts" row for the service makes apply resume it (see "If an agent rollout stops midway"). The service's agent changes wait until it is resolved. |
+| A "Monitoring Worker cohorts" row fails with "activation pending: still unresolved after this run (...)" | The journal still has the service's activation pending after the run. Every apply fails this row, and stays red, until it is resolved: re-run the apply of the commit that started it, or use the recovery session in "If an agent rollout stops midway". |
 | Every agent row held with "rollout guard closed" or "monitoring is not configured: ..." | The switch is not exactly `true`, or an apply input is missing (the reason names it). The plan has no agent change, so nothing is written and no SSH connection is made. |
 
 ## Heartbeat privacy and operator access
@@ -399,9 +402,9 @@ the Worker pass for it even with no agent change. What that pass can do depends 
 |---|---|
 | Before the Worker prepared anything, or after preparing it but before the activation was journaled | Nothing is pending. The next apply plans the same change again and reuses the prepared candidate. |
 | A node's switch started (its journal entry has a transition) | The node and its service are held ("recovery is unresolved"). Manual: use the recovery session below. |
-| An edge-only service's activation (no agent nodes) journaled | Re-run the cancelled apply (the same commit). The Worker pass reads the slot back: a landed activation is committed, a restored one is cleared, and the row is applied. A later commit's apply cannot commit it: its row fails with "this run cannot commit it", and the recovery session below settles it. A candidate still waiting to activate fails the row with "activation pending" (the Worker pass stops with `activation-pending`). |
-| An activation still closing out (`activation-pending` after OneUptime could not be reached) | Re-run the same commit's apply: it resends the same switch. An edge-only service is then committed. For a service with agents the row fails with "this run cannot commit it": the Worker switched, and the cohort's commit is the recovery session below. |
-| A host cohort's activation journaled and not committed (the run stopped between the activation and the cohort commit) | The row fails ("activation pending" or "this run cannot commit it"). Manual: use the recovery session below. Apply never commits a host cohort it did not switch in the same run. |
+| An edge-only service's activation (no agent nodes) journaled | Re-run the cancelled apply (the same commit). The Worker pass reads the slot back: a landed activation is committed, a restored one is cleared, and the row is applied. A later commit's apply cannot settle it: the row fails with "activation pending: still unresolved after this run (activated)", nothing is written, and the re-run or the recovery session below settles it. |
+| An activation still closing out (`activation-pending` after OneUptime could not be reached) | Re-run the same commit's apply: it resends the same switch. An edge-only service is then committed. For a service with agents the activation lands but stays pending in the journal, so the row fails with "activation pending: still unresolved after this run (...)"; the cohort's commit is the recovery session below. |
+| A host cohort's activation journaled and not committed (the run stopped between the activation and the cohort commit) | The row fails with "activation pending: still unresolved after this run (...)". Manual: use the recovery session below. Apply never commits a host cohort it did not switch in the same run. |
 
 Use a separately authorized recovery session. Match the journal to the original approved revision and confirm the current
 approval, service membership, freeze state and access. Verify each node's running release and configuration against the
@@ -417,8 +420,8 @@ For a **completed** cutover, undo the change in this order:
    wait for the apply to finish. This stops the new system from paging. If a live incident is open, the switch first
    closes it out: the Worker sends the cancel, a "switched to shadow" note and the resolve to OneUptime, and only then
    completes the switch. Apply waits up to two minutes for that, and the drift report shows a service still closing out.
-   If OneUptime cannot be reached in that time, apply stops with `activation-pending` and resends the same switch on the
-   next run. Acknowledge the incident in OneUptime meanwhile so the calls stop.
+   If OneUptime cannot be reached in that time, apply stops with `activation-pending`; re-run that apply (the same
+   commit) to resend the same switch (see "If an agent rollout stops midway"). Acknowledge the incident in OneUptime meanwhile so the calls stop.
 2. Then restore or re-enable the service's old monitor and confirm it pages again. Do these two steps back to back, with
    someone watching the service by hand in between, because for a short time nothing is paging. Setting shadow first is
    deliberate: it guarantees the two systems never page for the same symptom.

@@ -7,7 +7,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { createAgentApplier, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
-import { PENDING_DUE, planAgents, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
+import { planAgents, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
 import { StateBranchError } from "./state-branch.js";
 
@@ -67,8 +67,13 @@ export interface BuiltApplier {
   /** Planned agent change ops (by node) the applier does not run, with why: their node's change differs at apply time,
    * or their service's cohort is held by such a node. Every other planned change op runs. */
   skip?: ReadonlyMap<string, string>;
-  /** The applier-only work still due over the applier's fresh reads, as `${kind}:${key}` of the trigger ops. */
-  due?: ReadonlySet<string>;
+  /** For the trigger ops (the applier-only work): which are still due over the applier's fresh reads (as
+   * `${kind}:${key}`), why a planned one is held at apply time, and the journal as the run left it, read afresh. */
+  triggers?: {
+    due: ReadonlySet<string>;
+    held: ReadonlyMap<string, string>;
+    after(): Promise<{ pending: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }> }>;
+  };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
   pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string }> };
 }
@@ -143,49 +148,71 @@ function holdRows(plan: ModulePlan, observed: MonitoringObserved): ModulePlan {
   return { ...plan, ops };
 }
 
-/** Reports each trigger op from the run that did its work: the Worker pass for a monitoring-worker op, applyAgents for
- * an agent-record op. A trigger op no longer due over the applier's fresh reads is skipped as done already. */
-function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], built: BuiltApplier): ApplyResult {
+/** A trigger op whose work an earlier run (or this one, before it) already did. */
+export const NOT_DUE = "no longer due at apply time: nothing left to do";
+
+/**
+ * Reports each trigger op from what the run left, never from the absence of a failure: a Worker op is done only if the
+ * Worker pass did not fail, refuse or stop short for its service and the journal has no pending activation for it; a
+ * record op only if the journal, read back after the run, shows the change (forgotten, tombstone gone, tombstone set).
+ */
+async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], built: BuiltApplier): Promise<ApplyResult> {
   if (!triggers.length) return result;
   const out: ApplyResult = { ...result, applied: [...result.applied], failed: [...result.failed], skipped: [...result.skipped] };
-  // An applyAgents failure with no node (it refused or stopped before any node: its unnamed report row) stops its
-  // journal-only work too.
-  const runFailure = result.failed.find((f) => f.op.key === UNNAMED_AGENT_OP);
+  const t = built.triggers;
+  let after: Awaited<ReturnType<NonNullable<BuiltApplier["triggers"]>["after"]>> | undefined;
+  try { after = await t?.after(); } catch { after = undefined; }
+  // Why applyAgents did no journal work at all: its failure or skip that names no node.
+  const runCause = result.failed.find((f) => f.op.key === UNNAMED_AGENT_OP)?.error ??
+    result.skipped.find((x) => x.op.key === UNNAMED_AGENT_OP && x.reason !== "report only")?.reason;
   for (const op of triggers) {
-    if (built.due && !built.due.has(`${op.kind}:${op.key}`)) {
-      out.skipped.push({ op, reason: "no longer due at apply time: nothing left to do" });
-      continue;
+    const key = `${op.kind}:${op.key}`;
+    const held = t?.held.get(key);
+    if (!t) out.skipped.push({ op, reason: "held: the applier did not report its trigger state" });
+    else if (held) out.skipped.push({ op, reason: held });
+    else if (!t.due.has(key)) out.skipped.push({ op, reason: NOT_DUE });
+    else if (!after) out.failed.push({ op, error: "Monitoring state could not be read back after the run: the outcome is unknown" });
+    else if (op.kind === "monitoring-worker") {
+      const outcome = workerOutcome(op.key, built.pass, after.pending);
+      if (outcome === "done") out.applied.push(op);
+      else if ("error" in outcome) out.failed.push({ op, error: outcome.error });
+      else out.skipped.push({ op, reason: outcome.held });
+    } else {
+      const entry = after.agents.get(op.key);
+      const work = (op.after as { record?: string } | null)?.record;
+      const done = work === "forget" ? entry === undefined : work === "cancel" ? !!entry && !entry.tombstone : work === "opt-out" ? !!entry?.tombstone : false;
+      const own = out.failed.findIndex((f) => f.op.key === op.key && f.op.kind === "agent-installation" && f.op.action === "report");
+      const cleared = out.skipped.findIndex((x) => x.op.key === op.key && x.op.action === "report");
+      if (done) {
+        // forget shows as applyAgents' "marker cleared" note on its report row: this op replaces it.
+        if (work === "forget" && cleared >= 0) out.skipped.splice(cleared, 1);
+        out.applied.push(op);
+      } else if (own >= 0) out.failed.splice(own, 1, { op, error: out.failed[own]!.error });
+      else out.failed.push({ op, error: `not done in this run: ${runCause ?? "the agent run made no record change for it"}` });
     }
-    if (op.kind === "monitoring-worker") {
-      const pass = built.pass;
-      const rollout = pass?.services.get(op.key);
-      if (!pass) out.skipped.push({ op, reason: "held: the Worker pass did not run" });
-      else if (pass.outcome === "failed") out.failed.push({ op, error: `the Worker pass failed (${pass.reason ?? "worker"})` });
-      else if (pass.outcome === "refused") out.skipped.push({ op, reason: `held: the Worker pass refused the deployment (${pass.reason ?? rollout?.reason ?? "refused"})` });
-      else if (rollout?.state === "refused") out.skipped.push({ op, reason: `held: the Worker refused this service (${rollout.reason ?? "refused"})` });
-      else if (rollout?.state === "activation-pending") out.failed.push({ op, error: "activation pending: the Worker activation is still unresolved" });
-      // A resumed activation that landed but that this run cannot commit (a host cohort, whose installer commits it, or
-      // another approval's edge activation): a separately authorized recovery session (the runbook's "If an agent
-      // rollout stops midway"). Never reported as done.
-      else if (op.reason.startsWith(PENDING_DUE) && rollout?.state === "activated") {
-        out.failed.push({ op, error: "activation pending: the Worker activated it, but this run cannot commit it; its commit is a separately authorized recovery" });
-      }
-      else out.applied.push(op);
-      continue;
-    }
-    // agent-record: forget shows as applyAgents' "marker cleared" skip of its report row; replace that with this op.
-    const own = out.failed.findIndex((f) => f.op.key === op.key && f.op.action === "report");
-    if (own >= 0) {
-      out.failed.splice(own, 1, { op, error: out.failed[own]!.error });
-      continue;
-    }
-    if (runFailure) { out.skipped.push({ op, reason: `held: the agent run stopped before it: ${runFailure.error}` }); continue; }
-    const cleared = out.skipped.findIndex((x) => x.op.key === op.key && x.op.action === "report");
-    if (op.action === "delete" && cleared < 0) { out.skipped.push({ op, reason: "held: the marker was not forgotten in this run" }); continue; }
-    if (cleared >= 0 && op.action === "delete") out.skipped.splice(cleared, 1);
-    out.applied.push(op);
   }
   return out;
+}
+
+function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>): "done" | { held: string } | { error: string } {
+  const rollout = pass?.services.get(service);
+  const detail = pass?.reason ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
+  if (pending.has(service)) {
+    return { error: `activation pending: still unresolved after this run (${detail}); see the runbook's "If an agent rollout stops midway"` };
+  }
+  if (!pass) return { error: "the Worker pass did not run" };
+  if (pass.outcome === "failed") return { error: `the Worker pass failed (${pass.reason ?? "worker"})` };
+  if (rollout?.state === "refused") {
+    return rollout.reason === "held" ? { held: "held: the Worker pass held this service" } : { error: `the Worker refused this service (${rollout.reason ?? "refused"})` };
+  }
+  if (rollout?.state === "prepared") return { error: "the Worker prepared the new generation but did not activate it (an agent's heartbeat was not fresh): re-run apply" };
+  if (rollout && !["unchanged", "activated"].includes(rollout.state)) return { error: `the Worker pass left this service ${rollout.state}` };
+  if (pass.outcome === "refused") {
+    const reasons = [...pass.services.values()].filter((r) => r.state === "refused").map((r) => r.reason ?? "refused");
+    return reasons.length && reasons.every((r) => r === "held") ? { held: "held: the Worker pass held the deployment" }
+      : { error: `the Worker pass refused the deployment (${[...new Set(reasons)].join(", ") || pass.reason || "refused"})` };
+  }
+  return "done";
 }
 
 export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps = {}): Provider<MonitoringObserved> {
@@ -248,7 +275,7 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
       const triggers = ops.filter((op) => op.kind !== "agent-installation");
       const held = agent.filter((op) => skip.has(op.key)).map((op) => ({ op, reason: skip.get(op.key)! }));
       const result = await createAgentApplier(built.deps).applyAgents(agent.filter((op) => !skip.has(op.key)), built.remote);
-      return reportTriggers({ ...result, skipped: [...held, ...result.skipped] }, triggers, built);
+      return await reportTriggers({ ...result, skipped: [...held, ...result.skipped] }, triggers, built);
     },
   };
 }

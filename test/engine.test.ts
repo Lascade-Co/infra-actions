@@ -8,7 +8,7 @@ import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
 import { observeDrift, type MonitoringDrift } from "../src/monitoring/drift.js";
 import { createMonitoringProvider } from "../src/monitoring/index.js";
 import { renderLogLine, renderTelegram } from "../src/output/index.js";
-import { renderDriftReport } from "../src/output/markdown.js";
+import { renderApplySummary, renderDriftReport, renderPrComment } from "../src/output/markdown.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
 import { EXAMPLE_DIR, observedDroplet } from "./helpers.js";
 import { config as monitoringConfig, shop } from "./monitoring/fake-transport.js";
@@ -516,6 +516,36 @@ describe("engine: monitoring agents (offline, report-only)", () => {
     });
     expect(report.stages.find((s) => s.stage === "apply monitoring")).toMatchObject({ status: "failed", error: expect.stringMatching(/disabled/) });
     expect(reportPassed(report)).toBe(false);
+  });
+
+  it("applies a monitoring plan whose only change ops are trigger ops (U3), including a record op for a droplet no longer desired, and renders them", async () => {
+    const f = fakeModules({ droplets: EXISTING });
+    const base = { provider: "monitoring", module: "monitoring", before: null } as const;
+    const worker: PlanOp = { ...base, kind: "monitoring-worker", key: "service-a.example.net", action: "update", after: null,
+      reason: "deploy the reviewed Worker change: no agent change in this service" };
+    const record: PlanOp = { ...base, kind: "agent-record", key: "gone.example.net", droplet: "gone.example.net", action: "delete",
+      after: { record: "forget" }, reason: "forget the retained-data marker: the instance it was kept on is gone" };
+    const got: PlanOp[][] = [];
+    const report = await runEngine({
+      mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      modules: (ctx) => {
+        const m = withMonitoring(f, [])!(ctx);
+        const monitoring = m.providers.at(-1)!;
+        m.providers[m.providers.length - 1] = { ...monitoring, module: "monitoring",
+          diff: () => ({ module: "monitoring", ops: [worker, record], unchanged: 0, diagnostics: [] }),
+          apply: async (ops: PlanOp[]) => { got.push(ops); return { module: "monitoring", applied: ops, failed: [], skipped: [] }; } };
+        return m;
+      },
+    });
+    // The engine's monitoring skip is kind-agnostic: a trigger op is a change op, so the module's apply runs with both.
+    expect(got).toEqual([[worker, record]]);
+    expect(report.stages.find((s) => s.stage === "apply monitoring")?.status).toBe("ok");
+    expect(reportPassed(report)).toBe(true);
+    for (const text of [renderApplySummary(report), renderTelegram(report).join("\n"), renderPrComment({ ...report, mode: "check", applied: [] })]) {
+      expect(text).toContain("service-a.example.net");
+      expect(text).toContain("gone.example.net");
+    }
+    expect(renderApplySummary(report)).toContain("**update** Monitoring monitoring-worker `service-a.example.net`: deploy the reviewed Worker change");
   });
 
   it.each([

@@ -1911,6 +1911,8 @@ describe("the production applier", () => {
         const none = await h.planApply(sha2, edgeOnly(7), edgeOnly(7));
         expect(triggers(none.plan.ops)).toEqual([]);
         expect(none.result).toBeUndefined();
+        // Drift has no base: no change op at all, whatever changed.
+        expect(triggers((await h.planApply(sha2, edgeOnly(9), undefined, { mode: "drift" })).plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);
       });
     });
@@ -1926,9 +1928,19 @@ describe("the production applier", () => {
         };
         const cancelled = await h.planApply(sha, infra, base);
         expect(cancelled.result!.applied).toEqual([]);
-        expect(cancelled.result!.failed.map((f) => [f.op.kind, f.error])).toEqual([["monitoring-worker", "the Worker pass failed (journal)"]]);
+        expect(cancelled.result!.failed.map((f) => [f.op.kind, f.error])).toEqual([["monitoring-worker",
+          `activation pending: still unresolved after this run (journal); see the runbook's "If an agent rollout stops midway"`]]);
         expect(await journalOf(h)).toMatchObject({ pending: { generation: 1 } });
         delete h.state.beforeCommit;
+        // A later commit's apply cannot commit another approval's activation: its row fails, naming it, the journal
+        // keeps the row and nothing is written.
+        h.events.length = 0;
+        const later = await h.planApply(sha2, infra, infra);
+        expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
+        expect(later.result!.applied).toEqual([]);
+        expect(later.result!.failed.map((f) => f.error)).toEqual([`activation pending: still unresolved after this run (activated); see the runbook's "If an agent rollout stops midway"`]);
+        expect(await journalOf(h)).toMatchObject({ pending: { generation: 1, approvedSha: sha } });
+        expect(h.events).toEqual([]);
         // The re-run of the same approval: no agent op, and the plan names the activation it resumes.
         h.events.length = 0;
         const resumed = await h.planApply(sha, infra, base);

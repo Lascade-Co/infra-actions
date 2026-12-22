@@ -1054,19 +1054,23 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     const due = dueWork({ intent: intent({ forget: [W], wanted: [shop], inventory: [[shop, { ...enrolled(), ...tomb }], ["c.example.com", { ...tomb, service: "c.example.com" }]],
       changes: [["c.example.com", { kind: "remove", held: true }]] }), base: off, head, pending, committed: new Map() });
     expect(due.worker).toEqual(new Map([["other.example.com", DUE.pending(3)], [shop, DUE.worker]]));
-    expect(due.records).toEqual(new Map([[W, { action: "delete", reason: DUE.forget }], [shop, { action: "update", reason: DUE.cancel }]]));
+    expect(due.records).toEqual(new Map([[W, { action: "delete", record: "forget", reason: DUE.forget }], [shop, { action: "update", record: "cancel", reason: DUE.cancel }]]));
     // A held removal already recording its tombstone is not due again; one with no tombstone yet is.
     const fresh = dueWork({ intent: intent({ inventory: [["c.example.com", { managed: true, service: "c.example.com", credentialGeneration: 0 }]],
       changes: [["c.example.com", { kind: "remove", held: true }]] }), head, committed: new Map([[shop, "a".repeat(64)]]), pending: [] });
-    expect(fresh.records).toEqual(new Map([["c.example.com", { action: "update", reason: DUE.optOut }]]));
+    expect(fresh.records).toEqual(new Map([["c.example.com", { action: "update", record: "opt-out", reason: DUE.optOut }]]));
+    // No reviewed base: no base-to-head change is inferred, so no Worker trigger but a pending row or a first deploy.
+    expect(fresh.worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), head, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
 
   it("a service with an agent change op, or a held service, has no Worker trigger: the change carries it, or the hold names it", () => {
     for (const i of [intent({ ops: [op] }), intent({ held: [shop] })]) {
       expect(dueWork({ intent: i, base: off, head, pending: [], committed: new Map() }).worker).toEqual(new Map());
     }
-    // An unchanged agent service with a committed receipt has nothing due; a retirement (removed from head) is due.
+    // An unchanged agent service with a committed receipt has nothing due. A service gone from head has no trigger: the
+    // Worker pass retires a service only with its agents' removals, which carry it (an edge-only one is not retired).
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
-    expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map([[shop, DUE.retire]]));
+    expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
 });
