@@ -185,6 +185,21 @@ describe("apply.yml", () => {
   });
 });
 
+// Check and drift plan with the same switch apply reads, so a reviewed plan never says "held" for a grant the apply
+// of the same commit attaches. A repository variable, never a secret: no MONITORING_ secret reaches either workflow.
+it.each([["check.yml", "Check"], ["drift.yml", "Drift"]])("%s passes the agents switch to its %s step only, as apply.yml does", async (file, name) => {
+  const all = await steps(file);
+  const step = all.find((s) => s.name === name)!;
+  expect(step.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+  const apply = (await steps("apply.yml")).find((s) => s.name === "Apply" && s.id === "apply")!;
+  expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe(step.env?.["MONITORING_AGENTS_ENABLED"]);
+  for (const s of all.filter((x) => x !== step)) expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+  const wf = await workflow(file);
+  expect(JSON.stringify(wf)).not.toMatch(/secrets\.MONITORING_/);
+  expect(Object.keys(wf.on)).not.toContain("pull_request");
+  expect(Object.keys(wf.on)).not.toContain("pull_request_target");
+});
+
 describe("drift.yml", () => {
   it("skips validate and drift when infra's main has no account.yaml", async () => {
     const all = await steps("drift.yml");

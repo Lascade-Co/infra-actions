@@ -131,6 +131,8 @@ jobs:
           ONEUPTIME_API_KEY: ${{ secrets.ONEUPTIME_API_KEY }}
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
+          # The same switch apply reads (a repository variable, not a secret), so the plan shows what apply will do.
+          MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
         run: |
           rc=0
           node dist/cli.js check "$RUNNER_TEMP/infra-head" --base "$RUNNER_TEMP/infra-base" \

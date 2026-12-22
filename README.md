@@ -97,7 +97,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `MONITORING_WORKER_TOKEN` | apply (monitoring) | a Cloudflare token (Workers Scripts edit only) that a person creates in the dashboard; deploys Worker versions |
 | `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS` | apply (monitoring) | the existing `ci-deploy-permanent` Deployment key (its private half is in the Infra Infisical project, synced to this repo's secrets) and the trusted host keys of monitored nodes, added by a person |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | apply (monitoring) | the `infra-monitoring` Cloudflare service token that lets the installer through Access |
-| `MONITORING_AGENTS_ENABLED` | apply (monitoring) | a repository **variable**, not a secret. Anything other than `true` holds every agent change. Read once per run. No effect until the agent transport ships (PR 2): leave it unset until then |
+| `MONITORING_AGENTS_ENABLED` | apply (monitoring); check and drift (plan only, so a pull request's plan shows what apply will do) | a repository **variable**, not a secret. Anything other than `true` holds every agent change. Read once per run. No effect until the agent transport ships (PR 2): leave it unset until then |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
 | `TELEGRAM_CHAT_ID` | load-failure alert | optional fallback chat id when `account.yaml` is missing or unreadable; the workflows pass the repository **secret** `TELEGRAM_CHAT_ID` (a secret because GitHub prints each step's env in the public log and masks only secrets) |
 
