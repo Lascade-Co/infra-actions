@@ -77,7 +77,7 @@
           "default": false
         },
         "guards": {
-          "description": "Delete guard rails. Defaults: 20 deletes, 30% of owned objects; at most 5 routes from one tunnel, and never every route of a tunnel.",
+          "description": "Delete guard rails. Defaults: 20 deletes, 30% of owned objects; at most 5 routes from one tunnel, and never every route of a tunnel; at most 5 Worker hostname detaches and login deletions.",
           "type": "object",
           "additionalProperties": false,
           "properties": {

@@ -26,6 +26,7 @@ describe("workers/", () => {
   });
   it("workers/ is optional", async () => {
     expect((await load({ "workers/site-web.yaml": null })).config!.workers).toEqual([]);
+    expect((await load({ "workers/site-web.yaml": null, "workers/README.md": "# x\n", "workers/.gitkeep": "" })).diagnostics.filter((d) => d.file?.startsWith("workers/"))).toEqual([]);
   });
   it.each([
     ["other-name.yaml", FILE, "file-name"],
