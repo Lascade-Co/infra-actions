@@ -694,6 +694,18 @@ it("retiring a live edge-only service freezes its open incident: the revoke susp
     // The incident stays as it is in OneUptime: nothing resolves or pages it from here.
     await minutes(9, 20);
     expect(c.calls.length).toBe(sent);
+    // Nothing clears the suspended writer: the same service re-added live is refused its activation; in shadow it activates.
+    for (const [mode, code] of [["live", 409], ["shadow", 200]] as const) {
+      const again = { ...flappingWeb(), generation: mode === "live" ? 10 : 11, mode };
+      if (mode === "shadow") delete again.routing;
+      delete again.nodes[0]!.version;
+      await c.rebind(fixture([again]));
+      await c.prepare(again.generation, clock.now);
+      expect((await c.command("activate", again.generation, root, [])).status).toBe(code);
+      // The refused candidate is withdrawn before the next one is prepared.
+      if (code === 409) expect((await c.command("restore", again.generation)).status).toBe(200);
+    }
+    expect(await c.status()).toMatchObject({ generation: 11, mode: "shadow", suspended: true });
   });
 });
 
