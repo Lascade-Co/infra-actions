@@ -1,10 +1,17 @@
 // Pure: plans the Access apps of Workers: one per hostname and path, a staff login on each Worker's
 // workers.dev name, and the account's one previews login. It fails closed: a login is deleted only
 // when nothing it protects is served any more, and a Worker with a login problem is held.
+//
+// Access applies the most specific path, so a change at one path also reaches every deeper path
+// without a login of its own. Hence the order, which must hold whichever call fails:
+//  - creates and updates go deepest first, and one waits for every deeper one that isn't [everyone];
+//  - on a hostname moving from another Worker, what opens a path to everyone waits for the move;
+//  - deletes come last, after all of those and the move, and each after the deletes above it.
 
 import { appDestinations, isLink, isOwnedWorkerApp, lc, samePolicies, sameWebApp, withPolicyIds, type WebAppBody } from "../cloudflare/bodies.js";
 import type { AccessApp } from "../cloudflare/types.js";
-import type { DesiredAccess, DesiredState } from "../core/desired.js";
+import { WORKER_APP_PREFIX } from "../core/constants.js";
+import { type DesiredAccess, type DesiredState, pathUnder } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { Json, PlanOp } from "../core/plan.js";
 import { desiredAccess } from "../core/values.js";
@@ -36,13 +43,17 @@ export interface LoginPlan {
 interface Site {
   worker: string;
   host: string;
-  /** The rules that make an app: all but a root open to everyone. */
+  /** The rules that make an app (all but a root open to everyone), the deepest path first. */
   rules: DesiredAccess[];
   isDev: boolean;
   /** A droplet caller's address isn't known yet. */
   pending: boolean;
+  /** It is attached to another Worker now, and moves in this plan. */
+  moving: boolean;
   /** "access-app <key>" of the creates and updates planned for it. */
   building: string[];
+  /** Those its attach or move waits for: all but the ones that wait for a move. */
+  first: string[];
 }
 
 const PREVIEWS_KEY = "all previews";
@@ -62,14 +73,27 @@ const hasDestination = (a: AccessApp, type: string, workerId?: string): boolean 
   // Cloudflare's worker destinations carry a worker_id, which AccessApp leaves out.
   (a.destinations ?? []).some((d) => d.type === type && (!workerId || (d as { worker_id?: string }).worker_id === workerId));
 
+const PREVIEW_TYPES = new Set([ALL_PREVIEWS, "preview_worker"]);
+
+/** The previews login, also after an edit; not one edited to cover anything but previews. */
 const isPreviewsApp = (a: AccessApp): boolean =>
-  isOwnedWorkerApp(a) && (a.name === PREVIEWS_APP_NAME || (hasDestination(a, ALL_PREVIEWS) && !appDestinations(a).length));
+  isOwnedWorkerApp(a) &&
+  (a.name === PREVIEWS_APP_NAME || hasDestination(a, ALL_PREVIEWS)) &&
+  !appDestinations(a).length &&
+  (a.destinations ?? []).every((d) => PREVIEW_TYPES.has(d.type ?? ""));
 
 /** The one host or host/path a login of the tool's is for; undefined when it was edited to cover anything else. */
 function placeOf(a: AccessApp): string | undefined {
   const all = appDestinations(a);
-  return all.length === 1 && !hostOf(all[0]!).includes("*") ? all[0] : undefined;
+  const onlyPublic = (a.destinations ?? []).every((d) => d.uri && (d.type ?? "public") === "public");
+  return a.name !== PREVIEWS_APP_NAME && onlyPublic && all.length === 1 && !hostOf(all[0]!).includes("*") ? all[0] : undefined;
 }
+
+const isNamedFor = (a: AccessApp, place: string): boolean => lc(a.name).slice(WORKER_APP_PREFIX.length).replace(/\/+$/, "") === place;
+
+/** The settings sameWebApp leaves out. */
+const sameSettings = (a: AccessApp, body: { session_duration: string; app_launcher_visible: boolean }): boolean =>
+  a.session_duration === body.session_duration && a.app_launcher_visible === body.app_launcher_visible;
 
 /** An app as the plan shows it: the fields of the body that replaces it. */
 const appView = (a: AccessApp): Json =>
@@ -146,7 +170,7 @@ export function planLogins(input: LoginInput): LoginPlan {
   };
 
   // The tool's logins by place. Every other app is a conflict wherever it covers a wanted hostname,
-  // also one of the tool's that was edited to cover more than one place.
+  // also one of the tool's that was edited to cover anything but one place.
   const own = new Map<string, AccessApp[]>();
   const foreign: AccessApp[] = [];
   for (const a of observed.apps) {
@@ -155,11 +179,14 @@ export function planLogins(input: LoginInput): LoginPlan {
     else foreign.push(a);
   }
 
+  const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d.service]));
   const sites = new Map<string, Site>();
   for (const w of desired.workers) {
     const live = observed.workers.find((x) => x.name === w.name);
     const add = (host: string, access: DesiredAccess[], isDev: boolean) => {
-      const site: Site = { worker: w.name, host, rules: access.filter((a) => a.norm !== "" || !a.everyone), isDev, pending: false, building: [] };
+      const rules = access.filter((a) => a.norm !== "" || !a.everyone).sort((a, b) => b.norm.length - a.norm.length);
+      const moving = (domains.get(host) ?? w.name) !== w.name;
+      const site: Site = { worker: w.name, host, rules, isDev, pending: false, moving, building: [], first: [] };
       sites.set(host, site);
       planSite(site, live);
     };
@@ -182,7 +209,7 @@ export function planLogins(input: LoginInput): LoginPlan {
       return;
     }
 
-    const builds: Array<Parameters<typeof appOp>[0]> = [];
+    const builds: Array<Parameters<typeof appOp>[0] & { rule: DesiredAccess }> = [];
     for (const rule of site.rules) {
       const key = host + rule.norm;
       const resolved = resolveWorkerWho(desired, rule);
@@ -195,16 +222,23 @@ export function planLogins(input: LoginInput): LoginPlan {
       const kind = rule.norm === "" ? "site" : rule.needsLogin ? "admin" : "exception";
       const body = workerAppBody(kind, host, rule.path, resolved.who, staffPolicyId);
       const existing = own.get(key)?.[0];
-      if (existing && sameWebApp(existing, body, key)) {
+      if (existing && sameWebApp(existing, body, key) && sameSettings(existing, body)) {
         unchanged++;
         continue;
       }
+      const afterMove = site.moving && rule.everyone;
+      // The rules go deepest first, so every deeper build is already here. An open one is not waited
+      // for: that it failed must not keep a login from going up.
+      const deps = builds.filter((b) => !b.rule.everyone && pathUnder(b.rule.norm, rule.norm)).map((b) => `access-app ${b.key}`);
+      if (afterMove) deps.push(`worker-domain ${host}`);
       site.building.push(`access-app ${key}`);
+      if (!afterMove) site.first.push(`access-app ${key}`);
       builds.push({
+        rule,
         action: existing ? "update" : "create",
         key,
-        // Paths open without a login come first, so that a login on "/" never covers them in between.
-        phase: kind === "exception" ? PHASE.open : PHASE.gate,
+        phase: afterMove ? PHASE.detach : PHASE.gate,
+        deps,
         reason: site.isDev
           ? `staff login on the workers.dev name of Worker ${worker}`
           : kind === "site"
@@ -223,7 +257,6 @@ export function planLogins(input: LoginInput): LoginPlan {
   // ---------- logins no file asks for ----------
 
   const devHosts = new Map(observed.workers.map((w) => [lc(w.devHost), w.name]));
-  const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d.service]));
   /** The Worker that still answers on `host` after this plan. */
   const servedBy = (host: string): string | undefined =>
     devHosts.get(host) ??
@@ -235,21 +268,45 @@ export function planLogins(input: LoginInput): LoginPlan {
     domains.get(host) ??
     (host.endsWith(".workers.dev") ? files.find((w) => w.name === host.split(".")[0])?.name : undefined);
 
-  for (const [key, apps] of own) {
+  const keep = (a: AccessApp, why: string) =>
+    report("warning", "worker-login-kept", `Access app "${nameOf(a)}" is kept: ${why}. Fix its name and destination in Cloudflare, or delete it there.`);
+  /** Per hostname in a file: the logins this plan deletes, and the edited ones it keeps though no rule asks for them. */
+  const deleting = new Map<string, string[]>();
+  const keeping = new Map<string, string[]>();
+  const above = (places: Map<string, string[]>, host: string, key: string) =>
+    (places.get(host) ?? []).filter((p) => p !== key && pathUnder(key.slice(host.length), p.slice(host.length)));
+  const note = (places: Map<string, string[]>, host: string, key: string) => places.set(host, [...new Set([...(places.get(host) ?? []), key])]);
+
+  // Shortest first: a deleted login's path falls to the one above it, which must be gone by then.
+  for (const [key, found] of [...own].sort(([a], [b]) => a.length - b.length)) {
     const host = hostOf(key);
     const site = sites.get(host);
+    const wanted = !!site?.rules.some((r) => host + r.norm === key);
+    const apps = wanted ? found : found.filter((a) => isNamedFor(a, key));
+    if (!wanted) {
+      for (const a of found.filter((x) => !apps.includes(x))) {
+        keep(a, `it was edited and now covers ${key}, which no file asks for`);
+        note(keeping, host, key);
+      }
+    }
     if (site) {
-      const wanted = site.rules.some((r) => host + r.norm === key);
       // A second login goes only once the first is right, in a later run: ops that share a key count
       // as one dependency, so its delete would block itself and the hostname's attach.
       if (wanted && site.building.includes(`access-app ${key}`)) continue;
+      const cover = above(keeping, host, key)[0];
       for (const existing of wanted ? apps.slice(1) : apps) {
+        if (cover) {
+          keep(existing, `without it, ${key} would fall to the edited login on ${cover}`);
+          continue;
+        }
         const reason = wanted ? `a second login for ${key}; the first one stays` : `no access rule asks for a login of its own on ${key} any more`;
-        // After the hostname's new logins: if one of them fails, this one still protects its path.
-        ops.push(appOp({ action: "delete", key, phase: PHASE.remove, reason, existing, worker: site.worker, pending: site.pending, deps: site.building }));
+        const deps = [...site.building, ...(site.moving ? [`worker-domain ${host}`] : []), ...above(deleting, host, key).map((k) => `access-app ${k}`)];
+        ops.push(appOp({ action: "delete", key, phase: PHASE.remove, reason, existing, worker: site.worker, pending: site.pending, deps }));
+        note(deleting, host, key);
       }
       continue;
     }
+    if (!apps.length) continue;
     const server = servedBy(host);
     if (server) {
       const fix = devHosts.has(host) ? "Give the Worker a file, or delete the Worker" : "List the hostname in a Worker file, or detach it by hand";
@@ -265,13 +322,18 @@ export function planLogins(input: LoginInput): LoginPlan {
   }
   for (const a of foreign) {
     if (!isOwnedWorkerApp(a) || isPreviewsApp(a)) continue;
-    report("warning", "worker-login-kept", `Access app "${nameOf(a)}" is kept: it was edited and no longer covers exactly one hostname or path. Fix or delete it by hand.`);
+    keep(a, "it was edited and no longer covers just the one place it is for");
   }
 
   planPreviews();
 
   function planPreviews() {
-    const [existing, ...extra] = observed.apps.filter(isPreviewsApp);
+    const body = previewsAppBody(staffPolicyId);
+    const isRight = (a: AccessApp) =>
+      a.name === body.name && a.destinations?.length === 1 && hasDestination(a, ALL_PREVIEWS) && samePolicies(a.policies, body.policies) && sameSettings(a, body);
+    const mine = observed.apps.filter(isPreviewsApp);
+    const right = mine.find(isRight);
+    const existing = right ?? mine[0];
     if (!desired.account.cloudflare.protect_worker_previews) {
       if (existing) {
         const reason = "protect_worker_previews is off, but the login on all Worker previews is kept; delete the app by hand to open them";
@@ -290,24 +352,17 @@ export function planLogins(input: LoginInput): LoginPlan {
       });
       return;
     }
-    const body = previewsAppBody(staffPolicyId);
-    const same =
-      existing?.name === body.name &&
-      !appDestinations(existing).length &&
-      existing.destinations?.length === 1 &&
-      hasDestination(existing, ALL_PREVIEWS) &&
-      samePolicies(existing.policies, body.policies);
-    if (same) unchanged++;
+    if (right) unchanged++;
     else {
       const reason = "protect_worker_previews: one staff login on every Worker preview in the account";
       ops.push(appOp({ action: existing ? "update" : "create", key: PREVIEWS_KEY, phase: PHASE.gate, reason, ...(existing ? { existing } : {}), body }));
     }
     // As for a hostname's: a second one goes only once the first is right.
-    for (const e of same ? extra : []) {
+    for (const e of right ? mine.filter((a) => a !== right) : []) {
       ops.push(appOp({ action: "delete", key: PREVIEWS_KEY, phase: PHASE.remove, reason: "a second login for all previews; the first one stays", existing: e }));
     }
   }
 
-  const waitFor = new Map([...sites.values()].filter((s) => !s.isDev && s.building.length && !held.has(s.worker)).map((s) => [s.host, s.building]));
+  const waitFor = new Map([...sites.values()].filter((s) => !s.isDev && s.first.length && !held.has(s.worker)).map((s) => [s.host, s.first]));
   return { ops: ops.filter((o) => !o.worker || !held.has(o.worker)), unchanged, diagnostics, held, waitFor };
 }

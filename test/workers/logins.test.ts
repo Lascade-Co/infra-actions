@@ -58,7 +58,7 @@ describe("logins of a Worker's hostnames", () => {
     const p = await plan(f, { head: [site({ "/": ["everyone"], "/hooks": ["token:etl"], "/ops": ["staff"] })], base: [] });
     expect(opKeys(p)).toEqual([`create access-app ${WWW}/hooks`, `create access-app ${WWW}/ops`, `create access-app ${DEV}`]);
     expect([...p.waitFor]).toEqual([[WWW, [`access-app ${WWW}/hooks`, `access-app ${WWW}/ops`]]]);
-    expect(p.ops.map(phase)).toEqual([PHASE.open, PHASE.gate, PHASE.gate]);
+    expect(p.ops.map(phase)).toEqual([PHASE.gate, PHASE.gate, PHASE.gate]);
     expect(p.ops.every((o) => o.worker === "site-web" && o.provider === "cloudflare" && o.module === "workers" && !o.pending)).toBe(true);
     expect(p.diagnostics).toEqual([]);
     expect(op(p, "create", `${WWW}/ops`).after).toEqual({
@@ -114,6 +114,16 @@ describe("logins of a Worker's hostnames", () => {
     expect((o.before as any).policies[0]).toEqual({ id: inline.id, name: inline.name, decision: "non_identity", include: [{ everyone: {} }], precedence: 1 });
     expect(policies[1]).toEqual({ id: STAFF_POLICY, precedence: 2 });
     expect(p.waitFor.get(WWW)).toEqual([`access-app ${WWW}`]);
+  });
+
+  it.each<[string, Partial<AccessApp>]>([
+    ["session", { session_duration: "720h" }],
+    ["launcher setting", { app_launcher_visible: true }],
+  ])("repairs a login whose %s was edited", async (_what, over) => {
+    const head = [site({ "/": ["staff"] })];
+    f.ownLogin(DEV);
+    Object.assign(f.ownLogin(WWW), over);
+    expect(opKeys(await plan(f, { head }))).toEqual([`update access-app ${WWW}`]);
   });
 
   it("treats /Ops/ and /ops as one place", async () => {
@@ -250,6 +260,55 @@ describe("deleting logins", () => {
     expect(deps(next.ops[0]!)).toEqual([]);
   });
 
+  it("deletes a login only after the one above it, which its path would fall to", async () => {
+    f.attach("site-web", WWW);
+    f.ownLogin(`${WWW}/api/admin`);
+    f.ownLogin(`${WWW}/api`);
+    f.ownLogin(WWW);
+    const p = await plan(f, { head: [site({ "/": ["staff"] })] });
+    const dels = p.ops.filter((o) => o.action === "delete");
+    expect(dels.map((o) => [o.key, deps(o)])).toEqual([
+      [`${WWW}/api`, []],
+      [`${WWW}/api/admin`, [`access-app ${WWW}/api`]],
+    ]);
+  });
+
+  it("keeps a login below one that is kept", async () => {
+    f.ownLogin(WWW);
+    f.ownLogin(DEV);
+    f.ownLogin(`${WWW}/api`).name = "infra-sync: worker elsewhere.example.com";
+    f.ownLogin(`${WWW}/api/admin`);
+    const p = await plan(f, { head: [site({ "/": ["staff"] })] });
+    expect(p.ops).toEqual([]);
+    expect(diag(p)).toEqual(["warning worker-login-kept", "warning worker-login-kept"]);
+  });
+
+  it("keeps a login whose name is another place's, unless a file wants the place it covers", async () => {
+    f.ownLogin(DEV);
+    const app = f.ownLogin("moved.example.com");
+    app.name = `infra-sync: worker ${WWW}`;
+    const p = await plan(f, { head: [worker()], detaching: ["moved.example.com"] });
+    expect(p.ops).toEqual([]);
+    expect(diag(p)).toEqual(["warning worker-login-kept"]);
+    const wanted = await plan(f, { head: [site({ "/": ["staff"] }, { hostnames: ["moved.example.com"] })] });
+    expect(opKeys(wanted)).toEqual(["update access-app moved.example.com"]);
+  });
+
+  it.each<[string, object]>([
+    ["a Worker", { type: "worker", worker_id: "worker-x" }],
+    ["a Worker's previews", { type: "preview_worker", worker_id: "worker-x" }],
+    ["a private host", { type: "private", hostname: "db.internal" }],
+  ])("never takes an edited login that also covers %s for its own", async (_what, extra) => {
+    f.ownLogin(DEV);
+    f.ownLogin(WWW).destinations = [{ type: "public", uri: WWW }, extra];
+    const wanted = await plan(f, { head: [site({ "/": ["staff"] })] });
+    expect(wanted.ops).toEqual([]);
+    expect(diag(wanted)).toEqual(["warning hostname-taken", "warning worker-login-kept"]);
+    const left = await plan(f, { head: [worker()] });
+    expect(left.ops).toEqual([]);
+    expect(diag(left)).toEqual(["warning worker-login-kept"]);
+  });
+
   it("never deletes a login of its own that was edited to cover several places", async () => {
     const app = f.ownLogin("old.example.com");
     app.self_hosted_domains = ["old.example.com", "more.example.com"];
@@ -329,6 +388,8 @@ describe("the previews login", () => {
     ["name", (a) => (a.name = "infra-sync: worker all of them")],
     ["policies", (a) => (a.policies = [{ id: "p", name: "open", decision: "bypass", include: [{ everyone: {} }] }])],
     ["destinations", (a) => (a.destinations = [{ type: "preview_worker" }])],
+    ["session", (a) => (a.session_duration = "720h")],
+    ["launcher setting", (a) => (a.app_launcher_visible = true)],
   ])("is repaired after its %s was edited", async (_what, edit) => {
     await perform(f, await plan(f, on));
     edit(f.apps[0]!);
@@ -340,14 +401,36 @@ describe("the previews login", () => {
 
   it("deletes a second one in the run after the first is repaired", async () => {
     await perform(f, await plan(f, on));
-    f.apps.push({ ...structuredClone(f.apps[0]!), id: "second" });
     f.apps[0]!.policies = [];
+    f.apps.push({ ...structuredClone(f.apps[0]!), id: "second" });
     const p = await plan(f, on);
     expect(opKeys(p)).toEqual(["update access-app all previews"]);
     await perform(f, p);
     const next = await plan(f, on);
     expect(opKeys(next)).toEqual(["delete access-app all previews"]);
     expect(next.ops[0]!.ids!.id).toBe("second");
+  });
+
+  it("keeps the one that is right when there are several", async () => {
+    await perform(f, await plan(f, on));
+    f.apps.unshift({ ...structuredClone(f.apps[0]!), id: "edited", policies: [] });
+    const p = await plan(f, on);
+    expect(opKeys(p)).toEqual(["delete access-app all previews"]);
+    expect(p.ops[0]!.ids!.id).toBe("edited");
+  });
+
+  it.each<[string, object]>([
+    ["a hostname", { type: "public", uri: "www.example.net" }],
+    ["a Worker", { type: "worker", worker_id: "worker-x" }],
+  ])("neither changes nor deletes an app with its name that covers %s", async (_what, dest) => {
+    f.apps.push({ ...body, id: "edited", destinations: [dest], policies: [] } as AccessApp);
+    const alone = await plan(f, on);
+    expect(opKeys(alone)).toEqual(["create access-app all previews"]);
+    expect(diag(alone)).toEqual(["warning worker-login-kept"]);
+    await perform(f, alone);
+    const beside = await plan(f, on);
+    expect(beside.ops).toEqual([]);
+    expect(diag(beside)).toEqual(["warning worker-login-kept"]);
   });
 
   it("is reported, not deleted, when the flag is off", async () => {
