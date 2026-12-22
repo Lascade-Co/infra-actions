@@ -2276,7 +2276,7 @@ describe("the production applier", () => {
         });
       });
 
-      it("retires it when its root droplet is deleted; while the droplet is frozen the plan holds it, with no row", async () => {
+      it("retires it when its root droplet is deleted; while the droplet is frozen the plan holds it, with a held row naming the hold", async () => {
         await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
           const h = await harness(c);
           await deployed(h, c);
@@ -2285,8 +2285,11 @@ describe("the production applier", () => {
           const frozenHead = gone();
           (frozenHead.droplets.find((d) => d.file.name === shop)!.file as { frozen?: boolean }).frozen = true;
           const frozen = await h.planApply(sha2, frozenHead, edgeOnly());
-          // The approved plan holds a frozen node: no row, the applier does not run, nothing changes.
+          // The approved plan holds a frozen node: no change row, but a report row naming the hold; the applier does not
+          // run and nothing changes.
           expect(triggers(frozen.plan.ops)).toEqual([]);
+          expect(frozen.plan.ops.filter((op) => op.kind === "monitoring-worker").map((op) => [op.key, op.action, op.heldAction, op.reason]))
+            .toEqual([[shop, "report", "update", DUE.retireHeld(`${shop} is held (monitoring cohort member is frozen or not provisioned)`)]]);
           expect(frozen.result).toBeUndefined();
           expect(workerEvents(h)).toEqual([]);
           expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });

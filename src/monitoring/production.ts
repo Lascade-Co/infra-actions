@@ -791,6 +791,8 @@ export const DUE = {
   first: "deploy the service's first Worker generation: it has no agent",
   retire: `${RETIRE_DUE}: head no longer publishes it and it has no agent node (revoked under a new tombstone ` +
     "generation if the Worker still serves it; then read back from the Worker and recorded in its journal)",
+  /** A retirement a hold keeps back: a report row naming the hold, so the plan never leaves it out silently. */
+  retireHeld: (cause: string) => `held: ${cause}: would ${RETIRE_DUE} (head no longer publishes it) once the hold clears`,
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
   optOut: "record the reviewed opt-out: its removal is held (see its row)",
@@ -831,15 +833,23 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   const before = byService(o.base), after = byService(o.head);
   // A live enrollment (anything but a finished retained-data marker), by service: its removal carries the service.
   const enrolled = new Set([...intent.approvedPlan.inventory.values()].flatMap((e) => (retainedOnly(e) ? [] : [e.service])));
+  const held = new Map<string, string>();
   for (const service of [...new Set([...before.keys(), ...after.keys(), ...o.committed.keys()])].sort(byCodePoint)) {
-    if (worker.has(service) || carried.has(service) || intent.heldServices.has(service)) continue;
     const b = before.get(service), a = after.get(service);
+    if (worker.has(service) || carried.has(service)) continue;
+    const retires = !a && o.committed.has(service) && !enrolled.has(service);
+    if (intent.heldServices.has(service) || (retires && intent.holds.has(service))) {
+      // A retirement a hold keeps back: name the hold (the service's own, else the first held node of it in the base).
+      const node = [service, ...(b?.nodes ?? []).map((n) => (n as { node: string }).node)].find((n) => intent.holds.has(n));
+      if (retires) held.set(service, DUE.retireHeld(node ? `${node} is held (${intent.holds.get(node)})` : "its cohort is held"));
+      continue;
+    }
     const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
     // A service gone from head whose journal still holds a committed receipt (the Worker serves it) and no live
     // enrollment: the Worker pass retires it (an edge-only service, or one whose agents' removals all finished). A
     // service with an enrolled agent keeps today's rule: its agents' delete ops carry the retirement.
     if (!a) {
-      if (o.committed.has(service) && !enrolled.has(service) && !intent.holds.has(service)) worker.set(service, DUE.retire);
+      if (retires) worker.set(service, DUE.retire);
       continue;
     }
     if (o.base && key(b) !== key(a)) worker.set(service, DUE.worker);
@@ -861,7 +871,7 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   for (const [node, c] of plan.changes) {
     if (c.kind === "remove" && c.held && !plan.inventory.get(node)?.tombstone) records.set(node, { action: "update", record: "opt-out", reason: DUE.optOut });
   }
-  return { worker, records };
+  return { worker, records, held };
 }
 
 

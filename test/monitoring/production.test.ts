@@ -15,7 +15,7 @@ import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import { CleanupError, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
-import { planAgents } from "../../src/monitoring/plan.js";
+import { planAgents, RETIRE_DUE } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import {
@@ -1056,8 +1056,8 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
 describe("dueWork: the applier-only work no agent change op triggers (U3)", () => {
   type Intent = Parameters<typeof dueWork>[0]["intent"];
   const intent = (o: { ops?: PlanOp[]; held?: string[]; forget?: string[]; wanted?: string[]; inventory?: [string, ApplyEnrollment][];
-    changes?: [string, unknown][] } = {}) => ({
-    ops: o.ops ?? [], heldServices: new Set(o.held ?? []), holds: new Map(),
+    changes?: [string, unknown][]; holds?: [string, string][] } = {}) => ({
+    ops: o.ops ?? [], heldServices: new Set(o.held ?? []), holds: new Map(o.holds ?? []),
     approvedPlan: { sha, oneUptimeObserve: false, forget: new Set(o.forget ?? []), wanted: new Set(o.wanted ?? []), inventory: new Map(o.inventory ?? []),
       changes: new Map(o.changes ?? []) },
   }) as unknown as Intent;
@@ -1132,9 +1132,16 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     // An agent still enrolled in it (its removal in progress): today's rule, its removal carries the retirement.
     expect(dueWork({ intent: intent({ inventory: [[shop, { ...enrolled(), ...tomb }]] }), base: head, head: off, pending: [], committed }).worker)
       .toEqual(new Map());
-    // A held service, or one whose agent change carries its Worker step: no row.
-    expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending: [], committed }).worker).toEqual(new Map());
+    // One whose agent change carries its Worker step: no row.
     expect(dueWork({ intent: intent({ ops: [op] }), base: edge, head: off, pending: [], committed }).worker).toEqual(new Map());
+    // A held service: no change row, but a held one naming the hold, so the plan never leaves the retirement out silently.
+    const frozen = dueWork({ intent: intent({ held: [shop], holds: [[shop, "monitoring cohort member is frozen or not provisioned"]] }),
+      base: edge, head: off, pending: [], committed });
+    expect(frozen.worker).toEqual(new Map());
+    expect(frozen.held).toEqual(new Map([[shop, DUE.retireHeld(`${shop} is held (monitoring cohort member is frozen or not provisioned)`)]]));
+    expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending: [], committed }).held)
+      .toEqual(new Map([[shop, DUE.retireHeld("its cohort is held")]]));
+    expect(DUE.retireHeld("x is held (why)")).toBe(`held: x is held (why): would ${RETIRE_DUE} (head no longer publishes it) once the hold clears`);
     // A pending activation is resumed first; the retirement is planned once it is settled.
     const pending = [{ service: shop, generation: 2, hash: "a".repeat(64), previous: 1, previousHash: "b".repeat(64), approvedSha: sha }];
     expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending, committed }).worker).toEqual(new Map([[shop, DUE.pending(2)]]));
