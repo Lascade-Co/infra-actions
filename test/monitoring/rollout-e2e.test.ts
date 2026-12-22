@@ -1351,7 +1351,7 @@ describe("the production applier", () => {
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
-    const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
+    const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "", failRemoveOf: "", failDetach: false,
       onStatus: undefined as (() => void) | undefined, applyState: "idle" as "idle" | "running" | "unreadable" };
     const state = new MemState();
     await state.transaction(async (tx) => {
@@ -1366,6 +1366,7 @@ describe("the production applier", () => {
     const cfApps = names.map((n) => sshApp(n, head().account.cloudflare.zones));
     const cf = { listAccessApps: async () => structuredClone(cfApps), listAccessPolicies: async () => [installerPolicy()],
       updateApp: async (id: string, body: unknown) => {
+        if (control.failDetach) throw new Error("simulated detach failure");
         events.push(`access detach ${id}`);
         const i = cfApps.findIndex((a) => a.id === id);
         cfApps[i] = { ...structuredClone(body as AccessApp), id };
@@ -1410,7 +1411,11 @@ describe("the production applier", () => {
         if (control.dead) throw new Error("cancelled");
         events.push(`ssh ${operation} ${node}`);
         if (operation === "status") { control.onStatus?.(); return { ok: true, current: running.get(node)?.state }; }
-        if (operation === "remove") { running.delete(node); return retained; }
+        if (operation === "remove") {
+          if (control.failRemoveOf === node) return { ok: false, code: "failed" } as const;
+          running.delete(node);
+          return retained;
+        }
         if (operation !== "install" && operation !== "upgrade") return forbid(`unexpected ${operation}`)();
         // The node's install fails cleanly before it switches: the run compensates itself.
         if (control.failInstallOf === node) return { ok: false, code: "failed" } as const;
@@ -2763,6 +2768,131 @@ describe("the production applier", () => {
         const after = await h.planApply(sha2, head([], own), head([], own), { mode: "check" });
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    /** The Cloudflare step of a later apply: it attaches and records a new installer grant for the opted-in node. */
+    const attachGrant = async (h: Awaited<ReturnType<typeof harness>>, node: string) => {
+      const i = h.cfApps.findIndex((a) => a.id === `app-${label(node)}`);
+      h.cfApps[i] = sshApp(node, head().account.cloudflare.zones);
+      await h.state.transaction((tx) => tx.put(installerFile(node), { v: 1, node, appId: `app-${label(node)}`, policyId: POLICY_ID, principalId: tokenId, attached: true, revoked: false }));
+    };
+
+    it.each([
+      ["before the SSH remove", "quiesced", (h: Awaited<ReturnType<typeof harness>>, on: boolean) => { h.control.failRemoveOf = on ? W1 : ""; }],
+      ["at the cut-off", "quiescing", (h: Awaited<ReturnType<typeof harness>>, on: boolean) => { h.control.failUpload = on; }],
+      ["at the grant detach", "node-revoked", (h: Awaited<ReturnType<typeof harness>>, on: boolean) => { h.control.failDetach = on; }],
+    ] as const)("finishes a removal interrupted %s when its node is opted in again, then the next apply reinstalls it", async (_name, stage, fail) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
+        const old = h.running.get(W1)!.token;
+        fail(h, true);
+        expect((await h.planApply(sha2, head([W1]), head())).result!.failed.map((f) => f.op.key)).toEqual([W1]);
+        fail(h, false);
+        expect((await journalOf(h))!.agents[W1]).toMatchObject({ tombstone: true, cleanup: stage });
+
+        // Opted in again: this run finishes the removal, with its grant still usable, and installs nothing on the node.
+        h.events.length = 0;
+        const again = "a".repeat(40), check = await h.planApply(again, head(), head([W1]), { mode: "check" });
+        const r = await h.planApply(again, head(), head([W1]));
+        expect(r.ready).toEqual(check.ready);
+        expect(r.ready.map((op) => [op.key, op.action, op.reason])).toEqual([[W1, "delete", "finishing the removal before reinstalling"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(h.events.filter((e) => e.startsWith("ssh "))).toEqual(stage === "node-revoked" ? [] : [`ssh remove ${W1}`]);
+        expect(h.events).toContain(`access detach app-${label(W1)}`);
+        expect((await journalOf(h))!.agents[W1]).toMatchObject({ cleanup: "retained" });
+        expect(await h.state.read(installerFile(W1))).toBeUndefined();
+
+        // The next apply installs it fresh: a new grant, a new token, a new generation.
+        await attachGrant(h, W1);
+        h.events.length = 0;
+        const next = await h.planApply("b".repeat(40), head(), head());
+        expect(changeRows(next.plan.ops)).toEqual([[W1, "create"]]);
+        expect(next.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${W1}`, "worker activate"]));
+        expect(h.running.get(W1)!.token).not.toBe(old);
+        expect((await journalOf(h))!.agents[W1]).toMatchObject({ deployed: expect.anything() });
+        expect((await journalOf(h))!.agents[W1]).not.toHaveProperty("cleanup");
+        expect((await h.planApply("c".repeat(40), head(), head(), { mode: "check" })).ready).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it.each(["quiescing", "quiesced"] as const)("finishes the removal of a one-node service's root opted in again (%s), while another service installs in the same run", async (stage) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const own = { own: [W1] };
+        const h = await harness(c, own);
+        expect((await h.planApply(sha, head([W1], own), head([shop, W1], own))).result!.failed).toEqual([]);
+        // quiescing: the Worker's retirement of the service failed, so it still serves the root.
+        if (stage === "quiescing") h.control.failUpload = true; else h.control.failRemoveOf = shop;
+        expect((await h.planApply(sha2, head([shop, W1], own), head([W1], own))).result!.failed.map((f) => f.op.key)).toEqual([shop]);
+        h.control.failUpload = false;
+        h.control.failRemoveOf = "";
+        expect((await journalOf(h))!.agents[shop]).toMatchObject({ tombstone: true, cleanup: stage });
+
+        h.events.length = 0;
+        const r = await h.planApply("a".repeat(40), head([], own), head([shop, W1], own));
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "delete"], [W1, "create"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${W1}`, "worker activate", `ssh remove ${shop}`]));
+        expect(h.events).not.toContain(`ssh install ${shop}`);
+        expect(await c.status(shop)).toMatchObject({ generation: null });
+        expect((await journalOf(h, W1))!.committed).toBeDefined();
+
+        await attachGrant(h, shop);
+        const next = await h.planApply("b".repeat(40), head([], own), head([], own));
+        expect(changeRows(next.plan.ops)).toEqual([[shop, "create"]]);
+        expect(next.result!.failed).toEqual([]);
+        expect(await c.status(shop)).toMatchObject({ generation: expect.any(Number), candidate: null });
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("holds a re-opted-in node's removal under way when its installer grant was revoked by hand, and reattaches nothing", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
+        h.control.failRemoveOf = W1;
+        await h.planApply(sha2, head([W1]), head());
+        h.control.failRemoveOf = "";
+        const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+        app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+        const before = await h.state.read(installerFile(W1));
+        const r = await h.planApply("a".repeat(40), head(), head([W1]));
+        expect(r.ready).toEqual([]);
+        expect(r.plan.ops.find((op) => op.key === W1)!.reason).toContain("emergency revocation");
+        expect((await journalOf(h))!.agents[W1]).toMatchObject({ cleanup: "quiesced" });
+        expect(await h.state.read(installerFile(W1))).toEqual(before);
+      });
+    });
+
+    it("plans no agent change while oneuptime.mode is observe, as the applier holds every one", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const infra = head();
+        infra.account.oneuptime = { ...infra.account.oneuptime!, mode: "observe" };
+        const r = await h.planApply(sha, infra, head([shop, W1]));
+        expect(r.ready).toEqual([]);
+        for (const op of r.plan.ops) expect(op.reason).toContain(APPLIER_HELD.observe);
+        expect((await r.deps.applier!({ desired: desiredOf(infra), ops: [] })).held).toBe(APPLIER_HELD.observe);
+      });
+    });
+
+    it("installs a one-node service again after a finished opt-out retired it", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const on = head([W1]), off = head([shop, W1]);
+        expect((await h.planApply(sha, on, off)).result!.failed).toEqual([]);
+        expect((await h.planApply(sha2, off, on)).result!.failed).toEqual([]);
+        expect(await c.status(shop)).toMatchObject({ generation: null });
+        await attachGrant(h, shop);
+        const r = await h.planApply("a".repeat(40), on, off);
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect((await c.status(shop)).generation).toBeGreaterThan(1);
+        expect((await h.planApply("b".repeat(40), on, on, { mode: "check" })).ready).toEqual([]);
         expect(h.unexpected).toEqual([]);
       });
     });

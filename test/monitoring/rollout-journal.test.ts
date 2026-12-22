@@ -669,6 +669,26 @@ describe("service rollout journal", () => {
   const upgrade = { ...member(service, "3", 8).expected, startedAt: 150 };
   /** The Worker read the clearance is checked against: committed generation 7 active, nothing activated since. */
   
+  it("starts a retired service's first activation with no predecessor, and refuses one over a live or adjacent receipt", async () => {
+    const first = { ...activation, previous: null, previousHash: null, hash: "d".repeat(64) };
+    const live = local();
+    await expect((await committed(live)).journal.begin({ ...first, generation: 9 })).rejects.toThrow(); // Agents still deployed.
+    for (const [generation, ok] of [[8, false], [9, true]] as const) {
+      const storage = local();
+      await committed(storage);
+      const s = JSON.parse(JSON.stringify(await storage.transaction(async (tx) => tx.get("rollout-v1"))));
+      s.agents = { [service]: { ...base, cleanup: "retained", retained: true, tombstone: true }, [sibling]: { ...base, cleanup: "retained", retained: true, tombstone: true } };
+      await storage.transaction(async (tx) => { await tx.put("rollout-v1", s); });
+      const run = await open(storage);
+      // Generation 8 is the tombstone's own: nothing proves a retirement between the receipt (7) and it.
+      if (!ok) { await expect(run.journal.begin({ ...first, generation })).rejects.toThrow(); continue; }
+      await run.journal.begin({ ...first, generation });
+      const after = await open(storage);
+      expect(await after.journal.pending()).toMatchObject([{ generation, previous: null }]);
+      expect(after.committed.has(service)).toBe(false);
+    }
+  });
+
   describe("resetService: a person-run reset of a whole service for a fresh reinstall", () => {
     const fresh = { ...base, credentialGeneration: 3, reinstall: true };
 

@@ -38,7 +38,7 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS, type RemoteStatus } from "./installer.js";
 export { HEARTBEAT_POLL_MS };
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, removalUnderWay, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -131,9 +131,20 @@ export function releaseArch(releases: Readonly<Record<string, ReleaseManifest>>)
   };
 }
 
+/**
+ * The droplets as the installer classification must see them: a node opted in again while its removal is under way
+ * counts as opted out until that removal finishes, so its recorded grant (a detaching one too) stays usable and is then
+ * released, exactly as for any removal. Its next install attaches a new grant. An emergency revocation still holds it.
+ */
+export function releasingDroplets(droplets: readonly DesiredDroplet[], entries: ReadonlyMap<string, ApplyEnrollment>): DesiredDroplet[] {
+  return droplets.map((d) => !optedOut(d) && removalUnderWay(entries.get(d.name))
+    ? { ...d, derivedInstaller: false, ...(d.monitoring ? { monitoring: { ...d.monitoring, needsAgent: false } } : {}) } : d);
+}
+
 /** The applier's hold reasons, value-free. */
 export const APPLIER_HELD = {
   switchOff: "held: the agent rollout switch is off (MONITORING_AGENTS_ENABLED is not \"true\")",
+  observe: "held: oneuptime.mode is observe: agent changes need the OneUptime routes that only mode apply verifies",
   results: "held: the Cloudflare zones or OneUptime routes this run verified are unavailable",
   ops: PLAN_MISMATCH,
   tokens: "held: the operator tokens do not match the Worker bootstrap record",
@@ -314,7 +325,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     for (const d of desired.droplets) {
       if (d.monitoring?.needsAgent && d.monitoring.settings.diagnostics.traces?.enabled && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
     }
-    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, holds, fresh ? undefined : seams.installerReads?.current());
+    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, releasingDroplets(desired.droplets, found), holds,
+      fresh ? undefined : seams.installerReads?.current());
     const enrolledIn = new Map([...services].filter(([, list]) => list.length > 1));
     return { inventory: found, access, ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}),
       ...(enrolledIn.size ? { enrolledIn } : {}) };
@@ -327,8 +339,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
    * set for a node stays. Any failed read: every node held, no access known. Never throws.
    * `shared`: the Cloudflare provider's read of this plan round, classified here instead of a read of its own (an
    * unread one holds every node as unreadable, as Cloudflare holds every installer change).
+   * `droplets`: the desired droplets as releasingDroplets gives them.
    */
-  async function installerAccessMap(s: StateBranch | undefined, asked: readonly string[], desired: DesiredState,
+  async function installerAccessMap(s: StateBranch | undefined, asked: readonly string[], desired: DesiredState, droplets: readonly DesiredDroplet[],
     holds: Map<string, string>, shared?: InstallerRead): Promise<Map<string, AgentAccess>> {
     const access = new Map<string, AgentAccess>();
     const hold = (node: string, why: string) => { if (!holds.has(node)) holds.set(node, why); };
@@ -350,9 +363,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     const zoneNames = desired.account.cloudflare.zones;
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
-    const view = installerView({ records, apps, policies, principalId, zoneNames, droplets: desired.droplets });
+    const view = installerView({ records, apps, policies, principalId, zoneNames, droplets });
     for (const node of [...new Set([...asked, ...records.keys()])].sort()) {
-      const a = installerAccess(view, { apps, principalId, zoneNames, droplets: desired.droplets }, node);
+      const a = installerAccess(view, { apps, principalId, zoneNames, droplets }, node);
       if (a.access) access.set(node, a.access);
       // An emergency revocation on an opted-out node is not a hold: its removal is cut off at the Worker (no route
       // needed), then stops for a person (its access block says so). On an opted-in node it holds as before.
@@ -372,6 +385,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       ? ctx.run && { sha: ctx.run.approvedSha, head: ctx.run.head, ...(ctx.run.base ? { base: ctx.run.base } : {}) }
       : ctx.proposed;
     if (!source) return { held: ctx.mode === "apply" ? NO_APPROVED_RUN : NO_PROPOSED_COMMIT };
+    // As the applier: in observe mode OneUptime publishes no verified routes, so no agent change can run.
+    if (ctx.account.oneuptime?.mode === "observe") return { held: APPLIER_HELD.observe };
     const s = await state();
     if (!s || !(await readBootstrap(s))) return { held: `held: ${notConfigured([BOOTSTRAP_FILE])}` };
     // A first install in the apply that attaches the grant: a node whose installer grant this round's Cloudflare plan
@@ -409,6 +424,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (env["MONITORING_AGENTS_ENABLED"] !== "true") return hold(APPLIER_HELD.switchOff);
     if (!approvedRun.base) return hold(`held: ${BASE_UNKNOWN[approvedRun.baseUnavailable ?? "none"]}`);
     const refs = ctx.results?.oneuptimeRefs(), zones = ctx.results?.cloudflareZones();
+    if (ctx.account.oneuptime?.mode === "observe") return hold(APPLIER_HELD.observe);
     if (!refs || !zones) return hold(APPLIER_HELD.results);
     const absent: string[] = [];
     // The agent appends /otlp itself: its OTLP origin is the OneUptime instance's origin.
@@ -535,6 +551,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       const generations = new Map([...new Set(desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : [])))]
         .map((service) => [service, slots.get(service)?.active ?? 1]));
       config = workerConfig(desired, i.refs, { zones: i.zones, generations, credentialGenerations });
+      // A service whose every agent node, its root included, is finishing a removal retires as for an opt-out (a root
+      // leaves the Worker only with its service); the next apply's install deploys it again.
+      config = { ...config, services: config.services.filter((x) => {
+        const agents = x.nodes.filter((n) => n.version).map((n) => n.node);
+        return !agents.includes(x.service) || !agents.every((n) => removing.has(n));
+      }) };
     } catch (e) {
       if (e instanceof WorkerConfigError) return hold(APPLIER_HELD.config);
       throw e;
@@ -600,15 +622,21 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const resent = new Set([...worker.services].flatMap(([service, r]) => (r.state === "activated" && sent(first.notes.get(service)) ? [service] : [])));
     if (resent.size && (await session.journal.pending().catch(() => [])).some((p) => resent.has(p.service))) {
       serving = await uploader.serving().catch(() => undefined);
-      for (const [service, note] of (await resume(serving, resent)).notes) notes.set(service, note);
+      // The pass has already written: a state read that fails here is a note on those rows, never a throw that would
+      // report the whole run as held with nothing written. The next apply settles them.
+      const settled = await resume(serving, resent).catch(() => ({ notes: new Map([...resent].map((x) => [x, "Monitoring state could not be read"] as const)) }));
+      for (const [service, note] of settled.notes) notes.set(service, note);
     }
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
     // Frozen: every outstanding activation except exactly those the main pass's worker.activate began in this run (each
     // cleared by its cohort commit; the recheck between the two must see the cohort as it is). See activationFence.
+    const released = freshInstallerAccess({ state: s, cf, principalId, zoneNames, droplets: releasingDroplets(desired.droplets, session.observed) });
     const fresh = productionRecheck({ env, head: mainHead, pending: fence.pending,
       roster: new Map(roster.map((r) => [r.service, r.nodes])),
-      access: freshInstallerAccess({ state: s, cf, principalId, zoneNames, droplets: desired.droplets }) });
+      // An emergency revocation holds a node that is opted in, so also one whose earlier removal is being finished.
+      access: async (nodes) => new Map([...await released(nodes)].filter(([node, a]) =>
+        a.block !== "revoked" || optedOut(desired.droplets.find((d) => d.name === node)))) });
     const heldNodes = [...holds.keys()];
     const deps: AgentApplyDeps = {
       mode: ctx.mode,
@@ -807,6 +835,8 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   return { worker, records };
 }
 
+/** A planned agent change the approved plan derived at apply time no longer has (and holds nothing for): not run. */
+export const NOT_NEEDED = "no longer needed at apply time: the approved agent plan derived afresh has no change for this node";
 
 /**
  * Reconciles the planned agent change ops with the approved agent plan re-derived at apply time, node by node.
@@ -816,9 +846,6 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
  * Returns the final derivation and, per planned op it does not run, why (naming the node and the op). undefined: the
  * divergence could not be settled node by node (the derivation itself became held), so the caller holds everything.
  */
-/** A planned agent change the approved plan derived at apply time no longer has (and holds nothing for): not run. */
-export const NOT_NEEDED = "no longer needed at apply time: the approved agent plan derived afresh has no change for this node";
-
 export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent, holds: Map<string, string>,
   rederive: (holds: ReadonlyMap<string, string>) => { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent },
   /** The service each desired node belongs to: names a held node with no planned op as its siblings' cause. */

@@ -659,19 +659,39 @@ describe("approved agent intent", () => {
     expect(result.heldServices.size).toBe(0);
   });
 
-  it("never passes an unsafe re-opt-in to the applier, which would otherwise write inventory for wanted nodes", () => {
+  it("cancels a re-opted-in node's tombstone only when its removal has not started", () => {
     const f = fixture();
-    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
-    const waiting = ready(f);
-    expect(waiting.approvedPlan.wanted.has(shop)).toBe(false);
-    expect(waiting.approvedPlan.changes.has(shop)).toBe(false);
-    expect(waiting.heldServices.has(shop)).toBe(true);
-    expect(waiting.ops).toEqual([]);
-    delete f.inventory.entries.get(shop)!.cleanup;
+    record(f, shop, { ...enrolled(), tombstone: true });
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.wanted.has(shop)).toBe(true);
     expect(approvedPlan.changes.has(shop)).toBe(false);
     expect(ops).toEqual([]);
+  });
+
+  const bare = { managed: true, service: shop, credentialGeneration: 0, tombstone: true };
+  const underWay: [string, ApplyEnrollment][] = [
+    ["quiescing", { ...enrolled(), tombstone: true, cleanup: "quiescing" }], ["quiesced", { ...enrolled(), tombstone: true, cleanup: "quiesced" }],
+    ["removed", { ...bare, cleanup: "removed" }], ["node-revoked", { ...bare, cleanup: "node-revoked" }]];
+  it.each(underWay)("finishes a re-opted-in node's removal that is under way (%s): the removal's own op, never wanted, never cancelled", (_stage, entry) => {
+    const f = fixture();
+    record(f, shop, entry);
+    const { approvedPlan, ops, heldServices } = ready(f);
+    expect(ops).toMatchObject([{ key: shop, action: "delete", reason: "finishing the removal before reinstalling" }]);
+    expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove" });
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(heldServices.size).toBe(0);
+  });
+
+  it.each(["frozen", "denied", "revoked", "unknown"])("holds a removal under way on a re-opted-in node: %s", (why) => {
+    const f = fixture();
+    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiesced", ...(why === "unknown" ? { unknown: true } : {}) });
+    if (why === "frozen") f.frozen.add(shop);
+    if (why === "denied" || why === "revoked") f.allowlist.get(shop)!.set(shop, { ...target, access: access[why] });
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(ops).toEqual([]);
+    expect(holds.get(shop)).toBeDefined();
+    expect(heldServices.has(shop)).toBe(true);
+    expect(approvedPlan.changes.get(shop) ?? { held: true }).toMatchObject({ held: true });
   });
 });
 

@@ -212,6 +212,15 @@ async function change(owner: Session, mutate: (s: State) => void | false): Promi
   return true;
 }
 
+/** The first activation after the service was retired starts with no predecessor: the Worker serves nothing of it, and the
+ * receipt still names the slot the retirement revoked. Drop that receipt, only when no node has a deployed agent (its
+ * removals finished) and a generation lies between the two (the retirement's own tombstone). Anything else keeps the
+ * receipt, so the row is refused as inconsistent. */
+function dropRetiredReceipt(s: State, row: PendingActivation) {
+  if (row.previous !== null || !s.committed || row.generation <= s.committed.generation + 1) return;
+  if (Object.values(s.agents).every(e => !e.deployed)) delete s.committed;
+}
+
 function ownsCohort(s: State, owner: Session) {
   return Object.entries(s.agents).every(([node, e]) => !e.unknown && (!e.transition || (!e.tombstone && owner.started.has(node))));
 }
@@ -346,6 +355,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
         check(!s.pending && owner.clearedGeneration !== row.generation && ownsCohort(s, owner));
         if (s.cleared) check(row.generation > s.cleared.generation || (row.generation === s.cleared.generation && row.hash === s.cleared.hash));
         delete s.cleared;
+        dropRetiredReceipt(s, row);
         s.pending = row;
       });
       owner.intent = row;
@@ -544,6 +554,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
       activation(row, owner.service);
       const written = await change(owner, s => {
         check(!s.pending && row.closeOutProofs === undefined);
+        dropRetiredReceipt(s, row);
         check(row.previous === (s.committed?.generation ?? null) && row.previousHash === (s.committed?.hash ?? null));
         if (s.cleared) check(row.generation > s.cleared.generation || (row.generation === s.cleared.generation && row.hash === s.cleared.hash));
         const switched = Object.entries(s.agents).filter(([, e]) => e.transition);

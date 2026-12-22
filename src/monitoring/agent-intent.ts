@@ -9,7 +9,7 @@ import { validate } from "../core/schema.js";
 import { parseWhoList } from "../core/values.js";
 import type { ApplyEnrollment, ApprovedAgentChange, ApprovedAgentPlan } from "./apply-agents.js";
 import { configHash, type ConfigHashInput } from "./canonical.js";
-import { retainedOnly, type AgentAccess, type AgentIdentity, type AgentStep } from "./plan.js";
+import { FINISH_REMOVAL, removalUnderWay, retainedOnly, type AgentAccess, type AgentIdentity, type AgentStep } from "./plan.js";
 import { resolveMonitoring } from "./resolve.js";
 import type { AgentArch } from "./types.js";
 
@@ -65,12 +65,12 @@ export type AgentIntentResult =
     retainedData: ReadonlySet<string>;
   };
 
-/** Every agent change of a service whose Worker activation an earlier run left pending (the journal's pending row):
- * held until the apply's Worker pass resolves it. Names the cause, never a value. */
 /** A member an earlier run switched without journaling the activation: the apply's Worker pass adopts it (U3). */
 export const SWITCH_UNJOURNALED = "switch unresolved: an earlier run switched this node and never journaled its activation; the apply's Worker pass adopts, activates or reports it";
 /** A node re-opted in over its recorded removal while its service is held: it waits with that service. */
 export const REOPT_HELD = "re-opted-in agent cleanup needs independent reconciliation: its service is held, so its recorded removal is neither cancelled nor run until the service's other hold clears";
+/** Every agent change of a service whose Worker activation an earlier run left pending (the journal's pending row):
+ * held until the apply's Worker pass resolves it. Names the cause, never a value. */
 export const ACTIVATION_PENDING = "activation pending: an earlier run's Worker activation of this service is unresolved; the apply's Worker pass resumes, settles or reports it";
 
 const sha = /^[a-f0-9]{40}$/;
@@ -212,7 +212,10 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     let enrolled = inventory.get(node);
     const service = next?.service ?? previous?.service ?? enrolled?.service;
     if (!service) continue;
-    if (next?.needsAgent) wanted.add(node);
+    // Opted in again with its removal already under way: this run finishes the removal, in the removal path below. The
+    // node is not wanted here (nothing cancels the removal); the next apply finds it wanted with no agent and installs it.
+    const wants = next?.needsAgent === true, finishing = wants && removalUnderWay(enrolled);
+    if (wants && !finishing) wanted.add(node);
     const oldFile = oldFiles.get(node), file = files.get(node);
     const identityChanged = (previous && next && (previous.service !== next.service || previous.ownerSetId !== next.ownerSetId)) ||
       ((previous || enrolled) && oldFile && file && (oldFile.env !== file.env || (!next && !isDeepStrictEqual(
@@ -263,7 +266,7 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     if (((previous || next) && frozen(node)) || (next && !active)) {
       hold(node, "monitoring cohort member is frozen or not provisioned", previous?.service, next?.service, enrolled?.service);
     }
-    if (next?.needsAgent) {
+    if (wants && !finishing) {
       // ACTIVATION_PENDING is a node's only hold exactly when its service's activation is pending and nothing else holds
       // it: the full installer scope (not frozen, provisioned, its trusted instance, an allowed, unblocked grant).
       // Production's Worker pass may resend and settle that activation through such a node, and through no other.
@@ -343,7 +346,10 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
       !isBlocked(allowed.access, needsRoute && !beforeCutOff(enrolled), revokedOk);
     if (blocked) hold(node, onlyPending ? ACTIVATION_PENDING : "reviewed cleanup awaits independent reconciliation or access", service);
     changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove", ...(gone ? { gone: true } : {}) });
-    if (!blocked) ops.push(opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null));
+    if (!blocked) {
+      const op = opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null);
+      ops.push(finishing ? { ...op, reason: FINISH_REMOVAL } : op);
+    }
   }
 
   // Block the entire affected cohort rather than preparing only its admitted agents. Supplying
