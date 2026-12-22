@@ -251,6 +251,12 @@ describe("renderPrComment", () => {
 });
 
 describe("renderApplySummary", () => {
+  it("names the Worker of a failed op in brackets", () => {
+    const r = applyReport();
+    r.applied[1]!.failed.push({ op: op({ module: "workers", kind: "worker-domain", key: "www.example.com", worker: "site-web" }), error: "HTTP 409" });
+    expect(renderApplySummary(r)).toContain("- **create** Cloudflare worker-domain `www.example.com` (Worker `site-web`): HTTP 409");
+  });
+
   it("shows what failed (with the error), what was applied and what was skipped", () => {
     const md = renderApplySummary(applyReport());
     expect(md.split("\n")[0]).toBe("## infra apply: ❌ partly applied, with failures");
