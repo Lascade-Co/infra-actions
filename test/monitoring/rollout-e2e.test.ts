@@ -2897,6 +2897,33 @@ describe("the production applier", () => {
       });
     });
 
+    it("reports a state read that fails after the pass resent an activation on that service's row, never as a held run", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c), on = head([W1]);
+        h.control.closingOut = true;
+        await h.planApply(sha, on, head([shop, W1]));
+        expect((await journalOf(h))!.pending).toBeDefined();
+        h.control.closingOut = false;
+        await h.tick(60_000);
+        h.events.length = 0;
+        // The resend lands; the second journal read after it (the one that would settle the row) fails, then reads work again.
+        let after = 0;
+        const state = new Proxy(h.state, { get: (target, prop) => {
+          const v = Reflect.get(target, prop) as unknown;
+          if (prop !== "transaction") return typeof v === "function" ? v.bind(target) : v;
+          return (body: Parameters<MemState["transaction"]>[0]) => h.events.includes("worker activate") && ++after === 2
+            ? Promise.reject(new Error("simulated read failure")) : target.transaction(body);
+        } });
+        const r = await h.planApply(sha2, on, on, { seams: { state: async () => state } });
+        expect(after).toBeGreaterThanOrEqual(2);
+        expect(r.result!.skipped.filter((x) => x.reason.includes("could not be built"))).toEqual([]);
+        expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, expect.stringContaining("Monitoring state could not be read")]]);
+        // The next apply settles it from the journal.
+        expect((await h.planApply(sha2, on, on)).result!.failed).toEqual([]);
+        expect((await journalOf(h))!.pending).toBeUndefined();
+      });
+    });
+
     it("a forget-only run: the plan's record op forgets a gone node's retained-data marker, with no SSH and no activation", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);

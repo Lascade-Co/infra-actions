@@ -44,9 +44,14 @@ async function run(argv: string[]) {
 describe("monitoring-clear-switch's output: one value-free line, the service never printed", () => {
   beforeEach(() => { calls.length = 0; fetched.length = 0; outcome = { outcome: "cleared", nodes: 1, observed, pending: "kept" }; });
 
-  it("prints one line for a reset, opens Monitoring state writable, and passes the service and cloudflared path through", async () => {
+  it.each(["none", "committed", "cleared"])("exits 0 for a finished reset (pending activation: %s)", async (pending) => {
+    outcome = { outcome: "cleared", nodes: 1, observed, pending };
+    expect((await run(["infra-dir", "--service", service])).code).toBe(0);
+  });
+
+  it("prints one line for a reset, exits 3 when it kept the pending activation, opens Monitoring state writable, and passes the service and cloudflared path through", async () => {
     const r = await run(["infra-dir", "--service", service, "--cloudflared", "/opt/example/cloudflared"]);
-    expect(r).toEqual({ code: 0, out: [`monitoring-clear-switch: cleared 1 agent node(s) in one journal write; its pending activation KEPT (the Worker was not read): run it again once the Worker can be read (the Worker was not changed); before: ${observed}`], err: [] });
+    expect(r).toEqual({ code: 3, out: [`monitoring-clear-switch: cleared 1 agent node(s) in one journal write; its pending activation KEPT (the Worker was not read): run it again once the Worker can be read (the Worker was not changed); before: ${observed}`], err: [] });
     expect(calls).toEqual([{ service: "", writable: true }, { service, cloudflaredPath: "/opt/example/cloudflared" }]);
     // The gate reads the apply workflow of the repository INFRA_ACTIONS_REPO names, never a built-in one.
     expect(fetched.length).toBeGreaterThan(0);

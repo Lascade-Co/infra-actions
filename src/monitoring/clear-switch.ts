@@ -1,10 +1,11 @@
 // A person-run reset of one whole monitored service (infra monitoring-clear-switch --service <name>). Never called by
 // apply, check or drift. An engineer is working on the service and accepts that its monitoring is off until the next
-// apply reinstalls every agent node of it from scratch, with new credentials. The only gates are Monitoring state's
-// own: the journal's CAS (a concurrent apply write is never lost) and the service having agent entries. A recorded
-// removal is carried through for the next apply to run. The nodes' own status over the installer's SSH transport and
-// the Worker's status are read first and reported (as counts); a failed read never stops the reset. The Worker's read decides one thing only: what becomes of the
-// service's pending activation (rollout-journal.ts resetService). The Worker is never written.
+// apply reinstalls every agent node of it from scratch, with new credentials. The only gates are: no unfinished run of the
+// apply workflow (read before the reads below and again before the write; unreadable refuses), the journal's CAS (a
+// concurrent apply write is never lost) and the service having agent entries. A recorded removal is carried through for
+// the next apply to run. The nodes' own status over the installer's SSH transport and the Worker's status are only
+// reported (as counts); a failed read of them never stops the reset. The Worker's read decides one thing: what becomes
+// of the service's pending activation (rollout-journal.ts resetService). The Worker is never written.
 import type { FetchFn } from "../core/http.js";
 import type { ApplyEnrollment } from "./apply-agents.js";
 import type { RemoteStatus } from "./installer.js";
@@ -67,7 +68,8 @@ export async function resetMonitoredService(o: {
   local?: (node: string) => Promise<RemoteStatus>;
   /** The service's Worker operator status; absent when it cannot be read. */
   status?: (service: string) => Promise<unknown>;
-  /** Whether a run of the apply workflow is unfinished, read just before the write: the reset refuses unless "idle". */
+  /** Whether a run of the apply workflow is unfinished, read first and again just before the write: the reset refuses unless
+   * both say "idle". */
   applyState: () => Promise<"idle" | "running" | "unreadable">;
 }): Promise<ClearOutcome> {
   const gate = async (observed: string): Promise<ClearOutcome | undefined> => {

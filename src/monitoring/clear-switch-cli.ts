@@ -25,7 +25,8 @@ export interface ClearSwitchCliIO {
   fetch: FetchFn;
 }
 
-/** Exit 0: cleared. 1: refused or failed, nothing changed. 2: usage or a missing input, nothing read. */
+/** Exit 0: cleared. 1: refused or failed, nothing changed. 2: usage or a missing input, nothing read. 3: cleared, but the
+ * pending activation was kept (the Worker was not read): not done until a later run settles it. */
 export async function runClearSwitchCli(argv: readonly string[], io: ClearSwitchCliIO): Promise<number> {
   const positional: string[] = [];
   let service: string | undefined, cloudflared: string | undefined;
@@ -62,7 +63,7 @@ export async function runClearSwitchCli(argv: readonly string[], io: ClearSwitch
       const row = { none: "", committed: "; its landed activation recorded as committed", cleared: "; its pending activation cleared",
         kept: "; its pending activation KEPT (the Worker was not read): run it again once the Worker can be read" }[out.pending];
       io.stdout(`${NAME}: cleared ${out.nodes} agent node(s) in one journal write${row} (the Worker was not changed); before: ${out.observed}`);
-      return 0;
+      return out.pending === "kept" ? 3 : 0;
     }
     io.stdout(`${NAME}: refused: ${out.reason}; nothing changed; ${out.observed}`);
     return 1;
