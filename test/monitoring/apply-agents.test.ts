@@ -774,6 +774,37 @@ describe("approved agent cleanup", () => {
     });
   });
 
+  describe("an install after a person's service reset (the reinstall marker)", () => {
+    const reset = { managed: true as const, service: name, credentialGeneration: 2, reinstall: true };
+    const other = { version: "1.0.0", configHash: "9".repeat(64), bootId: "boot-old", active: true };
+    it.each([
+      ["an agent of another pair, ready", { ok: true, current: other } as RemoteStatus],
+      ["an agent that is not ready", { ok: false, code: "not-ready", current: { ...other, active: false } } as RemoteStatus],
+      ["no agent", { ok: true } as RemoteStatus],
+    ])("installs over %s and drops the marker on commit", async (_name, baseline) => {
+      const f = fixture();
+      f.trusted.inventory.set(name, { ...reset }); f.stored.set(name, { ...reset });
+      f.deploy();
+      let first = true;
+      f.remote.run = async (node, operation, payload) => {
+        if (operation === "status" && first) { first = false; f.calls.push(`status:${node}`); return baseline; }
+        return f.run(node, operation, payload);
+      };
+      const result = await f.apply();
+      expect(result.failed).toEqual([]);
+      expect(f.stored.get(name)).not.toHaveProperty("reinstall");
+      expect(f.stored.get(name)).toMatchObject({ credentialGeneration: 2, deployed: expect.any(Object) });
+    });
+    it.each(["not-owned", "unverified", "failed", "host-key"] as const)("still refuses a %s baseline", async (code) => {
+      const f = fixture();
+      f.trusted.inventory.set(name, { ...reset }); f.stored.set(name, { ...reset });
+      f.deploy();
+      f.remote.run = async (node, operation, payload) => operation === "status" ? { ok: false, code } : f.run(node, operation, payload);
+      expect(notes(await f.apply())).toContain("remote baseline does not match");
+      expect(f.stored.get(name)).toEqual(reset);
+    });
+  });
+
   it("keeps the grant and durable quiesce checkpoint when remote removal fails", async () => {
     const f = fixture(); f.remove(); f.remote.run = async () => ({ ok: false, code: "not-owned" });
     expect(notes(await f.apply())).toContain("not-owned");

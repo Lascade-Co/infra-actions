@@ -1,84 +1,60 @@
-// A person-run clearance of a switch a node never made (infra monitoring-clear-switch). Never called by apply, check or
-// drift. An earlier run was stopped during a node's install or upgrade, before the node switched: its journal entry keeps
-// the unfinished switch (a transition), which holds the node and its service on every apply, and nothing apply does
-// clears it. This clears it, for one named node, only on affirmative evidence read now: the node's own status over the
-// installer's SSH transport (pinned host keys, through Access) shows it on the pair the journal has, or no agent at all
-// for a first install, never the candidate; and a fresh Worker read shows that generation never activated. The journal
-// write is one CAS of the session's revision (rollout-journal.ts clearSwitch). The Worker is never written: its prepared
-// candidate stays for the next apply to reuse or replace.
+// A person-run reset of one whole monitored service (infra monitoring-clear-switch --service <name>). Never called by
+// apply, check or drift. An engineer is working on the service and accepts that its monitoring is off until the next
+// apply reinstalls every agent node of it from scratch, with new credentials. The only gates are Monitoring state's
+// own: the journal's CAS (a concurrent apply write is never lost), the service having agent entries, and no removal in
+// progress. The nodes' own status over the installer's SSH transport and the Worker's status are read first and reported
+// (as counts); a failed read never stops the reset. The Worker's read decides one thing only: what becomes of the
+// service's pending activation (rollout-journal.ts resetService). The Worker is never written.
 import type { ApplyEnrollment } from "./apply-agents.js";
 import type { RemoteStatus } from "./installer.js";
-import type { AgentIdentity } from "./plan.js";
-import type { SwitchClearance } from "./rollout-journal.js";
-import { parseStatus, type PendingActivation } from "./worker-deploy.js";
+import { retainedOnly } from "./plan.js";
+import { parseStatus } from "./worker-deploy.js";
 
-/** Why a clearance was refused. Value-free: names no node, host or ID. Nothing was changed in each case. */
+/** Why a reset was refused. Value-free: names no node, host or ID. Nothing was changed in each case. */
 export const CLEAR_REFUSED = {
-  noSwitch: "the node has no unfinished switch in Monitoring state: nothing to clear",
-  unknown: "the node's entry is unknown after an unverified rollback: this operation does not clear it",
-  cohort: "another member of the service also has an unfinished switch (a cohort stopped half switched): this operation does not clear it",
-  local: "the node's own status could not be read over the installer's SSH transport",
-  switched: "the node runs (or has installed) its candidate: it did switch, so the next apply resumes it from the agents' evidence",
-  prior: "the node's own status does not show the release the journal has running and ready",
-  absent: "the node's own status does not show the absence of any agent (a first install)",
-  worker: "the Worker status could not be read",
-  activated: "the Worker has activated the switch's generation (or a later one)",
-  pending: "the service's pending activation still has its candidate prepared: a lost activation could still land",
-  journal: "Monitoring state does not allow it (it no longer matches what was read)",
+  empty: "Monitoring state has no agent node for that service: nothing to clear",
+  removal: "a removal is in progress in that service: let apply finish it first",
   changed: "Monitoring state changed since it was read, or the write failed: run it again once no apply is running",
 } as const;
 
-export type ClearOutcome = { outcome: "cleared"; service: string } | { outcome: "refused"; reason: string };
+export type ClearOutcome =
+  | { outcome: "cleared"; nodes: number; observed: string; pending: "none" | "committed" | "cleared" | "kept" }
+  | { outcome: "refused"; reason: string; observed: string };
 
-const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
-  !!a && !!b && a.version === b.version && a.configHash === b.configHash;
-/** The transport's proof that units and files are gone and only recordings remain (as apply-agents reads it). */
-const retentionPending = (r: RemoteStatus) => "retention" in r && r.retention === "pending-manual" && !r.ok && !r.current && !r.previous;
+type Pair = { version: string; configHash: string };
+const same = (a: Pair | undefined, b: Pair | undefined) => !!a && !!b && a.version === b.version && a.configHash === b.configHash;
 
-export async function clearStuckSwitch(o: {
-  node: string;
+export async function resetMonitoredService(o: {
+  service: string;
   session: {
     observed: ReadonlyMap<string, ApplyEnrollment>;
-    journal: { pending(): Promise<readonly PendingActivation[]> };
-    clearSwitch(input: SwitchClearance): Promise<"cleared" | "not-cleared" | "unknown">;
+    resetService(service: string, worker?: { generation: number | null; activeHash: string | null }):
+      Promise<{ result: "cleared"; pending: "none" | "committed" | "cleared" | "kept" } | { result: "removal" | "empty" | "unknown" }>;
   };
-  /** The node's own status over the installer's SSH transport. */
-  local: (node: string) => Promise<RemoteStatus>;
-  /** The service's Worker operator status, read afresh. */
-  status: (service: string) => Promise<Record<string, unknown> | undefined>;
+  /** The node's own status over the installer's SSH transport; absent when the transport is not set up. */
+  local?: (node: string) => Promise<RemoteStatus>;
+  /** The service's Worker operator status; absent when it cannot be read. */
+  status?: (service: string) => Promise<unknown>;
 }): Promise<ClearOutcome> {
-  const refuse = (reason: string): ClearOutcome => ({ outcome: "refused", reason });
-  const entry = o.session.observed.get(o.node);
-  const expected = entry?.transition;
-  if (!entry || !expected) return refuse(CLEAR_REFUSED.noSwitch);
-  if (entry.unknown) return refuse(CLEAR_REFUSED.unknown);
-  const { service } = entry;
-  if ([...o.session.observed].some(([n, e]) => n !== o.node && e.service === service && e.transition)) return refuse(CLEAR_REFUSED.cohort);
-
-  // The node's own status: never the candidate; the journal's pair running and ready, or no agent for a first install.
-  const r = await o.local(o.node).catch(() => undefined);
-  if (!r) return refuse(CLEAR_REFUSED.local);
-  if (same(r.current, expected.candidate) || same(r.previous, expected.candidate)) return refuse(CLEAR_REFUSED.switched);
-  let local: SwitchClearance["local"];
-  if (entry.deployed) {
-    if (!r.ok || r.current?.active !== true || !same(r.current, entry.deployed)) return refuse(CLEAR_REFUSED.prior);
-    local = { version: entry.deployed.version, configHash: entry.deployed.configHash };
-  } else {
-    if (r.current || r.previous || !(r.ok || (entry.retained === true && retentionPending(r)))) return refuse(CLEAR_REFUSED.absent);
-    local = "absent";
+  const nodes = [...o.session.observed].filter(([, e]) => e.service === o.service && !retainedOnly(e));
+  // What each node runs, against the journal's record: for the report only, never a gate.
+  const counts = { candidate: 0, recorded: 0, other: 0, absent: 0, unread: 0 };
+  for (const [node, entry] of nodes) {
+    const r = o.local ? await o.local(node).catch(() => undefined) : undefined;
+    if (!r || (!r.ok && !r.current)) counts.unread++;
+    else if (!r.current) counts.absent++;
+    else if (same(r.current, entry.transition?.candidate)) counts.candidate++;
+    else if (same(r.current, entry.deployed)) counts.recorded++;
+    else counts.other++;
   }
-
-  // A fresh Worker read, never a journal claim: that generation never activated.
-  const st = parseStatus(await o.status(service).catch(() => undefined));
-  if (!st) return refuse(CLEAR_REFUSED.worker);
-  if (st.generation !== null && st.generation >= expected.generation) return refuse(CLEAR_REFUSED.activated);
-  const pending = (await o.session.journal.pending()).find((p) => p.service === service);
-  if (pending && (st.candidate !== null || st.generation !== pending.previous || st.activeHash !== pending.previousHash)) {
-    return refuse(CLEAR_REFUSED.pending);
-  }
-  const worker = { generation: st.generation, activeHash: st.activeHash,
-    candidate: st.candidate ? { generation: st.candidate.generation, hash: st.candidate.hash } : null };
-  const result = await o.session.clearSwitch({ node: o.node, expected, local, worker }).catch(() => "unknown" as const);
-  if (result === "cleared") return { outcome: "cleared", service };
-  return refuse(result === "not-cleared" ? CLEAR_REFUSED.journal : CLEAR_REFUSED.changed);
+  const st = o.status ? parseStatus(await o.status(o.service).catch(() => undefined)) : undefined;
+  const worker = st
+    ? `Worker: active generation ${st.generation ?? "none"}, ${st.candidate ? `generation ${st.candidate.generation} prepared` : "no candidate"}`
+    : "Worker status not read";
+  const observed = `node status: ${counts.candidate} on the candidate, ${counts.recorded} on the recorded release, ${counts.other} on another, ` +
+    `${counts.absent} with no agent, ${counts.unread} not read; ${worker}`;
+  const r = await o.session.resetService(o.service, st ? { generation: st.generation, activeHash: st.activeHash } : undefined)
+    .catch(() => ({ result: "unknown" as const }));
+  if (r.result === "cleared") return { outcome: "cleared", nodes: nodes.length, observed, pending: r.pending };
+  return { outcome: "refused", reason: r.result === "unknown" ? CLEAR_REFUSED.changed : CLEAR_REFUSED[r.result], observed };
 }

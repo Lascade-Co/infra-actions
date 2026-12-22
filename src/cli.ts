@@ -13,9 +13,9 @@
 //   infra monitoring-bootstrap <infra-dir> [--dry-run] [--resume]   one-time, by a person on an operator machine,
 //                                           never CI: creates the monitoring Worker, its secrets and
 //                                           the start of Monitoring state (src/monitoring/bootstrap.ts)
-//   infra monitoring-clear-switch <infra-dir> --node <name> [--cloudflared <path>]   by a person on an operator
-//                                           machine, never CI: clears one node's unfinished switch when the node
-//                                           never switched (src/monitoring/clear-switch-cli.ts)
+//   infra monitoring-clear-switch <infra-dir> --service <name> [--cloudflared <path>]   by a person on an operator
+//                                           machine, never CI: resets one service so the next apply reinstalls
+//                                           every agent node of it (src/monitoring/clear-switch-cli.ts)
 //
 // Options:
 //   --out <file>   the detail report (markdown): the PR comment for check, the apply summary,

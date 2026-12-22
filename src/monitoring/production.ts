@@ -30,12 +30,12 @@ import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstruc
 import { CleanupError, type AgentApplyDeps, type ApplyEnrollment, type ApprovedAgentPlan, type FreshAgentAccess } from "./apply-agents.js";
 import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
-import { clearStuckSwitch, type ClearOutcome } from "./clear-switch.js";
+import { CLEAR_REFUSED, resetMonitoredService, type ClearOutcome } from "./clear-switch.js";
 import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
 import { withVerifiedAgent } from "./download.js";
 import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "./index.js";
-import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
+import { HEARTBEAT_DEADLINE_MS, type RemoteStatus } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
 import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
@@ -1024,55 +1024,55 @@ export async function resumeActivations(o: {
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */
-/** What monitoring-clear-switch reads, by environment only: the installer transport's and the operator read's own values. */
+/** What monitoring-clear-switch may read from the environment to report node and Worker status. Each is optional: without
+ * the SSH values the nodes are not read, without the read token the Worker is not; the reset goes ahead either way. */
 export const CLEAR_SWITCH_ENV = ["MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET",
   "MONITORING_OPERATOR_READ_TOKEN"] as const;
 export const CLEAR_SETUP = {
-  bootstrap: "Monitoring state has no bootstrap record: there is nothing to clear",
-  token: "MONITORING_OPERATOR_READ_TOKEN is not the bootstrapped operator read token",
-  origin: "account.monitoring.worker is not set",
   roster: "Monitoring state could not be opened (malformed, or a node enrolled in more than one service)",
-  host: "the node has no SSH hostname under the account's zones",
-  transport: "the installer SSH transport could not be set up (check the SSH and Access values and the cloudflared path)",
 } as const;
 
 /**
- * infra monitoring-clear-switch, after its inputs are loaded: a person-run clearance of one node's unfinished switch
- * (clear-switch.ts). Reads Monitoring state writable (the journal's own CAS fences any concurrent apply), the node's own
- * status over the installer's SSH transport (pinned host keys, through Access) and the Worker's operator status with the
- * bootstrapped read token. Writes only that node's journal entry, in one CAS. Never the Worker, never another node.
+ * infra monitoring-clear-switch, after its inputs are loaded: a person-run reset of one whole service (clear-switch.ts).
+ * Opens the journals alone (no droplet read), reads the service's nodes over the installer's SSH transport and the
+ * Worker's operator status where their values are given (report only), then writes that service's journal in one CAS.
+ * Never the Worker, never another service, never a node.
  */
-export async function runSwitchClearance(o: { node: string; account: AccountConfig; state: StateBranch; fetch: FetchFn; secrets: Secrets;
+export async function runServiceReset(o: { service: string; account: AccountConfig; state: StateBranch; fetch: FetchFn; secrets: Secrets;
   remote?: (options: SshRemoteOptions) => SshRemote; cloudflaredPath?: string }): Promise<ClearOutcome> {
-  const refuse = (reason: string): ClearOutcome => ({ outcome: "refused", reason });
-  const bootstrap = await readBootstrap(o.state);
-  if (!bootstrap) return refuse(CLEAR_SETUP.bootstrap);
-  const readToken = o.secrets.require("MONITORING_OPERATOR_READ_TOKEN");
-  if (sha256(readToken) !== bootstrap.operatorDigests.read) return refuse(CLEAR_SETUP.token);
-  const origin = monitoringWorkerOrigin(o.account);
-  if (!origin) return refuse(CLEAR_SETUP.origin);
-  // The journals alone: no droplet read is needed to find the node's service, and none is made.
   const roster = await journalRoster(o.state, { droplets: [] } as unknown as DesiredState).catch(() => undefined);
+  if (roster && !roster.some((r) => r.service === o.service)) return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" };
   let session: Awaited<ReturnType<typeof openRolloutJournal>>;
   try {
     if (!roster) throw new Error("roster");
     session = await openRolloutJournal(READ_ONLY_APPROVAL, roster.map((r) => ({ ...r, storage: rolloutStorage(o.state, r.service) })));
   } catch {
-    return refuse(CLEAR_SETUP.roster);
+    return { outcome: "refused", reason: CLEAR_SETUP.roster, observed: "nothing read" };
   }
-  const host = sshHost(o.node, o.account.cloudflare.zones);
-  if (!host) return refuse(CLEAR_SETUP.host);
-  let remote: SshRemote;
-  try {
-    remote = (o.remote ?? createSshRemote)({ targets: new Map([[o.node, host]]), knownHosts: o.secrets.require("MONITORING_KNOWN_HOSTS"),
-      sshKey: o.secrets.require("MONITORING_SSH_KEY"), accessClientId: o.secrets.require("MONITORING_ACCESS_ID"),
-      accessClientSecret: o.secrets.require("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent,
-      ...(o.cloudflaredPath ? { cloudflaredPath: o.cloudflaredPath } : {}) });
-  } catch {
-    return refuse(CLEAR_SETUP.transport);
+  const has = (n: string) => o.secrets.has(n as Parameters<Secrets["has"]>[0]);
+  let local: ((node: string) => Promise<RemoteStatus>) | undefined;
+  if (["MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET"].every(has)) {
+    const targets = new Map<string, string>();
+    for (const [node, e] of session.observed) {
+      const host = e.service === o.service ? sshHost(node, o.account.cloudflare.zones) : undefined;
+      if (host) targets.set(node, host);
+    }
+    try {
+      const remote = (o.remote ?? createSshRemote)({ targets, knownHosts: o.secrets.require("MONITORING_KNOWN_HOSTS"),
+        sshKey: o.secrets.require("MONITORING_SSH_KEY"), accessClientId: o.secrets.require("MONITORING_ACCESS_ID"),
+        accessClientSecret: o.secrets.require("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent,
+        ...(o.cloudflaredPath ? { cloudflaredPath: o.cloudflaredPath } : {}) });
+      local = (node) => remote.run(node, "status", {});
+    } catch { /* report the nodes as not read */ }
   }
-  return clearStuckSwitch({ node: o.node, session, local: (node) => remote.run(node, "status", {}),
-    status: operatorStatus({ origin, readToken, fetch: o.fetch }) });
+  let status: ((service: string) => Promise<unknown>) | undefined;
+  const origin = monitoringWorkerOrigin(o.account);
+  if (origin && has("MONITORING_OPERATOR_READ_TOKEN")) {
+    const readToken = o.secrets.require("MONITORING_OPERATOR_READ_TOKEN");
+    const bootstrap = await readBootstrap(o.state).catch(() => undefined);
+    if (bootstrap && sha256(readToken) === bootstrap.operatorDigests.read) status = operatorStatus({ origin, readToken, fetch: o.fetch });
+  }
+  return resetMonitoredService({ service: o.service, session, ...(local ? { local } : {}), ...(status ? { status } : {}) });
 }
 
 export const SSH_USER = "ubuntu";

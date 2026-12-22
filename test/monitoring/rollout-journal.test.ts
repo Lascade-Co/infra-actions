@@ -668,87 +668,87 @@ describe("service rollout journal", () => {
 
   const upgrade = { ...member(service, "3", 8).expected, startedAt: 150 };
   /** The Worker read the clearance is checked against: committed generation 7 active, nothing activated since. */
-  const notActivated = { generation: 7, activeHash: activation.hash, candidate: { generation: 8, hash: next.hash } };
+  
+  describe("resetService: a person-run reset of a whole service for a fresh reinstall", () => {
+    const fresh = { ...base, credentialGeneration: 3, reinstall: true };
 
-  describe("clearSwitch: a person-run clearance of a switch the node never made", () => {
-    it("clears an upgrade whose node still runs its journaled pair, back to the entry before the switch", async () => {
-      const storage = local(), writer = await committed(storage);
-      await writer.inventory.save(service, { ...a.entry, transition: upgrade });
-      const person = await open(storage, otherSha);
-      expect(await person.clearSwitch({ node: service, expected: upgrade, local: a.entry.deployed, worker: notActivated })).toBe("cleared");
-      const after = await open(storage, otherSha);
-      expect(after.observed.get(service)).toEqual(a.entry);
-      expect(after.observed.get(sibling)).toEqual(b.entry);
-      expect(after.committed.get(service)).toBe(activation.hash);
-      // Any approval may switch the service again: nothing of the cleared switch is left to own.
-      await after.inventory.save(service, { ...a.entry, transition: upgrade });
-    });
-
-    it("clears a first install whose node has no agent, leaving the bare enrollment a fresh install starts from", async () => {
-      const storage = local(), writer = await open(storage);
-      await writer.inventory.save(service, attempt(a));
-      const person = await open(storage, otherSha);
-      expect(await person.clearSwitch({ node: service, expected: a.expected, local: "absent",
-        worker: { generation: null, activeHash: null, candidate: { generation: 7, hash: activation.hash } } })).toBe("cleared");
-      expect((await open(storage, otherSha)).observed.get(service)).toEqual(base);
-    });
-
-    it("keeps an opt-out recorded over the switch, so the removal can go ahead", async () => {
-      const storage = local(), writer = await open(storage);
-      await writer.inventory.save(service, attempt(a));
-      await (await open(storage, otherSha)).inventory.save(service, { ...attempt(a), tombstone: true });
-      const person = await open(storage, otherSha);
-      expect(await person.clearSwitch({ node: service, expected: a.expected, local: "absent", worker: { generation: null, activeHash: null, candidate: null } }))
-        .toBe("cleared");
-      expect((await open(storage, otherSha)).observed.get(service)).toEqual({ ...base, tombstone: true });
-    });
-
-    it("clears an orphaned pending row only when the Worker withdrew its candidate and serves the predecessor", async () => {
+    it("clears a half-switched cohort and its pending row in one write: every member a bare enrollment on a new credential generation", async () => {
       const storage = local(), writer = await committed(storage);
       await writer.inventory.save(service, { ...a.entry, transition: upgrade });
       await writer.journal.begin(next);
-      const input = { node: service, expected: upgrade, local: a.entry.deployed };
-      // Still prepared: a lost activation could land, so the row stays.
-      expect(await (await open(storage, otherSha)).clearSwitch({ ...input, worker: notActivated })).not.toBe("cleared");
-      const restored = { generation: 7, activeHash: activation.hash, candidate: null };
-      expect(await (await open(storage, otherSha)).clearSwitch({ ...input, worker: restored })).toBe("cleared");
+      const person = await open(storage, otherSha);
+      const before = (await open(storage)).observed;
+      expect(before.get(sibling)?.transition).toBeUndefined();
+      expect(await person.resetService(service, { generation: 7, activeHash: activation.hash })).toEqual({ result: "cleared", pending: "cleared" });
       const after = await open(storage, otherSha);
+      expect(after.observed.get(service)).toEqual(fresh);
+      expect(after.observed.get(sibling)).toEqual(fresh);
       expect(await after.journal.pending()).toEqual([]);
-      expect(after.observed.get(service)).toEqual(a.entry);
-      // The cleared slot is fenced like any cleared activation.
+      // The committed activation stays; the cleared row is fenced like any cleared activation.
+      expect(after.committed.get(service)).toBe(activation.hash);
       await expect(after.journal.begin({ ...next, approvedSha: otherSha, hash: "e".repeat(64) })).rejects.toThrow();
+      // Any approval may install the service again.
+      await after.inventory.save(service, { ...fresh, transition: { ...upgrade, generation: 9 } });
     });
 
-    it("refuses, changing nothing, on any failed proof", async () => {
-      const storage = local(), writer = await committed(storage);
-      const stuck = { ...a.entry, transition: upgrade };
-      await writer.inventory.save(service, stuck);
-      const ok = { node: service, expected: upgrade, local: a.entry.deployed as typeof a.entry.deployed | "absent", worker: notActivated };
-      const bad = [
-        { ...ok, node: sibling }, // no unfinished switch
-        { ...ok, expected: { ...upgrade, startedAt: 151 } }, // not the switch the proofs were read against
-        { ...ok, local: upgrade.candidate }, // the node runs its candidate: the automatic resume settles it
-        { ...ok, local: b.entry.deployed }, // some other pair
-        { ...ok, local: "absent" as const }, // an upgrade's node with no agent is not its old release
-        { ...ok, worker: { ...notActivated, generation: 8, activeHash: next.hash, candidate: null } }, // the Worker activated it
-        { ...ok, worker: { ...notActivated, generation: 9 } }, // a later generation active: never proven not activated
-      ];
-      for (const input of bad) expect(await (await open(storage, otherSha)).clearSwitch(input)).not.toBe("cleared");
-      expect((await open(storage)).observed.get(service)).toEqual(stuck);
-    });
-
-    it("refuses while another member's switch would remain (a half-switched cohort), and on an unknown entry", async () => {
-      const storage = local(), writer = await committed(storage);
-      const other = { ...upgrade, candidate: member(sibling, "4").expected.candidate };
+    it("records a pending activation the Worker serves as committed, and keeps one when the Worker was not read", async () => {
+      const landed = local(), writer = await committed(landed);
       await writer.inventory.save(service, { ...a.entry, transition: upgrade });
-      await writer.inventory.save(sibling, { ...b.entry, transition: other });
-      const input = { node: service, expected: upgrade, local: a.entry.deployed, worker: notActivated };
-      expect(await (await open(storage, otherSha)).clearSwitch(input)).not.toBe("cleared");
-      const unknownStore = local(), first = await open(unknownStore);
+      await writer.journal.begin(next);
+      expect(await (await open(landed, otherSha)).resetService(service, { generation: 8, activeHash: next.hash }))
+        .toEqual({ result: "cleared", pending: "committed" });
+      const after = await open(landed, otherSha);
+      expect(await after.journal.pending()).toEqual([]);
+      expect(after.committed.get(service)).toBe(next.hash);
+      expect(after.observed.get(service)).toEqual(fresh);
+
+      const unread = local(), w2 = await committed(unread);
+      await w2.inventory.save(service, { ...a.entry, transition: upgrade });
+      await w2.journal.begin(next);
+      expect(await (await open(unread, otherSha)).resetService(service)).toEqual({ result: "cleared", pending: "kept" });
+      const kept = await open(unread, otherSha);
+      expect(await kept.journal.pending()).toEqual([next]);
+      expect(kept.observed.get(service)).toEqual(fresh);
+      // Run again once the Worker can be read: the row goes as the Worker says.
+      expect(await kept.resetService(service, { generation: 7, activeHash: activation.hash })).toEqual({ result: "cleared", pending: "cleared" });
+      expect(await (await open(unread, otherSha)).journal.pending()).toEqual([]);
+    });
+
+    it("clears an entry unknown after an unverified rollback, and its recovery fence", async () => {
+      const storage = local(), first = await open(storage);
       await first.inventory.save(service, attempt(a));
       await first.inventory.save(service, { ...attempt(a), unknown: true });
-      expect(await (await open(unknownStore, otherSha)).clearSwitch({ node: service, expected: a.expected, local: "absent",
-        worker: { generation: null, activeHash: null, candidate: null } })).not.toBe("cleared");
+      expect(await (await open(storage, otherSha)).resetService(service)).toEqual({ result: "cleared", pending: "none" });
+      expect((await open(storage, otherSha)).observed.get(service)).toEqual(fresh);
+    });
+
+    it("keeps a finished retained-data marker as it is", async () => {
+      const storage = local(), writer = await committed(storage);
+      const marker = { ...base, cleanup: "retained" as const, retained: true };
+      const s = JSON.parse(JSON.stringify(await storage.transaction(async (tx) => tx.get("rollout-v1"))));
+      s.agents[sibling] = marker;
+      await storage.transaction(async (tx) => { await tx.put("rollout-v1", s); });
+      void writer;
+      expect(await (await open(storage, otherSha)).resetService(service)).toEqual({ result: "cleared", pending: "none" });
+      const after = await open(storage, otherSha);
+      expect(after.observed.get(service)).toEqual(fresh);
+      expect(after.observed.get(sibling)).toEqual(marker);
+    });
+
+    it.each([
+      ["a removal in progress (an opt-out recorded, its cleanup not finished)", "removal"],
+      ["a service with no agent in Monitoring state", "empty"],
+      ["a service outside Monitoring state", "empty"],
+    ] as const)("refuses, changing nothing, for %s", async (name, outcome) => {
+      const storage = local();
+      if (name.startsWith("a removal")) {
+        const writer = await committed(storage);
+        await writer.inventory.save(sibling, { ...b.entry, tombstone: true });
+      }
+      const snapshot = await storage.transaction(async (tx) => structuredClone(await tx.get("rollout-v1")));
+      const person = await open(storage, otherSha);
+      expect(await person.resetService(name.includes("outside") ? retired : service)).toEqual({ result: outcome });
+      expect(await storage.transaction(async (tx) => tx.get("rollout-v1"))).toEqual(snapshot);
     });
 
     it("refuses on a CAS conflict: another run wrote the journal since this session read it", async () => {
@@ -756,8 +756,8 @@ describe("service rollout journal", () => {
       await writer.inventory.save(service, { ...a.entry, transition: upgrade });
       const person = await open(storage, otherSha);
       await (await open(storage, otherSha)).inventory.save(service, { ...a.entry, transition: upgrade, tombstone: true });
-      expect(await person.clearSwitch({ node: service, expected: upgrade, local: a.entry.deployed, worker: notActivated })).toBe("unknown");
-      expect((await open(storage)).observed.get(service)?.transition).toEqual(upgrade);
+      expect(await person.resetService(service)).toEqual({ result: "unknown" });
+      expect((await open(storage)).observed.get(service)).toEqual({ ...a.entry, transition: upgrade, tombstone: true });
     });
   });
 

@@ -19,7 +19,7 @@ import { installerFile, readInstallerRecords, type InstallerRecord } from "../..
 import { resolveMonitoring } from "../../src/monitoring/resolve.js";
 import {
   APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
-  CLEAR_SETUP, runSwitchClearance, WORKER_BUNDLE_INPUT, type ApplierSeams,
+  runServiceReset, WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
 import { createMonitoringProvider, notConfigured, RESTORED } from "../../src/monitoring/index.js";
@@ -1351,7 +1351,8 @@ describe("the production applier", () => {
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
-    const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "" };
+    const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
+      onStatus: undefined as (() => void) | undefined };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1408,7 +1409,7 @@ describe("the production applier", () => {
         if ((operation === "install" || operation === "upgrade") && control.cancelInstallOf === node) control.dead = true;
         if (control.dead) throw new Error("cancelled");
         events.push(`ssh ${operation} ${node}`);
-        if (operation === "status") return { ok: true, current: running.get(node)?.state };
+        if (operation === "status") { control.onStatus?.(); return { ok: true, current: running.get(node)?.state }; }
         if (operation === "remove") { running.delete(node); return retained; }
         if (operation !== "install" && operation !== "upgrade") return forbid(`unexpected ${operation}`)();
         // The node's install fails cleanly before it switches: the run compensates itself.
@@ -1521,10 +1522,10 @@ describe("the production applier", () => {
       for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
     };
     /** A person's monitoring-clear-switch run for one node, over these same edges (the operator's own machine). */
-    const clear = async (node: string, infra = head(), vars: Record<string, string> = {}) => {
+    const clear = async (service: string, infra = head(), vars: Record<string, string> = {}) => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
-      return runSwitchClearance({ node, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote });
+      return runServiceReset({ service, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote });
     };
     return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear };
   }
@@ -2283,145 +2284,7 @@ describe("the production applier", () => {
       });
     });
 
-    it("a person clears a first install a cancel left (the pilot's shape): the next plan installs afresh and the apply ends green", async () => {
-      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        const infra = head([W1]);
-        h.control.cancelInstallOf = shop;
-        await h.planApply(sha, infra, head([shop, W1]));
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        expect((await journalOf(h))!.agents[shop]!.transition).toMatchObject({ generation: 1 });
-        h.events.length = 0;
-        // Nothing apply does clears it: the person runs the clearance for that node.
-        const commits = h.state.commits.length;
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
-        // Only the node's own status and one journal write; the Worker is read, never written.
-        expect(h.events).toEqual([`ssh status ${shop}`]);
-        expect(h.state.commits.slice(commits)).toEqual([[`rollout/${shop}.json`]]);
-        const cleared = (await journalOf(h))! as Record<string, unknown> & { agents: Record<string, { transition?: unknown }> };
-        expect(cleared.agents[shop]!.transition).toBeUndefined();
-        expect(cleared["transitionSha"]).toBeUndefined();
-        expect(await c.status(shop)).toMatchObject({ generation: null, candidate: { generation: 1 } });
-        // Done twice, the second finds nothing to clear.
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.noSwitch });
-        // The next commit's plan schedules the install afresh; its apply reuses or replaces the prepared candidate.
-        const check = await h.planApply(sha2, infra, infra, { mode: "check" });
-        expect(changeRows(check.plan.ops)).toEqual([[shop, "create"]]);
-        const again = await h.planApply(sha2, infra, infra);
-        expect(again.result!.failed).toEqual([]);
-        expect(again.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
-        // The prepared candidate was reused: generation 1 activated, no new generation.
-        expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: 1, candidate: null });
-        const after = await h.planApply(sha2, infra, infra, { mode: "check" });
-        expect(triggers(after.plan.ops)).toEqual([]);
-        expect(held(after.plan.ops)).toEqual([]);
-        expect(h.unexpected).toEqual([]);
-      });
-    });
-
-    it("a person clears an upgrade a cancel left: the node still runs its old release; the next plan upgrades afresh", async () => {
-      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        const base = head([W1]);
-        expect((await h.planApply(sha, base, head([shop, W1]))).result!.failed).toEqual([]);
-        const committed = structuredClone((await journalOf(h))!.agents[shop]);
-        const infra = head([W1]);
-        infra.agentReleases["1.2.4"] = { version: "1.2.4", sha256: { "linux-amd64": "d".repeat(64) } };
-        infra.account.monitoring = { ...infra.account.monitoring!, agent: { version: "1.2.4" } };
-        h.control.cancelInstallOf = shop;
-        await h.planApply(sha2, infra, base);
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        expect((await journalOf(h))!.agents[shop]!.transition).toMatchObject({ generation: 2 });
-        expect(h.running.get(shop)!.state.version).toBe("1.2.3");
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
-        expect((await journalOf(h))!.agents[shop]).toEqual(committed);
-        const sha3 = "f".repeat(40);
-        const check = await h.planApply(sha3, infra, infra, { mode: "check" });
-        expect(changeRows(check.plan.ops)).toEqual([[shop, "update"]]);
-        const again = await h.planApply(sha3, infra, infra);
-        expect(again.result!.failed).toEqual([]);
-        expect(h.running.get(shop)!.state.version).toBe("1.2.4");
-        expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
-        expect(h.unexpected).toEqual([]);
-      });
-    });
-
-    it("a person clears a never-switched node whose candidate the Worker withdrew (\"does not hold its candidate prepared\"); the next apply installs it", async () => {
-      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        const infra = head([W1]);
-        h.control.cancelInstallOf = shop;
-        await h.planApply(sha, infra, head([shop, W1]));
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        const restore = await c.mf.dispatchFetch("https://monitor.example.test/v1/config", { method: "PUT",
-          headers: { authorization: `Bearer ${write}`, "content-type": "application/json" },
-          body: JSON.stringify({ v: 1, service: shop, generation: 1, action: "restore" }) });
-        expect(restore.status).toBe(200);
-        const stuck = await h.planApply(sha2, infra, infra);
-        expect(stuck.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("the Worker does not hold its candidate prepared")]);
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
-        expect((await journalOf(h))!.agents[shop]!.transition).toBeUndefined();
-        // The next plan schedules the install afresh, as after an in-run compensation, and its apply installs it on a new
-        // generation (the withdrawn slot's binding leaves with it).
-        const check = await h.planApply(sha2, infra, infra, { mode: "check" });
-        expect(changeRows(check.plan.ops)).toEqual([[shop, "create"]]);
-        const again = await h.planApply(sha2, infra, infra);
-        expect(again.result!.failed).toEqual([]);
-        expect(again.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
-        expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
-        expect((await journalOf(h))!.agents[shop]!.transition).toBeUndefined();
-        expect(h.unexpected).toEqual([]);
-      });
-    });
-
-    it.each([
-      ["a first install, then a commit with another agent release: green on a new generation", "first", "release", 2],
-      ["an upgrade, then a commit with a third release: green on a new generation", "upgrade", "release", 3],
-      ["a first install, then a commit adding a member (the node's own config unchanged): green on a new generation", "first", "joins", 2],
-    ] as const)("after a person clears %s", async (_name, path, change, generation) => {
-      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        const release = (infra: InfraConfig, version: string) => {
-          infra.agentReleases[version] = { version, sha256: { "linux-amd64": "d".repeat(64) } };
-          infra.account.monitoring = { ...infra.account.monitoring!, agent: { version } };
-          return infra;
-        };
-        let infra = head([W1]);
-        if (path === "upgrade") {
-          expect((await h.planApply(sha, infra, head([shop, W1]))).result!.failed).toEqual([]);
-          const up = release(head([W1]), "1.2.4");
-          h.control.cancelInstallOf = shop;
-          await h.planApply(sha2, up, infra);
-          infra = up;
-        } else {
-          h.control.cancelInstallOf = shop;
-          await h.planApply(sha, infra, head([shop, W1]));
-        }
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
-        // The Worker still holds the cleared switch's candidate prepared; the next commit's apply replaces it.
-        expect(await c.status(shop)).toMatchObject({ candidate: { generation: path === "upgrade" ? 2 : 1 } });
-        const next = change === "joins" ? head() : release(path === "upgrade" ? release(head([W1]), "1.2.4") : head([W1]), "1.2.5");
-        const again = await h.planApply("f".repeat(40), next, infra);
-        expect(again.result!.failed).toEqual([]);
-        expect(await c.status(shop)).toMatchObject({ generation, candidate: null });
-        if (change === "joins") {
-          // shop's verifier was bound in the replaced candidate's slot; the new generation binds the same one.
-          expect(again.result!.applied.map((op) => op.key)).toEqual([shop, W1]);
-          expect(h.running.get(shop)!.state.version).toBe("1.2.3");
-        } else {
-          expect(again.result!.applied.map((op) => op.key)).toEqual([shop]);
-          expect(h.running.get(shop)!.state.version).toBe("1.2.5");
-        }
-        expect(h.unexpected).toEqual([]);
-      });
-    });
-
-    it("a person clears a never-switched upgrade whose candidate the Worker withdrew; the next apply upgrades on a new generation", async () => {
+    it("after a failed upgrade compensates in-run, the next apply upgrades the node on a new generation", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         const base = head([W1]);
@@ -2429,114 +2292,206 @@ describe("the production applier", () => {
         const infra = head([W1]);
         infra.agentReleases["1.2.4"] = { version: "1.2.4", sha256: { "linux-amd64": "d".repeat(64) } };
         infra.account.monitoring = { ...infra.account.monitoring!, agent: { version: "1.2.4" } };
-        h.control.cancelInstallOf = shop;
-        await h.planApply(sha2, infra, base);
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        const restore = await c.mf.dispatchFetch("https://monitor.example.test/v1/config", { method: "PUT",
-          headers: { authorization: `Bearer ${write}`, "content-type": "application/json" },
-          body: JSON.stringify({ v: 1, service: shop, generation: 2, action: "restore" }) });
-        expect(restore.status).toBe(200);
-        expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
-        const sha3 = "f".repeat(40);
-        const stuck = await h.planApply(sha3, infra, infra);
-        expect(stuck.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("the Worker does not hold its candidate prepared")]);
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
-        expect(h.running.get(shop)!.state.version).toBe("1.2.3");
-        const check = await h.planApply(sha3, infra, infra, { mode: "check" });
-        expect(changeRows(check.plan.ops)).toEqual([[shop, "update"]]);
-        const again = await h.planApply(sha3, infra, infra);
+        h.control.failInstallOf = shop;
+        const first = await h.planApply(sha2, infra, base);
+        h.control.failInstallOf = "";
+        expect(first.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("prior pair verified")]);
+        expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: 2, candidate: null });
+        const again = await h.planApply("f".repeat(40), infra, infra);
         expect(again.result!.failed).toEqual([]);
-        expect(again.result!.applied.map((op) => op.key)).toEqual([shop]);
         expect(h.running.get(shop)!.state.version).toBe("1.2.4");
         expect(await c.status(shop)).toMatchObject({ generation: 3, candidate: null });
         expect(h.unexpected).toEqual([]);
       });
     });
 
-    it("a person clears a two-node first install cancelled at its first member (the second never began): the next apply installs both", async () => {
+    /** Each state a person resets with monitoring-clear-switch; all of them stop every later apply of the service. */
+    type Harness = Awaited<ReturnType<typeof harness>>;
+    const release = (infra: InfraConfig, version: string) => {
+      infra.agentReleases[version] = { version, sha256: { "linux-amd64": "d".repeat(64) } };
+      infra.account.monitoring = { ...infra.account.monitoring!, agent: { version } };
+      return infra;
+    };
+    const withdraw = async (c: Client, generation: number) => {
+      const r = await c.mf.dispatchFetch("https://monitor.example.test/v1/config", { method: "PUT",
+        headers: { authorization: `Bearer ${write}`, "content-type": "application/json" },
+        body: JSON.stringify({ v: 1, service: shop, generation, action: "restore" }) });
+      expect(r.status).toBe(200);
+    };
+    const cancelAt = async (h: Harness, node: string, run: () => Promise<unknown>) => {
+      h.control.cancelInstallOf = node;
+      await run();
+      h.control.dead = false;
+      h.control.cancelInstallOf = "";
+    };
+    const edit = (h: Harness, change: (j: { agents: Record<string, Record<string, unknown>> }) => void) => {
+      const path = `rollout/${shop}.json`, j = JSON.parse(h.state.files.get(path)!);
+      change(j);
+      h.state.files.set(path, JSON.stringify(j));
+    };
+    const stuck: Record<string, { own?: string[]; names: string[]; make: (h: Harness, c: Client) => Promise<InfraConfig>; stuckWith: string | RegExp }> = {
+      "a half-switched cohort (one member switched, the next cancelled during its install)": {
+        names: [shop, W1],
+        make: async (h) => { await cancelAt(h, W1, () => h.planApply(sha, head(), head([shop, W1]))); return head(); },
+        stuckWith: `${W1} has no heartbeat of its candidate`,
+      },
+      "a switch that predates its candidate": {
+        names: [shop],
+        make: async (h) => {
+          const infra = head([W1]);
+          h.state.beforeCommit = (staged) => {
+            const t = staged.get(`rollout/${shop}.json`);
+            if (t && JSON.parse(t).pending) { h.control.dead = true; throw new Error("cancelled"); }
+          };
+          await h.planApply(sha, infra, head([shop, W1]));
+          delete h.state.beforeCommit;
+          h.control.dead = false;
+          edit(h, (j) => { (j.agents[shop]!.transition as { startedAt: number }).startedAt = 0; });
+          return infra;
+        },
+        stuckWith: "a member's switch predates its candidate",
+      },
+      "an entry unknown after an unverified rollback": {
+        names: [shop],
+        make: async (h) => {
+          const infra = head([W1]);
+          await cancelAt(h, shop, () => h.planApply(sha, infra, head([shop, W1])));
+          edit(h, (j) => { j.agents[shop]!.unknown = true; });
+          return infra;
+        },
+        stuckWith: /unknown after an unverified rollback/,
+      },
+      "a first install whose candidate the Worker no longer holds": {
+        names: [shop],
+        make: async (h, c) => {
+          const infra = head([W1]);
+          await cancelAt(h, shop, () => h.planApply(sha, infra, head([shop, W1])));
+          await withdraw(c, 1);
+          return infra;
+        },
+        stuckWith: "the Worker does not hold its candidate prepared",
+      },
+      "an upgrade whose withdrawn candidate the node never switched to": {
+        names: [shop],
+        make: async (h, c) => {
+          const base = head([W1]);
+          expect((await h.planApply(sha, base, head([shop, W1]))).result!.failed).toEqual([]);
+          const infra = release(head([W1]), "1.2.4");
+          await cancelAt(h, shop, () => h.planApply(sha2, infra, base));
+          await withdraw(c, 2);
+          return infra;
+        },
+        stuckWith: "the Worker does not hold its candidate prepared",
+      },
+      "an upgrade whose activation landed and was never journaled (the Worker serves it)": {
+        names: [shop],
+        make: async (h) => {
+          const base = head([W1]);
+          expect((await h.planApply(sha, base, head([shop, W1]))).result!.failed).toEqual([]);
+          const infra = release(head([W1]), "1.2.4");
+          h.state.beforeCommit = (staged) => {
+            const t = staged.get(`rollout/${shop}.json`);
+            if (t && JSON.parse(t).committed?.generation === 2) throw new Error("cancelled");
+          };
+          await h.planApply(sha2, infra, base);
+          delete h.state.beforeCommit;
+          return infra;
+        },
+        // Not stuck: apply would settle it on the agents' evidence. A person may still reset it.
+        stuckWith: "",
+      },
+      "a two-service account, the other service installed (left untouched)": {
+        own: [W1], names: [shop],
+        make: async (h) => {
+          const own = { own: [W1] };
+          await cancelAt(h, shop, () => h.planApply(sha, head([], own), head([shop, W1], own)));
+          return head([], own);
+        },
+        stuckWith: `${shop} has no heartbeat of its candidate`,
+      },
+    };
+
+    it.each(Object.keys(stuck))("a person resets the whole service after %s: the next apply reinstalls every node with new credentials and activates", async (name) => {
+      const { own = [], names, make, stuckWith } = stuck[name]!;
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        h.control.cancelInstallOf = shop;
-        await h.planApply(sha, head(), head([shop, W1]));
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        const stopped = (await journalOf(h))!;
-        expect(stopped.agents[shop]!.transition).toMatchObject({ generation: 1 });
-        expect(stopped.agents[W1]).toBeUndefined();
-        expect(await h.clear(W1)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.noSwitch });
-        expect(await h.clear(shop)).toEqual({ outcome: "cleared", service: shop });
-        const check = await h.planApply(sha2, head(), head(), { mode: "check" });
-        expect(changeRows(check.plan.ops)).toEqual([[shop, "create"], [W1, "create"]]);
-        const again = await h.planApply(sha2, head(), head());
+        const h = await harness(c, { own });
+        const infra = await make(h, c);
+        const sha3 = "f".repeat(40), sha4 = "e".repeat(40);
+        // Stuck: every later apply of the service fails or holds, and none of them clears it.
+        if (stuckWith) {
+          const before = await h.planApply(sha3, infra, infra);
+          const reasons = [...(before.result?.failed.map((f) => f.error) ?? []), ...before.plan.ops.map((op) => (op as { reason?: string }).reason ?? "")];
+          expect(reasons.some((r) => typeof stuckWith === "string" ? r.includes(stuckWith) : stuckWith.test(r))).toBe(true);
+        } else expect((await journalOf(h))!.pending).toMatchObject({ generation: 2 });
+        const otherFile = own.length ? h.state.files.get(`rollout/${W1}.json`) : undefined;
+        const running = new Map([...h.running].map(([n, r]) => [n, structuredClone(r.state)]));
+        const commits = h.state.commits.length;
+        h.events.length = 0;
+
+        const out = await h.clear(shop, infra);
+        expect(out).toMatchObject({ outcome: "cleared", nodes: names.length, ...(stuckWith ? {} : { pending: "committed" }) });
+        // The nodes and the Worker were read for the report; one journal write; the Worker and other services untouched.
+        expect(h.events).toEqual(names.map((n) => `ssh status ${n}`));
+        expect(h.state.commits.slice(commits)).toEqual([[`rollout/${shop}.json`]]);
+        if (own.length) expect(h.state.files.get(`rollout/${W1}.json`)).toBe(otherFile);
+        const cleared = (await journalOf(h))! as unknown as { agents: Record<string, Record<string, unknown>>; pending?: unknown; transitionSha?: unknown };
+        for (const n of names) expect(cleared.agents[n]).toEqual({ managed: true, service: shop, credentialGeneration: 1, reinstall: true });
+        expect(cleared.pending).toBeUndefined();
+        expect(cleared.transitionSha).toBeUndefined();
+
+        // The next plan installs every node of the service afresh; its apply reinstalls them, with new credentials, and
+        // activates a new Worker generation on their normal evidence. Nothing is held, nothing is "unchanged".
+        const check = await h.planApply(sha4, infra, infra, { mode: "check" });
+        expect(changeRows(check.plan.ops).filter(([k]) => names.includes(k as string))).toEqual(names.map((n) => [n, "create"]));
+        expect(held(check.plan.ops)).toEqual([]);
+        h.events.length = 0;
+        const again = await h.planApply(sha4, infra, infra);
         expect(again.result!.failed).toEqual([]);
-        expect(again.result!.applied.map((op) => op.key)).toEqual([shop, W1]);
-        expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
+        expect(again.result!.applied.filter((op) => op.kind === "agent-installation").map((op) => op.key)).toEqual(names);
+        expect(h.events.filter((e) => e.startsWith("ssh install"))).toEqual(names.map((n) => `ssh install ${n}`));
+        expect(h.events).toContain("worker activate");
+        for (const n of names) {
+          expect(h.running.get(n)!.state.configHash).not.toBe(running.get(n)?.configHash);
+          const { version, configHash } = h.running.get(n)!.state;
+          expect((await journalOf(h))!.agents[n]).toMatchObject({ credentialGeneration: 1, deployed: { version, configHash } });
+          expect((await journalOf(h))!.agents[n]).not.toHaveProperty("reinstall");
+        }
+        expect(await c.status(shop)).toMatchObject({ generation: expect.any(Number), candidate: null });
+        const after = await h.planApply(sha4, infra, infra, { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);
       });
     });
 
-    it("refuses on a wrong operator read token, an unknown node or a node with no SSH hostname before any SSH or journal write", async () => {
+    it("refuses, changing nothing, a service with no agent in Monitoring state or one with a removal in progress", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
-        const infra = head([W1]);
-        h.control.cancelInstallOf = shop;
-        await h.planApply(sha, infra, head([shop, W1]));
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
+        expect(await h.clear(shop)).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.empty });
+        expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
+        edit(h, (j) => { j.agents[W1]!.tombstone = true; });
         const files = structuredClone([...h.state.files]);
-        h.events.length = 0;
-        expect(await h.clear(shop, infra, { MONITORING_OPERATOR_READ_TOKEN: "synthetic-other-read-token" }))
-          .toEqual({ outcome: "refused", reason: CLEAR_SETUP.token });
-        expect(await h.clear("worker-9.example.com", infra)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.noSwitch });
-        expect(await h.clear("localhost", infra)).toEqual({ outcome: "refused", reason: CLEAR_SETUP.host });
-        expect(h.events).toEqual([]);
+        expect(await h.clear(shop)).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.removal });
         expect([...h.state.files]).toEqual(files);
       });
     });
 
-    it("refuses a half-switched cohort, for either member, and changes nothing", async () => {
+    it("refuses on a CAS conflict: an apply wrote the service's journal after the reset read it", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
-        h.control.cancelInstallOf = W1;
-        await h.planApply(sha, head(), head([shop, W1]));
-        h.control.dead = false;
-        h.control.cancelInstallOf = "";
-        const files = structuredClone([...h.state.files]);
-        h.events.length = 0;
-        for (const node of [W1, shop]) expect(await h.clear(node)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.cohort });
-        expect(h.events).toEqual([]);
-        expect([...h.state.files]).toEqual(files);
-      });
-    });
-
-    it("refuses a node that did switch (it runs its candidate), pointing to the automatic resume, and changes nothing", async () => {
-      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        const infra = head([W1]);
-        // The run is cancelled after the node switched, before the activation was journaled.
-        h.state.beforeCommit = (staged) => {
-          const t = staged.get(`rollout/${shop}.json`);
-          if (t && JSON.parse(t).pending) { h.control.dead = true; throw new Error("cancelled"); }
+        await cancelAt(h, shop, () => h.planApply(sha, head([W1]), head([shop, W1])));
+        const path = `rollout/${shop}.json`;
+        // Between the reset's read and its write (while it reads the nodes), an apply writes the journal.
+        h.control.onStatus = () => {
+          h.control.onStatus = undefined;
+          const j = JSON.parse(h.state.files.get(path)!);
+          j.revision++;
+          h.state.files.set(path, JSON.stringify(j));
         };
-        await h.planApply(sha, infra, head([shop, W1]));
-        delete h.state.beforeCommit;
-        h.control.dead = false;
+        const commits = h.state.commits.length;
+        expect(await h.clear(shop, head([W1]))).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.changed });
+        expect(h.state.commits.length).toBe(commits);
         expect((await journalOf(h))!.agents[shop]!.transition).toMatchObject({ generation: 1 });
-        const files = structuredClone([...h.state.files]);
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.switched });
-        expect([...h.state.files]).toEqual(files);
-        // "A switch predates its candidate": the journaled switch time is earlier than the Worker's preparation. That
-        // row's members run the candidate (it is reached only once their evidence proves it), so it is refused the same way.
-        const path = `rollout/${shop}.json`, j = JSON.parse(h.state.files.get(path)!);
-        j.agents[shop].transition.startedAt = 0;
-        h.state.files.set(path, JSON.stringify(j));
-        const stuck = await h.planApply(sha2, infra, infra);
-        expect(stuck.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("a member's switch predates its candidate")]);
-        const before = structuredClone([...h.state.files]);
-        expect(await h.clear(shop, infra)).toEqual({ outcome: "refused", reason: CLEAR_REFUSED.switched });
-        expect([...h.state.files]).toEqual(before);
-        expect(h.unexpected).toEqual([]);
       });
     });
 

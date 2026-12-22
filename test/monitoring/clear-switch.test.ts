@@ -1,95 +1,73 @@
 import { readdir, readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { main } from "../../src/cli.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
-import { clearStuckSwitch, CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
+import { main } from "../../src/cli.js";
+import { CLEAR_REFUSED, resetMonitoredService } from "../../src/monitoring/clear-switch.js";
 import type { RemoteStatus } from "../../src/monitoring/installer.js";
-import type { SwitchClearance } from "../../src/monitoring/rollout-journal.js";
-import type { PendingActivation } from "../../src/monitoring/worker-deploy.js";
 
-const node = "worker-1.example.com", sibling = "worker-2.example.com", service = "shop.example.com";
+const node = "worker-1.example.com", sibling = "worker-2.example.com", service = "shop.example.com", other = "blog.example.com";
 const old = { version: "1.2.2", configHash: "b".repeat(64) };
 const candidate = { version: "1.2.3", configHash: "c".repeat(64) };
 const transition = { generation: 5, candidate, startedAt: 1_000 };
-const upgrade = (): ApplyEnrollment => ({ managed: true, service, credentialGeneration: 1, deployed: old,
-  ready: { ...old, bootId: "boot-1", active: true }, heartbeat: { ...old, bootId: "boot-1", at: 900, authenticated: true }, transition } as ApplyEnrollment);
-const firstInstall = (): ApplyEnrollment => ({ managed: true, service, credentialGeneration: 1, transition } as ApplyEnrollment);
-const worker = (over: Record<string, unknown> = {}) => ({ installed: true, generation: 4, highWater: 5, activeHash: "d".repeat(64),
-  candidate: { generation: 5, hash: "e".repeat(64), preparedAt: 500, heartbeats: {} }, ...over });
+const entry = (o: Partial<ApplyEnrollment> = {}, s = service) => ({ managed: true, service: s, credentialGeneration: 1, deployed: old, ...o }) as ApplyEnrollment;
+const worker = { installed: true, generation: 4, highWater: 5, activeHash: "d".repeat(64),
+  candidate: { generation: 5, hash: "e".repeat(64), preparedAt: 500, heartbeats: {} } };
 
-async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: RemoteStatus | "throws"; worker?: unknown; journal?: string;
-  pending?: PendingActivation[] } = {}) {
-  const asked: SwitchClearance[] = [];
-  const reads: string[] = [];
-  const out = await clearStuckSwitch({
-    node,
+async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: Record<string, RemoteStatus | "throws">; worker?: unknown;
+  journal?: "cleared" | "removal" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean } = {}) {
+  const asked: unknown[] = [], reads: string[] = [];
+  const out = await resetMonitoredService({
+    service,
     session: {
-      observed: new Map(Object.entries(o.entries ?? { [node]: upgrade() })),
-      journal: { pending: async () => o.pending ?? [] },
-      clearSwitch: async (input) => { asked.push(input); return (o.journal ?? "cleared") as "cleared"; },
+      observed: new Map(Object.entries(o.entries ?? { [node]: entry({ transition }), [sibling]: entry(), [other]: entry({}, other) })),
+      resetService: async (s, w) => {
+        asked.push([s, w]);
+        const result = o.journal ?? "cleared";
+        return result === "cleared" ? { result, pending: "none" as const } : { result };
+      },
     },
-    local: async (n) => {
-      reads.push(`ssh status ${n}`);
-      if (o.local === "throws") throw new Error("unreachable");
-      return o.local ?? { ok: true, current: { ...old, bootId: "boot-2", active: true } };
-    },
-    status: async (s) => { reads.push(`worker status ${s}`); return ("worker" in o ? o.worker : worker()) as Record<string, unknown> | undefined; },
+    ...(o.noLocal ? {} : { local: async (n: string) => {
+      reads.push(n);
+      const r = o.local?.[n];
+      if (r === "throws") throw new Error("unreachable");
+      return r ?? { ok: true, current: { ...old, bootId: "b", active: true } };
+    } }),
+    ...(o.noStatus ? {} : { status: async () => ("worker" in o ? o.worker : worker) }),
   });
   return { out, asked, reads };
 }
 
-describe("clearStuckSwitch: a person-run clearance, on the node's own status and a fresh Worker read", () => {
-  it("clears an upgrade whose node runs its journaled pair, on the exact switch and the fresh Worker read", async () => {
-    const { out, asked, reads } = await run();
-    expect(out).toEqual({ outcome: "cleared", service });
-    expect(reads).toEqual([`ssh status ${node}`, `worker status ${service}`]);
-    expect(asked).toEqual([{ node, expected: transition, local: old,
-      worker: { generation: 4, activeHash: "d".repeat(64), candidate: { generation: 5, hash: "e".repeat(64) } } }]);
-  });
-
-  it("clears a first install whose node has no agent at all", async () => {
-    const { out, asked } = await run({ entries: { [node]: firstInstall() }, local: { ok: true } });
-    expect(out).toEqual({ outcome: "cleared", service });
-    expect(asked[0]!.local).toBe("absent");
-  });
-
-  it("clears a first install over kept recordings (an earlier removal retained them)", async () => {
-    const { out } = await run({ entries: { [node]: { ...firstInstall(), retained: true } as ApplyEnrollment },
-      local: { ok: false, code: "failed", retention: "pending-manual" } as RemoteStatus });
-    expect(out).toEqual({ outcome: "cleared", service });
+describe("resetMonitoredService: a person-run reset of one whole service; the reads are reported, never a gate", () => {
+  it("resets the named service only, after reading each of its nodes and its Worker for the report", async () => {
+    const { out, asked, reads } = await run({ local: { [node]: { ok: true, current: { ...candidate, bootId: "b", active: true } } } });
+    expect(out).toEqual({ outcome: "cleared", nodes: 2, pending: "none", observed:
+      "node status: 1 on the candidate, 1 on the recorded release, 0 on another, 0 with no agent, 0 not read; Worker: active generation 4, generation 5 prepared" });
+    // The Worker's active slot goes to the journal, which decides only what becomes of a pending activation.
+    expect(asked).toEqual([[service, { generation: 4, activeHash: "d".repeat(64) }]]);
+    expect(reads).toEqual([node, sibling]);
   });
 
   it.each([
-    ["the node has no unfinished switch", { entries: { [node]: { ...upgrade(), transition: undefined } as ApplyEnrollment } }, CLEAR_REFUSED.noSwitch],
-    ["the node is not in Monitoring state", { entries: {} }, CLEAR_REFUSED.noSwitch],
-    ["the entry is unknown after an unverified rollback", { entries: { [node]: { ...upgrade(), unknown: true } as ApplyEnrollment } }, CLEAR_REFUSED.unknown],
-    ["another member's switch would remain (a half-switched cohort)",
-      { entries: { [node]: upgrade(), [sibling]: { ...upgrade(), transition } as ApplyEnrollment } }, CLEAR_REFUSED.cohort],
-    ["the node's status cannot be read", { local: "throws" as const }, CLEAR_REFUSED.local],
-    ["the node runs its candidate", { local: { ok: true, current: { ...candidate, bootId: "boot-2", active: true } } }, CLEAR_REFUSED.switched],
-    ["the node's candidate is installed but not ready", { local: { ok: false, code: "not-ready", current: { ...candidate, bootId: "b", active: false } } as RemoteStatus },
-      CLEAR_REFUSED.switched],
-    ["an upgrade's node runs another pair", { local: { ok: true, current: { ...old, configHash: "0".repeat(64), bootId: "b", active: true } } }, CLEAR_REFUSED.prior],
-    ["an upgrade's node is not ready", { local: { ok: false, code: "not-ready", current: { ...old, bootId: "b", active: false } } as RemoteStatus }, CLEAR_REFUSED.prior],
-    ["an upgrade's node has no agent", { local: { ok: true } }, CLEAR_REFUSED.prior],
-    ["a first install's node has an agent", { entries: { [node]: firstInstall() }, local: { ok: true, current: { ...old, bootId: "b", active: true } } },
-      CLEAR_REFUSED.absent],
-    ["a first install's node keeps a pair for rollback", { entries: { [node]: firstInstall() }, local: { ok: true, previous: old } }, CLEAR_REFUSED.absent],
-    ["the Worker status cannot be read", { worker: undefined }, CLEAR_REFUSED.worker],
-    ["the Worker activated the switch's generation", { worker: worker({ generation: 5, candidate: null }) }, CLEAR_REFUSED.activated],
-    ["a pending row's candidate is still prepared", { pending: [{ service, generation: 5, hash: "e".repeat(64), previous: 4, previousHash: "d".repeat(64),
-      approvedSha: "a".repeat(40) }] }, CLEAR_REFUSED.pending],
-    ["Monitoring state refuses the write", { journal: "not-cleared" }, CLEAR_REFUSED.journal],
-    ["Monitoring state changed since it was read (CAS), or the write failed", { journal: "unknown" }, CLEAR_REFUSED.changed],
-  ] as const)("refuses, changing nothing, when %s", async (_name, o, reason) => {
+    ["the nodes cannot be read", { local: { [node]: "throws" as const, [sibling]: { ok: false, code: "failed" } as RemoteStatus } }, "2 not read"],
+    ["the SSH transport is not set up", { noLocal: true }, "2 not read"],
+    ["the Worker cannot be read", { worker: undefined }, "Worker status not read"],
+    ["the Worker read token is not given", { noStatus: true }, "Worker status not read"],
+    ["a node is on another release and one has no agent", { local: { [node]: { ok: true, current: { ...old, configHash: "0".repeat(64), bootId: "b", active: true } },
+      [sibling]: { ok: true } } }, "1 on another, 1 with no agent"],
+  ] as const)("still resets when %s, and says so", async (_name, o, said) => {
     const { out, asked } = await run(o as never);
-    expect(out).toEqual({ outcome: "refused", reason });
-    if (reason !== CLEAR_REFUSED.journal && reason !== CLEAR_REFUSED.changed) expect(asked).toEqual([]);
+    expect(out).toMatchObject({ outcome: "cleared", nodes: 2, observed: expect.stringContaining(said) });
+    expect(asked).toHaveLength(1);
+    if (said === "Worker status not read") expect(asked[0]).toEqual([service, undefined]);
   });
 
-  it("reads nothing over SSH or from the Worker before the journal shows a switch to clear", async () => {
-    const { reads } = await run({ entries: {} });
-    expect(reads).toEqual([]);
+  it.each([
+    ["the service has no agent entry", "empty", CLEAR_REFUSED.empty],
+    ["a removal is in progress", "removal", CLEAR_REFUSED.removal],
+    ["Monitoring state changed since it was read (CAS), or the write failed", "unknown", CLEAR_REFUSED.changed],
+  ] as const)("refuses when %s", async (_name, journal, reason) => {
+    const { out } = await run({ journal });
+    expect(out).toMatchObject({ outcome: "refused", reason });
   });
 });
 
@@ -101,26 +79,25 @@ describe("infra monitoring-clear-switch: only a person's explicit request runs i
   };
 
   it.each([
-    ["no node named", ["infra-dir"]],
-    ["no infra checkout", ["--node", node]],
-    ["an unknown option", ["infra-dir", "--node", node, "--all"]],
-    ["a node option with no value", ["infra-dir", "--node"]],
+    ["no service named", ["infra-dir"]],
+    ["no infra checkout", ["--service", service]],
+    ["an unknown option", ["infra-dir", "--service", service, "--all"]], ["the old per-node option", ["infra-dir", "--node", node]],
+    ["a service option with no value", ["infra-dir", "--service"]],
   ])("refuses to run with %s: usage, exit 2, nothing read", async (_name, argv) => {
     const x = io();
     expect(await main(["monitoring-clear-switch", ...argv], x.io)).toBe(2);
-    expect(x.err.join("\n")).toContain("usage: infra monitoring-clear-switch <infra-dir> --node <name>");
+    expect(x.err.join("\n")).toContain("usage: infra monitoring-clear-switch <infra-dir> --service <name>");
     expect(x.out).toEqual([]);
   });
 
-  it("names a missing input by its variable name only, before reading anything, and never echoes the node", async () => {
+  it("names a missing GitHub token by its variable name only, before reading anything, and never echoes the service", async () => {
     const x = io();
     x.io.env = { MONITORING_SSH_KEY: "synthetic-secret-value" };
-    expect(await main(["monitoring-clear-switch", "/nonexistent-infra-dir", "--node", node], x.io)).toBe(2);
+    expect(await main(["monitoring-clear-switch", "/nonexistent-infra-dir", "--service", service], x.io)).toBe(2);
     const text = [...x.out, ...x.err].join("\n");
     expect(text).toContain("INFRA_GH_TOKEN");
-    expect(text).toContain("MONITORING_OPERATOR_READ_TOKEN");
     expect(text).not.toContain("synthetic-secret-value");
-    expect(text).not.toContain(node);
+    expect(text).not.toContain(service);
   });
 
   it("is reached only from its own subcommand: apply, check and drift never call it, and no workflow runs it", async () => {
@@ -132,9 +109,9 @@ describe("infra monitoring-clear-switch: only a person's explicit request runs i
       return out.sort();
     };
     expect(await callers(/runClearSwitchCli\(/)).toEqual(["cli.ts", "monitoring/clear-switch-cli.ts"]);
-    expect(await callers(/runSwitchClearance\(/)).toEqual(["monitoring/clear-switch-cli.ts", "monitoring/production.ts"]);
-    expect(await callers(/clearStuckSwitch\(/)).toEqual(["monitoring/clear-switch.ts", "monitoring/production.ts"]);
-    expect(await callers(/\.clearSwitch\(/)).toEqual(["monitoring/clear-switch.ts"]);
+    expect(await callers(/runServiceReset\(/)).toEqual(["monitoring/clear-switch-cli.ts", "monitoring/production.ts"]);
+    expect(await callers(/resetMonitoredService\(/)).toEqual(["monitoring/clear-switch.ts", "monitoring/production.ts"]);
+    expect(await callers(/\.resetService\(/)).toEqual(["monitoring/clear-switch.ts"]);
     for (const wf of await readdir(new URL("../../.github/workflows/", import.meta.url))) {
       expect(await src(`.github/workflows/${wf}`)).not.toContain("monitoring-clear-switch");
     }

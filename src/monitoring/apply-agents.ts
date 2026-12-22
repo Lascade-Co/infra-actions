@@ -25,6 +25,9 @@ export interface ApplyEnrollment extends Enrollment {
   retained?: boolean;
   /** A prior disable-only rollback acknowledged by the transport. */
   disabled?: boolean;
+  /** Set only by a person's service reset (monitoring-clear-switch): the next install goes over whatever agent this
+   * tool's own installation on the node runs, with new credentials. Dropped when that install commits. */
+  reinstall?: boolean;
   /** Write ahead of dispatch. Surviving journals hold writes until the cohort is reconciled. */
   transition?: AgentTransition;
 }
@@ -353,8 +356,10 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       const baseline = await invoke(node, "status", {});
       const old = previous?.deployed;
       requireCondition(baseline.code !== "timeout", "pending: SSH readiness was not confirmed (timeout)");
-      // A first install may go over retained recordings only for a node whose durable marker says so.
+      // A first install may go over retained recordings only for a node whose durable marker says so, and over an
+      // agent this tool installed (any pair, ready or not) only after a person reset the service.
       requireCondition(old ? baseline.ok && active(baseline.current, old) :
+        previous?.reinstall === true ? baseline.ok || baseline.code === "not-ready" || retentionPending(baseline) :
         !baseline.current && !baseline.previous && (baseline.ok || (previous?.disabled && baseline.code === "not-ready") ||
           (previous?.retained === true && retentionPending(baseline))),
       `remote baseline does not match approved inventory (${remoteCode(baseline)})`);

@@ -23,15 +23,6 @@ type Cohort = Parameters<Inventory["commitCohort"]>[0];
 type Transition = NonNullable<ApplyEnrollment["transition"]>;
 
 /** The evidence a person-run clearance is checked against: the node's own transport status and a fresh Worker read. */
-export interface SwitchClearance {
-  node: string;
-  /** The exact switch the evidence was read against. */
-  expected: Transition;
-  /** The node's own SSH status: the pair it runs, or "absent" (no agent at all). */
-  local: AgentIdentity | "absent";
-  /** The service's Worker status, read afresh. */
-  worker: { generation: number | null; activeHash: string | null; candidate: { generation: number; hash: string } | null };
-}
 
 const KEY = "rollout-v1";
 // MAX_NODES bounds the roster nodes that can carry work (serving plus retiring). Finished retained-data
@@ -109,9 +100,10 @@ function transition(t: Transition) {
   pair(t.candidate);
 }
 function enrollment(e: ApplyEnrollment, service: string) {
-  fields(e, "managed", "service", "credentialGeneration", "deployed", "ready", "heartbeat", "transition", "unknown", "disabled", "tombstone", "cleanup", "retained");
+  fields(e, "managed", "service", "credentialGeneration", "deployed", "ready", "heartbeat", "transition", "unknown", "disabled", "tombstone", "cleanup", "retained", "reinstall");
   check(e.managed === true && e.service === service && number(e.credentialGeneration));
   for (const flag of [e.unknown, e.disabled, e.tombstone, e.retained]) check(flag === undefined || typeof flag === "boolean");
+  check(e.reinstall === undefined || (e.reinstall === true && e.deployed === undefined && !e.tombstone));
   check(e.cleanup === undefined || CLEANUP.includes(e.cleanup));
   // Recordings kept by a proven removal: never with a deployed pair, never before the removal is proven.
   check(e.cleanup !== "retained" || e.retained === true);
@@ -487,42 +479,55 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     commitCohort: c => commit(services.get(c.service)?.intent, c, false),
   };
   /**
-   * A person-run clearance (infra monitoring-clear-switch) of a switch the node never made: an earlier run was stopped
-   * during the node's install or upgrade, before the node switched. Never called by apply. In one CAS write (the
-   * session's revision), and only when all of it holds: the node's entry has exactly that unfinished switch and is not
-   * unknown; no other member of the service has one (a half-switched cohort is not cleared); its own status shows it on
-   * the pair the journal has (or no agent for a first install), never the candidate; the Worker has not activated that
-   * generation (none or an earlier one active). The entry returns to what it was before the switch began. A pending row
-   * of that generation is cleared with it only once the Worker withdrew the candidate and serves the row's predecessor
-   * (the deployer's own rule for a restored row), fenced like any cleared activation. The Worker is never touched.
+   * A person-run reset of one whole service (infra monitoring-clear-switch), never called by apply: an engineer is
+   * working on the service and accepts its monitoring being off until the next apply reinstalls it. In one CAS write
+   * (the session's revision): every unfinished switch, unknown entry and recovery fence of the service and its pending
+   * activation go. Each agent entry becomes a bare enrollment on credential generation + 1, so the next apply plans a
+   * fresh install of the desired release with new credentials (a new configHash, token and verifier: no stale agent or
+   * dead Worker slot can match them). A finished retained-data marker is kept as it is. A cleared pending row is fenced
+   * like any cleared activation. Refused while a removal is in progress, or when the service has no agent entry. The
+   * Worker is never touched: the next apply deploys a new generation for the service the normal way.
+   *
+   * The pending row needs the Worker's word, read by the caller just before: if the Worker serves the row's slot (the
+   * activation landed and was never journaled), the row becomes the committed activation, so the next generation has
+   * it as its predecessor (cleared, the deployer would refuse to drop the old rollback slot forever). If the Worker
+   * serves anything else, the row is cleared. Without a Worker read the row is kept, and the person runs it again.
    */
-  async function clearSwitch(input: SwitchClearance) {
+  async function resetService(service: string, worker?: { generation: number | null; activeHash: string | null }):
+    Promise<{ result: "cleared"; pending: "none" | "committed" | "cleared" | "kept" } | { result: "removal" | "empty" | "unknown" }> {
     try {
-      const p = structuredClone(input), owner = nodes.get(p?.node);
-      check(owner);
-      transition(p.expected);
-      if (p.local !== "absent") pair(p.local);
-      const w = p.worker;
-      check(w && (w.generation === null || (Number.isSafeInteger(w.generation) && w.generation < p.expected.generation)));
+      const owner = services.get(service);
+      if (!owner) return { result: "empty" };
+      let refusal: "removal" | "empty" | undefined;
+      let pending: "none" | "committed" | "cleared" | "kept" = "none";
       const written = await change(owner, s => {
-        const old = s.agents[p.node];
-        if (!old?.transition || old.unknown || !sameTransition(old.transition, p.expected)) return false;
-        if (Object.entries(s.agents).some(([n, e]) => n !== p.node && e.transition)) return false;
-        if (p.local === "absent" ? !!old.deployed : !old.deployed || !samePair(old.deployed, p.local)) return false;
-        if (s.pending) {
-          const row = s.pending;
-          if (row.generation !== p.expected.generation || w.candidate !== null || w.generation !== row.previous || w.activeHash !== row.previousHash) return false;
+        const live = Object.entries(s.agents).filter(([, e]) => !retainedOnly(e));
+        if (!live.length) { refusal = "empty"; return false; }
+        if (live.some(([, e]) => e.tombstone || e.cleanup)) { refusal = "removal"; return false; }
+        for (const [node, e] of live) {
+          s.agents[node] = { managed: true, service: e.service, credentialGeneration: e.credentialGeneration + 1, reinstall: true,
+            ...(e.retained ? { retained: true } : {}) };
+        }
+        const row = s.pending;
+        if (row && !worker) pending = "kept";
+        else if (row && worker!.generation === row.generation && worker!.activeHash === row.hash) {
+          s.committed = row;
+          delete s.cleared;
+          delete s.pending;
+          pending = "committed";
+        } else if (row) {
           s.cleared = { generation: row.generation, hash: row.hash };
           delete s.pending;
+          pending = "cleared";
         }
-        const { transition: _transition, ...before } = old;
-        s.agents[p.node] = before;
+        delete s.prior;
         delete s.transitionSha;
       });
-      if (!written) return "not-cleared" as const;
-      owner.started.delete(p.node);
-      return "cleared" as const;
-    } catch { return "unknown" as const; }
+      if (!written) return { result: refusal ?? "unknown" };
+      owner.started.clear();
+      delete owner.intent;
+      return { result: "cleared", pending };
+    } catch { return { result: "unknown" }; }
   }
 
   /**
@@ -557,7 +562,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
 
   return {
     adoptSwitched,
-    journal, inventory, observed, committed, clearSwitch,
+    journal, inventory, observed, committed, resetService,
     /** service -> serviceContent of its committed slot, where the journal recorded one (an opening snapshot). */
     committedContent: committedContent as ReadonlyMap<string, string>,
     /** Existing bound enrollments only. Never include roster-only nodes or send this over the wire. */
