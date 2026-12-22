@@ -38,7 +38,7 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS, type RemoteStatus } from "./installer.js";
 export { HEARTBEAT_POLL_MS };
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, removalUnderWay, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, RETIRE_CLOSING_OUT, RETIRE_DUE, RETIRED_NOTE, WITHDRAW_DUE, WITHDRAWN_NOTE, SWITCHED_DUE, removalUnderWay, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -137,7 +137,8 @@ export function releaseArch(releases: Readonly<Record<string, ReleaseManifest>>)
  * released, exactly as for any removal. Its next install attaches a new grant. An emergency revocation still holds it.
  */
 export function releasingDroplets(droplets: readonly DesiredDroplet[], entries: ReadonlyMap<string, ApplyEnrollment>): DesiredDroplet[] {
-  return droplets.map((d) => !optedOut(d) && removalUnderWay(entries.get(d.name))
+  const underWay = (name: string) => { const e = entries.get(name); return removalUnderWay(e, e && entries.get(e.service)); };
+  return droplets.map((d) => !optedOut(d) && underWay(d.name)
     ? { ...d, derivedInstaller: false, ...(d.monitoring ? { monitoring: { ...d.monitoring, needsAgent: false } } : {}) } : d);
 }
 
@@ -482,7 +483,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       (node) => desired.droplets.find((d) => d.name === node)?.monitoring?.service);
     if (!settled) return hold(APPLIER_HELD.ops);
     const { intent, skip } = settled;
-    const approved = intent.approvedPlan;
+    const approved = { ...intent.approvedPlan, wanted: new Set(intent.approvedPlan.wanted), changes: new Map(intent.approvedPlan.changes) };
     // The applier-only work still due over these fresh reads: a planned trigger op no longer in it is skipped as done.
     const still = r.due(intent);
     const due = new Set([...[...still.worker.keys()].map((k) => `monitoring-worker:${k}`), ...[...still.records.keys()].map((k) => `agent-record:${k}`)]);
@@ -499,23 +500,35 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     // The journal as this run left it: affirmative evidence for each trigger op's outcome, read afresh.
     const after = async () => {
-      const pending = new Set<string>(), switched = new Set<string>(), agents = new Map<string, ApplyEnrollment>();
+      const pending = new Set<string>(), switched = new Set<string>(), agents = new Map<string, ApplyEnrollment>(), committed = new Set<string>();
+      const retiring = new Set<string>();
       for (const { service } of roster) {
-        const raw = await s.read(rolloutFile(service)) as { agents?: Record<string, ApplyEnrollment>; pending?: unknown } | undefined;
+        const raw = await s.read(rolloutFile(service)) as { agents?: Record<string, ApplyEnrollment>; pending?: unknown; committed?: unknown;
+          retiring?: unknown } | undefined;
         if (raw?.pending) pending.add(service);
+        if (raw?.committed) committed.add(service);
+        if (raw?.retiring) retiring.add(service);
         for (const [node, entry] of Object.entries(raw?.agents ?? {})) {
           agents.set(node, entry);
           // A switch still unjournaled after the run is as unresolved as a pending row (an unknown entry has its own row).
           if (entry.transition && entry.managed && !entry.unknown) switched.add(service);
         }
       }
-      return { pending, switched, agents };
+      return { pending, switched, agents, committed, retiring };
     };
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
     // removal is never held here (a gone droplet's or an emergency-revoked node's cut-off needs no route).
     const removing = new Set([...approved.changes].flatMap(([node, c]) => (c.kind === "remove" && !c.held ? [node] : [])));
     const holdOut = new Set([...inputs.holdOut, ...holds.keys(), ...intent.holds.keys()].filter((n) => !removing.has(n)));
+    // The planned retirements still due: a service gone from head with no agent enrolled. Only a frozen droplet or a node
+    // hold holds one: a deleted or not provisioned droplet is no reason to keep serving its slot (retirement touches the
+    // Worker alone). A held node of the service (its root, or a node in a slot of it) leaves it as it is, saying so.
+    const retireRows = new Set(run.ops.flatMap((op) => (op.kind === "monitoring-worker" && op.reason === DUE.retire &&
+      still.worker.get(op.key) === DUE.retire ? [op.key] : [])));
+    const absentOnly = (node: string) => inputs.holdOut.has(node) && !holds.has(node) && !intent.holds.has(node) &&
+      desired.droplets.find((d) => d.name === node)?.frozen !== true;
+    const retireHold = new Set([...holdOut].filter((node) => !absentOnly(node)));
 
     const origin = monitoringWorkerOrigin(ctx.account)!;
     // A held node is never issued a credential: the store derives none for it.
@@ -571,8 +584,21 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     const proposal = mainProposal({ desired: config, serving, active: new Map([...slots].map(([svc, x]) => [svc, x.active])), approved,
       heldServices: intent.heldServices });
-    const retiring = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
+    const retireHeld = new Map<string, string>();
+    for (const service of retireRows) {
+      const members = [service, ...(serving?.config.services ?? []).filter((x) => x.service === service).flatMap((x) => x.nodes.map((n) => n.node))];
+      const node = members.find((n) => retireHold.has(n));
+      if (node) retireHeld.set(service, `held: ${node} is held (${holds.get(node) ?? intent.holds.get(node) ?? "the droplet is frozen"})`);
+    }
+    for (const [service, why] of retireHeld) heldTriggers.set(`monitoring-worker:${service}`, why);
+    const listed = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
       heldServices: intent.heldServices, holdOut, enrolled: session.observed });
+    // A service with agent nodes retires in the main pass, carried by its removals (bump-first). One with none (edge-only)
+    // retires only on its planned row, in a pass of its own after the main pass: its failure is its row's alone.
+    const retiring = new Map([...listed].filter(([, r]) => r.nodes.length));
+    const retiringEdge = new Map([...retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])),
+      approved, heldServices: intent.heldServices, holdOut: retireHold, enrolled: session.observed })]
+      .filter(([svc, r]) => !r.nodes.length && retireRows.has(svc) && !retireHeld.has(svc)));
 
     const mainHead = infraMainHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch });
     // The main pass's deployer journals through the fence, so the recheck can tell the activations its worker.activate
@@ -616,12 +642,41 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     });
     const first = await resume(serving);
     const notes = first.notes;
+    // Per marked service head publishes again: WITHDRAWN_NOTE, or why its withdrawal was not verified.
+    const withdrawals = new Map<string, string>();
+    const wantedAgain = [...session.retiring.keys()].filter((svc) => config.services.some((x) => x.service === svc)).sort(byCodePoint);
+    // A service head publishes whose journal still holds the receipt of a slot the Worker no longer serves: its
+    // retirement landed and was not recorded yet (its removals just finished, or the run stopped first). Record it now
+    // (its receipt and mark dropped), so the main pass deploys the service afresh above its tombstone. The only place a
+    // retired service's receipt goes before a re-add: one it cannot record is left out of this run, its installs with it
+    // (the applier admits every cohort or none), never deployed over it. Not while it is held: the pass leaves it alone.
+    for (const { service } of config.services) {
+      if (!session.committed.has(service) || intent.heldServices.has(service) || !serving ||
+          serving.config.services.some((x) => x.service === service)) continue;
+      const note = await recordRetirement({ service, serving, status: operatorStatus(operator), record: (input) => session.recordRetired(input) });
+      if (note === RETIRED_NOTE) continue;
+      withdrawals.set(service, `its retirement landed, but ${note}`);
+      proposal.services = proposal.services.filter((x) => x.service !== service);
+      for (const [node, change] of intent.approvedPlan.changes) {
+        if (change.kind !== "deploy" || change.config.service !== service) continue;
+        approved.changes.delete(node);
+        // Not wanted in this run either: its finished removal's marker is then left as it is, never cancelled.
+        if (session.observed.get(node)?.tombstone) approved.wanted.delete(node);
+        skip.set(node, `held: its service's earlier retirement landed, but ${note}; the next apply tries again`);
+      }
+    }
     // Receipts read afresh: a row settled above is committed now.
     const receipts = await committedReceipts(s).catch(() => session.committed);
+    // Write-ahead: each retiring service's journal is marked before its tombstone is published; one the journal could
+    // not mark is not retired in this run.
+    const mark = async (service: string, generation: number) => (await session.markRetiring({ service, generation })) === "marked";
     const worker = fence.worker(retiring.size
-      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), (bumped) => deployMain({ ...proposal,
-        tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) },
-        receipts))
+      ? await bumpBeforeRetire(store, new Map([...retiring].map(([svc, r]) => [svc, r.nodes])), async (bumped) => {
+        const marked = new Set<string>();
+        for (const [svc, r] of retiring) if (bumped.has(svc) && await mark(svc, r.generation)) marked.add(svc);
+        return deployMain({ ...proposal, tombstones: [...retiring].filter(([svc]) => marked.has(svc))
+          .map(([service, r]) => ({ service, generation: r.generation })) }, receipts);
+      })
       : await deployMain(proposal, receipts));
     // A row the pass resent and the Worker now reads back active: settle it the same way (only those: a row that did not
     // land before the pass is not waited on twice).
@@ -635,6 +690,47 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       const settled = await resume(serving, resent).catch(() => ({ notes: new Map([...resent].map((x) => [x, "Monitoring state could not be read"] as const)) }));
       for (const [service, note] of settled.notes) notes.set(service, note);
     }
+
+    // The edge-only retirements: the existing deployer's retirement (tombstone, revoke, slots released), one pass per
+    // service naming only its tombstone, so every other service is carried as it is. Held out of it: every service with an outstanding
+    // activation (the main pass resumed those; this pass never resends one). Then each planned retirement is read back from
+    // the Worker and recorded in its journal, also one an earlier run left un-recorded.
+    if (retireRows.size) {
+      // One pass per service: the deployer stops a pass at its first failed revoke, so a shared pass would share fate.
+      const failed = new Map<string, string>();
+      for (const [service, r] of [...retiringEdge].sort(([a], [b]) => byCodePoint(a, b))) {
+        // Fail closed: without the outstanding activations this pass could resend one the main pass left pending.
+        const outstanding = await session.journal.pending().then((rows) => rows.map((p) => p.service), () => undefined);
+        if (!outstanding) { failed.set(service, "the journal's outstanding activations could not be read"); continue; }
+        if (!await mark(service, r.generation)) { failed.set(service, "the journal could not mark the retirement before its tombstone"); continue; }
+        const pass = await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
+          holdOut: new Set([...retireHold, ...outstanding]) }).deployWorker(i.source,
+          { v: 1, services: [], tombstones: [{ service, generation: r.generation }] });
+        if (pass.outcome === "failed" || pass.outcome === "refused") {
+          failed.set(service, `the Worker pass ${pass.outcome} (${pass.reason ?? pass.services.get(service)?.reason ?? pass.outcome})`);
+        } else if (pass.services.get(service)?.failure === "closing-out") failed.set(service, RETIRE_CLOSING_OUT);
+      }
+      const current = await uploader.serving().catch(() => undefined);
+      for (const service of [...retireRows].sort(byCodePoint)) {
+        if (retireHeld.has(service)) continue;
+        notes.set(service, await recordRetirement({ service, serving: current, status: operatorStatus(operator), failed: failed.get(service),
+          record: (input) => session.recordRetired(input) }));
+      }
+    }
+
+    // Each stalled retirement of a service head publishes again: read back from the Worker (the service serves a slot
+    // with no tombstone above it: the main pass stopped publishing it, or deployed the service afresh above it), then
+    // the journal's mark is cleared. A planned withdrawal row is reported from this note. Read-only on the Worker, so
+    // also for a held service (say one whose pending activation this run resumed, and with it the withdrawal).
+    if (wantedAgain.length) {
+      const current = await uploader.serving().catch(() => undefined);
+      for (const service of wantedAgain) {
+        const note = await recordWithdrawal({ service, generation: session.retiring.get(service)!, serving: current,
+          status: operatorStatus(operator), clear: (input) => session.clearRetiring(input) });
+        if (!withdrawals.has(service)) withdrawals.set(service, note);
+      }
+    }
+    const withdrawing = new Set(wantedAgain);
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
     // Frozen: every outstanding activation except exactly those the main pass's worker.activate began in this run (each
@@ -659,12 +755,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       heartbeat,
       worker,
       inventory: session.inventory,
-      cleanup: removalCleanup({ credentials: store, deploy, committed: () => committedReceipts(s), held: holdOut,
+      cleanup: removalCleanup({ credentials: store, deploy, committed: () => committedReceipts(s), held: holdOut, withdrawing,
         serving: () => uploader.serving(), operator, rolloutEnabled: true, transportAvailable: seams.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE,
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
     return { deps, remote, triggers: { due, held: heldTriggers, after },
-      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services, notes },
+      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services, notes, withdrawals },
       ...(skip.size ? { skip } : {}) };
   }
 
@@ -766,7 +862,7 @@ async function approvedIntent(o: {
   const first = derive(o.holds);
   if (first.status === "held") return first;
   const due = (intent: ReadyIntent) => dueWork({ intent, ...(o.base ? { base: o.base } : {}), head: o.head, pending: pendingRows,
-    committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map() });
+    committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map(), retiring: session?.retiring ?? new Map() });
   return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, due, ...(session ? { session } : {}) };
 }
 
@@ -778,6 +874,15 @@ export const DUE = {
   worker: "deploy the reviewed Worker change: no agent change in this service",
   differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
   first: "deploy the service's first Worker generation: it has no agent",
+  retire: `${RETIRE_DUE}: head no longer publishes it and it has no agent node (revoked under a new tombstone ` +
+    "generation if the Worker still serves it; then read back from the Worker and recorded in its journal)",
+  /** A retirement a hold keeps back: a report row naming the hold, so the plan never leaves it out silently. */
+  retireHeld: (cause: string) => `held: ${cause}: would ${RETIRE_DUE} (head no longer publishes it) once the hold clears`,
+  withdraw: `${WITHDRAW_DUE}: head publishes it again, but the journal shows its retirement never landed (its tombstone may still ` +
+    "be published above the serving slot, its live writer closing out); the Worker pass stops publishing it and reads it back",
+  /** A withdrawal and a reviewed Worker change of the same service in one commit: one row names both causes. */
+  withdrawWith: (change: string) => `${DUE.withdraw}; with it, ${change}`,
+  withdrawHeld: (cause: string) => `held: ${cause}: would ${WITHDRAW_DUE} (head publishes it again) once the hold clears`,
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
   optOut: "record the reviewed opt-out: its removal is held (see its row)",
@@ -786,12 +891,15 @@ export const DUE = {
 /**
  * The work only the applier's run performs that no agent change op triggers: the Worker pass for a service with a
  * pending activation (recovery and resend), a reviewed Worker change with no agent change in its service (in practice an
- * edge-only service: an agent node's setting change is an agent change), and an edge-only service never committed yet; and the journal-only
+ * edge-only service: an agent node's setting change is an agent change), an edge-only service never committed yet, and a
+ * service gone from head that the Worker still serves with no agent enrolled (its retirement); and the journal-only
  * changes applyAgents makes with no op (forget a retained marker, cancel a re-opted-in node's tombstone, record a held
  * removal's opt-out). Readable in check: journal rows, committed receipts and the two checkouts, no Worker read.
  */
 export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: InfraConfig; pending: readonly PendingActivation[];
-  committed: ReadonlyMap<string, string>; content?: ReadonlyMap<string, string> }): AgentDue {
+  committed: ReadonlyMap<string, string>; content?: ReadonlyMap<string, string>;
+  /** service -> the journal's write-ahead retirement mark (a retirement not yet recorded or withdrawn). */
+  retiring?: ReadonlyMap<string, number> }): AgentDue {
   const { intent } = o;
   const worker = new Map<string, string>();
   for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
@@ -815,21 +923,45 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   };
   // No reviewed base (never a ready intent in production): no base-to-head change, so no change-derived trigger.
   const before = byService(o.base), after = byService(o.head);
-  for (const service of [...new Set([...before.keys(), ...after.keys()])].sort(byCodePoint)) {
-    if (worker.has(service) || carried.has(service) || intent.heldServices.has(service)) continue;
+  // A live enrollment (anything but a finished retained-data marker), by service: its removal carries the service.
+  const enrolled = new Set([...intent.approvedPlan.inventory.values()].flatMap((e) => (retainedOnly(e) ? [] : [e.service])));
+  const held = new Map<string, string>();
+  for (const service of [...new Set([...before.keys(), ...after.keys(), ...o.committed.keys()])].sort(byCodePoint)) {
     const b = before.get(service), a = after.get(service);
+    if (worker.has(service) || carried.has(service)) continue;
+    const retires = !a && o.committed.has(service) && !enrolled.has(service);
+    // Head publishes it again over a retirement that never landed nor was withdrawn: state-based, whatever base was.
+    const withdraws = !!a && !!o.retiring?.has(service);
+    if (intent.heldServices.has(service) || (retires && intent.holds.has(service))) {
+      // Work a hold keeps back: name the hold (the service's own, else the first held node of it in base or head).
+      const nodes = [...(b?.nodes ?? []), ...(a?.nodes ?? [])].map((n) => (n as { node: string }).node);
+      const node = [service, ...nodes].find((n) => intent.holds.has(n));
+      const cause = node ? `${node} is held (${intent.holds.get(node)})` : "its cohort is held";
+      if (retires) held.set(service, DUE.retireHeld(cause));
+      else if (withdraws) held.set(service, DUE.withdrawHeld(cause));
+      continue;
+    }
     const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
-    // A service gone from head has no trigger: retiringServices retires only a service whose agent nodes are all being
-    // removed (their delete ops carry it), so the Worker pass would not retire an edge-only one; a trigger would claim it.
-    if (o.base && a && key(b) !== key(a)) worker.set(service, DUE.worker);
-    else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
+    // A service gone from head whose journal still holds a committed receipt (the Worker serves it) and no live
+    // enrollment: the Worker pass retires it (an edge-only service, or one whose agents' removals all finished). A
+    // service with an enrolled agent keeps today's rule: its agents' delete ops carry the retirement.
+    if (!a) {
+      if (retires) worker.set(service, DUE.retire);
+      continue;
+    }
+    let change: string | undefined;
+    if (o.base && key(b) !== key(a)) change = DUE.worker;
+    else if (a && !a.agents && !o.committed.has(service)) change = DUE.first;
     // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
     // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
     else if (o.base && a && !a.agents && o.content?.has(service)) {
       const want = desiredEdgeContent(service, a.nodes as EffectiveNode[]);
       // Only a service head publishes: one it does not (say set to off) is not compared, so it never triggers forever.
-      if (want !== undefined && want !== o.content.get(service)) worker.set(service, DUE.differs);
+      if (want !== undefined && want !== o.content.get(service)) change = DUE.differs;
     }
+    // A withdrawal first, naming any Worker change of the same commit with it.
+    if (withdraws) worker.set(service, change ? DUE.withdrawWith(change) : DUE.withdraw);
+    else if (change) worker.set(service, change);
   }
   const records = new Map<string, AgentDue["records"] extends ReadonlyMap<string, infer V> ? V : never>();
   const plan = intent.approvedPlan, changed = new Set(intent.ops.map((op) => op.key));
@@ -840,7 +972,7 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   for (const [node, c] of plan.changes) {
     if (c.kind === "remove" && c.held && !plan.inventory.get(node)?.tombstone) records.set(node, { action: "update", record: "opt-out", reason: DUE.optOut });
   }
-  return { worker, records };
+  return { worker, records, held };
 }
 
 /** A planned agent change the approved plan derived at apply time no longer has (and holds nothing for): not run. */
@@ -1342,9 +1474,10 @@ function approvedHash(config: Parameters<typeof configHash>[0]): string | undefi
 
 /**
  * Services the run's own pass retires: in the serving Worker, gone from desired state, not held, and every agent node of
- * them (in a slot or enrolled) an admitted removal, held by nothing. Each gets a tombstone above the high-water mark and
- * any earlier tombstone; the caller bumps every listed node's counter first (bumpBeforeRetire). A service whose status
- * was unreadable is left as it is.
+ * them (in a slot or enrolled) an admitted removal, held by nothing. An edge-only service (no agent node in any slot or
+ * enrollment) has no node to remove and is listed with none. Each gets a tombstone above the high-water mark, any earlier
+ * tombstone and every slot (one uploaded but never prepared too); the caller bumps every listed node's counter first
+ * (bumpBeforeRetire). A service whose status was unreadable is left as it is.
  */
 export function retiringServices(o: {
   serving: ServingWorker | undefined;
@@ -1365,11 +1498,70 @@ export function retiringServices(o: {
     const inSlots = o.serving.config.services.filter((s) => s.service === service).flatMap((s) => s.nodes.filter((n) => n.version).map((n) => n.node));
     const enrolled = [...o.enrolled].filter(([, e]) => e.service === service && !retainedOnly(e)).map(([node]) => node);
     const nodes = [...new Set([...inSlots, ...enrolled])].sort(byCodePoint);
-    if (!nodes.length || !nodes.every(removal)) continue;
+    if (!nodes.every(removal)) continue;
     const prior = o.serving.config.tombstones.filter((t: Tombstone) => t.service === service).map((t) => t.generation);
-    out.set(service, { nodes, generation: Math.max(high, ...prior) + 1 });
+    const slots = o.serving.config.services.filter((s) => s.service === service).map((s) => s.generation);
+    out.set(service, { nodes, generation: Math.max(high, ...prior, ...slots) + 1 });
   }
   return out;
+}
+
+/**
+ * A planned retirement read back from the Worker and recorded: its status shows no active slot and no candidate, and the
+ * serving version serves no slot of it; then the journal records it (recordRetired, which checks the same readback),
+ * against the service's highest tombstone when the high-water mark reads it back, else as "nothing of it is served"
+ * (no provable tombstone), so a receipt the Worker can no longer prove never fails its row on every apply. Returns RETIRED_NOTE, or why not: the readback's own cause
+ * first, else the retiring pass's failure. Makes no Worker write.
+ */
+export async function recordRetirement(o: {
+  service: string;
+  serving: ServingWorker | undefined;
+  status: (service: string) => Promise<Record<string, unknown> | undefined>;
+  /** Why this run's retiring pass did not retire it, when it failed or refused. */
+  failed?: string;
+  record(input: { service: string; tombstone: number | null; worker: { generation: number | null; highWater: number; candidate: unknown } }): Promise<string>;
+}): Promise<string> {
+  const { service } = o;
+  const st = parseStatus(await o.status(service).catch(() => undefined));
+  if (!st) return "the Worker status could not be read";
+  const why = (cause: string) => o.failed ?? cause;
+  if (!o.serving) return why("the serving Worker could not be read");
+  if (o.serving.config.services.some((x) => x.service === service)) return why("the Worker still serves it");
+  if (st.generation !== null || st.candidate !== null) return why("the Worker's status names a slot the serving version does not serve");
+  // The tombstone's own readback, else (no tombstone, say a re-bootstrapped Worker, or a high-water mark past it) only
+  // the fact that nothing of the service is served: nothing is left to retire, so the receipt can go.
+  const tombstones = o.serving.config.tombstones.filter((t) => t.service === service).map((t) => t.generation);
+  const tombstone = tombstones.length && st.highWater === Math.max(...tombstones) ? st.highWater : null;
+  const result = await o.record({ service, tombstone, worker: { generation: st.generation, highWater: st.highWater, candidate: st.candidate } })
+    .catch(() => "unknown");
+  return result === "retired" ? RETIRED_NOTE : `the journal did not record it (${result})`;
+}
+
+/**
+ * A stalled retirement of a service head publishes again, read back from the Worker and cleared from the journal: the
+ * service's status names an active slot the serving version serves, and no tombstone of it is published above that slot.
+ * Returns WITHDRAWN_NOTE, or why not. Makes no Worker write.
+ */
+export async function recordWithdrawal(o: {
+  service: string;
+  generation: number;
+  serving: ServingWorker | undefined;
+  status: (service: string) => Promise<Record<string, unknown> | undefined>;
+  clear(input: { service: string; generation: number }): Promise<string>;
+}): Promise<string> {
+  const { service } = o;
+  const st = parseStatus(await o.status(service).catch(() => undefined));
+  if (!st) return "the Worker status could not be read";
+  if (!o.serving) return "the serving Worker could not be read";
+  if (st.generation === null) return "the Worker serves no slot of it";
+  if (!o.serving.config.services.some((x) => x.service === service && x.generation === st.generation)) {
+    return "the serving Worker does not serve the slot its status names";
+  }
+  if (o.serving.config.tombstones.some((t) => t.service === service && t.generation > st.generation!)) {
+    return "the Worker still publishes its retirement tombstone above the serving slot";
+  }
+  const result = await o.clear({ service, generation: o.generation }).catch(() => "unknown");
+  return result === "cleared" ? WITHDRAWN_NOTE : `the journal did not record it (${result})`;
 }
 
 // ---------- applier pieces that need no run data ----------
@@ -1539,6 +1731,8 @@ const QUIESCE_PASSES = 16;
 export const QUIESCE_FEATURES = "the generation without the node did not activate: a remaining agent does not report the features its settings require";
 
 export interface RemovalCleanupOptions {
+  /** Services head publishes again over a stalled retirement (the journal's mark): quiesce names that as its hold. */
+  withdrawing?: ReadonlySet<string>;
   /** The run's credential store: quiesce commits the node's counter bump before any Worker change. */
   credentials: Pick<CoordinatorCredentialStore, "revokeFirst">;
   /**
@@ -1654,6 +1848,13 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
     const first = await slots(service);
     if (node === service && (holdsNode(first.serving, first.active, node) || holdsNode(first.serving, first.candidate, node))) {
       throw new CleanupError("the service root's removal retires the service");
+    }
+    // A published retirement whose revoke has not landed (its live writer still closing out an incident): the service
+    // leaves as a whole once it lands. Cutting a node off first would prepare a generation that withdraws the close-out.
+    if (first.active && first.serving.config.tombstones.some((t) => t.service === service && t.generation > first.active!.generation)) {
+      throw new CleanupError(o.withdrawing?.has(service)
+        ? "the service's stalled retirement is being withdrawn (head publishes it again): its tombstone is still published above the serving slot"
+        : "the service's retirement has not landed: the Worker still serves it");
     }
     // 1. The counter bump commits before any Worker change: once it has, no later derivation re-issues the token,
     // even if this run dies here. A retry bumps again (the counter only ever grows).

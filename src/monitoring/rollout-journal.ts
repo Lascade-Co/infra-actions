@@ -46,6 +46,9 @@ interface State {
   cleared?: Pick<PendingActivation, "generation" | "hash">;
   pending?: PendingActivation;
   committed?: PendingActivation;
+  /** Write-ahead: a retirement tombstone at this generation is (about to be) published for the service and is neither
+   * recorded as landed nor verified withdrawn. A plan finds a stalled retirement of a service head publishes again here. */
+  retiring?: { generation: number };
 }
 interface Session {
   service: string;
@@ -130,7 +133,11 @@ const working = (s: State, owner: Session) => [...owner.nodes].filter((node) => 
 
 // Validate both restored and newly written records. All persisted strings are bounded ASCII.
 function validate(s: State, owner: Session) {
-  fields(s, "v", "service", "revision", "agents", "instanceIds", "transitionSha", "prior", "cleared", "pending", "committed");
+  fields(s, "v", "service", "revision", "agents", "instanceIds", "transitionSha", "prior", "cleared", "pending", "committed", "retiring");
+  if (s.retiring !== undefined) {
+    fields(s.retiring, "generation");
+    check(number(s.retiring.generation, 1));
+  }
   check(s.v === 1 && s.service === owner.service && number(s.revision, 1));
   check(Object.prototype.toString.call(s.agents) === "[object Object]");
   if (s.instanceIds === undefined) {
@@ -210,15 +217,6 @@ async function change(owner: Session, mutate: (s: State) => void | false): Promi
   check(result === revision + 1);
   owner.revision = result;
   return true;
-}
-
-/** The first activation after the service was retired starts with no predecessor: the Worker serves nothing of it, and the
- * receipt still names the slot the retirement revoked. Drop that receipt, only when no node has a deployed agent (its
- * removals finished) and a generation lies between the two (the retirement's own tombstone). Anything else keeps the
- * receipt, so the row is refused as inconsistent. */
-function dropRetiredReceipt(s: State, row: PendingActivation) {
-  if (row.previous !== null || !s.committed || row.generation <= s.committed.generation + 1) return;
-  if (Object.values(s.agents).every(e => !e.deployed)) delete s.committed;
 }
 
 function ownsCohort(s: State, owner: Session) {
@@ -320,6 +318,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     }
   }
   const observed = new Map<string, ApplyEnrollment>(), committed = new Map<string, string>(), committedContent = new Map<string, string>();
+  const retiring = new Map<string, number>();
   const recordedIds = new Map<string, number>(), retainedOwners = new Map<string, Session[]>();
   for (const owner of services.values()) {
     const s = await read(owner);
@@ -336,6 +335,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     }
     if (s.committed) committed.set(s.service, s.committed.hash);
     if (s.committed?.content) committedContent.set(s.service, s.committed.content);
+    if (s.retiring) retiring.set(s.service, s.retiring.generation);
   }
 
   const journal: ActivationJournal = {
@@ -355,7 +355,6 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
         check(!s.pending && owner.clearedGeneration !== row.generation && ownsCohort(s, owner));
         if (s.cleared) check(row.generation > s.cleared.generation || (row.generation === s.cleared.generation && row.hash === s.cleared.hash));
         delete s.cleared;
-        dropRetiredReceipt(s, row);
         s.pending = row;
       });
       owner.intent = row;
@@ -496,7 +495,8 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
    * like any cleared activation. A recorded removal is carried through: its tombstone and cleanup stage stay, so the
    * next apply runs the removal (or, when head opts the node in again, the cancel and a reinstall) through the existing
    * paths. Refused only when the service has no agent entry (or on a CAS conflict). The Worker is never touched: the
-   * next apply deploys a new generation for the service the normal way.
+   * next apply deploys a new generation for the service the normal way. A retirement mark is kept: the next apply
+   * records, resumes or withdraws that retirement from the Worker's readback.
    *
    * The pending row needs the Worker's word, read by the caller just before: if the Worker serves the row's slot (the
    * activation landed and was never journaled), the row becomes the committed activation, so the next generation has
@@ -554,7 +554,6 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
       activation(row, owner.service);
       const written = await change(owner, s => {
         check(!s.pending && row.closeOutProofs === undefined);
-        dropRetiredReceipt(s, row);
         check(row.previous === (s.committed?.generation ?? null) && row.previousHash === (s.committed?.hash ?? null));
         if (s.cleared) check(row.generation > s.cleared.generation || (row.generation === s.cleared.generation && row.hash === s.cleared.hash));
         const switched = Object.entries(s.agents).filter(([, e]) => e.transition);
@@ -572,8 +571,68 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     } catch { return "unknown" as const; }
   }
 
+  /**
+   * Record that the Worker retired a service: its committed receipt is dropped, so no later plan asks to retire it again
+   * and a re-add's first activation starts with no predecessor (the retired slot no longer serves). Only on the Worker's
+   * own readback of the tombstone (no active slot, no candidate, its high-water mark exactly the tombstone generation),
+   * above the receipt; or, with tombstone null, on a readback that the Worker serves nothing of it (no provable tombstone:
+   * a re-bootstrapped Worker, say). Never over a pending activation, or over an agent with no recorded removal
+   * (nothing planned this retirement for it) unless a person's reset left it bare for its reinstall. A removal still
+   * finishing needs no receipt. The only way a retired service's receipt goes. Never touches the Worker. "not-retired": nothing to record, or not over this journal.
+   */
+  async function recordRetired(input: { service: string; tombstone: number | null;
+    worker: { generation: number | null; highWater: number; candidate: unknown } }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      // tombstone null: no provable tombstone, only a Worker that serves nothing of the service (the caller's readback).
+      check(owner && (p.tombstone === null || number(p.tombstone, 1)));
+      const w = p.worker;
+      check(w && w.generation === null && w.candidate === null && number(w.highWater) && (p.tombstone === null || w.highWater === p.tombstone));
+      const written = await change(owner, s => {
+        if (s.pending || !s.committed || (p.tombstone !== null && s.committed.generation >= p.tombstone)) return false;
+        if (Object.values(s.agents).some(e => e.transition || e.unknown || (!e.tombstone && !e.reinstall))) return false;
+        delete s.committed;
+        delete s.retiring;
+      });
+      return written ? "retired" as const : "not-retired" as const;
+    } catch { return "unknown" as const; }
+  }
+
+  /** Write-ahead, before a retirement's tombstone is published: mark the service retiring at that generation (a resumed
+   * retirement moves the mark up to its new tombstone). "marked" also when it already was. Never touches the Worker. */
+  async function markRetiring(input: { service: string; generation: number }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      check(owner && number(p.generation, 1));
+      await change(owner, s => {
+        if (s.retiring?.generation === p.generation) return false;
+        s.retiring = { generation: p.generation };
+      });
+      return "marked" as const;
+    } catch { return "unknown" as const; }
+  }
+
+  /** Clear a retirement mark once its withdrawal is verified on the Worker (the service serves a slot with no tombstone
+   * above it). Only the mark the caller read: a mark moved since is left for its own verification. "cleared" also when
+   * there is no mark any more (say the retirement was recorded meanwhile). */
+  async function clearRetiring(input: { service: string; generation: number }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      check(owner && number(p.generation, 1));
+      let moved = false;
+      await change(owner, s => {
+        if (!s.retiring) return false;
+        if (s.retiring.generation !== p.generation) { moved = true; return false; }
+        delete s.retiring;
+      });
+      return moved ? "not-cleared" as const : "cleared" as const;
+    } catch { return "unknown" as const; }
+  }
+
   return {
-    adoptSwitched,
+    adoptSwitched, recordRetired, markRetiring, clearRetiring,
+    /** service -> the generation of its write-ahead retirement mark (an opening snapshot). */
+    retiring: retiring as ReadonlyMap<string, number>,
     journal, inventory, observed, committed, resetService,
     /** service -> serviceContent of its committed slot, where the journal recorded one (an opening snapshot). */
     committedContent: committedContent as ReadonlyMap<string, string>,

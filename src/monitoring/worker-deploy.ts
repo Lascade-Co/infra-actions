@@ -53,8 +53,9 @@ export interface CredentialStore {
    * store is idempotent per issued token while it is live, not per key forever. */
   verifier(service: string, node: string, generation: number, configHash: string): Promise<string | undefined>;
 }
-/** A live-to-shadow activation over open live incidents is answered 409 "closing-out" while the still-serving
- * live writer cancels and resolves them. Resend it this often, for at most this long, keeping the candidate. */
+/** A live-to-shadow activation, or a reviewed retirement's revoke, over an open live incident is answered 409
+ * "closing-out" while the still-serving live writer cancels and resolves it. Resend it this often, for at most
+ * this long, keeping the candidate (an activation) or the serving slot and its bindings (a retirement). */
 export const CLOSE_OUT_RETRY_MS = 5_000;
 export const CLOSE_OUT_WAIT_MS = 120_000;
 const CLOSING_OUT = "closing-out";
@@ -122,13 +123,15 @@ export interface DeployDeps {
 export type RolloutState = "unchanged" | "prepared" | "activation-pending" | "activated" | "restored" | "refused" | "failed" | "revoked";
 export type RefusalReason = "routing" | "history-budget" | "credentials" | "generation" | "conflict" | "held" | "uncommitted";
 export type DeployFailure = "stale-approval" | "previous-unknown" | "preflight" | "bootstrap" | "migration" | "upload" | "verification"
-  | "rollback-unverified" | "restore-failed" | "prepare-failed" | "activation-refused" | "activation-pending" | "revoke-failed" | "journal" | "worker";
+  | "rollback-unverified" | "restore-failed" | "prepare-failed" | "activation-refused" | "activation-pending" | "revoke-failed"
+  | "closing-out" | "journal" | "worker";
 export interface ServiceRollout {
   service: string;
   generation: number;
   state: RolloutState;
   reason?: RefusalReason;
-  /** Why a contained service failed in a pass that otherwise went ahead (its resend was definitely refused). */
+  /** Why a contained service failed in a pass that otherwise went ahead: its resend was definitely refused
+   * (activation-refused), or its retirement's live writer was still closing out its incident (closing-out). */
   failure?: DeployFailure;
   /** Only changed agents need an installer switch. Every versioned node still needs a fresh candidate heartbeat. */
   cohort: string[];
@@ -270,8 +273,8 @@ function operatorClient(deps: DeployDeps, desired: WorkerConfigV1) {
       const { code, data } = await request("/v1/config", JSON.stringify(command));
       // A transport/5xx failure or an unexpected body does not prove that the write stopped.
       if (!object(data) || data.ok !== (code === 200)) return 0;
-      // Only an activation can be told to wait while the live writer closes out its incidents.
-      return action === "activate" && code === 409 && data.reason === CLOSING_OUT ? CLOSING_OUT : code;
+      // Only an activation or a retirement's revoke can be told to wait while the live writer closes out its incidents.
+      return (action === "activate" || action === "revoke") && code === 409 && data.reason === CLOSING_OUT ? CLOSING_OUT : code;
     },
   };
 }
@@ -585,10 +588,16 @@ class Deployment {
       });
       const wanted = { ...next, nodes };
       const deployed = active && sameContent(active, wanted);
-      const replay = slots.find((s) => (s.generation === status?.candidate?.generation || s.generation > high) && sameContent(s, wanted));
+      // Never a slot below a published tombstone (a stalled retirement): the re-add goes above it, so no slot serves under it.
+      const replay = slots.find((s) => (s.generation === status?.candidate?.generation || s.generation > high) && sameContent(s, wanted) &&
+        s.generation > (tombstone?.generation ?? 0));
       if (!deployed && rollback && !committed) { refuse("uncommitted"); continue; }
       if (deployed) {
         r.generation = active.generation;
+        // A retirement published above the active slot whose revoke never landed (its live writer was still closing out),
+        // now wanted again unchanged: stop publishing its tombstone. The Worker then withdraws the close-out, and a late
+        // revoke under it can no longer land.
+        if (tombstone && tombstone.generation > active.generation) tombstones.delete(service);
         if (status?.candidate) this.withdrawing.add(service);
         if (!rollback || committed) {
           // Only a committed or no-longer-restorable version may release its prior names. A stale
@@ -625,9 +634,20 @@ class Deployment {
       let status = await this.read(service);
       if (status.highWater < generation) {
         await this.approve();
-        await this.client.command(service, generation, "revoke");
-        status = await this.read(service);
+        // A live writer with an open incident first closes it out (cancel, note, resolve) and still serves meanwhile:
+        // the same revoke is resent, as an activation's close-out is, for at most the bounded wait.
+        const sent = await this.whileClosingOut(() => this.client.command(service, generation, "revoke"), () => this.read(service),
+          (after) => after.highWater < generation);
+        const code = sent.code;
+        status = sent.after;
         this.changed = true;
+        if (code === CLOSING_OUT && status.highWater < generation) {
+          // Contained to its service: its slot, tombstone and bindings stay while it drains; the next apply resends it.
+          const rollout = this.rollouts.get(service)!;
+          rollout.state = "failed";
+          rollout.failure = "closing-out";
+          continue;
+        }
       }
       if (status.highWater !== generation || status.generation !== null || status.candidate) fail("revoke-failed");
       this.statuses.set(service, status);
@@ -678,17 +698,24 @@ class Deployment {
    * by both elapsed time (slow requests) and attempts (a clock that does not advance). */
   private async dispatch(intent: PendingActivation, expected: ActivationProof[]) {
     const { service, generation } = intent;
+    return this.whileClosingOut(() => this.client.command(service, generation, "activate", expected),
+      () => this.read(service).catch(() => undefined),
+      (after) => after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash);
+  }
+  /** Send a command; while the Worker answers it closing-out and the readback still `waiting`, resend it every
+   * CLOSE_OUT_RETRY_MS with the approval rechecked, bounded by both elapsed time (slow requests) and attempts (a clock
+   * that does not advance). Shared by an activation's and a retirement's close-out. */
+  private async whileClosingOut<T>(send: () => Promise<number | typeof CLOSING_OUT>, read: () => Promise<T>, waiting: (after: T) => boolean) {
     const deadline = this.deps.now() + CLOSE_OUT_WAIT_MS;
-    let code = await this.client.command(service, generation, "activate", expected);
-    let after = await this.read(service).catch(() => undefined);
-    const untouched = () => after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash;
+    let code = await send();
+    let after = await read();
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-    for (let waited = 0; code === CLOSING_OUT && untouched() && waited < CLOSE_OUT_WAIT_MS && this.deps.now() < deadline;
+    for (let waited = 0; code === CLOSING_OUT && waiting(after) && waited < CLOSE_OUT_WAIT_MS && this.deps.now() < deadline;
       waited += CLOSE_OUT_RETRY_MS) {
       await sleep(CLOSE_OUT_RETRY_MS);
       await this.approve();
-      code = await this.client.command(service, generation, "activate", expected);
-      after = await this.read(service).catch(() => undefined);
+      code = await send();
+      after = await read();
     }
     return { code, after };
   }

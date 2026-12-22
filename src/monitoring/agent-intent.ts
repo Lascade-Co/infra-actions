@@ -214,7 +214,7 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
     if (!service) continue;
     // Opted in again with its removal already under way: this run finishes the removal, in the removal path below. The
     // node is not wanted here (nothing cancels the removal); the next apply finds it wanted with no agent and installs it.
-    const wants = next?.needsAgent === true, finishing = wants && removalUnderWay(enrolled);
+    const wants = next?.needsAgent === true, finishing = wants && removalUnderWay(enrolled, enrolled && inventory.get(enrolled.service));
     if (wants && !finishing) wanted.add(node);
     const oldFile = oldFiles.get(node), file = files.get(node);
     const identityChanged = (previous && next && (previous.service !== next.service || previous.ownerSetId !== next.ownerSetId)) ||

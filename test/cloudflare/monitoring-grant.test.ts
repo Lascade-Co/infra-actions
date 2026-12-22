@@ -644,6 +644,39 @@ describe("monitoring installer: realistic Access application shapes", () => {
     expect(notes(p)).not.toMatch(/manual|ambiguous/i);
   });
 
+  // Cloudflare repeats every id as `uid`, on apps and policies, and returns eager_redirect_cookie_setting: true by default.
+  const mirrored = (app: AccessApp) => Object.assign(app, safe, { uid: app.id, eager_redirect_cookie_setting: true,
+    policies: app.policies!.map((x) => ({ ...x, uid: x.id })) });
+
+  it.each([["not attached yet", false], ["already attached", true]] as const)("verifies an app with Cloudflare's uid and eager cookie fields, %s", async (_, attached) => {
+    const { f, app, row } = await setup(attached);
+    f.reusablePolicies[POLICY] = { ...f.reusablePolicies[POLICY]!, uid: POLICY } as AccessPolicy;
+    if (row.policy) row.policy = { ...row.policy, uid: POLICY } as AccessPolicy;
+    mirrored(app);
+    const p = await plan(f, inventory(row));
+    expect(notes(p)).not.toMatch(/manual|ambiguous|unprotected/i);
+  });
+
+  it("raises no security error for such an app on a node that has just opted in, before any inventory", async () => {
+    const { f, app } = await setup();
+    mirrored(app);
+    const p = await plan(f, undefined, true);
+    expect(p.diagnostics.filter((d) => d.code === "cloudflare-installer-unprotected")).toEqual([]);
+    expect(notes(p)).not.toMatch(/manual|ambiguous/i);
+  });
+
+  it.each([
+    ["an app uid that is not its id", (app: AccessApp) => Object.assign(app, { uid: OTHER })],
+    ["a policy uid that is not its id", (app: AccessApp) => Object.assign(app.policies![0]!, { uid: OTHER })],
+    ["eager_redirect_cookie_setting off", (app: AccessApp) => Object.assign(app, { eager_redirect_cookie_setting: false })],
+  ])("refuses %s", async (_, change) => {
+    const { f, app, row } = await setup();
+    change(mirrored(app));
+    const p = await plan(f, inventory(row));
+    noAppWrite(p);
+    expect(notes(p)).toMatch(/manual|ambiguous/i);
+  });
+
   it.each(widening)("refuses an app with %s", async (_, extra) => {
     const { f, app, row } = await setup();
     Object.assign(app, safe, extra);

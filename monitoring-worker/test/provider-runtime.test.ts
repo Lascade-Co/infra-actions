@@ -262,7 +262,7 @@ it("fences a page whose provider lookup overlapped recovery; the next episode ca
   });
 });
 
-it.each(["revoke", "recovery", "expired"] as const)("blocks a sync mutation after %s during lookup", async (race) => {
+it.each(["retirement", "emergency revoke", "recovery", "expired"] as const)("blocks a sync mutation after %s during lookup", async (race) => {
   const pause = barrier(), writes: string[] = [];
   await runtime({ bindings: live(), provider: async ({ sync, effect, mutation, context }) => {
     if (mutation) writes.push(context.effect?.kind ?? "sync");
@@ -273,7 +273,13 @@ it.each(["revoke", "recovery", "expired"] as const)("blocks a sync mutation afte
     await page(r);
     const at = start + min;
     await pause.during(r.control("alarm", at), async () => {
-      if (race === "revoke") expect((await r.command("revoke", 9)).status).toBe(200);
+      // A reviewed retirement first closes the live writer out, which cancels the ladder the sync was polling.
+      if (race === "retirement") expect((await r.command("revoke", 9)).status).toBe(409);
+      // An emergency revoke (the slot no longer matches an installed version) suspends the writer at once.
+      if (race === "emergency revoke") {
+        await r.control("mismatch", at, ["active"]);
+        expect((await r.command("revoke", 9)).status).toBe(200);
+      }
       if (race === "expired") await r.control("advance", at + 30_000);
       if (race === "recovery") expect((await r.event(host(at, false))).status).toBe(200);
     });

@@ -69,8 +69,10 @@ const POLICY_NOOP: Record<string, (v: unknown) => boolean> = {
   connection_rules: unset,
   policy_resolution_account_id: unset,
 };
-const plainPolicy = (p: AccessPolicy) => !!p && typeof p === "object" && !Array.isArray(p) && Object.entries(p).every(([k, v]) =>
-  POLICY_CORE.includes(k) || POLICY_METADATA.includes(k) || (Object.hasOwn(POLICY_NOOP, k) && POLICY_NOOP[k]!(v)));
+/** Cloudflare repeats an object's id as `uid`. Any other value is not that field and stays in review. */
+const sameUid = (x: object) => !Object.hasOwn(x, "uid") || (x as { uid?: unknown }).uid === (x as { id?: unknown }).id;
+const plainPolicy = (p: AccessPolicy) => !!p && typeof p === "object" && !Array.isArray(p) && sameUid(p) && Object.entries(p).every(([k, v]) =>
+  k === "uid" || POLICY_CORE.includes(k) || POLICY_METADATA.includes(k) || (Object.hasOwn(POLICY_NOOP, k) && POLICY_NOOP[k]!(v)));
 const simple = (p: AccessPolicy) => plainPolicy(p)
   && empty(p.require) && empty(p.exclude) && Array.isArray(p.include) && p.include.length > 0;
 function value(rule: unknown, key: string, field: string): string | undefined {
@@ -145,6 +147,8 @@ const off = (v: unknown) => v === undefined || v === false;
 const APP_NOOP: Record<string, (v: unknown) => boolean> = {
   allow_iframe: off,
   auto_redirect_to_identity: off,
+  // Cloudflare's default is true, so that is what a PUT without the field leaves.
+  eager_redirect_cookie_setting: (v) => v === undefined || v === true,
   enable_binding_cookie: off,
   http_only_cookie_attribute: (v) => v === undefined || typeof v === "boolean",
   options_preflight_bypass: off,
@@ -163,8 +167,8 @@ const APP_NOOP: Record<string, (v: unknown) => boolean> = {
   scim_config: unset,
   tags: unset,
 };
-const plainApp = (app: AccessApp) => !!app && typeof app === "object" && !Array.isArray(app) && Object.entries(app).every(([k, v]) =>
-  APP_CORE.includes(k) || APP_METADATA.includes(k) || (Object.hasOwn(APP_NOOP, k) && APP_NOOP[k]!(v)));
+const plainApp = (app: AccessApp) => !!app && typeof app === "object" && !Array.isArray(app) && sameUid(app) && Object.entries(app).every(([k, v]) =>
+  k === "uid" || APP_CORE.includes(k) || APP_METADATA.includes(k) || (Object.hasOwn(APP_NOOP, k) && APP_NOOP[k]!(v)));
 
 /** A held row whose link is absent pins only that absence: the app's shape and no link to the recorded policy ID. Its
  * account policy may be gone (deleted after an emergency revocation): no installer state ever blocks a human access

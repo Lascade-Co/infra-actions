@@ -81,6 +81,7 @@ const REASONS: Record<Of<"note">["reason"], string> = {
   recurrence: "Recurrence", promotion: "Severity increase", symptoms: "Symptoms changed", recovered: "Recovered",
   idle: "No traffic", unknown: "Evidence unavailable", late: "Late evidence", recovery_unconfirmed: "Recovery unconfirmed",
   switched_to_shadow: "Switched to shadow: monitoring no longer pages for this service, so this incident is closed",
+  monitoring_removed: "Monitoring removed: this service is no longer monitored, so this incident is closed",
 };
 
 export function noteText(e: Of<"note">, marker: string): string {

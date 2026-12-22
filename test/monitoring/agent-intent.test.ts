@@ -682,6 +682,16 @@ describe("approved agent intent", () => {
     expect(heldServices.size).toBe(0);
   });
 
+  it("finishes a re-opted-in sibling's recorded opt-out with its service root's removal, never cancelling it", () => {
+    const f = fixture(2), sibling = workerName(1);
+    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
+    record(f, sibling, { ...enrolled(), tombstone: true }, 2);
+    const { approvedPlan, ops, heldServices } = ready(f);
+    expect(ops.map((op) => [op.key, op.action, op.reason])).toEqual([shop, sibling].map((n) => [n, "delete", "finishing the removal before reinstalling"]));
+    expect([...approvedPlan.wanted].filter((n) => n === shop || n === sibling)).toEqual([]);
+    expect(heldServices.size).toBe(0);
+  });
+
   it.each(["frozen", "denied", "revoked", "unknown"])("holds a removal under way on a re-opted-in node: %s", (why) => {
     const f = fixture();
     record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiesced", ...(why === "unknown" ? { unknown: true } : {}) });

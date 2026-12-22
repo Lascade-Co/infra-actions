@@ -6,13 +6,13 @@ import {
   recordHeartbeat, rememberAgent, type Sources, type Symptom,
 } from "./signals.js";
 
-type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed" | "switched_to_shadow";
+type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed" | CloseOutReason;
 type Operation =
   | { kind: "open"; severity: Severity; signals: Symptom[] }
   | { kind: "note"; reason: Reason; severity: Severity | null; peak: Severity; signals: Symptom[] }
   | { kind: "page"; severity: Severity; callAt: number | null }
   | { kind: "cancel"; notificationId: string }
-  | { kind: "resolve"; reason: "healthy" | "recovery_unconfirmed" | "switched_to_shadow" };
+  | { kind: "resolve"; reason: "healthy" | "recovery_unconfirmed" | CloseOutReason };
 export type Effect = Operation & { id: string; generation: number; service: string; mode: MonitoringMode; at: number };
 
 export interface ServiceState extends Sources {
@@ -238,16 +238,20 @@ function resolve(s: ServiceState, out: Effect[], reason: "healthy" | "recovery_u
   Object.assign(s, incident(), { closedAt: at });
 }
 
-/** The live writer is handing the service over to shadow: stop its ladder and close its open incident,
- * with a note saying why. Evidence stays current: symptoms still failing continue in a fresh generation,
- * whose announcements the coordinator holds until the switch completes (dropped) or is withdrawn (sent). */
-export function closeOut(state: ServiceState, at: number, settings: Settings): Transition {
+/** Why a live writer closes out its open incident: handing the service over to shadow, or a reviewed
+ * retirement that removes the service from monitoring. */
+export type CloseOutReason = "switched_to_shadow" | "monitoring_removed";
+/** The live writer is handing the service over (to shadow, or to nothing on a reviewed retirement): stop its
+ * ladder and close its open incident, with a note saying why. Evidence stays current: symptoms still failing
+ * continue in a fresh generation, whose announcements the coordinator holds until the switch or retirement
+ * completes (dropped) or is withdrawn (sent). */
+export function closeOut(state: ServiceState, at: number, settings: Settings, reason: CloseOutReason = "switched_to_shadow"): Transition {
   if (!state.peak) return result(state);
   const s = { ...state, now: Math.max(state.now, at) };
   const out: Effect[] = [];
   cancel(s, out);
-  note(s, out, "switched_to_shadow");
-  emit(s, out, { kind: "resolve", reason: "switched_to_shadow" });
+  note(s, out, reason);
+  emit(s, out, { kind: "resolve", reason });
   // Nothing was seen in the sense of a person's closure: every reportable symptom continues.
   const carried = dismiss(s, { generation: s.generation, at: s.now, confirmed: 0 }, settings);
   const next = carried.state;
