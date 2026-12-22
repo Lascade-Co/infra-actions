@@ -782,7 +782,24 @@ describe("approved agent cleanup", () => {
     expect(f.access.get(name)?.derived).toBe(true);
   });
 
-  it.each(["missing fresh read", "revoke error", "emergency revoke"] as const)("keeps a removed tombstone after %s and resumes without repeating SSH", async (variant) => {
+  it("completes a removal past the SSH remove over an emergency revocation: no person is needed after the agent is gone", async () => {
+    const f = fixture(); f.remove();
+    const revoke = f.deps.cleanup.revokeNode;
+    let grantWrites = 0;
+    const reconcile = f.deps.cleanup.reconcileDerived;
+    f.deps.cleanup.reconcileDerived = async (...args) => { grantWrites++; await reconcile(...args); };
+    f.deps.cleanup.revokeNode = async (node, entry) => {
+      await revoke(node, entry);
+      f.access.set(node, { derived: false, independent: false, block: "revoked", revision: "2" });
+    };
+    const result = await f.apply();
+    expect(result.failed).toEqual([]);
+    expect(result.applied).toHaveLength(1);
+    expect(grantWrites).toBe(0);
+    expect(f.calls.filter((s) => s === `remove:${name}`)).toHaveLength(1);
+  });
+
+  it.each(["missing fresh read", "revoke error"] as const)("keeps a removed tombstone after %s and resumes without repeating SSH", async (variant) => {
     const f = fixture(); f.remove(); const reconcile = f.deps.cleanup.reconcileDerived;
     f.deps.cleanup.reconcileDerived = async (...args) => {
       if (variant === "revoke error") throw Error("synthetic-secret-shaped-stderr");
@@ -792,9 +809,8 @@ describe("approved agent cleanup", () => {
     f.deps.cleanup.revokeNode = async (node, entry) => {
       await revoke(node, entry);
       if (variant === "missing fresh read") f.access.delete(node);
-      if (variant === "emergency revoke") f.access.set(node, { derived: false, independent: false, block: "revoked", revision: "2" });
     };
-    expect(notes(await f.apply())).toContain(variant === "emergency revoke" ? "manual" : "pending");
+    expect(notes(await f.apply())).toContain("pending");
     expect(f.stored.get(name)).toMatchObject({ tombstone: true, cleanup: "node-revoked" });
     f.trusted.inventory.set(name, f.stored.get(name)!); f.ops[0]!.before = { service: name };
     f.access.set(name, { derived: true, independent: false, revision: "3" });

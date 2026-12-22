@@ -693,6 +693,31 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(state.record(A)).toEqual(record);
   });
 
+  it("an emergency revocation never blocks people changes on its SSH app: they proceed with the installer link kept absent", async () => {
+    const { f, state } = await attached();
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    f.ssh[A] = ["dev@example.com"];
+    for (const want of [[], [A]]) {
+      const r = await run(f, state, { want });
+      expect(errors(r.plan)).toEqual([]);
+      expect(ssh(r.ready)).toHaveLength(1);
+    }
+    const r = await run(f, state, { want: [] });
+    expect((await r.apply()).failed).toEqual([]);
+    const policies = JSON.stringify(live(f).policies);
+    expect(policies).toContain("dev@example.com");
+    expect(policies).not.toContain("admin@example.com");
+    expect(linked(f)).toBe(false);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    // Never re-added, also for a re-opt-in.
+    const back = await run(f, state);
+    expect((await back.apply()).failed).toEqual([]);
+    expect(linked(f)).toBe(false);
+  });
+
   it("an app that names the SSH hostname only as a destination hostname is never read as gone", async () => {
     const f = fake();
     const state = new MemState();

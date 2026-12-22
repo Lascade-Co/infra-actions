@@ -123,6 +123,8 @@ export interface Cfg {
    * attachment found gone). The plan never adds the derived grant back for them.
    */
   installerRevoked?: ReadonlySet<string>;
+  /** Keep rows for revoked nodes: people writes proceed with the installer link kept absent. */
+  installerRevokedKeep?: ReadonlyMap<string, InstallerAuthority>;
   /**
    * Nodes whose SSH app carries an installer link with no record in Monitoring state: held, never adopted. The
    * row (when the link is verifiably the installer policy alone) only lets the gate check prove the rest of the app.

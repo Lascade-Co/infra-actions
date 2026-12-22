@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
+import { buildDesired } from "../../src/core/desired.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { canonicalJson, configHash } from "../../src/monitoring/canonical.js";
 import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from "../../src/monitoring/credentials.js";
@@ -864,12 +865,21 @@ async function removalRun(c: Client, world: ReturnType<typeof removalWorld>, h: 
   sleep?: (ms: number) => Promise<void>;
   /** The trusted roster's access for the removed nodes (default: derived). */
   access?: AgentAccess;
+  /** A person deleted these droplets (and their files). "renamed": the recorded instance still shows, under another
+   * name, so its absence is not proven. */
+  droplets?: { deleted?: readonly string[]; renamed?: readonly string[] };
 }) {
   // The agents still beating: every node whose counter has not been bumped (a bumped node's agent is leaving).
   const beating = o.beating ?? (() => world.names.filter((n) => !h.events.includes(`bump ${n}`)));
   const infra2 = config(3);
   for (const { file } of infra2.droplets) if (removed.includes(file.name)) delete file.monitoring;
-  const desired2 = desiredOf(infra2);
+  const gone = [...o.droplets?.deleted ?? [], ...o.droplets?.renamed ?? []];
+  const listed = infra2.droplets.flatMap(({ file }, i) => {
+    const one = { id: i + 1, name: file.name, region: "nyc1", tags: [] as string[], status: "active" };
+    return o.droplets?.renamed?.includes(file.name) ? [{ ...one, name: `renamed-${i}.example.com` }] : gone.includes(file.name) ? [] : [one];
+  });
+  infra2.droplets = infra2.droplets.filter(({ file }) => !gone.includes(file.name));
+  const desired2 = o.droplets ? buildDesired(infra2, listed) : desiredOf(infra2);
   const session = await h.open(sha2);
   const pending = await session.journal.pending();
   const intent = reconstructAgentIntent({ approvedSha: sha2, base: world.infra1, head: { sha: sha2, config: infra2 }, desired: desired2,
@@ -1180,6 +1190,94 @@ it("cuts off an emergency-revoked node, then stops for a person before the SSH r
     expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ tombstone: true, cleanup: "quiesced" });
     expect((await h.beat(W1, world.tokenOf(W1, 0))).status).toBe(409);
     expect(await h.state.read(installerFile(W1))).toMatchObject({ attached: true, revoked: true });
+    expect(h.unexpected).toEqual([]);
+  });
+});
+
+describe("a removal whose droplet is gone", () => {
+  const steps = (node: string) => [`ssh remove ${node}`];
+  it("deleted before the removal starts: cut off at the Worker, no SSH remove, then the proof, the grant detach and the record delete", async () => {
+    const world = removalWorld();
+    await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+      const h = await removalHarness(c, world);
+      let calls = 0;
+      const remote: Remote = { async run() { calls++; throw new Error("no SSH to a deleted droplet"); } };
+      const { result, intent } = await removalRun(c, world, h, [W1], { remote, droplets: { deleted: [W1] } });
+      expect(intent.status === "ready" && intent.approvedPlan.changes.get(W1)).toEqual({ kind: "remove", gone: true });
+      expect(result.failed).toEqual([]);
+      expect(calls).toBe(0);
+      expect(h.events).toEqual([
+        `commit credentials/${W1}.json`, `bump ${W1}`, "worker upload", "worker promote", "worker prepare", "worker activate",
+        `verified ${W1}`, `commit ${installerFile(W1)}`, `access detach app-${label(W1)}`, `commit ${installerFile(W1)} + rollout/${shop}.json`,
+      ]);
+      expect(h.events).not.toEqual(expect.arrayContaining(steps(W1)));
+      expect((await h.beat(W1, world.tokenOf(W1, 0))).status).toBe(409);
+      // No retained-data marker: the recordings went with the droplet.
+      expect((await h.open(sha2)).observed.has(W1)).toBe(false);
+      expect(await h.state.read(installerFile(W1))).toBeUndefined();
+      expect(h.unexpected).toEqual([]);
+    });
+  });
+
+  it("deleted while the removal is parked after the cut-off: the next run finishes it without SSH, a second bump or a new generation", async () => {
+    const world = removalWorld();
+    await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+      const h = await removalHarness(c, world);
+      const failing = removalRemote(world, h, async () => { throw new Error("synthetic SSH failure"); });
+      const first = await removalRun(c, world, h, [W1], { remote: failing });
+      expect(first.result.failed.map((f) => f.op.key)).toEqual([W1]);
+      expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ cleanup: "quiesced" });
+      const mark = h.events.length;
+      let calls = 0;
+      const remote: Remote = { async run() { calls++; throw new Error("no SSH to a deleted droplet"); } };
+      const second = await removalRun(c, world, h, [W1], { remote, droplets: { deleted: [W1] } });
+      expect(second.result.failed).toEqual([]);
+      expect(calls).toBe(0);
+      expect(h.events.slice(mark)).toEqual([
+        "worker upload", "worker promote", // the run's own pass releases the rollback slot
+        `verified ${W1}`, `commit ${installerFile(W1)}`, `access detach app-${label(W1)}`, `commit ${installerFile(W1)} + rollout/${shop}.json`,
+      ]);
+      expect(await h.state.read(`credentials/${W1}.json`)).toMatchObject({ issue: 1 });
+      expect(await c.status(shop)).toMatchObject({ generation: 2, candidate: null });
+      expect(await h.state.read(installerFile(W1))).toBeUndefined();
+      expect(h.unexpected).toEqual([]);
+    });
+  });
+
+  it("holds when DigitalOcean's read does not prove the droplet gone (its instance still shows under another name)", async () => {
+    const world = removalWorld();
+    await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+      const h = await removalHarness(c, world);
+      const failing = removalRemote(world, h, async () => { throw new Error("synthetic SSH failure"); });
+      await removalRun(c, world, h, [W1], { remote: failing });
+      const mark = h.events.length;
+      const { result, intent } = await removalRun(c, world, h, [W1], { remote: removalRemote(world, h), droplets: { renamed: [W1] } });
+      expect(intent.status === "ready" && intent.approvedPlan.changes.get(W1)).toEqual({ kind: "remove", held: true });
+      expect(result.applied).toEqual([]);
+      expect(h.events.slice(mark).filter((e) => !e.startsWith("worker upload") && !e.startsWith("worker promote"))).toEqual([]);
+      expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ cleanup: "quiesced" });
+      expect(await h.state.read(installerFile(W1))).toMatchObject({ attached: true });
+      expect(h.unexpected).toEqual([]);
+    });
+  });
+});
+
+it("an emergency revocation after the SSH remove does not stop the removal: it completes and deletes the revoked record", async () => {
+  const world = removalWorld();
+  await runtime({ bindings: world.bindings, unavailable: true }, async (c) => {
+    const h = await removalHarness(c, world);
+    const remote = removalRemote(world, h, async () => {
+      // While the agent is being removed, a person revokes the grant in an emergency (and Cloudflare records it).
+      const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+      app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+      await h.state.transaction(async (tx) => tx.put(installerFile(W1), { ...(await tx.get(installerFile(W1)) as InstallerRecord), revoked: true }));
+    });
+    const { result } = await removalRun(c, world, h, [W1], { remote });
+    expect(result.failed).toEqual([]);
+    expect(h.events.filter((e) => e.startsWith("access"))).toEqual([]);
+    expect(h.events.slice(-2)).toEqual([`verified ${W1}`, `commit ${installerFile(W1)} + rollout/${shop}.json`]);
+    expect(await h.state.read(installerFile(W1))).toBeUndefined();
+    expect((await h.open(sha2)).observed.get(W1)).toMatchObject({ cleanup: "retained" });
     expect(h.unexpected).toEqual([]);
   });
 });

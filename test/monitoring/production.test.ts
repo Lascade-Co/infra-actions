@@ -474,10 +474,10 @@ describe("production monitoring deps: gate closed", () => {
     // No app of any kind names its SSH hostname in a complete read, and it is not opted in: nothing to revoke.
     expect(r.observed.holds?.has(node) ?? false).toBe(false);
     const row = agentRows(r.plan.ops).find((op) => op.key === node);
-    // Known access (none), not the unknown-access hold. Its cut-off needs no route, so the removal goes ahead to it;
-    // the SSH remove then waits for a person to restore the route or delete the droplet.
+    // Known access (none), not the unknown-access hold. Its droplet is gone (no fixture droplet of that name), so the
+    // removal is admitted: cut off at the Worker, no SSH remove (the agent went with the droplet).
     expect(row).toMatchObject({ action: "report", heldAction: "delete", before: { access: "none", tombstone: true },
-      reason: expect.stringContaining("would remove agent; removal pending: cutting the node off at the Worker; then a person must restore its SSH access or delete the droplet") });
+      reason: expect.stringContaining("would remove agent; removal pending: cutting the node off at the Worker; then no SSH remove: the droplet is gone, and its agent with it") });
     expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
   });
 

@@ -41,6 +41,9 @@ export interface InstallerView {
   inventory: Map<string, InstallerAuthority>;
   /** Recorded revocations and attachments affirmatively found gone. */
   revoked: Set<string>;
+  /** For a revoked node whose one owned SSH app carries no link to the recorded policy: the keep row under which
+   * people and group writes proceed with the link kept absent (never re-added). */
+  revokedKeep: Map<string, InstallerAuthority>;
   /** Records whose attachment was found gone this read, as read: apply marks each revoked. */
   newlyRevoked: Map<string, InstallerRecord>;
   /** Nodes whose SSH app carries an installer link with no record. The row, when the link is verifiably the
@@ -102,7 +105,7 @@ export const RECORD_HOLDS = {
 } as const;
 
 export function installerView(i: InstallerInputs): InstallerView {
-  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map() };
+  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map(), revokedKeep: new Map() };
   const principal = i.principalId ? lc(i.principalId) : undefined;
   const byName = new Map(i.droplets.map((d) => [d.name, d]));
   const candidates = principal ? i.policies.filter((p) => installerPolicyShape(p, principal)) : [];
@@ -112,9 +115,18 @@ export function installerView(i: InstallerInputs): InstallerView {
     return found.length === 1 && installerPolicyShape(found[0]!, principalId) ? core(found[0]!) : unverifiable(id);
   };
 
+  /** The keep row that pins the recorded link absent on the node's one owned app, when no link to it is there. */
+  const absentKeep = (node: string, r: InstallerRecord) => {
+    const host = sshHost(node, i.zoneNames);
+    const apps = host ? hostApps(i.apps, host) : [];
+    if (!host || !principal || apps.length !== 1 || (apps[0]!.policies ?? []).some((p) => p?.id === r.policyId)) return;
+    view.revokedKeep.set(node, { node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal, attached: false,
+      approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: accountPolicy(r.policyId, principal), held: true });
+  };
   for (const [node, r] of i.records) {
     if (r.revoked) {
       view.revoked.add(node);
+      absentKeep(node, r);
       continue;
     }
     const host = sshHost(node, i.zoneNames);
@@ -154,6 +166,7 @@ export function installerView(i: InstallerInputs): InstallerView {
     if (attachmentGone(r, i.apps)) {
       view.revoked.add(node);
       view.newlyRevoked.set(node, r);
+      absentKeep(node, r);
       continue;
     }
     view.inventory.set(node, {

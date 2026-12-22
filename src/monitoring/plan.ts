@@ -140,21 +140,29 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
     return !frozen && !blocked;
   };
   // A removal's counter bump and Worker cut-off need no SSH route and go ahead after an emergency revocation; only
-  // the SSH remove (stage "quiesced") needs the route. The token claim is made only once the cut-off is done.
-  const accessBlock = (a: AgentAccess | undefined, removal: boolean, stage?: Enrollment["cleanup"]): string | undefined => {
-    const cutOff = removal && (stage === undefined || stage === "quiescing");
+  // the SSH remove of a present instance (stage "quiesced") needs the route, or a person after a revocation. A removal
+  // whose droplet is gone (the agent went with it) needs neither. The token claim is made only once the cut-off is done.
+  const conflicts = desired.droplets.some((d) => d.status === "conflict");
+  /** Affirmatively gone in this complete read: no droplet of that name, managed or not, and no duplicate hiding one. */
+  const dropletGone = (name: string) => {
+    const d = byName.get(name);
+    return !conflicts && !desired.unmanaged.some((u) => u.name === name) &&
+      (!d || (!d.observed && (d.status === "missing" || d.status === "create")));
+  };
+  const accessBlock = (a: AgentAccess | undefined, removal: boolean, stage?: Enrollment["cleanup"], gone = false): string | undefined => {
+    const sshStage = removal && stage === "quiesced" && !gone;
     if (a?.block === "revoked") {
-      if (cutOff) return undefined;
+      if (removal && !sshStage) return undefined;
       return `emergency revocation: installer access is not recreated; ${removal ? `${CUT_OFF}; ` : ""}${MANUAL_REMOVAL}`;
     }
     if (a?.block === "denied") return "installer access denied";
     if (a === undefined) return "installer access unknown";
-    if (removal && stage === "quiesced" && !a.derived && !a.independent) return `cleanup pending: no SSH route to the node; ${CUT_OFF}; ${RESTORE_ROUTE}`;
+    if (sshStage && !a.derived && !a.independent) return `cleanup pending: no SSH route to the node; ${CUT_OFF}; ${RESTORE_ROUTE}`;
     return undefined;
   };
   /** What follows the cut-off of a removal that cannot finish over SSH by itself. */
-  const afterCutOff = (a: AgentAccess | undefined) => a?.block === "revoked" ? MANUAL_REMOVAL
-    : a && !a.derived && !a.independent ? RESTORE_ROUTE : undefined;
+  const afterCutOff = (a: AgentAccess | undefined, gone: boolean) => gone ? "no SSH remove: the droplet is gone, and its agent with it"
+    : a?.block === "revoked" ? MANUAL_REMOVAL : a && !a.derived && !a.independent ? RESTORE_ROUTE : undefined;
   // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing
   // entry is kept as is; see heldBy).
   const members = new Set(desired.droplets.flatMap((d) => (wanted(d) ? [wanted(d)!.service] : [])));
@@ -222,9 +230,10 @@ export function planAgents(desired: DesiredState, observed: AgentObserved): Modu
       push(name, before, null, would, undefined, "an agent this tool did not install: left alone");
       continue;
     }
-    const then = reviewed && (e.cleanup === undefined || e.cleanup === "quiescing") ? afterCutOff(a) : undefined;
+    const gone = dropletGone(name);
+    const then = !held && reviewed && (e.cleanup === undefined || e.cleanup === "quiescing") ? afterCutOff(a, gone) : undefined;
     const removing = then ? `${would}; removal pending: cutting the node off at the Worker; then ${then}` : would;
-    if (push(name, before, null, removing, "delete", held ?? (reviewed ? accessBlock(a, true, e.cleanup) : "ownership ambiguous: no reviewed removal, nothing deleted"))) retire(e.service, name);
+    if (push(name, before, null, removing, "delete", held ?? (reviewed ? accessBlock(a, true, e.cleanup, gone) : "ownership ambiguous: no reviewed removal, nothing deleted"))) retire(e.service, name);
   }
 
   const keptAsIs = "held nodes keep their existing Worker entry as is until their holds clear: never added to a new cohort, " +

@@ -320,7 +320,17 @@ describe("approved agent intent", () => {
     expect(result.heldServices.has(shop)).toBe(true);
   });
 
-  it.each(["absent", "replacement", "ambiguous"])("does not remotely remove a dropped file's former instance when the unmanaged observation is %s", (what) => {
+  it("cuts off a dropped file's former instance that is affirmatively gone, with no SSH remove (its agent went with it)", () => {
+    const f = fixture();
+    optOut(f);
+    f.head.config.droplets = [];
+    f.desired = buildDesired(f.head.config, []);
+    const result = ready(f);
+    expect(result.approvedPlan.changes.get(shop)).toEqual({ kind: "remove", gone: true });
+    expect(result.ops).toMatchObject([{ key: shop, action: "delete" }]);
+  });
+
+  it.each(["replacement", "ambiguous"])("does not remotely remove a dropped file's former instance when the unmanaged observation is %s", (what) => {
     const f = fixture();
     optOut(f);
     const instance = f.desired.droplets[0]!.observed!;
@@ -363,7 +373,7 @@ describe("approved agent intent", () => {
     f.allowlist.get(shop)!.set(gone, { instanceId: goneInstanceId, access: access.none });
     record(f, gone, { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "removed" });
     const { approvedPlan, ops } = ready(f);
-    expect(approvedPlan.changes.get(gone)).toEqual({ kind: "remove" });
+    expect(approvedPlan.changes.get(gone)).toEqual({ kind: "remove", gone: true });
     expect(ops).toMatchObject([{ key: gone, action: "delete", before: { service: shop }, after: null }]);
   });
 

@@ -213,7 +213,15 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   const id = lc(cfg.serviceTokens[INSTALLER_TOKEN]);
   const add = `SSH: add ${INSTALLER_TOKEN} (needed by monitoring)`;
   const manual = (why: string) => ({ block: `${INSTALLER_TOKEN} held: ${why}; pending manual cleanup` });
-  if (cfg.installerRevoked?.has(node) || auth?.revoked) return manual("emergency revocation; access is not recreated");
+  if (cfg.installerRevoked?.has(node) || auth?.revoked) {
+    // Never re-added, and never a reason to block people and group changes: they proceed with the link kept absent.
+    const keep = cfg.installerRevokedKeep?.get(node);
+    if (keep?.held && !keep.attached && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      return { binding: binding(keep, apps[0]!, false),
+        note: `${INSTALLER_TOKEN} held: emergency revocation; access is not recreated (pending manual cleanup); people and group changes proceed` };
+    }
+    return manual("emergency revocation; access is not recreated");
+  }
   // Never adopted by shape: a person removes it, then a later apply attaches and records it.
   if (cfg.installerUnrecorded?.has(node)) return manual("attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it");
   const heldRecord = cfg.installerHeldRecords?.get(node);

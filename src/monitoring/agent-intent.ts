@@ -103,13 +103,12 @@ export function buildAgentAllowlist(
   return allowlist;
 }
 
-/** `cutOff`: a removal that has not yet been cut off at the Worker (no cleanup stage, or quiescing). Its counter bump
- * and the generation without it need no SSH route and go ahead after an emergency revocation too; only known
- * (fresh, unblocked or revoked) access is required. The SSH remove and later need the route. */
-function isBlocked(access: AgentAccess | undefined, needsRoute: boolean, cutOff = false): boolean {
-  return !access || (access.block !== undefined && !(cutOff && access.block === "revoked")) ||
+/** `revokedOk`: an emergency revocation does not block this step (a removal's cut-off, a gone instance, or the steps
+ * after the SSH remove); only known access is required. `needsRoute`: the step runs over SSH. */
+function isBlocked(access: AgentAccess | undefined, needsRoute: boolean, revokedOk = false): boolean {
+  return !access || (access.block !== undefined && !(revokedOk && access.block === "revoked")) ||
     typeof access.derived !== "boolean" || typeof access.independent !== "boolean" ||
-    (needsRoute && !cutOff && !access.derived && !access.independent);
+    (needsRoute && !access.derived && !access.independent);
 }
 /** Not yet cut off at the Worker: the removal's next step is the counter bump and the generation without the node. */
 export const beforeCutOff = (e: Pick<ApplyEnrollment, "cleanup">) => e.cleanup === undefined || e.cleanup === "quiescing";
@@ -306,14 +305,18 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
       hold(node, "cleanup ownership, service or scope is unverified", service, enrolled.service);
       continue;
     }
-    const needsRoute = !cleanupComplete(enrolled);
-    // A completed remote removal can finish scoped revocation when the instance is gone. A
-    // same-name replacement or ambiguous observation is not proof of absence and still holds.
+    // The recorded instance is affirmatively gone: absent by name in a complete read, and its ID shown nowhere (no
+    // duplicate hides one). Its agent went with the droplet: the cut-off and the proof still run, the SSH remove is
+    // skipped. A same-name replacement or an ambiguous observation is not proof of absence and still holds.
+    const gone = absent && !hidden && validInstanceId(originalId) && !visible.has(originalId);
+    const needsRoute = !cleanupComplete(enrolled) && !gone;
     const verified = needsRoute ? active && instanceMatches : absent || instanceMatches;
+    // An emergency revocation needs a person only for the by-hand uninstall (a present instance, stage "quiesced").
+    const revokedOk = beforeCutOff(enrolled) || gone || cleanupComplete(enrolled);
     const blocked = pendingServices.has(service) || frozen(node) || !verified ||
-      enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute, beforeCutOff(enrolled));
+      enrolled.unknown || enrolled.transition || isBlocked(allowed.access, needsRoute && !beforeCutOff(enrolled), revokedOk);
     if (blocked) hold(node, "reviewed cleanup awaits independent reconciliation or access", service);
-    changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove" });
+    changes.set(node, blocked ? { kind: "remove", held: true } : { kind: "remove", ...(gone ? { gone: true } : {}) });
     if (!blocked) ops.push(opFor(node, "delete", { service, ...(enrolled.deployed ? identity(enrolled.deployed) : {}) }, null));
   }
 
