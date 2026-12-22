@@ -114,6 +114,10 @@ export type AgentGate =
 /** The start of a Worker trigger op's reason when it resumes an earlier run's pending activation. */
 export const PENDING_DUE = "resume the Worker activation an earlier run left pending";
 export const SWITCHED_DUE = "resume the cohort switch an earlier run left unjournaled";
+/** The start of a Worker trigger op's reason when it retires a service head no longer publishes. */
+export const RETIRE_DUE = "retire the service from the Worker";
+/** The Worker pass's note for a retirement it read back from the Worker and recorded in the journal. */
+export const RETIRED_NOTE = "retired";
 
 /** Work only the applier's run performs that no agent change op triggers (production dueWork). */
 export interface AgentDue {

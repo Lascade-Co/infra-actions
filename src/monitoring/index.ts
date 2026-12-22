@@ -7,7 +7,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { createAgentApplier, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
-import { PENDING_DUE, planAgents, SWITCHED_DUE, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
+import { PENDING_DUE, planAgents, RETIRE_DUE, RETIRED_NOTE, SWITCHED_DUE, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
 import { StateBranchError } from "./state-branch.js";
 
@@ -72,7 +72,9 @@ export interface BuiltApplier {
   triggers?: {
     due: ReadonlySet<string>;
     held: ReadonlyMap<string, string>;
-    after(): Promise<{ pending: ReadonlySet<string>; switched?: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }> }>;
+    after(): Promise<{ pending: ReadonlySet<string>; switched?: ReadonlySet<string>; agents: ReadonlyMap<string, { tombstone?: boolean }>;
+      /** Services whose journal still holds a committed receipt (a recorded retirement drops it). */
+      committed?: ReadonlySet<string> }>;
   };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
   pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string }>;
@@ -174,7 +176,12 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
     else if (held) out.skipped.push({ op, reason: held });
     else if (!t.due.has(key)) out.skipped.push({ op, reason: NOT_DUE });
     else if (!after) out.failed.push({ op, error: "Monitoring state could not be read back after the run: the outcome is unknown" });
-    else if (op.kind === "monitoring-worker") {
+    else if (op.kind === "monitoring-worker" && op.reason.startsWith(RETIRE_DUE)) {
+      // Done only on the Worker's readback of its retirement (the pass's note) and the journal's record of it, read back.
+      const note = built.pass?.notes?.get(op.key);
+      if (note === RETIRED_NOTE && after.committed && !after.committed.has(op.key) && !after.pending.has(op.key)) out.applied.push(op);
+      else out.failed.push({ op, error: RETIRE_FAILED(note === RETIRED_NOTE ? "the journal does not show it recorded" : note ?? "the Worker pass did not retire it") });
+    } else if (op.kind === "monitoring-worker") {
       // A resume trigger is judged by the journal (its row settled, its switch adopted and settled); any other by what
       // the pass did for its service.
       const resumed = op.reason.startsWith(PENDING_DUE) || op.reason.startsWith(SWITCHED_DUE);
@@ -235,6 +242,11 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
 /** A pending row whose activation never landed: the Worker serves the previous slot, so the pass cleared the row. */
 export const RESTORED = "not deployed: the earlier run's activation never landed and the Worker serves the previous config; " +
   "the row is cleared: run apply again (see the runbook's \"Apply problems and their fixes\")";
+
+/** A retirement row not done in this run, with why. The Worker's state is left as the run left it; the next apply resumes
+ * or settles it from the Worker's own readback. */
+export const RETIRE_FAILED = (why: string): string =>
+  `not retired: ${why}; the next apply resumes or records it from the Worker's readback (see the runbook's "Retiring a service from the Worker")`;
 
 /** A Worker trigger op whose pass had nothing to deploy for its service (it already serves the reviewed config). */
 export const NO_OP = "no-op: the Worker pass had nothing to deploy for this service";

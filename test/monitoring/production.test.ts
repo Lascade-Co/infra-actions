@@ -956,6 +956,23 @@ describe("production monitoring deps: the applier's trusted inputs", () => {
     expect(retiringServices({ ...base, approved: { changes: both }, enrolled: new Map([[W2, enrolled() as ApplyEnrollment]]) })).toEqual(new Map());
     expect(retiringServices({ ...base, approved: { changes: both }, highWater: new Map() })).toEqual(new Map());
   });
+
+  it("retires an edge-only service (no agent node in any slot or enrollment) with no node to bump, above every slot too", () => {
+    const edge = (n: string) => ({ node: n, configHash: "1".repeat(64), workloads: [], settings: {} as never });
+    // Its active slot, and a later slot an earlier run uploaded but never prepared (above the high-water mark).
+    const slots = [2, 9].map((generation) => ({ service: shop, generation, mode: "live" as const, hosts: [], nodes: [edge(shop)] }));
+    const serving = { versionId: "v", source: "b".repeat(40), config: { v: 1 as const, services: slots, tombstones: [{ service: shop, generation: 7 }] }, verifiers: [] };
+    const base = { serving, desired: { v: 1 as const, services: [], tombstones: [] }, highWater: new Map([[shop, 4]]), approved: { changes: new Map() } as never,
+      heldServices: new Set<string>(), holdOut: new Set<string>(), enrolled: new Map() };
+    expect(retiringServices(base)).toEqual(new Map([[shop, { nodes: [], generation: 10 }]]));
+    // Held, its root held out, its status unreadable, or still published: left as it is.
+    expect(retiringServices({ ...base, heldServices: new Set([shop]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, holdOut: new Set([shop]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, highWater: new Map() })).toEqual(new Map());
+    expect(retiringServices({ ...base, desired: { v: 1, services: [slots[0]!], tombstones: [] } })).toEqual(new Map());
+    // An agent enrolled in it that is not an admitted removal keeps today's rule: not retired.
+    expect(retiringServices({ ...base, enrolled: new Map([[W1, enrolled() as ApplyEnrollment]]) })).toEqual(new Map());
+  });
 });
 
 describe("production monitoring deps: wiring", () => {

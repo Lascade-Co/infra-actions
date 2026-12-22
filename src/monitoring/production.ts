@@ -37,7 +37,7 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
   type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { describeOp, PENDING_DUE, PLAN_MISMATCH, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, RETIRE_DUE, RETIRED_NOTE, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -476,23 +476,31 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     // The journal as this run left it: affirmative evidence for each trigger op's outcome, read afresh.
     const after = async () => {
-      const pending = new Set<string>(), switched = new Set<string>(), agents = new Map<string, ApplyEnrollment>();
+      const pending = new Set<string>(), switched = new Set<string>(), agents = new Map<string, ApplyEnrollment>(), committed = new Set<string>();
       for (const { service } of roster) {
-        const raw = await s.read(rolloutFile(service)) as { agents?: Record<string, ApplyEnrollment>; pending?: unknown } | undefined;
+        const raw = await s.read(rolloutFile(service)) as { agents?: Record<string, ApplyEnrollment>; pending?: unknown; committed?: unknown } | undefined;
         if (raw?.pending) pending.add(service);
+        if (raw?.committed) committed.add(service);
         for (const [node, entry] of Object.entries(raw?.agents ?? {})) {
           agents.set(node, entry);
           // A switch still unjournaled after the run is as unresolved as a pending row (an unknown entry has its own row).
           if (entry.transition && entry.managed && !entry.unknown) switched.add(service);
         }
       }
-      return { pending, switched, agents };
+      return { pending, switched, agents, committed };
     };
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
     // removal is never held here (a gone droplet's or an emergency-revoked node's cut-off needs no route).
     const removing = new Set([...approved.changes].flatMap(([node, c]) => (c.kind === "remove" && !c.held ? [node] : [])));
     const holdOut = new Set([...inputs.holdOut, ...holds.keys(), ...intent.holds.keys()].filter((n) => !removing.has(n)));
+    // The planned retirements still due: a service gone from head with no agent enrolled. Its root held out (frozen or
+    // unavailable) leaves it as it is, saying so.
+    const retireRows = new Set(run.ops.flatMap((op) => (op.kind === "monitoring-worker" && op.reason === DUE.retire &&
+      still.worker.get(op.key) === DUE.retire ? [op.key] : [])));
+    for (const service of retireRows) {
+      if (holdOut.has(service)) heldTriggers.set(`monitoring-worker:${service}`, `held: ${service} is held (${holds.get(service) ?? intent.holds.get(service) ?? "the droplet is frozen or unavailable"})`);
+    }
 
     const origin = monitoringWorkerOrigin(ctx.account)!;
     // A held node is never issued a credential: the store derives none for it.
@@ -542,8 +550,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     const proposal = mainProposal({ desired: config, serving, active: new Map([...slots].map(([svc, x]) => [svc, x.active])), approved,
       heldServices: intent.heldServices });
-    const retiring = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
+    const listed = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
       heldServices: intent.heldServices, holdOut, enrolled: session.observed });
+    // A service with agent nodes retires in the main pass, carried by its removals (bump-first). One with none (edge-only)
+    // retires only on its planned row, in a pass of its own after the main pass: its failure is its row's alone.
+    const retiring = new Map([...listed].filter(([, r]) => r.nodes.length));
+    const retiringEdge = new Map([...listed].filter(([svc, r]) => !r.nodes.length && retireRows.has(svc)));
 
     const mainHead = infraMainHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch });
     // The main pass's deployer journals through the fence, so the recheck can tell the activations its worker.activate
@@ -602,6 +614,28 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (resent.size && (await session.journal.pending().catch(() => [])).some((p) => resent.has(p.service))) {
       serving = await uploader.serving().catch(() => undefined);
       for (const [service, note] of (await resume(serving, resent)).notes) notes.set(service, note);
+    }
+
+    // The edge-only retirements: the existing deployer's retirement (tombstone, revoke, slots released) in a pass naming
+    // only their tombstones, so every other service is carried as it is. Held out of it: every service with an outstanding
+    // activation (the main pass resumed those; this pass never resends one). Then each planned retirement is read back from
+    // the Worker and recorded in its journal, also one an earlier run left un-recorded.
+    if (retireRows.size) {
+      let edgePass: DeployResult | undefined;
+      if (retiringEdge.size) {
+        const outstanding = (await session.journal.pending().catch(() => [])).map((p) => p.service);
+        edgePass = await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
+          holdOut: new Set([...holdOut, ...outstanding]) }).deployWorker(i.source,
+          { v: 1, services: [], tombstones: [...retiringEdge].map(([service, r]) => ({ service, generation: r.generation })) });
+      }
+      const current = await uploader.serving().catch(() => undefined);
+      for (const service of [...retireRows].sort(byCodePoint)) {
+        if (holdOut.has(service)) continue;
+        const failed = edgePass && retiringEdge.has(service) && (edgePass.outcome === "failed" || edgePass.outcome === "refused")
+          ? `the Worker pass ${edgePass.outcome} (${edgePass.reason ?? edgePass.services.get(service)?.reason ?? edgePass.outcome})` : undefined;
+        notes.set(service, await recordRetirement({ service, serving: current, status: operatorStatus(operator), failed,
+          record: (input) => session.recordRetired(input) }));
+      }
     }
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
@@ -743,7 +777,7 @@ export const DUE = {
   worker: "deploy the reviewed Worker change: no agent change in this service",
   differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
   first: "deploy the service's first Worker generation: it has no agent",
-  retire: "retire the service from the Worker: head no longer publishes it and it has no agent node (revoked under a new " +
+  retire: `${RETIRE_DUE}: head no longer publishes it and it has no agent node (revoked under a new ` +
     "tombstone generation, read back, then recorded in its journal)",
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
@@ -1306,9 +1340,10 @@ function approvedHash(config: Parameters<typeof configHash>[0]): string | undefi
 
 /**
  * Services the run's own pass retires: in the serving Worker, gone from desired state, not held, and every agent node of
- * them (in a slot or enrolled) an admitted removal, held by nothing. Each gets a tombstone above the high-water mark and
- * any earlier tombstone; the caller bumps every listed node's counter first (bumpBeforeRetire). A service whose status
- * was unreadable is left as it is.
+ * them (in a slot or enrolled) an admitted removal, held by nothing. An edge-only service (no agent node in any slot or
+ * enrollment) has no node to remove and is listed with none. Each gets a tombstone above the high-water mark, any earlier
+ * tombstone and every slot (one uploaded but never prepared too); the caller bumps every listed node's counter first
+ * (bumpBeforeRetire). A service whose status was unreadable is left as it is.
  */
 export function retiringServices(o: {
   serving: ServingWorker | undefined;
@@ -1329,11 +1364,41 @@ export function retiringServices(o: {
     const inSlots = o.serving.config.services.filter((s) => s.service === service).flatMap((s) => s.nodes.filter((n) => n.version).map((n) => n.node));
     const enrolled = [...o.enrolled].filter(([, e]) => e.service === service && !retainedOnly(e)).map(([node]) => node);
     const nodes = [...new Set([...inSlots, ...enrolled])].sort(byCodePoint);
-    if (!nodes.length || !nodes.every(removal)) continue;
+    if (!nodes.every(removal)) continue;
     const prior = o.serving.config.tombstones.filter((t: Tombstone) => t.service === service).map((t) => t.generation);
-    out.set(service, { nodes, generation: Math.max(high, ...prior) + 1 });
+    const slots = o.serving.config.services.filter((s) => s.service === service).map((s) => s.generation);
+    out.set(service, { nodes, generation: Math.max(high, ...prior, ...slots) + 1 });
   }
   return out;
+}
+
+/**
+ * A planned retirement read back from the Worker and recorded: its status shows no active slot and no candidate, its
+ * high-water mark at the service's highest tombstone in the serving version, which serves no slot of it; then the journal
+ * records it (recordRetired, which checks the same readback). Returns RETIRED_NOTE, or why not: the readback's own cause
+ * first, else the retiring pass's failure. Makes no Worker write.
+ */
+export async function recordRetirement(o: {
+  service: string;
+  serving: ServingWorker | undefined;
+  status: (service: string) => Promise<Record<string, unknown> | undefined>;
+  /** Why this run's retiring pass did not retire it, when it failed or refused. */
+  failed?: string;
+  record(input: { service: string; tombstone: number; worker: { generation: number | null; highWater: number; candidate: unknown } }): Promise<string>;
+}): Promise<string> {
+  const { service } = o;
+  const st = parseStatus(await o.status(service).catch(() => undefined));
+  if (!st) return "the Worker status could not be read";
+  const why = (cause: string) => o.failed ?? cause;
+  if (!o.serving) return why("the serving Worker could not be read");
+  if (o.serving.config.services.some((x) => x.service === service)) return why("the Worker still serves it");
+  const tombstones = o.serving.config.tombstones.filter((t) => t.service === service).map((t) => t.generation);
+  if (!tombstones.length) return why("the serving Worker has no tombstone for it");
+  const tombstone = Math.max(...tombstones);
+  if (st.generation !== null || st.candidate !== null || st.highWater !== tombstone) return why("the Worker's status does not read back its tombstone");
+  const result = await o.record({ service, tombstone, worker: { generation: st.generation, highWater: st.highWater, candidate: st.candidate } })
+    .catch(() => "unknown");
+  return result === "retired" ? RETIRED_NOTE : `the journal did not record it (${result})`;
 }
 
 // ---------- applier pieces that need no run data ----------
