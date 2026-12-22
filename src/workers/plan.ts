@@ -11,27 +11,9 @@ import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
 import { desiredWorkers, type DesiredWorker } from "./desired.js";
+import { type LoginInput, type LoginPlan, planLogins } from "./logins.js";
 import type { WorkerDomain, WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
-
-interface LoginInput {
-  desired: DesiredState;
-  observed: WorkersObserved;
-  /** Hostnames this plan detaches (a worker-domain delete op), lowercase. */
-  detaching: ReadonlySet<string>;
-  /** "error" when the pull request introduces it and the Worker isn't frozen, else "warning". */
-  level(worker: string, hostname?: string): "error" | "warning";
-}
-
-interface LoginPlan {
-  ops: PlanOp[];
-  unchanged: number;
-  diagnostics: Diagnostic[];
-  /** Workers with a login problem: planWorkers drops every op of theirs, logins and hostnames alike. */
-  held: ReadonlySet<string>;
-  /** Hostname -> "access-app <key>" of every login op planned for it this run (what its attach op must wait for). */
-  waitFor: ReadonlyMap<string, string[]>;
-}
 
 export const noLogins = (_: LoginInput): LoginPlan => ({ ops: [], unchanged: 0, diagnostics: [], held: new Set(), waitFor: new Map() });
 
@@ -66,7 +48,7 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
 const refOf = (op: PlanOp) => `${op.kind} ${op.key}`;
 const depsOf = (op: PlanOp): string[] => (op.ids?.deps ? (JSON.parse(op.ids.deps) as string[]) : []);
 
-export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: (i: LoginInput) => LoginPlan = noLogins): ModulePlan {
+export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: (i: LoginInput) => LoginPlan = planLogins): ModulePlan {
   const head = new Map(desired.workers.map((w) => [w.name, w]));
   const base = new Map((desired.baseWorkers ?? []).map((w) => [w.file.name, w]));
   const live = new Set(observed.workers.map((w) => w.name));
