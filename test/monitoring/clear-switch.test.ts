@@ -14,11 +14,16 @@ const worker = { installed: true, generation: 4, highWater: 5, activeHash: "d".r
   candidate: { generation: 5, hash: "e".repeat(64), preparedAt: 500, heartbeats: {} } };
 
 async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: Record<string, RemoteStatus | "throws">; worker?: unknown;
-  journal?: "cleared" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean; apply?: "idle" | "running" | "unreadable" | "throws" } = {}) {
-  const asked: unknown[] = [], reads: string[] = [];
+  journal?: "cleared" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean;
+  apply?: "idle" | "running" | "unreadable" | "throws" | readonly ("idle" | "running" | "unreadable")[] } = {}) {
+  const asked: unknown[] = [], reads: string[] = [], gates: number[] = [];
   const out = await resetMonitoredService({
     service,
-    applyState: async () => { if (o.apply === "throws") throw new Error("network"); return o.apply ?? "idle"; },
+    applyState: async () => {
+      gates.push(reads.length);
+      if (o.apply === "throws") throw new Error("network");
+      return Array.isArray(o.apply) ? o.apply[gates.length - 1] ?? "idle" : (o.apply as "idle" | "running" | "unreadable" | undefined) ?? "idle";
+    },
     session: {
       observed: new Map(Object.entries(o.entries ?? { [node]: entry({ transition }), [sibling]: entry(), [other]: entry({}, other) })),
       resetService: async (s, w) => {
@@ -35,7 +40,7 @@ async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: Recor
     } }),
     ...(o.noStatus ? {} : { status: async () => ("worker" in o ? o.worker : worker) }),
   });
-  return { out, asked, reads };
+  return { out, asked, reads, gates };
 }
 
 describe("the apply workflow gate: the reset refuses, changing nothing, unless no apply run is unfinished", () => {
@@ -88,9 +93,20 @@ describe("the apply workflow gate: the reset refuses, changing nothing, unless n
     ["unreadable", CLEAR_REFUSED.applyUnreadable],
     ["throws", CLEAR_REFUSED.applyUnreadable],
   ] as const)("refuses the reset when the gate is %s, never writing the journal", async (apply, reason) => {
-    const { out, asked } = await run({ apply });
-    expect(out).toMatchObject({ outcome: "refused", reason });
+    const { out, asked, reads } = await run({ apply });
+    expect(out).toMatchObject({ outcome: "refused", reason, observed: "nothing read" });
     expect(asked).toEqual([]);
+    expect(reads).toEqual([]);
+  });
+
+  it("checks the gate before any read and again just before the write", async () => {
+    const idle = await run();
+    expect(idle.gates).toEqual([0, 2]); // Before the node reads, then after both of them.
+    expect(idle.out).toMatchObject({ outcome: "cleared" });
+    const late = await run({ apply: ["idle", "running"] });
+    expect(late.out).toMatchObject({ outcome: "refused", reason: CLEAR_REFUSED.applyRunning });
+    expect(late.reads).toHaveLength(2);
+    expect(late.asked).toEqual([]);
   });
 });
 

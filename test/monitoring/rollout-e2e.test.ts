@@ -2540,6 +2540,21 @@ describe("the production applier", () => {
         expect(h.events.filter((e) => e.endsWith(shop) && !e.startsWith("ssh status"))).toEqual([]);
         expect((await journalOf(h))!.agents[shop]).toMatchObject({ tombstone: true });
         expect(h.state.files.get(`rollout/${shop}.json`)).toBe(files);
+        // Clearing the close-out does not settle A: its switched member is opted out and back in (a tombstone over a
+        // transition), so no apply resends A's activation through it. The exit is the reset, which keeps the opt-out:
+        // with head opting the node in, the next apply cancels it and reinstalls the node.
+        h.control.closingOut = false;
+        const head4 = release(head([], own), "1.2.4");
+        const still = await h.planApply("c".repeat(40), head4, head4);
+        expect(still.result!.failed.map((f) => f.op.key)).toEqual([shop]);
+        expect((await journalOf(h))!.pending).toBeDefined();
+        expect(await h.clear(shop, head4)).toMatchObject({ outcome: "cleared", pending: "cleared" });
+        h.events.length = 0;
+        const reset = await h.planApply("d".repeat(40), head4, head4);
+        expect(reset.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${shop}`, "worker activate"]));
+        expect((await journalOf(h))!.agents[shop]).toMatchObject({ deployed: { version: "1.2.4" } });
+        expect((await journalOf(h))!.agents[shop]).not.toHaveProperty("tombstone");
       });
     });
 

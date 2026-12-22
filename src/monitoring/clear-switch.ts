@@ -70,6 +70,14 @@ export async function resetMonitoredService(o: {
   /** Whether a run of the apply workflow is unfinished, read just before the write: the reset refuses unless "idle". */
   applyState: () => Promise<"idle" | "running" | "unreadable">;
 }): Promise<ClearOutcome> {
+  const gate = async (observed: string): Promise<ClearOutcome | undefined> => {
+    const apply = await o.applyState().catch(() => "unreadable" as const);
+    return apply === "idle" ? undefined
+      : { outcome: "refused", reason: apply === "running" ? CLEAR_REFUSED.applyRunning : CLEAR_REFUSED.applyUnreadable, observed };
+  };
+  // First, before the Worker read that decides the pending row: an apply running then could change what it reads.
+  const early = await gate("nothing read");
+  if (early) return early;
   const nodes = [...o.session.observed].filter(([, e]) => e.service === o.service && !retainedOnly(e));
   // What each node runs, against the journal's record: for the report only, never a gate.
   const counts = { candidate: 0, recorded: 0, other: 0, absent: 0, unread: 0 };
@@ -87,9 +95,9 @@ export async function resetMonitoredService(o: {
     : "Worker status not read";
   const observed = `node status: ${counts.candidate} on the candidate, ${counts.recorded} on the recorded release, ${counts.other} on another, ` +
     `${counts.absent} with no agent, ${counts.unread} not read; ${worker}`;
-  // Last, after the slow reads: an apply that started meanwhile is seen here, not missed.
-  const apply = await o.applyState().catch(() => "unreadable" as const);
-  if (apply !== "idle") return { outcome: "refused", reason: apply === "running" ? CLEAR_REFUSED.applyRunning : CLEAR_REFUSED.applyUnreadable, observed };
+  // Again last, after the slow reads, just before the write: an apply that started meanwhile is seen here.
+  const late = await gate(observed);
+  if (late) return late;
   const r = await o.session.resetService(o.service, st ? { generation: st.generation, activeHash: st.activeHash } : undefined)
     .catch(() => ({ result: "unknown" as const }));
   if (r.result === "cleared") return { outcome: "cleared", nodes: nodes.length, observed, pending: r.pending };

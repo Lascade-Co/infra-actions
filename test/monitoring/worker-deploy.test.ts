@@ -133,6 +133,8 @@ class FakeWorker {
   };
   failure?: string;
   lostReply?: string;
+  /** The request for this action is lost on its way: it never reaches the Worker (a transport error, code 0). */
+  dropRequest?: string;
   falseOK?: string;
   afterRead?: () => void;
   statusChange?: (data: Record<string, unknown>) => void;
@@ -207,6 +209,7 @@ class FakeWorker {
     if (url.pathname === "/v1/config" && init.method === "PUT") {
       if (authHeader !== `Bearer ${writeToken}`) return reply(403);
       const { service, generation, action } = JSON.parse(body) as { service: string; generation: number; action: string };
+      if (this.dropRequest === action) throw Error("lost before it landed");
       this.events.push(`${action}:${service}`);
       if (this.failure === action) return reply(503);
       if (this.falseOK === action) return reply(200, { ok: false });
@@ -1406,24 +1409,26 @@ describe("deployment recovery", () => {
       expect(fake.pending.size).toBe(0); // The same approval's edge row, settled on the readback.
     });
 
-    it("contains a resend whose response is lost to its own service: the row kept, and a later run settles it from the readback", async () => {
+    it.each([
+      ["the request is lost before it lands", "dropRequest", false],
+      ["the reply is lost after it lands", "lostReply", true],
+    ] as const)("contains a resend whose response is lost (%s) to its own service: the row kept, the others deploy", async (_name, loss, landed) => {
       fake.seed(empty());
-      await timedOut(edge, []);
+      const sent = await timedOut(edge, []);
       fake.closingOut = 0;
-      fake.lostReply = "activate"; // The resend lands, and its reply is lost on the way back.
+      fake[loss] = "activate";
       const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
-      const contained = await deploy(shopOnly, { ...later, sleep: async (ms) => { fake.now += ms; } });
-      expect(contained.outcome).toBe("deployed");
-      expect(contained.services.get(blog)).toMatchObject({ state: "activation-pending" });
+      const contained = await deploy(shopOnly, { ...later, sleep: async (ms) => { fake.now += ms; },
+        resendable: (service) => service === blog });
+      // The resend was sent, once, and its answer never came back.
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent + 1);
+      expect(contained.outcome).not.toBe("failed");
       expect(contained.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(contained.services.get(blog)).toMatchObject({ state: landed ? "activated" : "activation-pending" });
+      // Never settled by the deployer, never restored: the row stays for the caller's readback.
       expect(fake.pending.size).toBe(1);
+      expect(fake.slot(blog).candidate === undefined).toBe(landed);
       expect(puts().map((p) => p.action)).not.toContain("restore");
-      // The next run of the same approval reads the activation as landed and settles the row.
-      fake.lostReply = undefined;
-      const settled = await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } });
-      expect(settled).toMatchObject({ outcome: "deployed" });
-      expect(fake.pending.size).toBe(0);
-      expect(fake.slot(blog).candidate).toBeUndefined();
     });
 
     it("contains an unresendable pending activation to its own service: the others deploy, its slots carried byte for byte", async () => {

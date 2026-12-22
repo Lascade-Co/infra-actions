@@ -1038,10 +1038,15 @@ export async function runServiceReset(o: { service: string; account: AccountConf
   Promise<ClearOutcome> {
   // Another service's journal never stops this one's reset: an unreadable one is read as empty for the roster (its
   // nodes then only miss the one-service-per-node cross-check), and only this service's journal is opened and validated.
-  const own = rolloutFile(o.service);
-  const lenient = Object.assign(Object.create(o.state) as StateBranch, {
-    read: (path: string) => (path === own ? o.state.read(path) : o.state.read(path).catch(() => undefined)),
-  });
+  let own: string;
+  try { own = rolloutFile(o.service); } catch { return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" }; }
+  // Only read and list are used for the roster; the write goes through the session's own storage below.
+  const lenient: StateBranch = {
+    writable: false,
+    list: (prefix) => o.state.list(prefix),
+    read: (path) => (path === own ? o.state.read(path) : o.state.read(path).catch(() => undefined)),
+    transaction: () => Promise.reject(new Error("read only")),
+  };
   const roster = await journalRoster(lenient, { droplets: [] } as unknown as DesiredState).catch(() => undefined);
   if (roster && !roster.some((r) => r.service === o.service)) return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" };
   let session: Awaited<ReturnType<typeof openRolloutJournal>>;
