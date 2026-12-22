@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PlanOp, RunContext } from "../../src/core/plan.js";
+import { isChange, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { MissingSecretError, Secrets } from "../../src/core/secrets.js";
 import { applyWorkers } from "../../src/workers/apply.js";
 import { PHASE } from "../../src/workers/phase.js";
@@ -154,10 +154,47 @@ describe("applyWorkers", () => {
     ]);
   });
 
-  it("runs an op whose dependency is not part of this apply", async () => {
+  it("skips an op whose dependency is not part of this apply", async () => {
     const f = new FakeWorkers();
     const r = await applyWorkers(ctx(f), [make("worker-domain", HOST, { deps: [`access-app ${HOST}`] })]);
-    expect(keys(r.applied)).toEqual([`worker-domain ${HOST}`]);
+    expect(r.applied).toEqual([]);
+    expect(r.skipped.map((s) => s.reason)).toEqual([`not done: access-app ${HOST} is not part of this apply (fail closed)`]);
+    expect(f.writes()).toEqual([]);
+  });
+
+  it("does not attach a hostname whose pending login the engine filtered out", async () => {
+    const f = new FakeWorkers();
+    const planned = [make("access-app", HOST, { pending: true }), make("worker-domain", HOST, { deps: [`access-app ${HOST}`] }), make("worker-domain", "docs.example.com")];
+    // As applyOne in engine.ts calls it.
+    const r = await applyWorkers(ctx(f), planned.filter((op) => isChange(op) && !op.pending));
+    expect(keys(r.applied)).toEqual(["worker-domain docs.example.com"]);
+    expect(r.skipped.map((s) => s.op.key)).toEqual([HOST]);
+    expect(f.domains.map((d) => d.hostname)).toEqual(["docs.example.com"]);
+  });
+
+  it.each([
+    ["all succeed", false, [HOST]],
+    ["one fails", true, []],
+  ])("waits for every op sharing a kind and key: %s", async (_, fails, attached) => {
+    const f = new FakeWorkers();
+    const first = f.ownLogin(HOST);
+    const second = f.ownLogin(HOST);
+    // The first of the two fails: a later success must not make the dependency done.
+    if (fails) f.failWhen((c) => c.method === "DELETE" && c.path.endsWith(first.id));
+    await applyWorkers(ctx(f), [
+      make("access-app", HOST, { action: "delete", id: first.id }),
+      make("access-app", HOST, { action: "delete", id: second.id }),
+      make("worker-domain", HOST, { phase: PHASE.remove + 1, deps: [`access-app ${HOST}`] }),
+    ]);
+    expect(f.domains.map((d) => d.hostname)).toEqual(attached);
+  });
+
+  it("redacts secrets in an error", async () => {
+    const f = new FakeWorkers();
+    f.failWhen((c) => (c.method === "PUT" ? { status: 400, body: { success: false, errors: [{ code: 1, message: `bad token ${WORKERS_TOKEN}` }] } } : false));
+    const r = await applyWorkers(ctx(f), [make("worker-domain", HOST)]);
+    expect(r.failed[0]!.error).toContain("bad token ***");
+    expect(r.failed[0]!.error).not.toContain(WORKERS_TOKEN);
   });
 
   it("changes logins without CF_WORKERS_TOKEN", async () => {
@@ -177,6 +214,9 @@ describe("applyWorkers", () => {
   it.each<[string, PlanOp, string]>([
     ["an unknown kind", { ...make("access-app", HOST), kind: "dns-record" }, "does not handle dns-record"],
     ["a domain delete with no id", make("worker-domain", HOST, { action: "delete" }), "no id"],
+    ["a domain update with no id", make("worker-domain", HOST, { action: "update" }), "no id"],
+    ["deps that are not JSON", { ...make("access-app", HOST), ids: { phase: "40", deps: "[" } }, "malformed deps"],
+    ["deps that are not a list of names", { ...make("access-app", HOST), ids: { phase: "40", deps: '"access-app x"' } }, "malformed deps"],
     ["an app update with no id", make("access-app", HOST, { action: "update" }), "no id"],
     ["an app delete with no id", make("access-app", HOST, { action: "delete" }), "no id"],
   ])("throws on %s before writing anything", async (_, bad, message) => {

@@ -1,6 +1,8 @@
-// Apply Worker hostnames and logins, in phase order (phase.ts). An op runs only when every op it
-// depends on (ids.deps) that is in this apply succeeded, so a hostname is never attached without its
-// login, nor a login removed while its hostname is still attached. Hostnames are written with
+// Apply Worker hostnames and logins, in phase order (phase.ts). An op runs only when every
+// dependency it names (ids.deps) ran and succeeded in this apply: one that failed, was skipped or is
+// not in the list (the engine filters out pending and report ops) blocks it, and a kind and key that
+// several ops share needs all of them. Only what ids.deps names is waited for: the planners name the
+// logins an attach needs and the detaches a login removal needs. Hostnames are written with
 // CF_WORKERS_TOKEN, logins with CF_API_TOKEN; `after` is sent as planned.
 
 import { CfClient } from "../cloudflare/client.js";
@@ -10,15 +12,25 @@ import { WorkersClient } from "./client.js";
 
 const ref = (op: PlanOp) => `${op.kind} ${op.key}`;
 const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
-const depsOf = (op: PlanOp): string[] => (op.ids?.deps ? (JSON.parse(op.ids.deps) as string[]) : []);
 const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
 
-/** Throws for an op this module can't perform, before anything is written. */
-function checkOp(op: PlanOp): void {
+function depsOf(op: PlanOp): string[] {
+  if (!op.ids?.deps) return [];
+  let deps: unknown;
+  try {
+    deps = JSON.parse(op.ids.deps);
+  } catch {
+    // Reported below with the op's name.
+  }
+  if (!Array.isArray(deps) || !deps.every((d) => typeof d === "string")) throw new Error(`workers apply: ${ref(op)} has malformed deps`);
+  return deps;
+}
+
+/** The op's dependencies; throws for an op this module can't perform. Run on every op before anything is written. */
+function checkOp(op: PlanOp): string[] {
   if (op.kind !== "worker-domain" && op.kind !== "access-app") throw new Error(`workers apply does not handle ${op.kind}`);
-  // A domain's PUT names the hostname; every other change of an existing object names its id.
-  const needsId = op.action === "delete" || (op.kind === "access-app" && op.action === "update");
-  if (needsId && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${ref(op)} has no id`);
+  if (op.action !== "create" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${ref(op)} has no id`);
+  return depsOf(op);
 }
 
 function domainsClient(ctx: RunContext): WorkersClient {
@@ -32,11 +44,13 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
   const failed: OpFailure[] = [];
   const skipped: Array<{ op: PlanOp; reason: string }> = [];
 
-  const run = ops.filter(performed);
-  run.forEach(checkOp);
+  const run = ops
+    .filter(performed)
+    .map((op) => ({ op, deps: checkOp(op) }))
+    .sort((a, b) => phaseOf(a.op) - phaseOf(b.op));
   // Both tokens are asked for before the first write, so a missing one leaves nothing half done.
-  const domains = run.some((op) => op.kind === "worker-domain") ? domainsClient(ctx) : undefined;
-  const logins = run.some((op) => op.kind === "access-app") ? cloudflareClient(ctx) : undefined;
+  const domains = run.some(({ op }) => op.kind === "worker-domain") ? domainsClient(ctx) : undefined;
+  const logins = run.some(({ op }) => op.kind === "access-app") ? cloudflareClient(ctx) : undefined;
 
   const perform = async (op: PlanOp): Promise<void> => {
     const id = op.ids?.id ?? "";
@@ -48,24 +62,25 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     else await logins!.deleteApp(id);
   };
 
-  // A dependency in this apply blocks until it has succeeded: a report or pending one never does.
-  const inApply = new Set(ops.map(ref));
-  const done = new Set<string>();
+  // Per kind and key, the ops that have not succeeded (yet): a dependency is done at 0.
+  const left = new Map<string, number>();
+  for (const op of ops) left.set(ref(op), (left.get(ref(op)) ?? 0) + 1);
   for (const op of ops.filter((o) => !performed(o))) {
     skipped.push({ op, reason: op.action === "report" ? "report-only" : "waiting for a droplet that isn't up yet" });
   }
-  for (const op of run.sort((a, b) => phaseOf(a) - phaseOf(b))) {
-    const blockedBy = depsOf(op).find((d) => inApply.has(d) && !done.has(d));
+  for (const { op, deps } of run) {
+    const blockedBy = deps.find((d) => left.get(d) !== 0);
     if (blockedBy) {
-      skipped.push({ op, reason: `not done: ${blockedBy} did not succeed (fail closed)` });
+      const why = left.has(blockedBy) ? "did not succeed" : "is not part of this apply";
+      skipped.push({ op, reason: `not done: ${blockedBy} ${why} (fail closed)` });
       continue;
     }
     try {
       await perform(op);
       applied.push(op);
-      done.add(ref(op));
+      left.set(ref(op), left.get(ref(op))! - 1);
     } catch (e) {
-      failed.push({ op, error: e instanceof Error ? e.message : String(e) });
+      failed.push({ op, error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) });
     }
   }
   return { module: "workers", applied, failed, skipped };
