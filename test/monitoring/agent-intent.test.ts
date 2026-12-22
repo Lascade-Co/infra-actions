@@ -731,8 +731,8 @@ describe("buildAgentAllowlist", () => {
       ["frozen", (f: Input) => { f.frozen.add(shop); }, "agent is outside the ready, allowed installer scope"],
       // A service with an unresolved Worker activation names that cause, not a scope problem.
       ["pending", (f: Input) => { f.pendingServices.add(shop); }, ACTIVATION_PENDING],
-      // Frozen and pending: the frozen fence is kept (the pending reason never hides it).
-      ["frozen and pending", (f: Input) => { f.frozen.add(shop); f.pendingServices.add(shop); }, "monitoring cohort member is frozen or not provisioned"],
+      // Frozen and pending: held for its scope (the pending reason never hides it).
+      ["frozen and pending", (f: Input) => { f.frozen.add(shop); f.pendingServices.add(shop); }, "agent is outside the ready, allowed installer scope"],
     ] as const)("keeps its own reason for a %s node on its recorded instance", (_name, mutate, reason) => {
       const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
       mutate(f);
@@ -751,15 +751,32 @@ describe("buildAgentAllowlist", () => {
       expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
     });
 
-    it.each([
-      ["frozen", (f: Input) => { f.frozen.add(shop); }, "monitoring cohort member is frozen or not provisioned"],
-      ["unowned", (f: Input) => { f.inventory.entries.get(shop)!.managed = false; }, "agent ownership, service or recovery is unresolved"],
-    ] as const)("never lets the pending-activation reason hide that a %s node is also held for another reason", (_name, mutate, reason) => {
+    const SCOPE = "agent is outside the ready, allowed installer scope";
+    const scopes = [
+      ["frozen", (f: Input) => { f.frozen.add(shop); }],
+      ["revoked", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: { ...access.both, block: "revoked" } }); }],
+      ["denied", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: access.denied }); }],
+      ["no grant", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: access.none }); }],
+      ["unknown access", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: undefined }); }],
+      ["missing from scope", (f: Input) => { f.allowlist.get(shop)!.delete(shop); }],
+    ] as const;
+    describe.each([["switched", true], ["unswitched", false]] as const)("a %s member of a pending service", (_kind, switched) => {
+      it.each(scopes)("is held for its scope, never for the pending activation alone, when %s", (_name, mutate) => {
+        const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+        if (switched) f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+        f.pendingServices.add(shop);
+        mutate(f);
+        const reason = ready(f).holds.get(shop);
+        expect(reason).toBe(_name === "missing from scope" ? "durable agent enrollment does not match the trusted instance scope" : SCOPE);
+        expect(reason).not.toBe(ACTIVATION_PENDING);
+      });
+    });
+    it("keeps an unowned switched member's own reason", () => {
       const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
       f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.inventory.entries.get(shop)!.managed = false;
       f.pendingServices.add(shop);
-      mutate(f);
-      expect(ready(f).holds.get(shop)).toBe(reason);
+      expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
     });
 
     describe("a retained-data marker re-opted in behind a new instance", () => {

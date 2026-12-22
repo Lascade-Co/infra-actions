@@ -160,7 +160,7 @@ const sameSlot = (a: Tombstone, b: Tombstone) => a.service === b.service && a.ge
 export const sameContent = (a: ServiceConfig, b: ServiceConfig) => canonicalJson({ ...a, generation: b.generation }) === canonicalJson(b);
 const sameAgent = (a: WorkerNode, b: WorkerNode) => a.node === b.node && a.version === b.version && a.configHash === b.configHash;
 /** Versioned nodes the installer must switch: absent from, or changed since, the predecessor slot. */
-const cohortOf = (entry: ServiceConfig, previous?: ServiceConfig) =>
+export const cohortOf = (entry: ServiceConfig, previous?: ServiceConfig) =>
   entry.nodes.filter((n) => n.version && !previous?.nodes.some((p) => sameAgent(p, n))).map((n) => n.node);
 const names = (c: WorkerConfigV1) => [...new Set([...c.services, ...c.tombstones].map((s) => s.service))].sort();
 

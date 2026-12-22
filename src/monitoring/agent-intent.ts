@@ -260,21 +260,26 @@ export function reconstructAgentIntent(input: AgentIntentInput): AgentIntentResu
       hold(node, "monitoring cohort member is frozen or not provisioned", previous?.service, next?.service, enrolled?.service);
     }
     if (next?.needsAgent) {
+      // ACTIVATION_PENDING is a node's only hold exactly when its service's activation is pending and nothing else holds
+      // it: the full installer scope (not frozen, provisioned, its trusted instance, an allowed, unblocked grant).
+      // Production's Worker pass may resend and settle that activation through such a node, and through no other.
+      const outOfScope = frozen(node) || !active || !instanceMatches || !allowed || isBlocked(allowed.access, true);
+      const SCOPE = "agent is outside the ready, allowed installer scope";
       // A finished retained-data removal is the only cleanup state a first install may go over.
       if (enrolled && (!enrolled.managed || enrolled.service !== service || enrolled.unknown || enrolled.transition ||
           (enrolled.cleanup && !retainedOnly(enrolled)))) {
         // A member its service's pending activation switched: that activation is the cause, settled by the Worker pass.
         const switched = enrolled.managed && enrolled.service === service && !enrolled.unknown && !enrolled.cleanup &&
           enrolled.transition && pendingServices.has(service);
-        hold(node, switched ? ACTIVATION_PENDING : "agent ownership, service or recovery is unresolved", service, enrolled.service);
+        hold(node, !switched ? "agent ownership, service or recovery is unresolved" : outOfScope ? SCOPE : ACTIVATION_PENDING, service, enrolled.service);
         continue;
       }
       if (pendingServices.has(service)) {
-        hold(node, ACTIVATION_PENDING, service);
+        hold(node, outOfScope ? SCOPE : ACTIVATION_PENDING, service);
         continue;
       }
-      if (frozen(node) || !active || !instanceMatches || !allowed || isBlocked(allowed.access, true)) {
-        hold(node, "agent is outside the ready, allowed installer scope", service);
+      if (outOfScope) {
+        hold(node, SCOPE, service);
         continue;
       }
       const { arch } = allowed;

@@ -44,7 +44,7 @@ import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBran
 import type { AgentArch, ReleaseManifest } from "./types.js";
 import { workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
-  ACTIVATION_WINDOW_MS, createWorkerDeployer, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, trust } from "./worker-contract.js";
@@ -527,10 +527,11 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // readback, a host cohort also on each switched member's fresh authenticated heartbeat. Before the Worker pass, so
     // the pass sees it committed; after it again, for one the pass resent. Anything unproven stays pending, fails its row.
     const heartbeat = operatorHeartbeat({ ...operator, now, sleep: ctx.sleep });
-    const settle = async (current: ServingWorker | undefined) => settleLandedActivations({
-      pending: await session.journal.pending(), serving: current, status: operatorStatus(operator), heartbeat, now,
+    const settle = async (current: ServingWorker | undefined, only?: ReadonlySet<string>) => settleLandedActivations({
+      pending: (await session.journal.pending()).filter((p) => !only || only.has(p.service)), serving: current, status: operatorStatus(operator), heartbeat, now,
       agents: async (service) => ((await s.read(rolloutFile(service))) as { agents?: Record<string, ApplyEnrollment> } | undefined)?.agents ?? {},
-      held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined),
+      held: (node) => holds.get(node) ?? (inputs.holdOut.has(node) ? "the droplet is frozen or unavailable" : undefined) ??
+        (intent.holds.get(node) === ACTIVATION_PENDING ? undefined : intent.holds.get(node)),
       settle: (input) => session.settleLanded(input),
     });
     const notes = new Map(await settle(serving));
@@ -556,8 +557,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
       approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
-    // The deployer's hold-out, minus a node held only because its service's activation is pending: the pass may resend
-    // that activation (the same slot this approval desires), and the service itself is left out of the proposal.
+    // The deployer's hold-out, minus a node held only because its service's activation is pending (the intent gives that
+    // reason only to a node in the full installer scope, and never over another): the pass may resend that activation
+    // (the same slot this approval desires), and the service itself is left out of the proposal.
     const deployHoldOut = new Set([...inputs.holdOut, ...holds.keys(),
       ...[...intent.holds].filter(([, why]) => why !== ACTIVATION_PENDING).map(([node]) => node)].filter((n) => !removing.has(n)));
     const resendable = (service: string, entry: ServiceConfig) => {
@@ -575,10 +577,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         tombstones: [...retiring].filter(([svc]) => bumped.has(svc)).map(([service, r]) => ({ service, generation: r.generation })) },
         receipts))
       : await deployMain(proposal, receipts));
-    // A row the pass resent and the Worker now reads back active: settle it the same way.
-    if ((await session.journal.pending().catch(() => [])).length) {
+    // A row the pass resent and the Worker now reads back active: settle it the same way (only those: a row that did not
+    // land before the pass is not waited on twice).
+    const resent = new Set([...worker.services].flatMap(([service, r]) => (r.state === "activated" ? [service] : [])));
+    if (resent.size && (await session.journal.pending().catch(() => [])).some((p) => resent.has(p.service))) {
       serving = await uploader.serving().catch(() => undefined);
-      for (const [service, note] of await settle(serving)) notes.set(service, note);
+      for (const [service, note] of await settle(serving, resent)) notes.set(service, note);
     }
 
     const principalId = desired.account.cloudflare.service_tokens[INSTALLER_TOKEN] || undefined;
@@ -849,6 +853,15 @@ export async function settleLandedActivations(o: {
     const agents = await o.agents(service).catch(() => undefined);
     if (!agents) { out.set(service, "Monitoring state could not be read"); continue; }
     const switched = Object.entries(agents).filter(([, e]) => e.transition?.generation === row.generation);
+    // The members are the slot's own cohort (its versioned nodes new since the previous slot), never just the journal's:
+    // a cohort row whose transitions are missing never settles on the Worker's readback alone.
+    const predecessor = row.previous === null ? undefined
+      : o.serving.config.services.find((x) => x.service === service && x.generation === row.previous);
+    const cohort = row.previous !== null && !predecessor ? undefined : cohortOf(slot, predecessor);
+    if (!cohort || cohort.length !== switched.length || !switched.every(([node]) => cohort.includes(node))) {
+      out.set(service, "the switched members do not match the activation's cohort");
+      continue;
+    }
     const beats = raw?.["heartbeats"];
     const members: Parameters<typeof o.settle>[0]["members"] = [];
     let why: string | undefined;

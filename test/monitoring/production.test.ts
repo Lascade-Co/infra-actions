@@ -1084,7 +1084,7 @@ describe("settleLandedActivations: a landed activation settled on affirmative ev
   const verifiers = [{ service, generation: 4, node, sha256: "d".repeat(64) }];
   const hash = createHash("sha256").update(canonicalJson({ ...slot, verifiers: { [node]: "d".repeat(64) } })).digest("hex");
   const serving = { versionId: "v", config: { v: 1, services: [slot], tombstones: [] }, verifiers } as never;
-  const row: PendingActivation = { service, generation: 4, hash, previous: 3, previousHash: "e".repeat(64), approvedSha: sha };
+  const row: PendingActivation = { service, generation: 4, hash, previous: null, previousHash: null, approvedSha: sha };
   const startedAt = 1_000;
   const agent = (): ApplyEnrollment => ({ managed: true, service, credentialGeneration: 1,
     transition: { generation: 4, startedAt, candidate: pair } } as ApplyEnrollment);
@@ -1093,10 +1093,10 @@ describe("settleLandedActivations: a landed activation settled on affirmative ev
   const beat = (over: Record<string, unknown> = {}) => ({ node, service, ...pair, bootId: "boot-1", at: 5_001, authenticated: true as const, ...over });
 
   async function settle(o: { status?: Record<string, unknown> | undefined; beat?: ReturnType<typeof beat> | undefined; held?: string;
-    agents?: Record<string, ApplyEnrollment>; serving?: unknown; result?: string } = {}) {
+    agents?: Record<string, ApplyEnrollment>; serving?: unknown; result?: string; row?: PendingActivation } = {}) {
     const settled: unknown[] = [];
     const out = await settleLandedActivations({
-      pending: [row], serving: ("serving" in o ? o.serving : serving) as never,
+      pending: [o.row ?? row], serving: ("serving" in o ? o.serving : serving) as never,
       status: async () => ("status" in o ? o.status : status()),
       heartbeat: async () => ("beat" in o ? o.beat : beat()) as never,
       agents: async () => o.agents ?? { [node]: agent() },
@@ -1114,10 +1114,23 @@ describe("settleLandedActivations: a landed activation settled on affirmative ev
         heartbeat: { ...pair, bootId: "boot-1", at: 5_001, authenticated: true } } }] }]);
   });
 
-  it("settles a landed edge row (no switched member) on the Worker's readback alone", async () => {
-    const { note, settled } = await settle({ agents: {} });
+  it("settles a landed edge row (no versioned node new in the slot) on the Worker's readback alone", async () => {
+    const edge = { ...slot, nodes: [{ node, configHash: pair.configHash }] };
+    const edgeHash = createHash("sha256").update(canonicalJson({ ...edge, verifiers: {} })).digest("hex");
+    const { note, settled } = await settle({ agents: {}, serving: { versionId: "v", config: { v: 1, services: [edge], tombstones: [] }, verifiers: [] },
+      row: { ...row, hash: edgeHash }, status: status({ activeHash: edgeHash }) });
     expect(note).toBe("settled");
     expect(settled).toMatchObject([{ members: [] }]);
+  });
+
+  it.each([
+    ["a cohort row whose transitions are missing (never settled on the readback alone)", { agents: {} }],
+    ["a switched node outside the slot's cohort", { agents: { [node]: agent(), [workerName(2)]: agent() } }],
+    ["a previous slot missing from the serving bindings", { row: { ...row, previous: 3, previousHash: "e".repeat(64) } }],
+  ] as const)("never settles %s", async (_name, o) => {
+    const { note, settled } = await settle(o as never);
+    expect(note).toBe("the switched members do not match the activation's cohort");
+    expect(settled).toEqual([]);
   });
 
   it.each([
