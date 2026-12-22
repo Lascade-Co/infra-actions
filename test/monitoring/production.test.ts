@@ -122,6 +122,33 @@ async function plan(mode: RunMode, files: Record<string, unknown> | undefined, e
 
 const agentRows = (ops: readonly PlanOp[]) => ops.filter((op) => op.module === "monitoring");
 
+describe("production monitoring deps: check with the switch on, over the real read-only state branch", () => {
+  it("plans the approved agent plan from a read-only StateBranch: the journal opens, nothing is written", async () => {
+    // The fixture as loaded (pilot() edits only the desired state, which the intent would refuse as not the head's).
+    const f = fixture();
+    const files = { "README.md": "state\n", [BOOTSTRAP_FILE]: bootstrap,
+      [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
+    const gh = fakeGitHub(files);
+    // Exactly what check.yml gives the plan: the state token and the switch, no monitoring secret.
+    const env = { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" };
+    const ctx: RunContext = { ...ctxOf("check", f.head, gh.fetch, f.observed.review),
+      proposed: { sha: "a".repeat(40), head: f.head, base: f.head } };
+    const deps = createProductionMonitoringDeps(ctx, env);
+    expect(deps.applier).toBeUndefined();
+    expect(deps.changes).toBeTypeOf("function");
+    const provider = createMonitoringProvider(ctx, deps);
+    const observed = await provider.observe(f.desired as DesiredState);
+    expect(observed.held).toBeUndefined();
+    // The gate is the approved plan itself, never a hold from a refused write (StateBranchError "readonly").
+    expect(observed.gate).toBeDefined();
+    expect(JSON.stringify(observed.gate)).not.toMatch(/readonly|could not be built/);
+    expect("held" in observed.gate!).toBe(false);
+    expect(gh.calls.length).toBeGreaterThan(0);
+    expect(gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+    expect(gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
+  });
+});
+
 describe("production monitoring deps: the switch and missing inputs", () => {
   it("check mode builds no applier and opens state read-only", async () => {
     const files = { "README.md": "state\n", [`rollout/${shop}.json`]: rollout({ [shop]: enrolled() as ApplyEnrollment }), [`credentials/${shop}.json`]: credentials(shop) };
