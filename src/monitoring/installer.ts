@@ -53,7 +53,9 @@ export interface Remote {
 
 /** Trusted SSH readiness deadline. */
 export const SSH_READY_MS = 180_000;
-/** A fresh matching heartbeat must arrive within this long after the switch: one agent heartbeat interval and a margin. */
+/** A fresh matching heartbeat must arrive within this long after the switch. Also the longest the deployer waits at
+ * activation for an unchanged member's beat. The agent's own heartbeat interval is not defined in this repository: this
+ * bound assumes it is shorter, as ACTIVATION_WINDOW_MS (a beat older than that is never fresh) already does. */
 export const HEARTBEAT_DEADLINE_MS = 150_000;
 /** The operator status is polled this often while waiting for a heartbeat. */
 export const HEARTBEAT_POLL_MS = 5_000;

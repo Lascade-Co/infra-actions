@@ -751,19 +751,22 @@ describe("service rollout journal", () => {
       expect(after.observed.get(sibling)).toEqual(marker);
     });
 
-    it("carries a recorded removal through the reset: the tombstone and its cleanup stage stay, everything else resets", async () => {
+    it.each([
+      [undefined, true], ["quiescing", true], ["quiesced", true], ["removed", false], ["node-revoked", false],
+    ] as const)("carries a recorded removal through the reset at cleanup stage %s: the tombstone and stage stay, everything else resets", async (stage, marked) => {
       const storage = local(), writer = await committed(storage);
       await writer.inventory.save(service, { ...a.entry, transition: upgrade });
       await writer.journal.begin(next);
       await writer.inventory.save(sibling, { ...b.entry, tombstone: true });
       const s = JSON.parse(JSON.stringify(await storage.transaction(async (tx) => tx.get("rollout-v1"))));
-      s.agents[sibling].cleanup = "quiescing";
+      if (stage) s.agents[sibling].cleanup = stage;
       await storage.transaction(async (tx) => { await tx.put("rollout-v1", s); });
       expect(await (await open(storage, otherSha)).resetService(service, { generation: 7, activeHash: activation.hash }))
         .toEqual({ result: "cleared", pending: "cleared" });
       const after = await open(storage, otherSha);
       expect(after.observed.get(service)).toEqual(fresh);
-      expect(after.observed.get(sibling)).toEqual({ ...fresh, tombstone: true, cleanup: "quiescing" });
+      const { reinstall: _, ...unmarked } = fresh;
+      expect(after.observed.get(sibling)).toEqual({ ...(marked ? fresh : unmarked), tombstone: true, ...(stage ? { cleanup: stage } : {}) });
       expect(await after.journal.pending()).toEqual([]);
     });
 

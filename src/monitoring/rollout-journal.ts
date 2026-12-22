@@ -506,7 +506,9 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
         const live = Object.entries(s.agents).filter(([, e]) => !retainedOnly(e));
         if (!live.length) { refusal = "empty"; return false; }
         for (const [node, e] of live) {
-          s.agents[node] = { managed: true, service: e.service, credentialGeneration: e.credentialGeneration + 1, reinstall: true,
+          // Past "quiesced" the agent is removed or being removed: no reinstall marker (a re-opt-in there is a new install).
+          const running = !e.cleanup || e.cleanup === "quiescing" || e.cleanup === "quiesced";
+          s.agents[node] = { managed: true, service: e.service, credentialGeneration: e.credentialGeneration + 1, ...(running ? { reinstall: true } : {}),
             ...(e.tombstone ? { tombstone: true } : {}), ...(e.cleanup ? { cleanup: e.cleanup } : {}), ...(e.retained ? { retained: true } : {}) };
         }
         const row = s.pending;

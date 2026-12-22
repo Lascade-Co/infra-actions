@@ -503,9 +503,10 @@ describe("an unchanged member's beat at activation", () => {
     expect(slept).toEqual([HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS]);
   });
 
-  it("fails with the existing reason when no beat comes within one interval and a margin, and waits no longer", async () => {
-    const slept: number[] = [];
-    const { run, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+  it("fails with the existing reason when no beat comes within the bound, and waits no longer", async () => {
+    const slept: number[] = [], cap = Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS);
+    // An unbounded wait fails here instead of hanging the suite.
+    const { run, switched } = await reAdded({ sleep: async (ms) => { if (slept.push(ms) > cap) throw new Error("unbounded wait"); fake.now += ms; } });
     expect(await errorCode(run.activate(worker, switched))).toBe("heartbeat");
     expect(slept.every((ms) => ms <= HEARTBEAT_POLL_MS)).toBe(true);
     expect(slept.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(HEARTBEAT_DEADLINE_MS);

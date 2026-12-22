@@ -727,8 +727,8 @@ class Deployment {
       const stale = (s: NonNullable<Status["candidate"]>) =>
         entry.nodes.filter((n) => n.version && !fresh(n, s, this.deps.now(), proofs.get(n.node))).map((n) => n.node);
       // The cohort's own members proved their beat before this call. A member left unchanged beats on its own interval and
-      // may not have beaten since the candidate was prepared: wait for it, bounded by one interval and a margin
-      // (HEARTBEAT_DEADLINE_MS) from the preparation and from the start of the wait, polling at the heartbeat pace.
+      // may not have beaten since the candidate was prepared: wait for it, bounded by HEARTBEAT_DEADLINE_MS (the bound apply
+      // gives any agent's beat) from the preparation and from the start of the wait, polling at the heartbeat pace.
       if (rollout.cohort.length && stale(c).length && !stale(c).some((node) => rollout.cohort.includes(node))) {
         const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
         const start = this.deps.now();

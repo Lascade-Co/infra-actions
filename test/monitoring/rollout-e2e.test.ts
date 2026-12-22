@@ -2551,8 +2551,13 @@ describe("the production applier", () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         await stuckWithOptOut(h, c);
-        // Head opts W1 in again while the service is stuck: nothing is applied, and the tombstone stays.
-        expect(changeRows((await h.planApply("c".repeat(40), head(), head([W1]))).plan.ops)).toEqual([]);
+        // Head opts W1 in again while the service is stuck: the whole plan is held on the re-opt-in (the runbook's row
+        // for it sends the person to the reset), nothing is applied, and the tombstone stays.
+        const held = await h.planApply("c".repeat(40), head(), head([W1]));
+        expect(changeRows(held.plan.ops)).toEqual([]);
+        expect(held.plan.ops.map((op) => (op as { reason?: string }).reason))
+          .toEqual(expect.arrayContaining([expect.stringContaining("re-opted-in agent cleanup needs independent reconciliation")]));
+        expect(held.result).toBeUndefined();
         expect((await journalOf(h))!.agents[W1]).toMatchObject({ tombstone: true });
         expect(await h.clear(shop, head())).toMatchObject({ outcome: "cleared", nodes: 2 });
         h.events.length = 0;
