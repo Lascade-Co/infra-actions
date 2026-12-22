@@ -7,7 +7,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { createAgentApplier, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
-import { PENDING_DUE, planAgents, RETIRE_DUE, RETIRED_NOTE, SWITCHED_DUE, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
+import { PENDING_DUE, planAgents, RETIRE_CLOSING_OUT, RETIRE_DUE, RETIRED_NOTE, SWITCHED_DUE, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
 import { StateBranchError } from "./state-branch.js";
 
@@ -224,6 +224,7 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
     return rollout.reason === "held" ? { held: "held: the Worker pass held this service" } : { error: `the Worker refused this service (${rollout.reason ?? "refused"})` };
   }
   if (rollout?.state === "restored") return { error: RESTORED };
+  if (rollout?.failure === "closing-out") return { error: RETIRE_FAILED(RETIRE_CLOSING_OUT) };
   if (rollout?.failure) {
     return { error: `the Worker refused this service's resent activation (${rollout.failure}): the row is cleared and the next apply plans the change again or resumes its switch` };
   }

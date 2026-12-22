@@ -104,6 +104,8 @@ class FakeWorker {
   rejectActivation = false;
   /** Activations answered 409 "closing-out" while the live writer drains its open incidents. */
   closingOut = 0;
+  /** Per service: revokes answered 409 "closing-out" while its retired live writer drains its open incident. */
+  revokeClosingOut: Record<string, number> = {};
   delayActivation = false;
   finishActivation?: () => void;
   beforeActivation?: () => void;
@@ -216,6 +218,10 @@ class FakeWorker {
       const slot = this.slot(service);
       if (action === "revoke") {
         if (!config.tombstones.some((t) => t.service === service && t.generation === generation) || generation < slot.highWater) return reply(409);
+        if (generation > slot.highWater && (this.revokeClosingOut[service] ?? 0) > 0) {
+          this.revokeClosingOut[service]!--;
+          return reply(409, { ok: false, reason: "closing-out" });
+        }
         this.slots.set(service, { highWater: generation });
         return accepted();
       }
@@ -770,6 +776,39 @@ describe("deployment recovery", () => {
     fake.slot(shop).highWater = 5;
     const readd = await deploy(next());
     expect(readd.services.get(shop)).toMatchObject({ state: "prepared", generation: 6 });
+  });
+
+  it("resends a retirement's revoke while the live writer closes out its incident, then removes the bindings", async () => {
+    fake.seed(old()); fake.revokeClosingOut = { [shop]: 3 };
+    const slept: number[] = [];
+    const result = await deploy(retirement(), { sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    expect(result.outcome).toBe("deployed");
+    expect(result.services.get(shop)?.state).toBe("revoked");
+    expect(slept).toEqual([CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS, CLOSE_OUT_RETRY_MS]);
+    expect(puts().map((p) => p.action)).toEqual(["revoke", "revoke", "revoke", "revoke"]);
+    expect(fake.slot(shop)).toEqual({ highWater: 2 });
+    expect(fake.served!.upload.verifiers.filter((k) => k.service === shop)).toHaveLength(0);
+  });
+
+  it("contains a retirement still closing out after the bounded wait to its service; the next run resends it", async () => {
+    fake.seed(old()); fake.revokeClosingOut = { [shop]: Number.POSITIVE_INFINITY };
+    const both = { ...empty(), tombstones: [{ service: blog, generation: 2 }, { service: shop, generation: 2 }] };
+    const slept: number[] = [];
+    // blog lands at once; shop's writer is still closing out when the wait runs out.
+    const result = await deploy(both, { sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    expect(result.outcome).toBe("deployed");
+    expect(result.services.get(blog)?.state).toBe("revoked");
+    expect(result.services.get(shop)).toMatchObject({ state: "failed", failure: "closing-out" });
+    expect(slept.reduce((a, b) => a + b, 0)).toBe(CLOSE_OUT_WAIT_MS);
+    // Still serving: its slot, tombstone and bindings stay; blog's bindings are removed.
+    expect(fake.slot(shop).active?.generation).toBe(1);
+    expect(fake.config().tombstones).toEqual(both.tombstones);
+    expect(fake.served!.upload.verifiers.filter((k) => k.service === shop)).not.toHaveLength(0);
+    expect(fake.served!.upload.verifiers.filter((k) => k.service === blog)).toHaveLength(0);
+    fake.revokeClosingOut = {};
+    const next = await deploy(both);
+    expect(next.services.get(shop)?.state).toBe("revoked");
+    expect(fake.served!.upload.verifiers).toHaveLength(0);
   });
 
   it("never prunes bindings if a revoke has not been verified", async () => {

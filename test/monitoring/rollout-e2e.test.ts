@@ -29,7 +29,7 @@ import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js
 import { Secrets } from "../../src/core/secrets.js";
 import type { SshRemote, SshRemoteOptions } from "../../src/monitoring/remote.js";
 import type { StateBranch, StateTx } from "../../src/monitoring/state-branch.js";
-import { AGENT_GUARD_REASON, planAgents, type AgentAccess, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, planAgents, RETIRE_CLOSING_OUT, type AgentAccess, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
 import { AGENT_REPOSITORY, createReleaseVerifier } from "../../src/monitoring/release.js";
 import { createSshRemote, type ProcessRunner } from "../../src/monitoring/remote.js";
 import { REMOTE_SCRIPT } from "../../src/monitoring/remote-script.js";
@@ -1352,8 +1352,9 @@ describe("the production applier", () => {
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
     /** failRevoke: a revoke is lost on the way (the Worker never gets it). unreadable: this service's status read fails. */
+    /** revokeClosingOut: this many revokes are answered 409 closing-out (a retired live writer drains its incident). */
     const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
-      failRevoke: false as boolean | string, unreadable: "" };
+      failRevoke: false as boolean | string, unreadable: "", revokeClosingOut: 0 };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1443,6 +1444,11 @@ describe("the production applier", () => {
         if (action === "revoke" && (control.failRevoke === true || control.failRevoke === target)) {
           events.push("worker revoke (lost)");
           throw new Error("simulated cancellation in flight");
+        }
+        if (action === "revoke" && control.revokeClosingOut > 0) {
+          control.revokeClosingOut--;
+          events.push("worker revoke (closing out)");
+          return new Response(JSON.stringify({ ok: false, reason: "closing-out" }), { status: 409, headers: { "content-type": "application/json" } });
         }
         if (action === "activate" && control.dropActivate) {
           events.push("worker activate (lost)");
@@ -2183,6 +2189,48 @@ describe("the production applier", () => {
           expect((await journalOf(h))!.committed).toBeUndefined();
           expect(await c.status(shop)).toMatchObject({ generation: null, highWater: high + 1 });
           expect(triggers((await h.planApply(sha3, gone(), gone(), { mode: "check" })).plan.ops)).toEqual([]);
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("a live writer closing out its incident: apply resends the revoke until it lands, then retires and records it", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.control.clock = true;
+          h.control.revokeClosingOut = 2;
+          const r = await h.planApply(sha2, gone(), edgeOnly());
+          expect(r.result!.failed).toEqual([]);
+          expect(r.result!.applied.map((op) => [op.key, op.reason])).toEqual([[shop, DUE.retire]]);
+          expect(workerEvents(h)).toEqual(["worker upload", "worker promote", "worker revoke (closing out)", "worker revoke (closing out)",
+            "worker revoke", "worker upload", "worker promote"]);
+          expect(await c.status(shop)).toMatchObject({ generation: null, highWater: high + 1 });
+          expect((await journalOf(h))!.committed).toBeUndefined();
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("still closing out after the bounded wait: only its row fails, it keeps serving, and the next apply retires it", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.control.clock = true;
+          h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+          const r = await h.planApply(sha2, gone(), edgeOnly());
+          expect(r.result!.applied).toEqual([]);
+          expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, RETIRE_FAILED(RETIRE_CLOSING_OUT)]]);
+          // The tombstone is published; the slot and its bindings stay while the writer drains; nothing is recorded.
+          expect(h.serving().config.tombstones).toEqual([{ service: shop, generation: high + 1 }]);
+          expect(h.serving().config.services.map((x) => x.service)).toEqual([shop]);
+          expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: high });
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
+          h.control.revokeClosingOut = 0;
+          h.events.length = 0;
+          const later = await h.planApply("f".repeat(40), gone(), gone());
+          expect(later.result!.failed).toEqual([]);
+          expect(later.result!.applied.map((op) => op.key)).toEqual([shop]);
+          expect(await c.status(shop)).toMatchObject({ generation: null, highWater: high + 2 });
+          expect((await journalOf(h))!.committed).toBeUndefined();
           expect(h.unexpected).toEqual([]);
         });
       });

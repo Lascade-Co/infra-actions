@@ -37,7 +37,7 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
   type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { describeOp, PENDING_DUE, PLAN_MISMATCH, RETIRE_DUE, RETIRED_NOTE, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, RETIRE_CLOSING_OUT, RETIRE_DUE, RETIRED_NOTE, SWITCHED_DUE, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -640,7 +640,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
           { v: 1, services: [], tombstones: [{ service, generation: r.generation }] });
         if (pass.outcome === "failed" || pass.outcome === "refused") {
           failed.set(service, `the Worker pass ${pass.outcome} (${pass.reason ?? pass.services.get(service)?.reason ?? pass.outcome})`);
-        }
+        } else if (pass.services.get(service)?.failure === "closing-out") failed.set(service, RETIRE_CLOSING_OUT);
       }
       const current = await uploader.serving().catch(() => undefined);
       for (const service of [...retireRows].sort(byCodePoint)) {
