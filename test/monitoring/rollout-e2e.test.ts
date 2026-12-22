@@ -18,7 +18,7 @@ import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from
 import { installerFile, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import { resolveMonitoring } from "../../src/monitoring/resolve.js";
 import {
-  APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
+  APPLIER_HELD, bumpBeforeRetire, CLEAR_SETUP, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
   runServiceReset, WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
@@ -37,7 +37,7 @@ import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/ro
 import { encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
 import { workerConfig, workerConfigJson, type ServiceConfig, type VerifierMaterial } from "../../src/monitoring/worker-config.js";
 import { trust } from "../../src/monitoring/worker-contract.js";
-import { createWorkerDeployer, rolloutInputs, type DeployDeps, type DeployResult, type ServingWorker } from "../../src/monitoring/worker-deploy.js";
+import { createWorkerDeployer, declaredHostnames, rolloutInputs, type DeployDeps, type DeployResult, type ServingWorker } from "../../src/monitoring/worker-deploy.js";
 import { access, config, desiredOf, sha, shop, tokenId, workerName } from "./fake-transport.js";
 
 // Exercise the real Worker wire without importing Cloudflare ambient types into this package.
@@ -1432,7 +1432,11 @@ describe("the production applier", () => {
         return reply;
       } } as unknown as SshRemote;
     };
+    /** Every request that carried an operator token. */
+    const operatorCalls: string[] = [];
     const fetch: RunContext["fetch"] = async (url, init) => {
+      const bearer = new Headers(init?.headers).get("authorization") ?? "";
+      if (bearer.includes(read) || bearer.includes(write)) operatorCalls.push(url);
       if (url.startsWith("https://api.github.com/")) {
         github.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
         return new Response(JSON.stringify({ object: { sha: main } }), { status: 200, headers: { "content-type": "application/json" } });
@@ -1472,6 +1476,7 @@ describe("the production applier", () => {
       const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, transportAvailable: true, ...seams });
       expect(deps.missing).toEqual([]);
       const desired = desiredOf(infra);
+      desired.baseWorkers = base.workers; // as the engine sets it
       // The same inputs, independently: the approved intent over the journal, the single credentialGenerations map
       // and a trusted allowlist built by hand (live IDs for opted-in nodes, the recorded ID for a removal).
       const session = await openRolloutJournal(approvedSha, [{ service: shop, nodes: names, storage: removalStorage(state, shop),
@@ -1513,6 +1518,7 @@ describe("the production applier", () => {
       const deps = createProductionMonitoringDeps(ctx, o.env ?? env(), { state: async () => state, cf, uploader, remote, transportAvailable: true, ...o.seams });
       const provider = createMonitoringProvider(ctx, deps);
       const desired = desiredOf(infra);
+      if (base) desired.baseWorkers = base.workers;
       const observed = await provider.observe(desired);
       const plan = provider.diff(desired, observed);
       const ready = plan.ops.filter((op) => op.action !== "report");
@@ -1531,11 +1537,62 @@ describe("the production applier", () => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
       // The apply workflow gate is the operator's GitHub read (clear-switch.test): here no apply is running.
-      return runServiceReset({ service, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote,
+      return runServiceReset({ service, account, declaredHostnames: declaredHostnames(desiredOf(infra)), state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote,
         applyState: async () => control.applyState });
     };
-    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear };
+    return { state, events, unexpected, github, operatorCalls, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear };
   }
+
+  describe("a Worker file claims the operator API's hostname", () => {
+    /** head() plus a Worker file with that hostname. */
+    const claiming = (frozen = false) => {
+      const infra = head();
+      infra.account.cloudflare.zones = [...infra.account.cloudflare.zones, "example.test"];
+      infra.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", owners: ["admins"], hostnames: ["monitor.example.test"],
+        access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], frozen } }];
+      return infra;
+    };
+
+    it.each<[string, InfraConfig, InfraConfig]>([
+      ["in the head", claiming(), head([shop, W1])],
+      ["only in the base (this change removes it)", head(), { ...head([shop, W1]), workers: claiming().workers }],
+      ["only in the base, frozen", head(), { ...head([shop, W1]), workers: claiming(true).workers }],
+    ])("%s: the applier holds by name, and no request carries either token", async (_name, infra, base) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const { built, intent } = await h.run(sha, infra, base);
+        expect(intent.ops.length).toBeGreaterThan(0);
+        expect(built.held).toBe(APPLIER_HELD.origin);
+        expect(h.operatorCalls).toEqual([]);
+        expect(h.events).toEqual([]);
+        // The plan says so too, in check and in apply, instead of promising the change.
+        for (const mode of ["check", "apply"] as const) {
+          const r = await h.planApply(sha, infra, base, { mode });
+          expect(r.ready).toEqual([]);
+          expect(r.plan.ops.length).toBeGreaterThan(0);
+          for (const op of r.plan.ops) expect(op.reason.startsWith(APPLIER_HELD.origin)).toBe(true);
+        }
+        expect(h.operatorCalls).toEqual([]);
+      });
+    });
+
+    it("the same run without the claim reads the Worker with the token (the control)", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect((await h.run(sha, head(), head([shop, W1]))).built.held).toBeUndefined();
+        expect(h.operatorCalls.length).toBeGreaterThan(0);
+      });
+    });
+
+    it("monitoring-clear-switch refuses by name: no request carries a token, no node is reached, nothing is written", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect(await h.clear(shop, claiming())).toEqual({ outcome: "refused", reason: CLEAR_SETUP.origin, observed: "nothing read" });
+        expect(h.operatorCalls).toEqual([]);
+        expect(h.events).toEqual([]);
+      });
+    });
+  });
 
   it("holds every install when the pinned release manifest lists two architectures: no change, no write", async () => {
     await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {

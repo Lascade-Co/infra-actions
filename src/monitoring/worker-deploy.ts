@@ -8,7 +8,7 @@ import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
-import { otherWorkerHostnames } from "./resolve.js";
+import { workerHostnames } from "./resolve.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
   HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
@@ -179,16 +179,25 @@ const names = (c: WorkerConfigV1) => [...new Set([...c.services, ...c.tombstones
 /** Use the same credential generation as planAgents. Include frozen prior members even after opt-out.
  * credentialGenerations is the single source for both workerConfig and reconstructAgentIntent. */
 export function rolloutInputs(desired: DesiredState, observed: Pick<AgentObserved, "inventory">) {
-  const credentialGenerations = new Map<string, number>(), holdOut = new Set<string>(), declaredHostnames = new Set<string>();
+  const credentialGenerations = new Map<string, number>(), holdOut = new Set<string>();
   for (const d of [...desired.droplets].sort((a, b) => compare(a.name, b.name))) {
     if (d.monitoring?.needsAgent && d.monitoring.version) credentialGenerations.set(d.name, observed.inventory?.get(d.name)?.credentialGeneration ?? 0);
     if (d.frozen || d.status !== "exists") holdOut.add(d.name);
-    for (const name of [d.name, d.sshHostname, d.vpcHostname, ...d.web?.hostnames ?? [], ...d.spec.allow.tunnel.map((t) => t.route)]) {
-      if (name) declaredHostnames.add(name);
-    }
   }
-  for (const name of otherWorkerHostnames(desired)) declaredHostnames.add(name);
-  return { credentialGenerations, holdOut, declaredHostnames };
+  return { credentialGenerations, holdOut, declaredHostnames: declaredHostnames(desired) };
+}
+
+/** Every hostname the droplet and Worker files declare. The operator API is never one of them. */
+export function declaredHostnames(desired: DesiredState): Set<string> {
+  const names = desired.droplets.flatMap((d) => [d.name, d.sshHostname, d.vpcHostname, ...d.web?.hostnames ?? [], ...d.spec.allow.tunnel.map((t) => t.route)]);
+  return new Set([...names.filter((n) => n !== undefined), ...workerHostnames(desired)]);
+}
+
+/** The origin's hostname is a declared one: no request may carry an operator token to it. */
+export function isDeclaredOrigin(origin: string, declared: Iterable<string>): boolean {
+  if (!URL.canParse(origin)) return false; // every caller refuses it for that
+  const host = new URL(origin).hostname;
+  return [...declared].some((name) => domainToASCII(name).toLowerCase().replace(/\.+$/, "") === host);
 }
 
 // Operator I/O: a fixed DNS origin, bounded bodies, no redirects, and no upstream text in errors.
@@ -230,11 +239,10 @@ async function readJson(res: Response): Promise<unknown> {
 }
 function operatorClient(deps: DeployDeps, desired: WorkerConfigV1) {
   const { origin, readToken, writeToken, fetch } = deps.operator;
-  const declared = new Set([...deps.declaredHostnames].map((name) => domainToASCII(name).toLowerCase().replace(/\.+$/, "")));
   const url = URL.canParse(origin) ? new URL(origin) : undefined;
   if (!url || origin !== deps.pinnedOrigin || origin !== url.origin || url.protocol !== "https:" || url.port ||
       !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(url.hostname) ||
-      /(^|\.)xn--|\.localhost$/.test(url.hostname) || declared.has(url.hostname)) fail("origin");
+      /(^|\.)xn--|\.localhost$/.test(url.hostname) || isDeclaredOrigin(origin, deps.declaredHostnames)) fail("origin");
   function checkNames(config: WorkerConfigV1) {
     if (names(config).includes(url!.hostname) || config.services.some((s) => s.nodes.some((n) => n.node === url!.hostname) ||
         s.hosts.some((h) => h.name === url!.hostname))) fail("origin");

@@ -8,15 +8,19 @@ const observed = "node status: 1 on the candidate, 0 on the recorded release, 0 
 let outcome: unknown = { outcome: "cleared", nodes: 1, observed, pending: "kept" };
 
 vi.mock("../../src/core/loader.js", () => ({
-  loadInfraDir: async () => ({ config: { account: { github: { infra_repo: "example-org/infra" } } }, diagnostics: [] }),
+  loadInfraDir: async () => ({ config: {
+    account: { github: { infra_repo: "example-org/infra" }, cloudflare: { zones: ["example.net"] } }, profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [],
+    workers: [{ source: "workers/site-web.yaml", file: { name: "site-web", owners: [], hostnames: ["www.example.net"], access: [{ pattern: "*", rules: [] }], frozen: false } }],
+  }, diagnostics: [] }),
 }));
 vi.mock("../../src/monitoring/state-branch.js", () => ({
   openStateBranch: async (o: { writable: boolean }) => { calls.push({ service: "", writable: o.writable }); return {}; },
 }));
 vi.mock("../../src/monitoring/production.js", async (orig) => ({
   ...(await orig<typeof import("../../src/monitoring/production.js")>()),
-  runServiceReset: async (o: { service: string; cloudflaredPath?: string; applyState: () => Promise<string> }) => {
+  runServiceReset: async (o: { service: string; declaredHostnames: Iterable<string>; cloudflaredPath?: string; applyState: () => Promise<string> }) => {
     calls.push({ service: o.service, ...(o.cloudflaredPath ? { cloudflaredPath: o.cloudflaredPath } : {}) });
+    expect([...o.declaredHostnames]).toEqual(["www.example.net"]);
     expect(await o.applyState()).toBe("idle");
     if (outcome instanceof Error) throw outcome;
     return outcome;

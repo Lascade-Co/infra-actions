@@ -13,7 +13,7 @@ import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { decodeWorkerBinding, encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
 import { workerConfig, workerConfigJson, type ServiceConfig, type VerifierMaterial, type WorkerConfigV1 } from "../../src/monitoring/worker-config.js";
 import {
-  CLOSE_OUT_RETRY_MS, CLOSE_OUT_WAIT_MS, createWorkerDeployer, rolloutInputs, WorkerDeployError,
+  CLOSE_OUT_RETRY_MS, CLOSE_OUT_WAIT_MS, createWorkerDeployer, declaredHostnames, rolloutInputs, WorkerDeployError,
   type DeployDeps, type DeployEvent, type PendingActivation, type ServingWorker, type WorkerUpload,
 } from "../../src/monitoring/worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
@@ -1591,15 +1591,19 @@ describe("deployment recovery", () => {
     expect(await errorCode(deploy(next(), { declaredHostnames: ["OPERATOR.EXAMPLE.NET."] }))).toBe("origin");
     const desired = desiredOf(infra("live"));
     desired.droplets[0]!.spec.allow.tunnel.push({ route: "operator.example.net", who: [], port: { from: 443, to: 443, protocol: "tcp", raw: "443" } });
-    const { declaredHostnames } = rolloutInputs(desired, { inventory });
-    expect(declaredHostnames.has("ssh-shop.example.com")).toBe(true);
-    // A hostname of another Worker's file is declared too; the monitoring Worker's own file may list its endpoint.
+    const { declaredHostnames: names } = rolloutInputs(desired, { inventory });
+    expect(names.has("ssh-shop.example.com")).toBe(true);
+    // A Worker file's hostname is declared too, and one that only the base's file has: it is detached after monitoring.
     const claimed = (name: string) => rolloutInputs({ ...desired, droplets: [], workers: [{ name, source: `workers/${name}.yaml`, frozen: false,
       hosts: [{ hostname: "operator.example.net", zone: "example.net", access: [] }] }] }, { inventory }).declaredHostnames;
     expect(await errorCode(deploy(next(), { declaredHostnames: claimed("site-web") }))).toBe("origin");
     expect(WORKER_SCRIPT).toBe(MONITORING_WORKER);
-    expect(claimed(MONITORING_WORKER).has("operator.example.net")).toBe(false);
-    expect(await errorCode(deploy(next(), { declaredHostnames }))).toBe("origin");
+    expect(claimed(MONITORING_WORKER).has("operator.example.net")).toBe(true);
+    for (const frozen of [false, true]) {
+      const file = { name: "site-web", owners: ["owners"], hostnames: ["operator.example.net"], access: [], frozen };
+      expect(declaredHostnames({ ...desired, droplets: [], workers: [], baseWorkers: [{ source: "workers/site-web.yaml", file }] })).toEqual(new Set(["operator.example.net"]));
+    }
+    expect(await errorCode(deploy(next(), { declaredHostnames: names }))).toBe("origin");
     expect(await errorCode(deploy(next(), { mode: "check" as "apply" }))).toBe("mode");
     expect(fake.requests).toHaveLength(0);
   });
