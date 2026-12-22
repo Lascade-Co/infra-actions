@@ -718,6 +718,59 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(linked(f)).toBe(false);
   });
 
+  /** The planned people write on A's SSH app, applied; then the same write turned into an attach, which is refused. */
+  async function peopleWriteThenRefusedAttach(f: FakeCloudflare, state: MemState) {
+    f.ssh[A] = ["dev@example.com"];
+    const r = await run(f, state, { want: [] });
+    expect(errors(r.plan)).toEqual([]);
+    const [op] = ssh(r.ready);
+    expect(op).toBeDefined();
+    const forged = await run(f, state, { want: [] });
+    const [attach] = ssh(forged.ready);
+    attach!.ids = { ...attach!.ids, installerAttach: POLICY };
+    forged.ready.splice(0, forged.ready.length, attach!);
+    const refused = await forged.apply();
+    expect(refused.failed.map((x) => x.op)).toContain(attach);
+    expect(linked(f)).toBe(false);
+    expect((await r.apply()).failed).toEqual([]);
+    const policies = JSON.stringify(live(f).policies);
+    expect(policies).toContain("dev@example.com");
+    expect(policies).not.toContain("admin@example.com");
+    expect(linked(f)).toBe(false);
+  }
+
+  it("a revoked record whose account policy was then deleted still lets people changes proceed, with the link kept absent", async () => {
+    const { f, state } = await attached();
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    expect(state.record(A)).toMatchObject({ revoked: true });
+    delete f.reusablePolicies[POLICY];
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    await peopleWriteThenRefusedAttach(f, state);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+  });
+
+  it("a mismatched record whose account policy is gone still lets people changes proceed, with the link kept absent", async () => {
+    const f = fake();
+    const state = new MemState();
+    expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+    const forged: InstallerRecord = { v: 1, node: A, appId: live(f).id, policyId: OTHER, principalId: INSTALLER, attached: true, revoked: false };
+    state.files.set(installerFile(A), forged);
+    delete f.reusablePolicies[POLICY];
+    expect((await run(f, state, { want: [] })).observed.installer?.view?.heldRecords.get(A)?.why).toBe("mismatch");
+    expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
+    await peopleWriteThenRefusedAttach(f, state);
+    expect(state.record(A)).toEqual(forged);
+  });
+
+  it("a detaching record (link gone) refuses an attach smuggled into its people write", async () => {
+    const { f, state } = await attached();
+    await state.transaction((tx) => putDetachingRecord(tx, A));
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    await peopleWriteThenRefusedAttach(f, state);
+    expect(state.record(A)).toMatchObject({ attached: false, revoked: false });
+  });
+
   it("an app that names the SSH hostname only as a destination hostname is never read as gone", async () => {
     const f = fake();
     const state = new MemState();

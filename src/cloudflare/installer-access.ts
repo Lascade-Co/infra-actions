@@ -158,10 +158,14 @@ const APP_NOOP: Record<string, (v: unknown) => boolean> = {
 const plainApp = (app: AccessApp) => !!app && typeof app === "object" && !Array.isArray(app) && Object.entries(app).every(([k, v]) =>
   APP_CORE.includes(k) || APP_METADATA.includes(k) || (Object.hasOwn(APP_NOOP, k) && APP_NOOP[k]!(v)));
 
+/** A held row whose link is absent pins only that absence: the app's shape and no link to the recorded policy ID. Its
+ * account policy may be gone (deleted after an emergency revocation): no installer state ever blocks a human access
+ * change. Such a row never authorizes an attach (checkInstallerWrite refuses one under any held row). */
+const keptAbsent = (auth: InstallerAuthority) => auth.held === true && auth.attached === false;
 function verified(auth: InstallerAuthority, node: string, host: string, app: AccessApp): boolean {
   if (auth.node !== node || auth.host !== host || !app.id || auth.appId !== app.id || !auth.principalId || !auth.policyId ||
     auth.policyId === auth.principalId || auth.approved !== true || auth.revoked !== false || typeof auth.frozen !== "boolean" ||
-    typeof auth.attached !== "boolean" || !auth.policy || !exact(auth.policy, auth)) return false;
+    typeof auth.attached !== "boolean" || (!keptAbsent(auth) && (!auth.policy || !exact(auth.policy, auth)))) return false;
   // PUT replaces the app. Don't drop an IdP restriction or loosen session settings merely to
   // attach a policy. Unknown provider fields require review, not normalization.
   if (!plainApp(app) ||
