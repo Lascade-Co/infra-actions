@@ -275,7 +275,12 @@ Apply retires it with the Worker deployment's own retirement, in a pass of its o
 
 1. It publishes a tombstone for the service with a generation above the Worker's high-water mark, every earlier tombstone
    and every slot.
-2. It sends the Worker's revoke for that generation. The Worker stops evaluating the service.
+2. It sends the Worker's revoke for that generation. If the service is live and has an incident open or work queued, the
+   Worker first closes it out on the still-serving live writer, as a switch to shadow does (see "Rollback"): it sends
+   the cancel, a note ("Monitoring removed: this service is no longer monitored, so this incident is closed") and the
+   resolve to OneUptime, and answers the revoke 409 "closing-out" until that work is sent. Apply resends the same revoke
+   every 5 seconds for up to two minutes. Once the work is sent, the revoke lands and the Worker stops evaluating the
+   service. Nothing is left suspended, so the same service can later be opted in again, in shadow or live.
 3. It publishes a version without the service's slots. The tombstone stays.
 4. It reads the Worker back: no slot of the service, its status with no active generation, no candidate and the
    high-water mark at the tombstone. Only then does it record the retirement in the service's journal (the committed
@@ -283,22 +288,21 @@ Apply retires it with the Worker deployment's own retirement, in a pass of its o
 
 A later plan has no row for it. A plan made before an earlier apply finished the retirement is skipped at apply time with
 "no longer due at apply time: nothing left to do". Opting the service in again later deploys a fresh first generation
-above the tombstone.
+above the tombstone. If that happens while the Worker is still closing out the retirement, the new generation's prepare
+withdraws the close-out and the still-serving writer goes on evaluating the service.
 
-**Open incidents.** The revoke does not close out an incident. If a live service has an incident open when it is
-retired, the Worker suspends its live writer: the incident stays as it is in OneUptime, and nothing resolves, notes or
-pages it from then on. Nothing clears that suspended writer, not even resolving the incident by hand in OneUptime: the
-same service name opted in again can then run in shadow, but its activation in live is refused. So before retiring a
-live service, either confirm that it has no open incident (its Worker status shows no active severity and nothing
-queued), or move it to shadow in one pull request (the live-to-shadow switch closes the incident out; see "Rollback")
-and remove it in a later one. If an incident was suspended anyway, resolve it by hand in OneUptime.
+A hostname moved in one commit from a retiring service to another service fails the run's main Worker pass, which runs
+first: the retiring service still serves the name, and one Worker version cannot give a name to two services. The
+retirement's own pass still goes ahead. The next apply deploys the move. To avoid the failed run, retire the service
+in one pull request and move the hostname in a later one.
 
 **Holds and failures.** A retirement is never planned while the service has a pending activation (that is resumed
 first, then the retirement is planned) or while its service or root node is held. A pending activation that never
 landed is not resent once head no longer wants its slot, so it holds the retirement until a person resolves it (see
 "If an agent rollout stops midway"): meanwhile the service's previous generation keeps serving, and, if live, paging.
-A frozen root droplet holds it too, so no row shows until it is unfrozen. A node of the service held at apply time
-skips the row with "held: <node> is held (<why>)". A deleted droplet does not hold it: retirement touches only the
+A held service or root shows a report row instead, naming the hold: "held: <node> is held (<why>): would retire the
+service from the Worker (head no longer publishes it) once the hold clears", for example while its root droplet is
+frozen. A node of the service held at apply time skips the row with "held: <node> is held (<why>)". A deleted droplet does not hold it: retirement touches only the
 Worker. Each retirement runs in a Worker pass of its own that names only that service, so a failure there fails that
 service's row alone: every other service's changes in the same run go ahead, another retirement included. A failed row reads "not
 retired: <why>; the next apply resumes or records it from the Worker's readback". The next apply does exactly that:
@@ -307,6 +311,7 @@ retired: <why>; the next apply resumes or records it from the Worker's readback"
 |---|---|
 | "the Worker pass failed (revoke-failed)" or another pass failure | The service is still served (a tombstone may already be published). Apply publishes a new tombstone above it, revokes and reads back. |
 | "the journal did not record it (...)" | The Worker already retired it (the run was cancelled before the record). Apply reads it back and records it with no Worker write. |
+| "the Worker's live writer is still closing out its open incident (cancel, note, resolve) and still serves it until that drains" | OneUptime could not be reached in the two minutes. The service is still served, with its tombstone published. Apply resends the revoke under a new tombstone and waits again. Acknowledge the incident in OneUptime meanwhile so the calls stop. |
 | "the Worker status could not be read" | Apply leaves the service exactly as it is. Restore the operator read, then re-run. |
 | "the serving Worker has no tombstone for it" or "the Worker's status does not read back its tombstone" | The Worker shows no retirement apply can prove. Compare the Worker's status for the service with its journal before re-running. |
 
