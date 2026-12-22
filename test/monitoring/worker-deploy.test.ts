@@ -16,6 +16,7 @@ import {
 } from "../../src/monitoring/worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "../../src/monitoring/installer.js";
+import { createPropagation, PROPAGATION_POLL_MS, PROPAGATION_READS, PROPAGATION_WAIT_MS } from "../../src/monitoring/worker-propagation.js";
 import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
 
@@ -138,6 +139,8 @@ class FakeWorker {
   /** The request for this action is lost on its way: it never reaches the Worker (a transport error, code 0). */
   dropRequest?: string;
   falseOK?: string;
+  /** Whether the previous version answers this operator request, after a promotion. */
+  stale?: (request: "status" | "command", action?: string) => boolean;
   afterRead?: () => void;
   statusChange?: (data: Record<string, unknown>) => void;
   stagedChange?: (upload: WorkerUpload) => void;
@@ -191,7 +194,11 @@ class FakeWorker {
     this.requests.push({ method: init.method ?? "GET", url: input, auth: authHeader, body });
     if (url.origin !== origin) throw new Error("unexpected network I/O");
     const reply = (status: number, data?: unknown) => new Response(JSON.stringify(data ?? { ok: status === 200 }), { status });
-    const config = this.config();
+    const status = url.pathname === "/v1/status", action = body ? (JSON.parse(body) as { action: string }).action : undefined;
+    const old = this.served !== this.original && this.stale?.(status ? "status" : "command", action) === true;
+    // The previous version does not know the promoted slots: a command for them is refused before it reaches the object.
+    if (old && !status) return reply(409);
+    const config: WorkerConfigV1 = old ? JSON.parse(this.original!.upload.config) : this.config();
     if (url.pathname === "/v1/status" && init.method === "GET") {
       if (authHeader !== `Bearer ${readToken}`) return reply(403);
       if (this.statusFails) return reply(503);
@@ -300,6 +307,8 @@ function deps(overrides: Partial<DeployDeps> = {}): DeployDeps {
     approval: { sha, head: async () => head },
     declaredHostnames: [shop, worker, blog],
     now: () => fake.now,
+    // Every version answers at once here; "propagation after a promotion" below uses the real window.
+    propagation: { open: () => {}, pause: async () => false, settled: (read) => read() },
     log: (event, counts) => logged.push({ event, ...(counts ? { counts } : {}) }),
     ...overrides,
   };
@@ -435,6 +444,110 @@ describe("reverting an agent pair", () => {
     const result = await deploy(next(), { credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
     expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
     expect(fake.uploads).toHaveLength(0);
+  });
+});
+
+describe("propagation after a promotion", () => {
+  let slept: number[];
+  const waited = () => slept.reduce((a, b) => a + b, 0);
+  const sleep = async (ms: number) => { slept.push(ms); fake.now += ms; };
+  const run = (config: WorkerConfigV1, options: Partial<DeployDeps> = {}) =>
+    deploy(config, { sleep, propagation: createPropagation(() => fake.now, sleep), ...options });
+  const promotions = () => fake.events.filter((e) => e.startsWith("promote:"));
+  beforeEach(() => { slept = []; fake.seed(empty()); });
+
+  it("waits out a previous version that answers 404 on status, then 409 on prepare, and prepares", async () => {
+    let status = 4, command = 3;
+    fake.stale = (request) => (request === "status" ? status-- > 0 : command-- > 0);
+    const result = await run(next());
+    expect(result).toMatchObject({ outcome: "deployed" });
+    expect(result.services.get(shop)).toMatchObject({ state: "prepared", generation: 2 });
+    expect(promotions()).toHaveLength(1);
+    expect(puts().filter((p) => p.action === "prepare")).toHaveLength(3 + 2); // Three refused, then one per service.
+    expect(waited()).toBeLessThanOrEqual(PROPAGATION_WAIT_MS);
+  });
+
+  it("counts only consecutive good reads: flapping isolates never prove the version", async () => {
+    let n = 0;
+    fake.stale = (request) => request === "status" && n++ % 2 === 0;
+    const result = await run({ ...empty(), services: next().services.filter((s) => s.service === shop) });
+    expect(result).toMatchObject({ outcome: "failed", reason: "verification" });
+    expect(promotions()).toEqual(["promote:version-1", "promote:version-0"]);
+    expect(puts()).toEqual([]);
+  });
+
+  it("fails and rolls back within the bound when the version never answers", async () => {
+    fake.stale = () => true;
+    const result = await run(next());
+    expect(result).toMatchObject({ outcome: "failed", reason: "verification" });
+    expect(promotions()).toEqual(["promote:version-1", "promote:version-0"]);
+    expect(logged.map((l) => l.event)).toContain("worker-rolled-back");
+    expect(waited()).toBeLessThanOrEqual(PROPAGATION_WAIT_MS + (PROPAGATION_READS - 1) * PROPAGATION_POLL_MS);
+  });
+
+  it("still refuses a prepare the new version itself refuses, once the window is spent", async () => {
+    fake.prepareStatus = 409;
+    const result = await run(next());
+    expect(result).toMatchObject({ outcome: "refused" });
+    expect([...result.services.values()].filter((r) => r.state === "refused")).toMatchObject([{ reason: "conflict" }]);
+    expect(waited()).toBe(PROPAGATION_WAIT_MS);
+  });
+
+  it("resends an activation and a restore the previous version refused, each landing once", async () => {
+    let refuse = "activate", left = 2;
+    fake.stale = (_request, action) => action === refuse && left-- > 0;
+    const handle = await run(next()); // blog has no agent: its activation follows its prepare at once.
+    expect(handle).toMatchObject({ outcome: "deployed" });
+    expect(fake.slot(blog).active?.generation).toBe(1);
+    expect(puts().filter((p) => p.action === "activate")).toHaveLength(3);
+    expect(fake.events.filter((e) => e === `activate:${blog}`)).toHaveLength(1);
+
+    refuse = "restore"; left = 2;
+    expect(handle.services.get(shop)?.state).toBe("prepared");
+    await handle.restore(shop);
+    expect(fake.slot(shop).candidate).toBeUndefined();
+    expect(fake.events.filter((e) => e === `restore:${shop}`)).toHaveLength(1);
+  });
+
+  it("resends a retirement's revoke the previous version refused", async () => {
+    fake = new FakeWorker();
+    fake.seed(old());
+    let left = 2;
+    fake.stale = (_request, action) => action === "revoke" && left-- > 0;
+    const result = await run(retirement(), { committed: new Map([[shop, fake.installed.get(fake.slot(shop).active!)!]]) });
+    expect(result.services.get(shop)).toMatchObject({ state: "revoked" });
+    expect(puts().filter((p) => p.action === "revoke")).toHaveLength(3);
+    expect(fake.events.filter((e) => e === `revoke:${shop}`)).toHaveLength(1);
+  });
+
+  it("never resends a command whose readback shows anything else moved", async () => {
+    fake.stale = (_request, action) => {
+      if (action === "prepare") fake.slot(shop).highWater = 7; // Another writer.
+      return action === "prepare";
+    };
+    const result = await run({ ...empty(), services: next().services.filter((s) => s.service === shop) });
+    expect(result.outcome).not.toBe("deployed");
+    expect(puts().filter((p) => p.action === "prepare")).toHaveLength(1);
+  });
+
+  it("does not wait when nothing was promoted in the run", async () => {
+    fake.seed(old());
+    fake.statusFails = true;
+    expect(await run(old())).toMatchObject({ outcome: "failed" });
+    fake.statusFails = false;
+    expect(await run(old())).toMatchObject({ outcome: "unchanged" });
+    expect(slept).toEqual([]);
+  });
+
+  it("is bounded on real timers even when the clock does not advance", async () => {
+    vi.useFakeTimers();
+    try {
+      const window = createPropagation(() => 0);
+      window.open();
+      const failed = window.settled(async () => { throw new Error("old version"); }).then(() => "settled", (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(PROPAGATION_WAIT_MS);
+      expect(await failed).toBe("old version");
+    } finally { vi.useRealTimers(); }
   });
 });
 

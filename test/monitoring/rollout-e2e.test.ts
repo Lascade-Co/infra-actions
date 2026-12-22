@@ -22,6 +22,7 @@ import {
   runServiceReset, WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
+import { createPropagation, PROPAGATION_POLL_MS, PROPAGATION_WAIT_MS } from "../../src/monitoring/worker-propagation.js";
 import { createMonitoringProvider, NOT_DUE, notConfigured, RESTORED, RETIRE_FAILED, WITHDRAW_FAILED } from "../../src/monitoring/index.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
@@ -172,7 +173,7 @@ it.each([[false, 0], [true, 0], [false, 30_000], [true, 30_000]])(
         }
         return response;
       };
-      const deploy = (session: Awaited<ReturnType<typeof open>>) => createWorkerDeployer({
+      const deploy = (session: Awaited<ReturnType<typeof open>>) => createWorkerDeployer({ propagation: atOnce(),
         mode: "apply", approval: { sha, head: async () => sha }, now: () => now, declaredHostnames: [],
         pinnedOrigin: origin, operator: { origin, readToken: read, writeToken: write, fetch },
         journal: session.journal, committed: session.committed, preflight: (encoded) => trust(encoded).deployments.length === 1,
@@ -457,7 +458,7 @@ it("holds a cohort whose allowlist generation is not the Worker manifest's, with
         return c.mf.dispatchFetch(url, init);
       };
       const session = await openJournal(storage);
-      const worker = await createWorkerDeployer({
+      const worker = await createWorkerDeployer({ propagation: atOnce(),
         mode: "apply", approval: { sha, head: async () => sha }, now: () => now, declaredHostnames: [],
         pinnedOrigin: origin, operator: { origin, readToken: read, writeToken: write, fetch },
         journal: session.journal, committed: session.committed, preflight: (encoded) => trust(encoded).deployments.length === 1,
@@ -552,7 +553,7 @@ it("upgrades a committed cohort with fresh credentials whose verifier the Worker
       };
       const advance = () => c.control("advance", ++now, undefined, shop);
       const deploy = (approved: string, journal: DeployDeps["journal"], committed: ReadonlyMap<string, string>, desired: ReturnType<typeof workerConfig>) =>
-        createWorkerDeployer({
+        createWorkerDeployer({ propagation: atOnce(),
           mode: "apply", approval: { sha: approved, head: async () => approved }, now: () => now, declaredHostnames: [],
           pinnedOrigin: origin, operator: { origin, readToken: read, writeToken: write, fetch }, journal, committed,
           preflight: (encoded) => !!trust(encoded), credentials,
@@ -701,6 +702,8 @@ it("upgrades a committed cohort with fresh credentials whose verifier the Worker
 // Cloudflare Access API. Monitoring state is one in-memory branch holding the rollout journal, the credential
 // counters and the installer grant records, so a single commit can carry both a completion and a record delete.
 
+/** The real window after a promotion, with no time passing between its reads. */
+const atOnce = () => createPropagation(() => 0, async () => {});
 const W1 = workerName(1), W2 = workerName(2);
 const credentialKey = new Uint8Array(32).map((_, i) => (i * 29 + 7) & 0xff);
 const POLICY_ID = "00000000-0000-4000-8000-0000000002aa";
@@ -803,7 +806,7 @@ async function removalHarness(c: Client, world: ReturnType<typeof removalWorld>)
   const storage = removalStorage(state, shop);
   const open = (approved: string) => openRolloutJournal(approved, [{ service: shop, nodes: names, storage, instanceIds }]);
   const deployer = (approved: string, session: Awaited<ReturnType<typeof open>>, committed: ReadonlyMap<string, string>, holdOut = new Set<string>()) =>
-    createWorkerDeployer({ mode: "apply", approval: { sha: approved, head: async () => approved }, now: () => now, declaredHostnames: [],
+    createWorkerDeployer({ propagation: atOnce(), mode: "apply", approval: { sha: approved, head: async () => approved }, now: () => now, declaredHostnames: [],
       pinnedOrigin: origin, operator: { origin, readToken: read, writeToken: write, fetch }, journal: session.journal, committed,
       preflight: (encoded) => !!trust(encoded), credentials: { verifier: forbid("unexpected verifier lookup") }, uploader, holdOut });
   /** One authenticated heartbeat as the node's agent sends it (its pair and boot), with the given token. */
@@ -1355,7 +1358,13 @@ describe("the production applier", () => {
     /** revokeClosingOut: this many revokes are answered 409 closing-out (a retired live writer drains its incident). */
     const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "", failRemoveOf: "", failDetach: false,
       onStatus: undefined as (() => void) | undefined, applyState: "idle" as "idle" | "running" | "unreadable",
-      failRevoke: false as boolean | string, unreadable: "", revokeClosingOut: 0 };
+      failRevoke: false as boolean | string, unreadable: "", revokeClosingOut: 0,
+      // lag: after each promotion the previous version still answers this many operator requests. dieAt: the runner is
+      // cancelled as it sends this command.
+      lag: 0, dieAt: "" };
+    /** Operator requests the previous version still answers, and the services it knows. */
+    let lagging = 0, known = new Set<string>();
+    const slept: number[] = [];
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1377,12 +1386,12 @@ describe("the production applier", () => {
       } };
     // The Worker version edge: in memory, promote rebinds the Worker (its Durable Object storage kept).
     let serving: ServingWorker = { versionId: "example-v1", source, config: empty, verifiers: [] };
-    const versions = new Map<string, { worker: ServingWorker; config: string }>();
+    const versions = new Map<string, { worker: ServingWorker; config: string }>([["example-v1", { worker: serving, config: workerConfigJson(empty) }]]);
     const uploader: DeployDeps["uploader"] = {
       serving: async () => structuredClone(serving), compatible: async () => true,
       upload: async (u) => {
         if (control.failUpload) throw new Error("simulated upload failure");
-        const id = `example-v${versions.size + 2}`;
+        const id = `example-v${versions.size + 1}`;
         versions.set(id, { worker: { versionId: id, source: u.source, config: JSON.parse(u.config), verifiers: u.verifiers }, config: u.config });
         events.push("worker upload");
         return id;
@@ -1391,6 +1400,8 @@ describe("the production applier", () => {
       promote: async (id, expected) => {
         expect(expected).toBe(serving.versionId);
         const v = versions.get(id)!;
+        lagging = control.lag;
+        known = new Set([...serving.config.services, ...serving.config.tombstones].map((x) => x.service));
         await c.rebind(bindingsOf(v.config, v.worker.verifiers));
         serving = v.worker;
         events.push("worker promote");
@@ -1443,8 +1454,15 @@ describe("the production applier", () => {
       if (!url.startsWith("https://monitor.example.test/")) return forbid(`unexpected fetch ${new URL(url).host}`)();
       if (control.dead) throw new Error("cancelled");
       if (control.unreadable && url.endsWith(`/v1/status?service=${encodeURIComponent(control.unreadable)}`)) return new Response(null, { status: 503 });
-      if (init?.method && init.method !== "GET") {
-        const { action, service: target } = JSON.parse(String(init.body)) as { action: string; service: string };
+      const command = !!init?.method && init.method !== "GET";
+      // The previous version: it knows neither the new service (404) nor any command of the new slots (409).
+      if (lagging > 0 && (command || !known.has(new URL(url).searchParams.get("service")!))) {
+        lagging--;
+        return new Response(JSON.stringify({ ok: false }), { status: command ? 409 : 404 });
+      }
+      if (command) {
+        const { action, service: target } = JSON.parse(String(init!.body)) as { action: string; service: string };
+        if (action === control.dieAt) { control.dead = true; throw new Error("cancelled"); }
         // The Worker's live writer is closing out its incidents (the runbook's Rollback step 1): it holds the activation.
         // The runner is cancelled as it sends the activation: the request never reaches the Worker.
         if (action === "revoke" && (control.failRevoke === true || control.failRevoke === target)) {
@@ -1479,7 +1497,7 @@ describe("the production applier", () => {
       results.publishOneUptime(new Map());
       results.publishCloudflare(zones);
       // A wait is time passing: every agent still running beats once.
-      const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
+      const sleep = async (ms: number) => { for (const node of running.keys()) { const { status } = await beat(node); if (ms !== PROPAGATION_POLL_MS) expect(status).toBe(200); } };
       const ctx: RunContext = { mode: "apply", account, secrets: new Secrets({}), fetch, allowWrites: true, now: () => new Date(now), sleep,
         run: { approvedSha, head: infra, base }, results };
       const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, transportAvailable: true, ...seams });
@@ -1517,8 +1535,10 @@ describe("the production applier", () => {
       results.publishOneUptime(new Map());
       results.publishCloudflare(zones);
       const sleep = async (ms: number) => {
+        slept.push(ms);
         if (control.clock) now += ms;
-        for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
+        // While a promotion rolls out, an agent whose token the new version dropped is refused.
+        for (const node of running.keys()) { const { status } = await beat(node); if (ms !== PROPAGATION_POLL_MS) expect(status).toBe(200); }
       };
       const review = base ? previewMonitoring(base, infra) : undefined;
       const ctx: RunContext = { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep,
@@ -1550,7 +1570,7 @@ describe("the production applier", () => {
       return runServiceReset({ service, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote,
         applyState: async () => control.applyState });
     };
-    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear };
+    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear, slept };
   }
 
   it("holds every install when the pinned release manifest lists two architectures: no change, no write", async () => {
@@ -1726,6 +1746,64 @@ describe("the production applier", () => {
         expect(again.ready).toEqual([]);
         expect(again.result).toBeUndefined();
         expect(h.events).toEqual([]);
+      });
+    });
+
+    it("installs while the previous Worker version still answers for a while after the promotion", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c), names = [shop, W1];
+        h.control.lag = 6;
+        const r = await h.planApply(sha, head(), head(names));
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual(names);
+        expect(h.events).toEqual(installEvents(names)); // One promotion, no rollback.
+        expect(h.slept.filter((ms) => ms === PROPAGATION_POLL_MS).length).toBeGreaterThanOrEqual(6);
+        expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
+        // A run that promotes nothing never waits for a rollout.
+        h.slept.length = 0;
+        await h.planApply(sha2, head(), head());
+        expect(h.slept).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("recovers a first deploy that stopped between its promotion and its prepare, from another source commit", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c), on = head([W1]), off = head([shop, W1]);
+        h.control.dieAt = "prepare";
+        await h.planApply(sha, on, off);
+        Object.assign(h.control, { dead: false, dieAt: "" });
+        // Exactly what the stopped run left: the version serves the service's first slot, the Worker prepared nothing.
+        expect(h.serving().config.services.map((x) => [x.service, x.generation])).toEqual([[shop, 1]]);
+        expect(await c.status(shop)).toMatchObject({ installed: true, generation: null, highWater: 0, candidate: null });
+        expect(await h.state.read(`credentials/${shop}.json`)).toBeDefined();
+        expect(await h.state.read(installerFile(shop))).toMatchObject({ attached: true });
+        expect([...h.state.files.keys()].filter((f) => f.startsWith("rollout/"))).toEqual([]);
+        expect(h.events.filter((e) => e.startsWith("ssh "))).toEqual([]);
+
+        h.events.length = 0;
+        h.control.lag = 4;
+        const r = await h.planApply(sha2, on, on, { env: { ...env(), GITHUB_SHA: "9".repeat(40) } });
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual([shop]);
+        expect(h.events).toEqual(expect.arrayContaining(["worker prepare", `ssh install ${shop}`, "worker activate"]));
+        expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: 1, candidate: null });
+        expect((await h.planApply("a".repeat(40), on, on, { mode: "check" })).ready).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("rolls back within the bound when the promoted version never answers", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        h.control.lag = Number.POSITIVE_INFINITY;
+        const r = await h.planApply(sha, head(), head([shop, W1]));
+        expect(r.result!.failed.length).toBeGreaterThan(0);
+        expect(h.events.filter((e) => e === "worker promote")).toHaveLength(2);
+        expect(h.serving().config.services).toEqual([]);
+        expect(h.events.filter((e) => e.startsWith("ssh "))).toEqual([]);
+        expect(h.slept.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(2 * PROPAGATION_WAIT_MS);
       });
     });
 

@@ -6,6 +6,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { FetchFn } from "../core/http.js";
 import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
+import { createPropagation, PROPAGATION_READS, type Propagation } from "./worker-propagation.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
@@ -115,6 +116,9 @@ export interface DeployDeps {
   now(): number;
   /** Waits between close-out retries. Defaults to a real timer. */
   sleep?(ms: number): Promise<void>;
+  /** The run's window for answers from before a promotion, shared with the uploader and the run's other passes.
+   * Default: this deployer's own. */
+  propagation?: Propagation;
   log?: (event: DeployEvent, counts?: Record<string, number>) => void;
 }
 
@@ -318,9 +322,11 @@ class Deployment {
   private readonly committed: Map<string, string>;
   private changed = false;
   private readonly result: DeployResult;
+  private readonly propagation: Propagation;
 
   constructor(private readonly deps: DeployDeps, private readonly version: string, private readonly desired: WorkerConfigV1) {
     this.client = operatorClient(deps, desired);
+    this.propagation = deps.propagation ?? createPropagation(deps.now, deps.sleep);
     this.committed = new Map(deps.committed);
     this.result = {
       outcome: "unchanged", version, services: this.rollouts,
@@ -345,7 +351,9 @@ class Deployment {
     } catch { /* Never expose a validator's private diagnostics. */ }
     fail("preflight");
   }
-  private async read(name: string, w = this.current): Promise<Status> {
+  /** A status read; right after a promotion one that fails is read again (see worker-propagation.ts). */
+  private read(name: string): Promise<Status> { return this.propagation.settled(() => this.readOnce(name)); }
+  private async readOnce(name: string, w = this.current): Promise<Status> {
     const status = await this.client.status(name);
     if (!status || status.activeHash !== slotHash(w, name, status.generation) ||
         (status.candidate && status.candidate.hash !== slotHash(w, name, status.candidate.generation))) fail("verification");
@@ -354,25 +362,45 @@ class Deployment {
   private async scan(w: ServingWorker, baseline?: ReadonlyMap<string, Status>) {
     const statuses = new Map<string, Status>();
     for (const name of names(w.config)) {
-      const status = await this.read(name, w);
+      const status = await this.readOnce(name, w);
       const before = baseline?.get(name);
       if (before && !sameStatus(before, status)) fail("verification");
       statuses.set(name, status);
     }
     return statuses;
   }
-  private async verifyVersion(expected: ServingWorker) {
-    const served = await this.deps.uploader.serving();
-    if (!served || served.versionId !== expected.versionId || served.source !== expected.source || !sameBindings(served, expected)) fail("verification");
-    return this.scan(expected, this.statuses);
+  /** `reads`: how many good reads in a row prove it, right after a promotion (single isolates can still disagree). */
+  private verifyVersion(expected: ServingWorker, reads = 1) {
+    return this.propagation.settled(async () => {
+      const served = await this.deps.uploader.serving();
+      if (!served || served.versionId !== expected.versionId || served.source !== expected.source || !sameBindings(served, expected)) fail("verification");
+      return this.scan(expected, this.statuses);
+    }, reads);
+  }
+  /**
+   * Send a command and read the service back. Right after a promotion the previous version can still answer: it refuses
+   * (409) or does not answer a command only the new one knows. The same command is then resent within the propagation
+   * window, only while the fresh readback shows it has not landed and nothing else moved (`unlanded`). Each command is
+   * safe to repeat on the Worker (coordinator.ts configure): a repeated prepare or revoke, or an activation with the
+   * same proofs, answers 200 and changes nothing; a repeated restore finds no such slot and answers 409. `approve`:
+   * recheck the approval before each resend.
+   */
+  private async send<C extends number | typeof CLOSING_OUT, T>(command: () => Promise<C>, read: () => Promise<T>, unlanded: (after: T) => boolean, approve = true) {
+    let code = await command(), after = await read();
+    while ((code === 409 || code === 0) && unlanded(after) && await this.propagation.pause()) {
+      if (approve) await this.approve();
+      code = await command();
+      after = await read();
+    }
+    return { code, after };
   }
   private async withdraw(name: string) {
     const before = this.statuses.get(name)!;
     const now = await this.read(name);
     if (!sameStatus(now, before) || !now.candidate) fail("verification");
     await this.approve();
-    await this.client.command(name, now.candidate.generation, "restore");
-    const after = await this.read(name);
+    const { generation } = now.candidate;
+    const { after } = await this.send(() => this.client.command(name, generation, "restore"), () => this.read(name), (s) => sameStatus(s, now));
     if (after.candidate || after.activeHash !== now.activeHash || after.highWater !== now.highWater) fail("restore-failed");
     this.statuses.set(name, after);
   }
@@ -406,15 +434,17 @@ class Deployment {
     this.withdrawing.clear();
     if (!staged) return;
     await this.approve();
+    this.propagation.open();
     try {
       await uploader.promote(staged.versionId, previous.versionId);
-      this.statuses = await this.verifyVersion(staged);
+      this.statuses = await this.verifyVersion(staged, PROPAGATION_READS);
     } catch {
-      // Switching the code back is not a DO rollback. Require a verified read-back of both.
+      // Switching the code back is not a DO rollback. Require a verified read-back of both, in a window of its own.
+      this.propagation.open();
       try {
-        const served = await uploader.serving();
+        const served = await this.propagation.settled(() => uploader.serving());
         if (served?.versionId === staged.versionId) await uploader.promote(previous.versionId, staged.versionId);
-        await this.verifyVersion(previous);
+        await this.verifyVersion(previous, PROPAGATION_READS);
         this.deps.log?.("worker-rolled-back");
       } catch { fail("rollback-unverified"); }
       fail("verification");
@@ -626,8 +656,9 @@ class Deployment {
         await this.approve();
         // A live writer with an open incident first closes it out (cancel, note, resolve) and still serves meanwhile:
         // the same revoke is resent, as an activation's close-out is, for at most the bounded wait.
+        const before = status;
         const sent = await this.whileClosingOut(() => this.client.command(service, generation, "revoke"), () => this.read(service),
-          (after) => after.highWater < generation);
+          (after) => after.highWater < generation, (after) => sameStatus(after, before));
         const code = sent.code;
         status = sent.after;
         this.changed = true;
@@ -664,8 +695,10 @@ class Deployment {
     if (!status.candidate) {
       if (status.highWater >= generation) fail("prepare-failed");
       await this.approve();
-      const code = await this.client.command(service, generation, "prepare");
-      status = await this.read(service);
+      const before = status;
+      const sent = await this.send(() => this.client.command(service, generation, "prepare"), () => this.read(service), (s) => sameStatus(s, before));
+      const code = sent.code;
+      status = sent.after;
       if (!status.candidate && code === 409) { rollout.state = "refused"; rollout.reason = "conflict"; return; }
       this.changed = true;
     }
@@ -695,17 +728,16 @@ class Deployment {
   /** Send a command; while the Worker answers it closing-out and the readback still `waiting`, resend it every
    * CLOSE_OUT_RETRY_MS with the approval rechecked, bounded by both elapsed time (slow requests) and attempts (a clock
    * that does not advance). Shared by an activation's and a retirement's close-out. */
-  private async whileClosingOut<T>(send: () => Promise<number | typeof CLOSING_OUT>, read: () => Promise<T>, waiting: (after: T) => boolean) {
+  private async whileClosingOut<T>(command: () => Promise<number | typeof CLOSING_OUT>, read: () => Promise<T>, waiting: (after: T) => boolean,
+    unlanded = waiting) {
     const deadline = this.deps.now() + CLOSE_OUT_WAIT_MS;
-    let code = await send();
-    let after = await read();
+    let { code, after } = await this.send(command, read, unlanded);
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
     for (let waited = 0; code === CLOSING_OUT && waiting(after) && waited < CLOSE_OUT_WAIT_MS && this.deps.now() < deadline;
       waited += CLOSE_OUT_RETRY_MS) {
       await sleep(CLOSE_OUT_RETRY_MS);
       await this.approve();
-      code = await send();
-      after = await read();
+      ({ code, after } = await this.send(command, read, unlanded));
     }
     return { code, after };
   }
@@ -844,8 +876,9 @@ class Deployment {
       if (status.candidate?.generation === generation || status.generation === generation) {
         // This is recovery of the already-authorized switch, not a new rollout: it must also work
         // after the approved head moves. The generation and installed slot hash fence stale restores.
-        await this.client.command(service, generation, "restore");
-        status = await this.read(service);
+        const before = status;
+        status = (await this.send(() => this.client.command(service, generation, "restore"), () => this.read(service),
+          (s) => sameStatus(s, before) && s.generation === before.generation, false)).after;
       }
       if (status.candidate || status.generation !== previous || status.highWater !== generation) fail("restore-failed");
       if (change.intent) await this.deps.journal.clear(change.intent);
@@ -875,7 +908,7 @@ class Deployment {
       this.client.checkNames(serving.config);
       await this.approve();
       this.preflight(this.current, false);
-      this.statuses = await this.scan(this.current).catch(() => fail(pending.length ? "activation-pending" : "verification"));
+      this.statuses = await this.propagation.settled(() => this.scan(this.current)).catch(() => fail(pending.length ? "activation-pending" : "verification"));
       const settled = this.recoverActivations(pending);
       // A resend that does not land is contained to its service when the proposal leaves that service out (the caller
       // holds it): its bindings stay byte for byte, its row stays (unless definitely refused), and its trigger row fails.
