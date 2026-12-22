@@ -1809,6 +1809,32 @@ describe("the production applier", () => {
       });
     });
 
+    it("every node opts out while the Worker is still closing out: no node is removed until the retirement lands", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        expect((await h.planApply(sha, head(), head(names))).result!.failed).toEqual([]);
+        const high = (await c.status(shop)).highWater;
+        h.events.length = 0;
+        h.control.clock = true;
+        h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+        const r = await h.planApply(sha2, head(names), head());
+        // Contained to the service: its slot still serves, so no node of it is cut off, prepared without or uninstalled.
+        expect(r.result!.applied).toEqual([]);
+        expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, "cleanup pending: the service root's removal retires the service"]]);
+        expect(h.events.filter((e) => e === "worker prepare" || e.startsWith("ssh remove"))).toEqual([]);
+        expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: high });
+        // Once the writer has drained, the next apply retires the service and removes both nodes.
+        h.control.revokeClosingOut = 0;
+        h.events.length = 0;
+        const later = await h.planApply(sha2, head(names), head());
+        expect(later.result!.failed).toEqual([]);
+        expect(later.result!.applied.map((op) => op.key).sort()).toEqual([...names].sort());
+        expect(await c.status(shop)).toMatchObject({ generation: null, candidate: null });
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
     it("with the switch not \"true\": no change op, every row held behind the guard, and a forged op connects nowhere", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);

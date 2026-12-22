@@ -18,6 +18,7 @@ import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, c
 import { planAgents, RETIRE_DUE } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
+import type { ServiceConfig } from "../../src/monitoring/worker-contract.js";
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
@@ -643,6 +644,26 @@ describe("production monitoring deps: applier pieces", () => {
     await expect(cleanup([]).quiesce(workerName(1), entry)).rejects.toThrow(/could not be read/);
     await expect(cleanup([]).quiesce(shop, entry)).rejects.toThrow(/could not be read/);
     expect(calls).toEqual(["serving", "fetch", "serving", "fetch", "serving", "fetch"]);
+  });
+
+  it("removal cleanup cuts no node off a service whose published retirement has not landed (its live writer still closing out)", async () => {
+    const calls: string[] = [];
+    const W = workerName(1);
+    const node = (name: string) => ({ node: name, settings: {} }) as unknown as ServiceConfig["nodes"][number];
+    const slot = { service: shop, generation: 1, mode: "shadow", nodes: [node(shop), node(W)], hosts: [] } as unknown as ServiceConfig;
+    const activeHash = createHash("sha256").update(canonicalJson({ ...slot, verifiers: {} })).digest("hex");
+    const served = (tombstone: number) => ({ config: { v: 1, services: [slot], tombstones: [{ service: shop, generation: tombstone }] }, verifiers: [] }) as never;
+    const cleanup = (tombstone: number) => removalCleanup({ credentials: { revokeFirst: async () => { calls.push("bump"); } },
+      deploy: async () => { calls.push("deploy"); throw new Error("deploy"); }, committed: async () => new Map(), serving: async () => served(tombstone),
+      held: new Set(), operator: { origin: "https://operator.example.test", readToken: "r",
+        fetch: async () => Response.json({ installed: true, generation: 1, activeHash, candidate: null }) },
+      rolloutEnabled: true, installer: { state: {} as never, cf: {} as never, principalId: tokenId, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
+    const entry = { managed: true, service: shop, credentialGeneration: 0 } as ApplyEnrollment;
+    await expect(cleanup(5).quiesce(W, entry)).rejects.toThrow("cleanup pending: the service's retirement has not landed: the Worker still serves it");
+    expect(calls).toEqual([]);
+    // An earlier retirement's tombstone, below the active generation of a re-added service, holds nothing up.
+    await expect(cleanup(0).quiesce(W, entry)).rejects.toThrow("deploy");
+    expect(calls).toEqual(["bump", "deploy"]);
   });
 
   it("removal cleanup errors keep their class: the step's own cause, or the Monitoring state error's code", async () => {

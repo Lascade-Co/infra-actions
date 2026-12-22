@@ -1706,6 +1706,11 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
     if (node === service && (holdsNode(first.serving, first.active, node) || holdsNode(first.serving, first.candidate, node))) {
       throw new CleanupError("the service root's removal retires the service");
     }
+    // A published retirement whose revoke has not landed (its live writer still closing out an incident): the service
+    // leaves as a whole once it lands. Cutting a node off first would prepare a generation that withdraws the close-out.
+    if (first.active && first.serving.config.tombstones.some((t) => t.service === service && t.generation > first.active!.generation)) {
+      throw new CleanupError("the service's retirement has not landed: the Worker still serves it");
+    }
     // 1. The counter bump commits before any Worker change: once it has, no later derivation re-issues the token,
     // even if this run dies here. A retry bumps again (the counter only ever grows).
     await o.credentials.revokeFirst(node);
