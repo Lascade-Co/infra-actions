@@ -1,0 +1,280 @@
+# Monitoring rollout runbook
+
+This runbook describes how one service moves from shadow monitoring to live paging, how to undo that, and how the old
+uptime monitors are finally retired. It is for the person running the rollout and for the reviewers of each per-service
+pull request.
+
+**This build does not deploy the monitoring Worker, install agents or enable live paging.** The pilot, cutover and recovery
+steps below describe a future authorized rollout. Changing a service's YAML alone cannot enable those operations.
+
+Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
+`service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
+repo and never appear in this repo.
+
+## The readiness gate
+
+`src/monitoring/readiness.ts` exports `readiness(evidence)`, which returns `{ready, blockers}`. It is an offline, pure
+function over evidence that people gathered. It makes no network calls, holds no credentials and cannot change a
+service's mode.
+
+- `ready: true` means the evidence is complete and every part of it passes. That is input to a sign-off decision. It
+  does not switch anything on; each service goes live through its own pull request (see "Cutover").
+- The gate fails closed. A value that is missing, `null`, not a finite number, negative or of the wrong type is a blocker,
+  and so is a measurement with no configured limit to compare against. Unknown never counts as passing.
+- Each blocker is one line that begins with the name of the field or service it concerns, so a reviewer can see what is
+  missing. All blockers are listed together, not just the first.
+
+The evidence has two parts.
+
+**Per service.** Take each canonical service name and its environment in `expectedServices` from the approved pilot
+scope, not from the list of services that reported. Record the reviewed UTC comparison window once. For each service,
+record its completed whole `days` in shadow, its own `ownerReviewedDifferences`, and the shadow store's measured span
+(`service`, `environment`, `from`, `through`) together with all of its unknown intervals (`coverage.gaps`). Use a single
+complete snapshot for both the span and the gaps. Supply `[]` only when that snapshot recorded no gaps; do not substitute
+an empty list for missing or partial data, or trim the list to an earlier review window. The gate runs the
+[shadow comparison](monitoring-shadow.md) itself using just those records and the reviewed window. It does not accept a
+precomputed availability value. An absent, duplicate, or out-of-scope service entry blocks the pilot, even if its
+neighbors passed.
+
+Each service needs at least seven whole shadow days and at least seven days of measured coverage **inside** the reviewed
+window. Coverage is not uptime. A window can include quiet periods, failures, and unknown intervals; it does not need
+constant traffic or perfect health. The readiness check counts time outside the measured span and unknown time within it
+against that service's uncertainty limit. Zero usable coverage blocks even if the limit would otherwise allow it. Keep
+service-level evidence and blocker details private.
+
+**Pilot-wide.** These apply across the pilot as a whole:
+
+- Shadow ran on both a 512 MB node and a 1 GB node under representative load. For each node size, agent memory, CPU,
+  local recording disk, queue depth and ingest stayed inside the limits configured for that size. Report the worst value
+  seen on any node of that size. The limits come from the reviewed monitoring settings, not from whoever fills in the
+  evidence, so reviewers should read them: a limit loosened to fit the numbers defeats the gate.
+- Monitoring caused no outage, shadow missed no confirmed Critical outage, and replayed data triggered no page. Each is a
+  measured zero rather than an absence of reports.
+- Telemetry drops and uncertain data were within their reviewed limits. Record the measurements and limits as fractions
+  from 0 to 1. The uncertainty limit also applies to each service independently.
+- Real paging and acknowledgement worked in an approved isolated test, as described under "External actions".
+- An actual rollback worked: the previous agent and its matching config were restored, legacy paging was back, and the
+  service was in shadow again. Neither an install test nor a paging test substitutes for this exercise.
+- The node checks listed under "Pilot" were all done.
+- Keep publication and privacy evidence separate: record the approved, published and verifiable agent release, and
+  independently verify the Worker trace privacy controls on the candidate build. The installer must have an exercised
+  real transport; the Django tracing integration must work; and request-stall detection needs its own proof from the
+  response finish stream. A passing shadow comparison satisfies none of these prerequisites on its own.
+
+An example of a result that is not ready:
+
+```
+ready: false
+blockers:
+  services.service-a.example.net.days: shadow ran 6 days, at least 7 required
+  services.service-b.example.net: no evidence for this expected service, which blocks
+  nodes.node512Mb.agentMemoryMb: agent memory in MB on the 512 MB node 70 is over the configured limit 64
+  cancelOnRecovery: a pending call is cancelled on recovery (the evidence shows it does not)
+  prerequisites.releasePublished: the agent release is published and verifiable (no evidence, which blocks)
+```
+
+## External actions
+
+Building and testing the monitoring code is not permission to act outside it. Every step below reaches into a real
+system and needs its own recorded approval. Approval for one never carries over to another.
+
+- Source and releases: creating or publishing the agent repository, and cutting a release from it.
+- Secrets and access: storing credentials in the secret manager, issuing the monitoring service token with the SSH
+  access it needs, and marking each node's host identity as trusted.
+- Deployed parts: deploying the Worker, and creating the OneUptime routes and policies.
+- Live use: choosing the real pilot nodes, switching on live telemetry, and placing test calls or pages.
+
+Do all paging tests against a throwaway project whose recipients have agreed to be called and messaged. Check each of
+the following against the OneUptime version that is actually installed, not against its documentation:
+
+- the request and response shapes the tool depends on
+- which severity pages which channel
+- that the Telegram acknowledge link works through Access
+- that a Minor incident does not notify again
+- that a pending call is withdrawn at minute 14:59 and not later
+- that a Critical incident pages without delay
+- that repeated failures escalate the existing incident (flapping) instead of opening a second one
+- that a retried note does not duplicate
+- that one outage reads as a single timeline
+
+Use the evidence checklist in [OneUptime paging compatibility](../monitoring-worker/docs/paging-compatibility.md). The
+private incident is the timeline; only a linked alert pages, and OneUptime owns the call timer. Verify that the installed,
+pinned build supplies authoritative ACK timing: the incident's ACK interval and the alert's state history must be
+complete and ordered on the same provider clock, including after cleanup and a restart. Check both alert ACK and human
+incident ACK or resolution with the coordinator's pending-page sync wired; isolate provider behaviour by checking with
+and without sync in the test project. Record actual calls and their suppression at the deadline, including recovery at
+14:59, and show that a later Critical promotion still pages. A successful API response or a mock does not prove the call
+stopped. If timing or cancellation is not proven on the pinned build, keep live delivery off.
+
+Any behaviour you cannot demonstrate keeps the service in shadow. Local unit tests cannot tell you whether a real phone
+rings, whether a node's host key is genuine, or whether the smallest droplet has room to spare. Only the pilot can.
+
+## Worker bootstrap
+
+Apply never creates the monitoring Worker, its Durable Object namespace or its secrets. A separately approved
+bootstrap must create the Worker with `workers.dev` and preview URLs off, the `Coordinator` namespace at migration
+`v1`, and all six fixed secrets: `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`,
+`WORKER_HEARTBEAT_URL`, `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET`. Record that first version in the
+private version journal. Later versions inherit these secrets by name; the uploader cannot set or read secret values,
+so it refuses a serving version that lacks any of them. Live paging also needs the six `ONEUPTIME_*` secrets on the
+serving version. An upload keeps 13 of the Worker's 64 binding slots for these twelve secrets and the namespace, so
+payload chunks may use at most 51.
+
+## Heartbeat privacy and operator access
+
+Before deploying even in shadow, check these two destinations independently. Neither comes from a droplet file or a
+pull request.
+
+**Heartbeat.** Keep Worker tracing on. A URL path can appear in a trace even when the query string is redacted. Use a
+disposable heartbeat monitor and test values first. Require a separately generated, random `X-OneUptime-Secret` at
+the receiver. Never reuse an analytics, operator, node, Access or notification credential for the header or URL token.
+The origin is the exact approved HTTPS origin of the receiver; never follow a redirect with this header. Keep the real
+values of `WORKER_HEARTBEAT_URL`, `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET` out of the checkout and logs.
+
+In a separately approved test:
+
+1. Verify that a request with only the URL, or with an incorrect header, does **not** advance the monitor.
+2. Check that an authenticated request advances it and that stopped heartbeats are detected. A successful HTTP response
+   alone is not evidence that the monitor was updated.
+3. Inspect an actual outbound trace and the logs using synthetic markers for the path and header. Absence of a sampled
+   request is not proof of redaction. If the header is exposed, the path alone authorizes a heartbeat, or the receiver
+   cannot enforce independent authentication, stop. Do not set `workerTracePrivacy` to true.
+
+**Operator API.** Confirm the exact HTTPS hostname against the independently managed Worker route, account and deployment
+records. A DNS answer, a URL in the proposed config or a second copy of the same environment variable is not a trust
+anchor. Record the verified origin privately. Only then review enabling the separate read-only drift credential. Verify
+it can read status but cannot issue configuration commands. Until then, leave the reader disconnected and treat
+coverage as unavailable.
+
+## Pilot
+
+Start with one staging Django service (for example `staging-app.example.com`), then the two internal services chosen for
+the pilot (for example `service-a.example.net` and `service-b.example.net`). Each starts in `mode: shadow`, which records
+would-be events and never opens a real incident, sends a page or messages a subscriber.
+
+On the selected nodes, confirm that:
+
+- the agent installs and runs on plain Ubuntu with no Swarm
+- container starts and stops are reported
+- a planned rolling update is not reported as a failure, while a replaced failed task is
+- the node-local OTLP endpoint receives telemetry
+- each bridge network keeps its own access limits
+- an out-of-memory kill is labelled as one, and an exit with no known cause stays "unknown"
+- local replay stays within its size bound
+- a rollback works
+- the normal app redeploy still works with the agent installed, and changing a monitoring profile never rebuilds the app
+
+Before counting the installer as proven, exercise two recovery cases on separately approved targets:
+
+- **Interrupted removal:** prove that a later, approved apply can find the pending removal record and finish cleanup
+  safely. Keep the trusted route and any needed derived access available until cleanup is confirmed, unless an operator
+  revokes it in an emergency. In that case do not restore the grant; record the remaining manual work and get approval
+  before acting. A partial removal or unverified residue is not completion; record what remains and how it will be handled.
+  Removal never deletes recordings or agent state under `/var/lib/infra-agent`. Once the node proves the agent's units
+  and files are gone, apply revokes the node's credentials and the derived installer grant, marks the node as holding
+  retained data, and stops retrying. The apply summary and Telegram say which node still holds recordings; delete them
+  by hand. Turning monitoring back on installs over them with new credentials; a revoked credential is never issued
+  again. When the droplet inventory shows the instance is gone or replaced, the marker clears by itself. That proves
+  only that the instance is gone: snapshots, or a replacement built from one, can still hold the recordings. At most 128 retained markers are kept; beyond that the node stays at `node-revoked`
+  and apply keeps retrying until markers clear.
+- **Upgrades and reloads:** every agent change needs fresh node credentials from the trusted credential store for that
+  exact configuration. Without them the installer refuses before connecting, rather than keeping the old credentials.
+- **Cloud-init delay or failure:** show that install waits within a bounded time for first-boot setup and trusted access,
+  reports pending or failure rather than ready if it cannot proceed, and can recover through an approved retry after
+  cloud-init completes or is repaired. Check the expected release and config on a fresh heartbeat after the retry. Do not
+  skip cloud-init or host identity checks to make the test pass.
+
+Review each service for at least 7 days, with its own owners looking at its own differences. During all of shadow, leave the
+existing uptime monitors and whoever owns them exactly as they are. They remain the only thing that pages. Gather the
+per-service evidence and the pilot-wide measurements, then run the gate.
+
+## Cutover
+
+Cutover happens for one healthy service at a time. Get explicit go-live approval for that service even if readiness,
+publication, privacy, rollback and the live paging tests all passed. An approval for a different service does not carry over.
+
+1. Open a pull request for that service in the private data repo. Add `mode: live` to the service's existing
+   `monitoring` block and leave everything else in it (profile, overrides) as it is. Do not replace the block.
+
+   ```yaml
+   # droplets/staging-app.example.com.yaml
+   monitoring:
+     profile: django
+     mode: live   # the only added line
+   ```
+
+   If the service spans more than one node, the node that is the service root and every node linked to it must change
+   together in the same pull request, because the resolver rejects a linked node whose mode differs from its root:
+
+   ```yaml
+   # droplets/service-a.example.net.yaml (service root)
+   monitoring:
+     profile: web
+     mode: live
+
+   # droplets/service-a-worker.example.net.yaml (linked node)
+   monitoring:
+     profile: web
+     service: service-a.example.net
+     mode: live
+   ```
+
+   The description links the sign-off and the gate result, and lists every access grant the change adds, including
+   indirect ones. A shared profile edit changes every node that uses the profile, so keep profile edits out of this
+   pull request.
+2. Before merging, agree who owns paging during the changeover. For each symptom exactly one system pages, so the old
+   monitors and the new coordinator never both notify about the same problem. Write down in the pull request which
+   system owns each symptom and how the other is kept from paging for it. Live routing starts when the merge is applied.
+3. Keep the old checks running through a full healthy observation window, as a reference and as the way back.
+4. Only after that window, retire the matching old monitors. The tool never deletes a OneUptime monitor: at retirement
+   its legacy monitor operations must be report-only and must not recreate anything, which you should check before
+   relying on it. Write down each monitor's ID so someone can disable or remove it by hand.
+5. Start the next service only once this one is healthy, with its own pull request.
+
+## If an agent rollout stops midway
+
+**Do not retry or roll back an uncertain switch.** Keep both generations of configuration and their corresponding
+credentials until you have reconciled both the serving Worker slot and the service's cohort journal. A serving-slot
+readback alone is not enough. Never undo an emergency access revocation. Keep legacy monitoring available while the
+rollout is on hold.
+
+| Apply message | What to establish before another change |
+|---|---|
+| `transport reported unchanged` | The agent already matched the target, but this run cannot prove who switched it or when. Check the whole service, including any sibling nodes that switched earlier in the run. |
+| `Worker service activation is pending` | Read back the actual serving generation and its configuration hash. A lost response is not evidence of a failed activation. |
+| `cohort commit is unknown` | Reopen the durable journal and check whether the entire group committed. Do not clear an individual node's record to force a retry. |
+
+Use a separately authorized recovery session. Match the journal to the original approved revision and confirm the current
+approval, service membership, freeze state and access. Verify each node's running release and configuration against the
+serving Worker generation, with a fresh authenticated heartbeat for that boot. A healthy website, an SSH connection or an
+old heartbeat is not enough. If the evidence disagrees or is incomplete, keep the service on hold. Rolling back a host
+before the Worker accepts its previous credentials could leave it unable to report.
+
+## Rollback
+
+For a **completed** cutover, undo the change in this order:
+
+1. Return the service to shadow first, by reverting its pull request (so root and linked nodes go back together), and
+   wait for the apply to finish. This stops the new system from paging. If a live incident is open, the switch first
+   closes it out: the Worker sends the cancel, a "switched to shadow" note and the resolve to OneUptime, and only then
+   completes the switch. Apply waits up to two minutes for that, and the drift report shows a service still closing out.
+   If OneUptime cannot be reached in that time, apply stops with `activation-pending` and resends the same switch on the
+   next run. Acknowledge the incident in OneUptime meanwhile so the calls stop.
+2. Then restore or re-enable the service's old monitor and confirm it pages again. Do these two steps back to back, with
+   someone watching the service by hand in between, because for a short time nothing is paging. Setting shadow first is
+   deliberate: it guarantees the two systems never page for the same symptom.
+
+For an agent regression, revert the version pin so the previous reviewed release and its matching config return, and
+wait for a fresh heartbeat that reports the expected version and config hash. An old heartbeat proves nothing.
+
+Hosts and the Worker should keep their clocks in sync (NTP). Times up to 60 seconds ahead are accepted and capped at
+the receiving clock; anything further ahead is refused, as is a stale proof.
+
+Silence from the agent or the Worker is not evidence that a service is healthy. If reports stop, treat the service as
+unknown and keep or restore the old paging until reports come back.
+
+## Retiring the old schema
+
+Drop support for the old `monitors` and `health` settings in a change of its own, reviewed on its own, once every
+site has migrated and its old monitors are disabled. Keep the `/healthcheck/` endpoint when you do: CI's post-deploy
+check and Docker health checks still call it.

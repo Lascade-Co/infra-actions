@@ -7,6 +7,7 @@
 import { formatDiagnostic, NotImplementedError } from "../core/diagnostics.js";
 import type { PlanOp } from "../core/plan.js";
 import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
+import { allDiagnostics } from "./common.js";
 import { renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
 
 export { PR_COMMENT_MARKER, PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
@@ -31,6 +32,7 @@ export function renderLogLine(r: RunReport): string {
     `unmanaged droplets ${c.unmanaged}`,
   ];
   if (r.mode === "apply") parts.push(`applied ${c.applied} failed ${c.failed}`);
+  if (r.monitoring?.length) parts.push(`monitoring nodes ${r.monitoring.length}`);
   if (r.oneuptime?.mode === "observe") parts.push("oneuptime observe");
   const inv = r.oneuptime?.invites;
   if (inv) parts.push(`invites sent ${inv.applied.length} failed ${inv.failed.length} not sent ${inv.skipped.length}`);
@@ -61,7 +63,7 @@ export function renderBasicDetail(r: RunReport): string {
     "",
     ...r.stages.map((s) => `- ${s.stage}: ${s.status}${s.error ? ` (${s.error})` : ""}`),
   ];
-  const diags = [...r.diagnostics, ...r.plans.flatMap((p) => p.diagnostics)];
+  const diags = allDiagnostics(r);
   if (diags.length) out.push("", "## Diagnostics", "", ...diags.map((d) => `- ${formatDiagnostic(d)}`));
   for (const p of r.plans) {
     out.push("", `## ${p.module}: ${p.ops.length} op(s), ${p.unchanged} unchanged`);

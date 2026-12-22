@@ -290,6 +290,10 @@
       "items": {
         "$ref": "#/definitions/email"
       }
+    },
+    "monitoring": {
+      "description": "Fleet-wide exact release pin for opted-in monitoring.",
+      "$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/accountBlock"
     }
   },
   "definitions": {

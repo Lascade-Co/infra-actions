@@ -9,9 +9,35 @@ export const SECRET_NAMES = [
   "ONEUP_ACCESS_CLIENT_ID",
   "ONEUP_ACCESS_CLIENT_SECRET",
   "TELEGRAM_BOT_TOKEN",
+  // Apply-only inputs. Enrollment material is node-scoped, not a shared environment secret.
+  "MONITORING_SSH_KEY",
+  "MONITORING_ACCESS_ID",
+  "MONITORING_ACCESS_SECRET",
+  "MONITORING_KNOWN_HOSTS",
+  // Optional Drift-only operator reader; not wired into any workflow here.
+  "MONITORING_DRIFT_ORIGIN",
+  "MONITORING_DRIFT_READ_TOKEN",
 ] as const;
 
 export type SecretName = (typeof SECRET_NAMES)[number];
+
+function monitoringTextFragments(value: string, knownHosts: boolean): string[] {
+  const lf = value.replace(/\r\n?/g, "\n");
+  const crlf = lf.replace(/\n/g, "\r\n");
+  const fragments = [value, value.trim(), lf, lf.trim(), crlf, crlf.trim()];
+  for (const raw of lf.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    fragments.push(line);
+    if (knownHosts && !line.startsWith("#")) {
+      // The pinned inventory format is `<node> <algorithm> <key>`. Only the key material is
+      // secret here. Node names also appear in ordinary plan and notification text.
+      const key = line.split(/[ \t]+/)[2];
+      if (key) fragments.push(key);
+    }
+  }
+  return fragments;
+}
 
 export class MissingSecretError extends Error {
   constructor(readonly secret: SecretName) {
@@ -21,33 +47,47 @@ export class MissingSecretError extends Error {
 }
 
 export class Secrets {
-  private readonly values: Partial<Record<SecretName, string>>;
+  readonly #values: Partial<Record<SecretName, string>> = {};
+  readonly #redactions: readonly string[];
 
   constructor(env: Record<string, string | undefined>) {
-    this.values = {};
-    for (const n of SECRET_NAMES) {
-      const v = env[n]?.trim();
-      if (v) this.values[n] = v;
+    const redactions = new Set<string>();
+    for (const name of SECRET_NAMES) {
+      const raw = env[name];
+      if (raw === undefined) continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const multiline = name === "MONITORING_SSH_KEY" || name === "MONITORING_KNOWN_HOSTS";
+      this.#values[name] = multiline ? raw : trimmed;
+      const fragments = multiline
+        ? monitoringTextFragments(raw, name === "MONITORING_KNOWN_HOSTS")
+        : [trimmed];
+      for (const fragment of fragments) {
+        // Ignore tiny literals: they can match unrelated text.
+        if (fragment.length < 4) continue;
+        redactions.add(fragment);
+        redactions.add(JSON.stringify(fragment).slice(1, -1));
+      }
     }
+    // Remove complete values/lines before their components, including in serialized reports.
+    this.#redactions = [...redactions].sort((a, b) => b.length - a.length);
   }
 
   has(name: SecretName): boolean {
-    return this.values[name] !== undefined;
+    return this.#values[name] !== undefined;
   }
 
   /** The value, or MissingSecretError (which names the variable, never a value). */
   require(name: SecretName): string {
-    const v = this.values[name];
+    const v = this.#values[name];
     if (v === undefined) throw new MissingSecretError(name);
     return v;
   }
 
-  /** Replaces every secret value in `text` with "***". Last line of defence for anything printed. */
+  /** Replaces secret values and known sensitive fragments with "***". Last line of defence. */
   redact(text: string): string {
     let out = text;
-    for (const v of Object.values(this.values)) {
-      if (v && v.length >= 4) out = out.split(v).join("***");
-    }
+    for (const fragment of this.#redactions) out = out.split(fragment).join("***");
     return out;
   }
 

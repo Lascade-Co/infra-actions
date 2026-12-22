@@ -10,11 +10,13 @@ import type { AccountConfig } from "./model.js";
 import type { Secrets } from "./secrets.js";
 import type { FetchFn } from "./http.js";
 import type { CredentialStatus } from "./report.js";
+import type { MonitoringDelta } from "../monitoring/preview.js";
+import type { MonitoringDrift } from "../monitoring/drift.js";
 
-export type ProviderName = "digitalocean" | "cloudflare" | "oneuptime" | "github";
+export type ProviderName = "digitalocean" | "cloudflare" | "oneuptime" | "github" | "monitoring";
 
 /** Which module produced an op (a provider can be planned by more than one module). */
-export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | "sshconfig";
+export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | "sshconfig" | "monitoring";
 
 /**
  * Object kinds, per provider. `key` conventions (stable, unique per kind):
@@ -33,6 +35,8 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
  *  github       ssh-config        "<repo>@<branch>:<file>"
+ *  monitoring   agent-installation node name (droplet name); report-only, never applied by this build
+ *  monitoring   monitoring-worker  service name (its Worker cohort generation); report-only
  */
 export type ResourceKind =
   | "droplet"
@@ -49,7 +53,9 @@ export type ResourceKind =
   | "monitor"
   | "team-member"
   | "on-call-policy"
-  | "ssh-config";
+  | "ssh-config"
+  | "agent-installation"
+  | "monitoring-worker";
 
 /**
  * - create / update / delete: apply performs it.
@@ -110,6 +116,8 @@ export interface ModulePlan {
   unchanged: number;
   /** Conflicts, skipped objects, guard-rail blocks... */
   diagnostics: Diagnostic[];
+  /** Read-only monitoring measurements, never a plan op or a record from the operator API. */
+  monitoringDrift?: MonitoringDrift;
 }
 
 export interface OpFailure {
@@ -139,6 +147,11 @@ export interface RunContext {
   now: () => Date;
   /** Waits; injectable so tests don't sleep. */
   sleep: (ms: number) => Promise<void>;
+  /**
+   * The offline monitoring preview of this run against its base checkout (previewMonitoring), or
+   * undefined when there is no base or the preview failed. Reviewed intent only, never a grant.
+   */
+  monitoringReview?: () => readonly MonitoringDelta[] | undefined;
 }
 
 /**

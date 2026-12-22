@@ -7,13 +7,24 @@ import { dirname, join } from "path";
 import { fileURLToPath } from "node:url";
 import { Parser } from "tar";
 import { parse as parseYaml } from "yaml";
+import release from "../../schema/agent-release.schema.json" with { type: "json" };
+import monitoring from "../../schema/monitoring.schema.json" with { type: "json" };
 import { parseSnapshot } from "../../src/snapshot/index.ts";
 import type { Snapshot } from "../../src/snapshot/index.ts";
 import type { UiData } from "../src/data.ts";
 
 const API = "https://api.github.com/repos";
 const JSON_ACCEPT = "application/vnd.github+json";
-const KEEP = /^(account\.yaml|droplets\/.+|profiles\/.+)$/;
+// Only the two new data folders are flat. Keep named profiles and versioned YAML, never binaries.
+const slug = new RegExp(monitoring.definitions.slug.pattern);
+const version = new RegExp(release.definitions.version.pattern);
+function keep(path: string): boolean {
+  if (/^(account\.yaml|droplets\/.+|profiles\/.+)$/.test(path)) return true;
+  const file = /^(monitoring|agent-releases)\/([^/]+)\.yaml$/.exec(path);
+  if (!file) return false;
+  const name = file[2]!;
+  return file[1] === "monitoring" ? slug.test(name) : name.length <= release.definitions.version.maxLength && version.test(name);
+}
 // As the tool's loader (src/core/loader.ts readInfraDir): no links, no file over 256 KiB.
 const MAX_FILE_BYTES = 256 * 1024;
 
@@ -22,16 +33,19 @@ async function readExamples(dir: string): Promise<Record<string, string>> {
   const walk = async (rel: string): Promise<void> => {
     const st = await lstat(join(dir, rel));
     if (st.isDirectory()) {
-      for (const name of (await readdir(join(dir, rel))).sort()) await walk(`${rel}/${name}`);
-    } else if (st.isFile()) {
+      for (const name of (await readdir(join(dir, rel))).sort()) {
+        const path = `${rel}/${name}`;
+        if (keep(path)) await walk(path);
+      }
+    } else if (st.isFile() && st.size <= MAX_FILE_BYTES && keep(rel)) {
       files[rel] = await readFile(join(dir, rel), "utf8");
     }
   };
-  for (const top of ["account.yaml", "droplets", "profiles"]) {
+  for (const top of ["account.yaml", "droplets", "profiles", "monitoring", "agent-releases"]) {
     try {
       await walk(top);
     } catch {
-      // profiles/ is optional; a missing account.yaml or droplets/ shows up as a load error in the UI.
+      // Optional folders may be absent; missing required files show up as load errors in the UI.
     }
   }
   return files;
@@ -50,7 +64,7 @@ async function readTarball(body: Uint8Array): Promise<{ files: Record<string, st
         const path = parts.slice(1).join("/");
         // Refuse absolute and parent-relative paths before looking at the name.
         const unsafe = parts[0] === "" || parts.includes("..");
-        if (unsafe || entry.type === "Directory" || !KEEP.test(path)) {
+        if (unsafe || entry.type === "Directory" || !keep(path)) {
           entry.resume();
           return;
         }

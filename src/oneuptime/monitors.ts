@@ -14,6 +14,7 @@ import {
   CRITERION,
   type CriterionRole,
   listAll,
+  listIncidentSeverities,
   MONITOR_PROBE_SELECT,
   MONITOR_SELECT,
   MONITOR_TYPE,
@@ -23,6 +24,7 @@ import {
   type MonitorStatusRef,
   type MonitorView,
   type MonitorWant,
+  type NamedSeverity,
   type Names,
   oneUptimeClient,
   OWNER_USER_SELECT,
@@ -35,10 +37,8 @@ import {
   type ProjectIds,
   readMonitorProbe,
   readOwnerUser,
-  readSeverity,
   readStatus,
   rowId,
-  SEVERITY_SELECT,
   type SeverityRef,
   STATUS_SELECT,
   targetText,
@@ -69,6 +69,8 @@ export interface OneUptimeObserved {
   /** The project's monitor statuses and incident severities (criteria refer to them by id). */
   statuses: MonitorStatusRef[];
   severities: SeverityRef[];
+  /** Only opted-in routing uses this strict view; never fall back to severities. */
+  routingSeverities?: NamedSeverity[];
   /** /monitor-owner-user rows of owned monitors (owner teams are never read or touched). */
   ownerUsers: OwnerUserRow[];
   /** /monitor-probe rows of owned monitors. */
@@ -120,7 +122,7 @@ const clientFor = (ctx: RunContext): ApiClient | undefined => {
  * probe rows of the owned monitors. Requests go through Access with the service token
  * (ONEUP_ACCESS_CLIENT_ID / ONEUP_ACCESS_CLIENT_SECRET headers) plus ONEUPTIME_API_KEY.
  */
-export async function observeMonitors(ctx: RunContext): Promise<OneUptimeObserved> {
+export async function observeMonitors(ctx: RunContext, routing?: DesiredState): Promise<OneUptimeObserved> {
   const client = clientFor(ctx);
   if (!client) return { ...EMPTY_OBSERVED, owned: [], ownerUsers: [], monitorProbes: [] };
 
@@ -148,7 +150,12 @@ export async function observeMonitors(ctx: RunContext): Promise<OneUptimeObserve
   }
 
   const statuses = (await listAll(client, PATHS.monitorStatusList, STATUS_SELECT)).map(readStatus).filter((s): s is MonitorStatusRef => !!s);
-  const severities = (await listAll(client, PATHS.incidentSeverityList, SEVERITY_SELECT)).map(readSeverity).filter((s): s is SeverityRef => !!s);
+  const incident = await listIncidentSeverities(client, !!routing).catch((error) => {
+    // Only a routing-only read can degrade to a warning in shadow. Preserve the
+    // legacy failure whenever an existing or desired monitor depends on the list.
+    if (!routing || owned.length || routing.droplets.some((d) => d.monitors.length || d.healthMonitor)) throw error;
+    return { severities: [], routingSeverities: [] };
+  });
   // Project-wide lists (one paged read each), kept only for owned monitors.
   const ownedIds = new Set(owned.map((m) => m.id));
   const ownerUsers = (await listAll(client, PATHS.monitorOwnerUserList, OWNER_USER_SELECT))
@@ -158,7 +165,7 @@ export async function observeMonitors(ctx: RunContext): Promise<OneUptimeObserve
     .map(readMonitorProbe)
     .filter((r): r is MonitorProbeRow => !!r && ownedIds.has(r.monitorId));
 
-  return { owned, foreignCount, statuses, severities, ownerUsers, monitorProbes };
+  return { owned, foreignCount, statuses, ...incident, ownerUsers, monitorProbes };
 }
 
 // ---------- plan ----------

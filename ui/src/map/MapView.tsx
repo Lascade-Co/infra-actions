@@ -8,6 +8,7 @@ import { loadInfraFiles } from "../../../src/core/loader.js";
 import type { InfraConfig } from "../../../src/core/model.js";
 import { data } from "../data";
 import { buildMap, nothingReachesIt, type MapModel, type MapNode } from "../model/graph";
+import { monitoringViews } from "../model/monitoring";
 import { Inspector } from "./Inspector";
 import { card, edgePath, extraX, layoutZones, lit, NODE_H } from "./layout";
 import { Search } from "./Search";
@@ -50,6 +51,7 @@ type Gesture =
 
 function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps & { config: InfraConfig; m: MapModel }) {
   const account = config.account;
+  const monitoring = useMemo(() => monitoringViews(config), [config]);
   const stageRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const worldRef = useRef<SVGGElement>(null);
@@ -464,6 +466,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
           <Inspector
             m={m}
             account={account}
+            monitoring={monitoring.find((view) => view.node === sel)}
             data={data}
             sel={sel}
             port={port}

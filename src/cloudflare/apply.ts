@@ -16,6 +16,7 @@ import type { ApplyResult, OpFailure, PlanOp } from "../core/plan.js";
 import type { CfClient } from "./client.js";
 import { mergeIngress, rulesFor, sameGroup, type UpsertTarget } from "./ingress.js";
 import { PHASE } from "./ops.js";
+import { checkInstallerWrite, type ReadInstaller } from "./installer-access.js";
 import type { IngressRule } from "./types.js";
 import { wafRuleBody } from "./waf.js";
 
@@ -29,7 +30,7 @@ const hostOf = (op: PlanOp) => op.key.slice(op.key.indexOf(" ") + 1);
 
 type Status = "ok" | "failed" | "skipped";
 
-export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResult> {
+export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: ReadInstaller): Promise<ApplyResult> {
   const applied: PlanOp[] = [];
   const failed: OpFailure[] = [];
   const skipped: Array<{ op: PlanOp; reason: string }> = [];
@@ -74,6 +75,9 @@ export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResu
         return;
       case "infra-app":
       case "access-app":
+        if (op.kind === "access-app" && (op.ids?.installerProof || op.key.startsWith("ssh-") || phaseOf(op) === PHASE.sshApp || phaseOf(op) === PHASE.sshAppDelete)) {
+          await checkInstallerWrite(op, readInstaller, () => cf.listAccessApps());
+        }
         if (op.action === "create") await cf.createApp(op.after);
         else if (op.action === "update") await cf.updateApp(id, op.after);
         else await cf.deleteApp(id);
@@ -186,6 +190,22 @@ export async function applyOps(cf: CfClient, input: PlanOp[]): Promise<ApplyResu
       }
     }
   };
+
+  // SSH teardown removes DNS and ingress before deleting the app. Check all retiring apps
+  // before starting a destructive chain, then re-read each again immediately before DELETE.
+  const retirements = ops.filter((op) => op.kind === "access-app" && op.action === "delete" && phaseOf(op) === PHASE.sshAppDelete);
+  if (retirements.length) {
+    let apps: ReturnType<CfClient["listAccessApps"]> | undefined;
+    for (const op of retirements) {
+      try {
+        await checkInstallerWrite(op, readInstaller, () => apps ??= cf.listAccessApps());
+      } catch (e) {
+        fail(op, errText(e));
+        for (const other of ops) if (other !== op) skipped.push({ op: other, reason: "SSH access changed before teardown; replan" });
+        return { module: "cloudflare", applied, failed, skipped };
+      }
+    }
+  }
 
   const phases = [...new Set(ops.map(phaseOf))].sort((a, b) => a - b);
   if (!phases.includes(PHASE.ingress) && ops.some((op) => op.ids?.failRemove)) phases.push(PHASE.ingress);

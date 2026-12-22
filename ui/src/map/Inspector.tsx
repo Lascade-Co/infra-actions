@@ -5,6 +5,8 @@ import { Fragment, type Ref } from "preact";
 import type { AccountConfig, DropletFile } from "../../../src/core/model.js";
 import { desiredWeb } from "../../../src/core/desired.js";
 import type { UiData } from "../data";
+import { MonitoringDetails } from "../Monitoring";
+import type { MonitoringView } from "../model/monitoring";
 import {
   alerts,
   inboundByPort,
@@ -22,6 +24,7 @@ import { shortName, utc } from "../names";
 export interface InspectorProps {
   m: MapModel;
   account: AccountConfig;
+  monitoring?: MonitoringView;
   data: Pick<UiData, "source" | "commit" | "snapshot">;
   sel: string | null;
   port: string | null;
@@ -442,10 +445,11 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
       </div>
       <div class="sec">
         <h3>Health &amp; alerts</h3>
+        {p.monitoring && <MonitoringDetails view={p.monitoring} />}
         {health.checks.length ? (
           <>
             <dl class="kv">
-              <dt>checks</dt>
+              <dt>{p.monitoring ? "legacy checks" : "checks"}</dt>
               <dd>
                 {health.checks.map((c) => (
                   <div key={c} class="mono">
@@ -453,7 +457,7 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
                   </div>
                 ))}
               </dd>
-              <dt>alerts</dt>
+              <dt>{p.monitoring ? "legacy alerts" : "alerts"}</dt>
               <dd>{health.owners ? <Who list={health.owners} account={account} /> : <span style="color:var(--warn)">nobody: owners not set</span>}</dd>
             </dl>
             {!health.owners && (
@@ -463,6 +467,8 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
               </div>
             )}
           </>
+        ) : p.monitoring ? (
+          <p class="desc">No legacy monitor.</p>
         ) : (
           <p class="desc">
             {file.web ? (

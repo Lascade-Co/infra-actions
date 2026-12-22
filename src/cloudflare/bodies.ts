@@ -258,6 +258,9 @@ export const SSH_LIST_POLICY = `${NAME_PREFIX} ssh-admins`;
  */
 export const sshTokenPolicyName = (env?: EnvName): string => `${NAME_PREFIX} ci-deploy${env ? ` (${env})` : ""}`;
 
+/** Historical inline marker: a reason to HOLD an app, never evidence of ownership. */
+export const SSH_INSTALLER_POLICY = `${NAME_PREFIX} monitoring installer`;
+
 /**
  * The droplet's ssh- route app: Service Auth for the ssh list's service tokens (e.g. CI's), then the
  * people of the list. The policy keeps the Worker's name "ssh-admins", so a droplet whose list
@@ -300,7 +303,7 @@ export const sameSshApp = (existing: AccessApp, body: AppBody, hostname: string)
  */
 export function sshListOnlyAppBody(existing: AccessApp, sshEmails: string[], staffDomain?: string): AppBody | undefined {
   const ps = existing.policies ?? [];
-  if (!ps.some((p) => p.name === SSH_LIST_POLICY && p.decision === "allow")) return undefined;
+  if (!ps.some((p) => !p.reusable && p.name === SSH_LIST_POLICY && p.decision === "allow")) return undefined;
   return {
     name: existing.name ?? "",
     type: "self_hosted",
@@ -309,7 +312,8 @@ export function sshListOnlyAppBody(existing: AccessApp, sshEmails: string[], sta
     session_duration: existing.session_duration ?? "24h",
     // A PUT replaces the app: keep its WARP session setting as it is (frozen: only the people change).
     ...(existing.allow_authenticate_via_warp !== undefined ? { allow_authenticate_via_warp: existing.allow_authenticate_via_warp } : {}),
-    policies: ps.map((p, i) => ({
+    // Keep expanded reusable policies untouched for comparison; sshReplacement sends links only.
+    policies: ps.map((p, i) => p.reusable ? p : ({
       ...(p.id ? { id: p.id } : {}),
       name: p.name,
       decision: p.decision,

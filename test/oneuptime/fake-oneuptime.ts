@@ -36,6 +36,7 @@ export interface FakeOneUptime {
   monitors: Row[];
   statuses: Row[];
   severities: Row[];
+  alertSeverities: Row[];
   policies: Row[];
   /** Status to answer for a path (e.g. 403 on the on-call policy list). */
   failures: Map<string, number>;
@@ -104,6 +105,11 @@ export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
       { _id: SEVERITY_MINOR, name: "Minor Incident", order: 3 },
       { _id: SEVERITY_CRITICAL, name: "Critical Incident", order: 1 },
     ],
+    alertSeverities: [
+      { _id: "alert-minor", name: "Minor Alert" },
+      { _id: { _type: "ObjectID", value: "alert-major" }, name: "mAjOr" },
+      { _id: "alert-critical", name: "Critical Alert" },
+    ],
     policies: [{ _id: POLICY_ID, name: "Example on-call" }],
     failures: new Map(),
   };
@@ -138,6 +144,7 @@ export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
     if (method === "POST" && path === "/api/monitor/get-list") return list(state.monitors, q, body?.select);
     if (method === "POST" && path === "/api/monitor-status/get-list") return list(state.statuses, q, body?.select);
     if (method === "POST" && path === "/api/incident-severity/get-list") return list(state.severities, q, body?.select);
+    if (method === "POST" && path === "/api/alert-severity/get-list") return list(state.alertSeverities, q, body?.select);
     if (method === "POST" && path === "/api/on-call-duty-policy/get-list") return list(state.policies, q, body?.select);
     if (method === "POST" && path === "/api/monitor") {
       const row = { _id: newId(), ...reserialise(body.data) };

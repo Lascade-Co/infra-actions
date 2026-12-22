@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { fieldAt, optionalKeys } from "../src/editor/schemaWalk";
+import { EditDoc } from "../src/editor/doc";
+import { seed } from "../src/editor/fields";
 
 describe("fieldAt", () => {
   it("fieldAt resolves web.access values as who", () => {
@@ -35,6 +37,103 @@ describe("fieldAt", () => {
     expect(fieldAt("account", ["cloudflare", "guards", "max_deletes"])?.kind).toBe("string");
   });
 
+  it("follows shared monitoring definitions across schema files", () => {
+    expect(fieldAt("droplet", ["monitoring", "diagnostics", "traces", "slow_request_seconds"])).toMatchObject({
+      required: false, schema: { type: "number" }, description: expect.stringContaining("seconds"),
+    });
+    expect(fieldAt("monitoring", ["diagnostics", "traces", "slow_request_seconds"])?.required).toBe(true);
+    expect(fieldAt("account", ["monitoring", "agent", "version"])?.description).toContain("X.Y.Z");
+    expect(fieldAt("droplet", ["monitoring", "constructor"])).toBeUndefined();
+  });
+
+  it("offers monitoring selectors for both YAML forms, distinct from the creation profile", () => {
+    expect(fieldAt("droplet", ["monitoring"], "django")?.kind).toBe("monitoring-profile");
+    expect(fieldAt("droplet", ["monitoring"], { profile: "django" })?.kind).toBe("object");
+    expect(fieldAt("droplet", ["monitoring", "profile"])?.kind).toBe("monitoring-profile");
+    expect(fieldAt("droplet", ["profile"])?.kind).toBe("string");
+    for (const file of ["account", "droplet"] as const) {
+      expect(fieldAt(file, ["monitoring", "agent", "version"])?.kind).toBe("agent-version");
+    }
+    expect(fieldAt("monitoring", ["agent"])).toBeUndefined();
+    expect(fieldAt("droplet", ["monitoring", "checks", "http_5xx", "severity"])?.enumMeanings?.major).toContain("15 minutes");
+  });
+
+  it("keeps shorthand on selection and only expands it for a requested override, without copying defaults", () => {
+    const doc = EditDoc.parse("name: shop.example.com\nprofile: base\nmonitoring: web  # selected\n", "droplet");
+    doc.set(["monitoring"], "django");
+    expect(doc.toString()).toContain("monitoring: django");
+    doc.addKey(["monitoring"], "diagnostics", seed("droplet", ["monitoring", "diagnostics"]));
+    doc.addKey(["monitoring", "diagnostics"], "traces", seed("droplet", ["monitoring", "diagnostics", "traces"]));
+    doc.set(["monitoring", "diagnostics", "traces", "enabled"], false);
+    doc.set(["monitoring", "diagnostics", "traces", "slow_request_seconds"], 1.5);
+    expect(doc.get(["monitoring"])).toEqual({ profile: "django", diagnostics: { traces: { enabled: false, slow_request_seconds: 1.5 } } });
+    expect(doc.toString()).toContain("# selected");
+    doc.set(["monitoring", "profile"], "web");
+    doc.remove(["monitoring", "diagnostics", "traces", "slow_request_seconds"]);
+    expect(doc.get(["monitoring"])).toEqual({ profile: "web", diagnostics: { traces: { enabled: false } } });
+    expect(doc.get(["profile"])).toBe("base");
+  });
+
+  it("keeps legacy fields editable and exposes aliased web callers to the Called by summary", () => {
+    const text = [
+      "name: shop.example.com",
+      "description: before",
+      "ssh: [admins]",
+      "web:",
+      "  access:",
+      "    /: [staff]",
+      "    /api: &callers [droplet:worker.example.com]",
+      "    /queue: *callers  # same callers",
+      "",
+    ].join("\n");
+    const doc = EditDoc.parse(text, "droplet");
+    doc.set(["description"], "after");
+    expect(doc.toString()).toBe(text.replace("before", "after"));
+    expect(doc.readOnlyReason).toBeUndefined();
+    expect(doc.get([])).toMatchObject({ web: { access: { "/queue": ["droplet:worker.example.com"] } } });
+    expect(doc.get(["web", "access"])).toMatchObject({ "/queue": ["droplet:worker.example.com"] });
+    doc.addKey([], "env", "prod");
+    doc.remove(["description"]);
+    expect(doc.get(["env"])).toBe("prod");
+    expect(doc.get(["description"])).toBeUndefined();
+    expect(doc.toString()).toContain("/queue: *callers  # same callers");
+  });
+
+  it("protects a monitoring alias and its anchor even in separate fields", () => {
+    const text = "description: before\nprofile: &name web\nmonitoring: *name\n";
+    const doc = EditDoc.parse(text, "droplet");
+    doc.set(["profile"], "other");
+    doc.addKey(["monitoring"], "mode", "live");
+    doc.remove(["monitoring"]);
+    doc.set(["description"], "after");
+    expect(doc.toString()).toBe(text.replace("before", "after"));
+  });
+
+  it("protects both an alias and its anchor from all form mutations", () => {
+    const text = "monitoring:\n  checks:\n    brand_unreachable: &off {enabled: false}\n    http_4xx_spike: *off\n";
+    const doc = EditDoc.parse(text, "droplet");
+    const checks = ["monitoring", "checks"];
+    doc.set([...checks, "http_4xx_spike", "enabled"], true);
+    doc.remove([...checks, "brand_unreachable"]);
+    doc.addKey(checks, "http_4xx_spike", {});
+    doc.set([], {});
+    expect(doc.toString()).toBe(text);
+    expect(doc.readOnlyAt(["monitoring"])).toMatch(/YAML alias/i);
+  });
+
+  it.each(["checks: &loop [*loop]\n", "checks: *missing\n"])("does not follow recursive or unresolved aliases: %s", (text) => {
+    const doc = EditDoc.parse(text, "monitoring");
+    expect(doc.readOnlyReason).toMatch(/YAML alias/i);
+    expect(doc.toString()).toBe(text);
+  });
+
+  it("keeps unrelated files editable when comments and quoted values mention aliases", () => {
+    const doc = EditDoc.parse('description: "*example" # &off *off\nmonitoring: web\n', "droplet");
+    expect(doc.readOnlyReason).toBeUndefined();
+    doc.set(["monitoring"], "django");
+    expect(doc.toString()).toContain("monitoring: django");
+  });
+
   it("descriptions prefer the property's own over the definition's", () => {
     expect(fieldAt("droplet", ["name"])?.description).toMatch(/^The Droplet name/);
     expect(fieldAt("droplet", ["web"])?.description).toMatch(/^The droplet's site/);
@@ -65,7 +164,7 @@ describe("fieldAt", () => {
 describe("optionalKeys", () => {
   it("optionalKeys lists absent properties in order", () => {
     const keys = optionalKeys("droplet", [], ["name", "ssh", "web"]);
-    expect(keys.map((k) => k.key)).toEqual(["description", "profile", "env", "frozen", "owners", "monitors", "health", "allow", "swarm", "firewall", "tunnel"]);
+    expect(keys.map((k) => k.key)).toEqual(["description", "profile", "env", "frozen", "owners", "monitors", "health", "allow", "swarm", "firewall", "tunnel", "monitoring"]);
     expect(fieldAt("droplet", ["firewall"])).toMatchObject({ kind: "enum", required: false, schema: { enum: ["enforce"] } });
     expect(fieldAt("droplet", ["firewall", "droplet_id"])).toBeUndefined();
     expect(keys.find((k) => k.key === "env")?.description).toMatch(/^Environment/);

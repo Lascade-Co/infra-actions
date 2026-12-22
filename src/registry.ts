@@ -6,6 +6,7 @@ import { createCloudflareProvider } from "./cloudflare/index.js";
 import type { ApplyResult, PlanOp, Provider, RunContext } from "./core/plan.js";
 import { createDropletsProvider, type DropletsProvider } from "./droplets/index.js";
 import { createFirewallProvider } from "./firewall/index.js";
+import { createMonitoringProvider } from "./monitoring/index.js";
 import { createOneUptimeProvider, sendInvites } from "./oneuptime/index.js";
 import { renderTelegram, sendTelegram } from "./output/index.js";
 import type { Snapshot } from "./snapshot/index.js";
@@ -30,7 +31,8 @@ export interface Modules {
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
    * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
-   * inside it policies before the monitors that page them), sshconfig (last).
+   * inside it policies before the monitors that page them), sshconfig, monitoring (last: report-only
+   * agent plans; its apply refuses every change).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -55,6 +57,8 @@ export function createModules(ctx: RunContext): Modules {
       createCloudflareProvider(ctx),
       createOneUptimeProvider(ctx),
       createSshConfigProvider(ctx),
+      // Last, after every route and grant. No inventory client yet: agent nodes are reported only.
+      createMonitoringProvider(ctx),
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },

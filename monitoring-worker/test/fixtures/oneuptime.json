@@ -1,0 +1,27 @@
+{
+  "_comment": "Synthetic values only: no real origin, project, IDs, people or credentials.",
+  "service": "app.example.test",
+  "env": {
+    "ONEUPTIME_ORIGIN": "https://oneuptime.example.test",
+    "ONEUPTIME_PROJECT_ID": "00000000-0000-4000-8000-000000000001",
+    "ONEUPTIME_VERSION": "0.0.0-synthetic",
+    "ONEUPTIME_API_KEY": "synthetic-api-key-7f3c",
+    "ONEUPTIME_ACCESS_CLIENT_ID": "synthetic-access-id.access",
+    "ONEUPTIME_ACCESS_CLIENT_SECRET": "synthetic-access-secret-91ad"
+  },
+  "routing": {
+    "critical": { "severityId": "isev-critical", "policyId": "policy-critical", "alertSeverityId": "asev-critical" },
+    "major": { "severityId": "isev-major", "policyId": "policy-major", "alertSeverityId": "asev-major" },
+    "minor": { "severityId": "isev-minor", "policyId": "policy-minor", "alertSeverityId": "asev-minor" }
+  },
+  "incidentStates": [
+    { "_id": "istate-created", "isCreatedState": true, "isAcknowledgedState": false, "isResolvedState": false, "isArchived": false },
+    { "_id": "istate-ack", "isCreatedState": false, "isAcknowledgedState": true, "isResolvedState": false, "isArchived": false },
+    { "_id": "istate-resolved", "isCreatedState": false, "isAcknowledgedState": false, "isResolvedState": true, "isArchived": false }
+  ],
+  "alertStates": [
+    { "_id": "astate-created", "isCreatedState": true, "isAcknowledgedState": false, "isResolvedState": false, "isArchived": false },
+    { "_id": "astate-ack", "isCreatedState": false, "isAcknowledgedState": true, "isResolvedState": false, "isArchived": false },
+    { "_id": "astate-resolved", "isCreatedState": false, "isAcknowledgedState": false, "isResolvedState": true, "isArchived": false }
+  ]
+}
