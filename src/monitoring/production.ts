@@ -494,13 +494,14 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // removal is never held here (a gone droplet's or an emergency-revoked node's cut-off needs no route).
     const removing = new Set([...approved.changes].flatMap(([node, c]) => (c.kind === "remove" && !c.held ? [node] : [])));
     const holdOut = new Set([...inputs.holdOut, ...holds.keys(), ...intent.holds.keys()].filter((n) => !removing.has(n)));
-    // The planned retirements still due: a service gone from head with no agent enrolled. Its root held out (frozen or
-    // unavailable) leaves it as it is, saying so.
+    // The planned retirements still due: a service gone from head with no agent enrolled. Only a frozen droplet or a node
+    // hold holds one: a deleted or not provisioned droplet is no reason to keep serving its slot (retirement touches the
+    // Worker alone). A held node of the service (its root, or a node in a slot of it) leaves it as it is, saying so.
     const retireRows = new Set(run.ops.flatMap((op) => (op.kind === "monitoring-worker" && op.reason === DUE.retire &&
       still.worker.get(op.key) === DUE.retire ? [op.key] : [])));
-    for (const service of retireRows) {
-      if (holdOut.has(service)) heldTriggers.set(`monitoring-worker:${service}`, `held: ${service} is held (${holds.get(service) ?? intent.holds.get(service) ?? "the droplet is frozen or unavailable"})`);
-    }
+    const absentOnly = (node: string) => inputs.holdOut.has(node) && !holds.has(node) && !intent.holds.has(node) &&
+      desired.droplets.find((d) => d.name === node)?.frozen !== true;
+    const retireHold = new Set([...holdOut].filter((node) => !absentOnly(node)));
 
     const origin = monitoringWorkerOrigin(ctx.account)!;
     // A held node is never issued a credential: the store derives none for it.
@@ -550,12 +551,21 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     }
     const proposal = mainProposal({ desired: config, serving, active: new Map([...slots].map(([svc, x]) => [svc, x.active])), approved,
       heldServices: intent.heldServices });
+    const retireHeld = new Map<string, string>();
+    for (const service of retireRows) {
+      const members = [service, ...(serving?.config.services ?? []).filter((x) => x.service === service).flatMap((x) => x.nodes.map((n) => n.node))];
+      const node = members.find((n) => retireHold.has(n));
+      if (node) retireHeld.set(service, `held: ${node} is held (${holds.get(node) ?? intent.holds.get(node) ?? "the droplet is frozen"})`);
+    }
+    for (const [service, why] of retireHeld) heldTriggers.set(`monitoring-worker:${service}`, why);
     const listed = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
       heldServices: intent.heldServices, holdOut, enrolled: session.observed });
     // A service with agent nodes retires in the main pass, carried by its removals (bump-first). One with none (edge-only)
     // retires only on its planned row, in a pass of its own after the main pass: its failure is its row's alone.
     const retiring = new Map([...listed].filter(([, r]) => r.nodes.length));
-    const retiringEdge = new Map([...listed].filter(([svc, r]) => !r.nodes.length && retireRows.has(svc)));
+    const retiringEdge = new Map([...retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])),
+      approved, heldServices: intent.heldServices, holdOut: retireHold, enrolled: session.observed })]
+      .filter(([svc, r]) => !r.nodes.length && retireRows.has(svc) && !retireHeld.has(svc)));
 
     const mainHead = infraMainHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch });
     // The main pass's deployer journals through the fence, so the recheck can tell the activations its worker.activate
@@ -625,12 +635,12 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       if (retiringEdge.size) {
         const outstanding = (await session.journal.pending().catch(() => [])).map((p) => p.service);
         edgePass = await createWorkerDeployer({ ...deployDeps, committed: await committedReceipts(s).catch(() => session.committed),
-          holdOut: new Set([...holdOut, ...outstanding]) }).deployWorker(i.source,
+          holdOut: new Set([...retireHold, ...outstanding]) }).deployWorker(i.source,
           { v: 1, services: [], tombstones: [...retiringEdge].map(([service, r]) => ({ service, generation: r.generation })) });
       }
       const current = await uploader.serving().catch(() => undefined);
       for (const service of [...retireRows].sort(byCodePoint)) {
-        if (holdOut.has(service)) continue;
+        if (retireHeld.has(service)) continue;
         const failed = edgePass && retiringEdge.has(service) && (edgePass.outcome === "failed" || edgePass.outcome === "refused")
           ? `the Worker pass ${edgePass.outcome} (${edgePass.reason ?? edgePass.services.get(service)?.reason ?? edgePass.outcome})` : undefined;
         notes.set(service, await recordRetirement({ service, serving: current, status: operatorStatus(operator), failed,

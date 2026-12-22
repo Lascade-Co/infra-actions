@@ -1494,6 +1494,8 @@ describe("the production applier", () => {
      */
     async function planApply(approvedSha: string, infra: InfraConfig, base: InfraConfig | undefined, o: {
       mode?: "apply" | "check" | "drift"; env?: Record<string, string>; seams?: ApplierSeams; between?: () => Promise<void> | void;
+      /** Changes the desired state as observed (a droplet deleted or frozen in DigitalOcean). */
+      desired?: (desired: ReturnType<typeof desiredOf>) => void;
     } = {}) {
       const mode = o.mode ?? "apply";
       main = approvedSha;
@@ -1514,6 +1516,7 @@ describe("the production applier", () => {
       const deps = createProductionMonitoringDeps(ctx, o.env ?? env(), { state: async () => state, cf, uploader, remote, transportAvailable: true, ...o.seams });
       const provider = createMonitoringProvider(ctx, deps);
       const desired = desiredOf(infra);
+      o.desired?.(desired);
       const observed = await provider.observe(desired);
       const plan = provider.diff(desired, observed);
       const ready = plan.ops.filter((op) => op.action !== "report");
@@ -2217,6 +2220,33 @@ describe("the production applier", () => {
           expect(workerEvents(h)).toEqual([]);
           expect(h.serving()).toEqual(before);
           expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("retires it when its root droplet is deleted; while the droplet is frozen the plan holds it, with no row", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          await deployed(h, c);
+          const root = (d: ReturnType<typeof desiredOf>) => d.droplets.find((x) => x.name === shop)! as { status: string; observed?: unknown };
+          // Frozen in its reviewed file (monitoring removed in the same commit).
+          const frozenHead = gone();
+          (frozenHead.droplets.find((d) => d.file.name === shop)!.file as { frozen?: boolean }).frozen = true;
+          const frozen = await h.planApply(sha2, frozenHead, edgeOnly());
+          // The approved plan holds a frozen node: no row, the applier does not run, nothing changes.
+          expect(triggers(frozen.plan.ops)).toEqual([]);
+          expect(frozen.result).toBeUndefined();
+          expect(workerEvents(h)).toEqual([]);
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
+          const deleted = await h.planApply(sha2, gone(), edgeOnly(), { desired: (d) => {
+            const r = root(d);
+            r.status = "missing";
+            delete r.observed;
+          } });
+          expect(deleted.result!.failed).toEqual([]);
+          expect(deleted.result!.applied.map((op) => op.key)).toEqual([shop]);
+          expect(workerEvents(h)).toEqual(retirement);
+          expect((await journalOf(h))!.committed).toBeUndefined();
           expect(h.unexpected).toEqual([]);
         });
       });
