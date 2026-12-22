@@ -95,6 +95,12 @@ esac
 run install; expect ok; old_pair
 reload_pin=$(sha256sum < "$verdir/1.0.0/infra-agent" | cut -d' ' -f1)
 case $scenario in
+  reinstall)
+    # A service reset: a fresh install over this tool's own running agent, with a new config and new credentials.
+    run install 1.0.1 synthetic-reset; expect ok
+    grep -q "^IAR-SWITCH [0-9]* 1.0.1 $new_hash boot-" reply || fail 'reinstall did not prove the actual switch'
+    [ "$(readlink /opt/infra-agent/current)" = versions/1.0.1 ] && grep -q "$new_hash" "$config" && grep -q synthetic-reset "$creds" &&
+      ! grep -q synthetic-original "$creds" || fail 'reinstall did not replace the pair and its credentials' ;;
   switch-evidence)
     grep -Fxq "IAR-SWITCH 1800000000123 1.0.0 $old_hash boot-1" reply || fail 'install did not prove the actual switch'
     run status; expect ok

@@ -626,7 +626,13 @@ describe("approved agent intent", () => {
     record(f, shop, { ...enrolled(), tombstone: true });
     if (id === undefined) f.inventory.instanceIds.delete(shop);
     else f.inventory.instanceIds.set(shop, id);
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
+    // Held per service: the node waits with its service, out of wanted and with no change, so nothing cancels it.
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(approvedPlan.changes.has(shop)).toBe(false);
+    expect(heldServices.has(shop)).toBe(true);
+    expect(holds.get(shop)).toBeDefined();
+    expect(ops).toEqual([]);
   });
 
   it("does not admit apply from a snapshot lacking an enrollment ID journal", () => {
@@ -653,15 +659,49 @@ describe("approved agent intent", () => {
     expect(result.heldServices.size).toBe(0);
   });
 
-  it("never passes an unsafe re-opt-in to the applier, which would otherwise write inventory for wanted nodes", () => {
+  it("cancels a re-opted-in node's tombstone only when its removal has not started", () => {
     const f = fixture();
-    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
-    delete f.inventory.entries.get(shop)!.cleanup;
+    record(f, shop, { ...enrolled(), tombstone: true });
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.wanted.has(shop)).toBe(true);
     expect(approvedPlan.changes.has(shop)).toBe(false);
     expect(ops).toEqual([]);
+  });
+
+  const bare = { managed: true, service: shop, credentialGeneration: 0, tombstone: true };
+  const underWay: [string, ApplyEnrollment][] = [
+    ["quiescing", { ...enrolled(), tombstone: true, cleanup: "quiescing" }], ["quiesced", { ...enrolled(), tombstone: true, cleanup: "quiesced" }],
+    ["removed", { ...bare, cleanup: "removed" }], ["node-revoked", { ...bare, cleanup: "node-revoked" }]];
+  it.each(underWay)("finishes a re-opted-in node's removal that is under way (%s): the removal's own op, never wanted, never cancelled", (_stage, entry) => {
+    const f = fixture();
+    record(f, shop, entry);
+    const { approvedPlan, ops, heldServices } = ready(f);
+    expect(ops).toMatchObject([{ key: shop, action: "delete", reason: "finishing the removal before reinstalling" }]);
+    expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove" });
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(heldServices.size).toBe(0);
+  });
+
+  it("finishes a re-opted-in sibling's recorded opt-out with its service root's removal, never cancelling it", () => {
+    const f = fixture(2), sibling = workerName(1);
+    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
+    record(f, sibling, { ...enrolled(), tombstone: true }, 2);
+    const { approvedPlan, ops, heldServices } = ready(f);
+    expect(ops.map((op) => [op.key, op.action, op.reason])).toEqual([shop, sibling].map((n) => [n, "delete", "finishing the removal before reinstalling"]));
+    expect([...approvedPlan.wanted].filter((n) => n === shop || n === sibling)).toEqual([]);
+    expect(heldServices.size).toBe(0);
+  });
+
+  it.each(["frozen", "denied", "revoked", "unknown"])("holds a removal under way on a re-opted-in node: %s", (why) => {
+    const f = fixture();
+    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiesced", ...(why === "unknown" ? { unknown: true } : {}) });
+    if (why === "frozen") f.frozen.add(shop);
+    if (why === "denied" || why === "revoked") f.allowlist.get(shop)!.set(shop, { ...target, access: access[why] });
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(ops).toEqual([]);
+    expect(holds.get(shop)).toBeDefined();
+    expect(heldServices.has(shop)).toBe(true);
+    expect(approvedPlan.changes.get(shop) ?? { held: true }).toMatchObject({ held: true });
   });
 });
 

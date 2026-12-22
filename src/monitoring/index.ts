@@ -82,7 +82,8 @@ export interface BuiltApplier {
   pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string }>;
     /** Per pending service: "settled" (its landed activation was recorded) or why it was not. */
     notes?: ReadonlyMap<string, string>;
-    /** Per service head publishes again over a stalled retirement: "withdrawn" (read back, its mark cleared) or why not. */
+    /** Per service head publishes again over an unrecorded or stalled retirement: "withdrawn" (read back, its mark
+     * cleared) or why not (then a landed one left it out of the pass). */
     withdrawals?: ReadonlyMap<string, string> };
 }
 
@@ -252,6 +253,9 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
     return reasons.length && reasons.every((r) => r === "held") ? { held: "held: the Worker pass held the deployment" }
       : { error: `the Worker pass refused the deployment (${[...new Set(reasons)].join(", ") || pass.reason || "refused"})` };
   }
+  // Left out of the pass: its earlier retirement landed and could not be recorded.
+  const unrecorded = pass.withdrawals?.get(service);
+  if (!rollout && unrecorded !== undefined && unrecorded !== WITHDRAWN_NOTE) return { error: `not deployed: ${unrecorded}` };
   // Nothing deployed for the service: reported as such, never "applied".
   if (!resumed && (!rollout || rollout.state === "unchanged")) return { held: NO_OP };
   return "done";

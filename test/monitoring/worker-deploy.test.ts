@@ -15,6 +15,7 @@ import {
   type DeployDeps, type DeployEvent, type PendingActivation, type ServingWorker, type WorkerUpload,
 } from "../../src/monitoring/worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "../../src/monitoring/installer.js";
 import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
 
@@ -134,6 +135,8 @@ class FakeWorker {
   };
   failure?: string;
   lostReply?: string;
+  /** The request for this action is lost on its way: it never reaches the Worker (a transport error, code 0). */
+  dropRequest?: string;
   falseOK?: string;
   afterRead?: () => void;
   statusChange?: (data: Record<string, unknown>) => void;
@@ -208,6 +211,7 @@ class FakeWorker {
     if (url.pathname === "/v1/config" && init.method === "PUT") {
       if (authHeader !== `Bearer ${writeToken}`) return reply(403);
       const { service, generation, action } = JSON.parse(body) as { service: string; generation: number; action: string };
+      if (this.dropRequest === action) throw Error("lost before it landed");
       this.events.push(`${action}:${service}`);
       if (this.failure === action) return reply(503);
       if (this.falseOK === action) return reply(200, { ok: false });
@@ -431,6 +435,133 @@ describe("reverting an agent pair", () => {
     const result = await deploy(next(), { credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
     expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
     expect(fake.uploads).toHaveLength(0);
+  });
+});
+
+describe("a slot that never activated", () => {
+  /** shop active at generation 1, and a generation 2 slot the Worker prepared and then withdrew (never activated). */
+  function withdrawn() {
+    const original = old(), dead = next().services.find((s) => s.service === shop)!;
+    fake.seed({ ...original, services: [...original.services, dead] });
+    fake.slots.set(shop, { highWater: 2, active: original.services.find((s) => s.service === shop)! });
+    return { original, dead };
+  }
+  /** A store keyed by configHash, as the coordinator's: the same node config gets the same token. */
+  const sameToken = (bound: Map<string, string>) => ({ verifier: async (service: string, node: string, generation: number, configHash: string) =>
+    bound.get(configHash) ?? digestOf(service, node, generation) });
+
+  it("lets a new generation bind the verifier a withdrawn slot still holds, and drops that slot's bindings", async () => {
+    const { dead } = withdrawn();
+    const bound = new Map(dead.nodes.filter((n) => n.version).map((n) => [n.configHash, digestOf(shop, n.node, 2)]));
+    const result = await deploy(next(), { credentials: sameToken(bound) });
+    expect(result.services.get(shop)).toMatchObject({ state: "prepared", generation: 3 });
+    const keys = fake.served!.upload.verifiers.filter((k) => k.service === shop);
+    expect(keys.filter((k) => k.generation === 2)).toEqual([]);
+    for (const n of dead.nodes.filter((x) => x.version)) {
+      // The active slot keeps its own bindings; the new generation binds the withdrawn slot's verifier.
+      expect(keys.filter((k) => k.node === n.node).map((k) => [k.generation, k.sha256])).toEqual([[1, digestOf(shop, n.node, 1)], [3, digestOf(shop, n.node, 2)]]);
+    }
+  });
+
+  it("never lets a changed node take the active slot's verifier, a withdrawn slot or not", async () => {
+    withdrawn();
+    const result = await deploy(next(), { credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
+    expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
+    expect(fake.uploads).toHaveLength(0);
+  });
+
+  it("never lets a re-added node take the revoked verifier its activated rollback slot still binds", async () => {
+    const original = old(), installed = original.services.find((s) => s.service === shop)!;
+    const removal: ServiceConfig = { ...structuredClone(installed), generation: 2, nodes: installed.nodes.filter((n) => n.node !== worker) };
+    fake.seed({ ...original, services: [...original.services, removal] });
+    expect(fake.slot(shop).active?.generation).toBe(2);
+    const committed = new Map([[shop, fake.installed.get(fake.slot(shop).active!)!]]);
+    const result = await deploy(old(), { committed, credentials: { verifier: async (service, node) => digestOf(service, node, 1) } });
+    expect(result.services.get(shop)).toMatchObject({ state: "refused", reason: "credentials" });
+    expect(fake.uploads).toHaveLength(0);
+  });
+});
+
+describe("an unchanged member's beat at activation", () => {
+  /** shop's worker node re-added after a committed removal: a cohort of one, and shop's own agent left unchanged. */
+  async function reAdded(options: Partial<DeployDeps> = {}) {
+    const original = old(), installed = original.services.find((s) => s.service === shop)!;
+    const removal: ServiceConfig = { ...structuredClone(installed), generation: 2, nodes: installed.nodes.filter((n) => n.node !== worker) };
+    fake.seed({ ...original, services: [...original.services, removal] });
+    const committed = new Map([[shop, fake.installed.get(fake.slot(shop).active!)!]]);
+    const run = await deploy(old(), { committed, ...options });
+    expect(run.services.get(shop)).toMatchObject({ state: "prepared", generation: 3, cohort: [worker] });
+    const candidate = fake.slot(shop).candidate!.entry;
+    const beat = (node: string) => {
+      const n = candidate.nodes.find((x) => x.node === node)!;
+      expect(fake.beat(shop, node, 3, { version: n.version!, configHash: n.configHash }, fake.now, digestOf(shop, node, node === worker ? 3 : 2))).toBe(true);
+    };
+    const switched = { ...proof, switchedAt: fake.slot(shop).candidate!.preparedAt };
+    fake.now++;
+    beat(worker); // The cohort member proved its own beat before activating.
+    return { run, beat, switched };
+  }
+
+  it("waits for an unchanged member's beat that arrives inside the window, then activates", async () => {
+    const slept: number[] = [];
+    let late: (() => void) | undefined;
+    const { run, beat, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; if (slept.length === 3) late!(); } });
+    late = () => beat(shop);
+    await run.activate(worker, switched);
+    expect(run.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+    expect(slept).toEqual([HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS, HEARTBEAT_POLL_MS]);
+  });
+
+  it("fails with the existing reason when no beat comes within the bound, and waits no longer", async () => {
+    const slept: number[] = [], cap = Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS);
+    // An unbounded wait fails here instead of hanging the suite.
+    const { run, switched } = await reAdded({ sleep: async (ms) => { if (slept.push(ms) > cap) throw new Error("unbounded wait"); fake.now += ms; } });
+    expect(await errorCode(run.activate(worker, switched))).toBe("heartbeat");
+    expect(slept.every((ms) => ms <= HEARTBEAT_POLL_MS)).toBe(true);
+    expect(slept.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(HEARTBEAT_DEADLINE_MS);
+    expect(fake.slot(shop)).toMatchObject({ active: { generation: 2 }, candidate: { entry: { generation: 3 } } });
+  });
+
+  it("is bounded on real timers too, even when the clock does not advance", async () => {
+    vi.useFakeTimers();
+    try {
+      const { run, switched } = await reAdded(); // The default sleep (setTimeout); fake.now never moves.
+      const failed = errorCode(run.activate(worker, switched));
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_DEADLINE_MS);
+      expect(await failed).toBe("heartbeat");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never waits for staleness time cannot fix: a recent beat of another pair fails at once", async () => {
+    const slept: number[] = [];
+    const { run, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    const n = fake.slot(shop).candidate!.entry.nodes.find((x) => x.node === shop)!;
+    expect(fake.beat(shop, shop, 3, { version: n.version!, configHash: "f".repeat(64) }, fake.now, digestOf(shop, shop, 2))).toBe(true);
+    expect(await errorCode(run.activate(worker, switched))).toBe("heartbeat");
+    expect(slept).toEqual([]);
+  });
+
+  it("treats a failed status read while waiting as a missed poll, not a failure", async () => {
+    let polls = 0, late: (() => void) | undefined;
+    const { run, beat, switched } = await reAdded({ sleep: async (ms) => {
+      fake.now += ms;
+      polls++;
+      fake.statusFails = polls === 1; // The first poll's read fails.
+      if (polls === 2) late!();
+    } });
+    late = () => beat(shop);
+    await run.activate(worker, switched);
+    expect(run.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+    expect(polls).toBe(2);
+  });
+
+  it("never waits for a cohort member: a stale one fails at once", async () => {
+    const slept: number[] = [];
+    const { run } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
+    expect(await errorCode(run.activate(worker, { bootId: "another-boot", switchedAt: proof.switchedAt }))).toBe("heartbeat");
+    expect(slept).toEqual([]);
   });
 });
 
@@ -1361,6 +1492,28 @@ describe("deployment recovery", () => {
       expect(resent).toMatchObject({ outcome: "deployed" });
       expect(fake.slot(blog).candidate).toBeUndefined();
       expect(fake.pending.size).toBe(0); // The same approval's edge row, settled on the readback.
+    });
+
+    it.each([
+      ["the request is lost before it lands", "dropRequest", false],
+      ["the reply is lost after it lands", "lostReply", true],
+    ] as const)("contains a resend whose response is lost (%s) to its own service: the row kept, the others deploy", async (_name, loss, landed) => {
+      fake.seed(empty());
+      const sent = await timedOut(edge, []);
+      fake.closingOut = 0;
+      fake[loss] = "activate";
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const contained = await deploy(shopOnly, { ...later, sleep: async (ms) => { fake.now += ms; },
+        resendable: (service) => service === blog });
+      // The resend was sent, once, and its answer never came back.
+      expect(puts().filter((p) => p.action === "activate")).toHaveLength(sent + 1);
+      expect(contained.outcome).not.toBe("failed");
+      expect(contained.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(contained.services.get(blog)).toMatchObject({ state: landed ? "activated" : "activation-pending" });
+      // Never settled by the deployer, never restored: the row stays for the caller's readback.
+      expect(fake.pending.size).toBe(1);
+      expect(fake.slot(blog).candidate === undefined).toBe(landed);
+      expect(puts().map((p) => p.action)).not.toContain("restore");
     });
 
     it("contains an unresendable pending activation to its own service: the others deploy, its slots carried byte for byte", async () => {

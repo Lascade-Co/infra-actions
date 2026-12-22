@@ -26,7 +26,7 @@ describe.skipIf(!image)("isolated Linux node (shimmed systemd)", () => {
   test.each(["install", "start-limit", "crash-loop", "boot-change", "helper-restart", "rollback", "disable",
     "credentials", "unsafe-ready", "overrides", "remove", "resume", "cloud-init", "cloud-init-recovery", "descriptors",
     "switch-evidence", "status-digest", "reload-status-race", "reload-byte-race", "pre-switch-ready",
-    "wrong-running", "status-running", "late-config", "slow-units", "deploy-overrides", "late-deploy-guard"])("%s", async (scenario) => {
+    "wrong-running", "status-running", "late-config", "slow-units", "deploy-overrides", "late-deploy-guard", "reinstall"])("%s", async (scenario) => {
     const tmp = await mkdtemp(join(tmpdir(), "infra-remote-cid-"));
     const cid = join(tmp, "id");
     try {

@@ -1,6 +1,7 @@
 // Guards on the workflow files themselves: the gates that keep an accidental push to infra's
 // main from writing anything must stay where they are.
 
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -85,7 +86,7 @@ describe("test.yml", () => {
     const all = await steps("test.yml");
     const commands = all.map((s) => s.run);
     const applyBundle = (await steps("apply.yml")).find((s) => s.name === "Bundle the monitoring Worker")!;
-    const [install, bundleCommand] = applyBundle.run!.trim().split("\n");
+    const [install, bundleCommand] = applyBundle.run!.split("\n").filter((l) => l.includes("npm ")).map((l) => l.trim().replace(/ &&$/, "")) as [string, string];
     const installAt = commands.indexOf(install);
     const bundle = commands.indexOf(bundleCommand);
     expect(installAt).toBeGreaterThan(-1);
@@ -142,13 +143,24 @@ describe("apply.yml", () => {
     expect(build.run?.trim().split("\n")).toEqual(["npm ci --no-audit --no-fund", "npm run build"]);
     // The applier uploads the bundled Worker (monitoring-worker/dist/worker.js; missing, every agent change is held).
     // Only esbuild runs (the deploy uses our own uploader, never wrangler), so the Worker's packages are installed with
-    // no install script at all, in a step of its own with no secret and no condition, before any secret is used.
+    // no install script at all, in a step of its own with no secret and no condition, before any secret is used. A failure
+    // is a warning, never a failed job: DNS, Access and people changes run in the same apply.
     const i = all.findIndex((s) => s.name === "Bundle the monitoring Worker");
     const bundle = all[i]!;
     expect(bundle.run?.trim().split("\n")).toEqual([
-      "npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund",
-      "npm --prefix monitoring-worker run bundle",
+      "if ! {",
+      "  npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund &&",
+      "  npm --prefix monitoring-worker run bundle",
+      "}; then",
+      "  rm -f monitoring-worker/dist/worker.js",
+      '  echo "::warning::The monitoring Worker could not be bundled: every agent change is held in this run. Everything else applies."',
+      "fi",
     ]);
+    // Run as the workflow's shell does (bash -e), with a stand-in npm: either command failing is one warning and exit 0.
+    for (const [fails, warned] of [["ci", true], ["run", true], ["none", false]] as const) {
+      const out = execFileSync("bash", ["-e", "-c", `npm() { [ "$3" != "${fails}" ]; }; rm() { :; }\n${bundle.run}`], { encoding: "utf8" });
+      expect(out.startsWith("::warning::")).toBe(warned);
+    }
     expect(i).toBe(all.indexOf(build) + 1);
     // No step up to and including this one names a secret anywhere (env, with or run).
     const firstSecret = all.findIndex((s) => JSON.stringify(s).includes("secrets."));

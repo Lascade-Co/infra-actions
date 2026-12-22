@@ -52,6 +52,15 @@ export interface Enrollment {
  * are revoked, and only recordings and state remain for a person to delete. Information, never pending work. */
 export const retainedOnly = (e: Pick<Enrollment, "cleanup" | "retained"> | undefined): boolean =>
   e?.cleanup === "retained" && e.retained === true;
+/** A recorded removal already under way (a cleanup stage is set) and not finished. When its node is opted in again,
+ * apply finishes it first, as any removal; the apply after that installs the agent fresh. `root`: the entry of the
+ * node's service root. A root leaves the Worker only with its whole service, so once the root's removal has begun (or
+ * finished) every other recorded opt-out of the service is under way too: cancelling one would keep the service, and
+ * the root's removal could then never finish. */
+export const removalUnderWay = (e: Pick<Enrollment, "tombstone" | "cleanup" | "retained"> | undefined,
+  root: Pick<Enrollment, "cleanup"> | undefined): boolean => !!e?.tombstone && !retainedOnly(e) && (!!e.cleanup || !!root?.cleanup);
+/** The reason of such a node's change op, and the start of its row while it is held. */
+export const FINISH_REMOVAL = "finishing the removal before reinstalling";
 /** Shown wherever a retained-data removal is reported. */
 export const RETAINED_DATA_NOTE = "agent removed and node access revoked; its recordings and state were kept on the node: delete them by hand";
 /**
@@ -318,7 +327,8 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
     : a?.block === "revoked" ? MANUAL_REMOVAL : a && !a.derived && !a.independent ? RESTORE_ROUTE : undefined;
   // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing
   // entry is kept as is; see heldBy).
-  const members = new Set(desired.droplets.flatMap((d) => (wanted(d) ? [wanted(d)!.service] : [])));
+  const underWay = (name: string) => { const e = inventory?.get(name); return removalUnderWay(e, e && inventory?.get(e.service)); };
+  const members = new Set(desired.droplets.flatMap((d) => (wanted(d) && !underWay(d.name) ? [wanted(d)!.service] : [])));
   const retired = new Map<string, string[]>();
   const retire = (service: string, name: string) => retired.set(service, [...(retired.get(service) ?? []), name]);
 
@@ -338,7 +348,8 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
         if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
       }
     }
-    if (node) {
+    const finishing = !!node && !!e?.managed && underWay(name);
+    if (node && !finishing) {
       const target = targetOf(node, e);
       if (e && !e.managed) {
         push(name, null, null, `install agent ${target.version}`, undefined, "an agent this tool did not install is present: ownership ambiguous");
@@ -373,7 +384,7 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
       plan.diagnostics.push({ level: "info", code: "monitoring-retained-data", droplet: name, message: RETAINED_DATA_NOTE });
       continue;
     }
-    const would = `remove agent${e.deployed ? ` ${e.deployed.version}` : ""}`;
+    const would = `remove agent${e.deployed ? ` ${e.deployed.version}` : ""}${finishing ? `, ${FINISH_REMOVAL}` : ""}`;
     const d0 = delta.get(name);
     // A reviewed removal is recorded as a cleanup tombstone when apply starts (also while frozen
     // or blocked), so a later commit that no longer names the node still retries it.

@@ -8,6 +8,7 @@ import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
   HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
   type ServiceConfig, type Tombstone, type VerifierMaterial, type WorkerConfigV1, type WorkerNode,
@@ -156,6 +157,8 @@ export class WorkerDeployError extends Error {
 }
 function fail(code: DeployErrorCode): never { throw new WorkerDeployError(code); }
 
+/** A heartbeat older than this is never fresh for an activation. Assumes the agent's 1-minute interval (infra-agent
+ * v0.1.1; see HEARTBEAT_DEADLINE_MS in installer.ts). */
 export const ACTIVATION_WINDOW_MS = 2 * 60_000;
 const digest = /^[0-9a-f]{64}$/, sha = /^[0-9a-f]{40}$/;
 const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -421,8 +424,16 @@ class Deployment {
     this.deps.log?.("worker-uploaded", { services: w.config.services.length });
   }
 
-  private async keys(entry: ServiceConfig, active?: ServiceConfig, rollback?: ServiceConfig) {
-    const bound = this.current.verifiers;
+  /**
+   * `superseded`: this service's slots newer than the Worker's active generation, which this deployment drops (a prepared
+   * candidate it replaces, or one the Worker withdrew). None of them is active or a rollback target, so their bindings
+   * leave the uploaded config with them, and a digest bound only there may be bound again to the new generation (the
+   * Worker's trust() still requires the same identity). Every other binding, the active and rollback slots' and other
+   * services', keeps refusing a digest the node does not carry from it.
+   */
+  private async keys(entry: ServiceConfig, active: ServiceConfig | undefined, rollback: ServiceConfig | undefined, superseded: readonly ServiceConfig[]) {
+    const all = this.current.verifiers;
+    const bound = all.filter((k) => !superseded.some((s) => sameSlot(k, s)));
     const keys: VerifierMaterial[] = [];
     for (const n of entry.nodes) {
       if (!n.version) continue;
@@ -434,7 +445,7 @@ class Deployment {
       const agent = active?.nodes.some((p) => p.node === n.node && p.version);
       const slot = active?.nodes.some((p) => sameAgent(p, n)) ? active
         : agent && rollback?.nodes.some((p) => sameAgent(p, n)) ? rollback : undefined;
-      const sha256 = slot ? bound.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
+      const sha256 = slot ? all.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
         : await this.deps.credentials.verifier(entry.service, n.node, entry.generation, n.configHash).catch(() => undefined);
       if (!isDigest(sha256) || (!slot && bound.some((k) => k.sha256 === sha256))) return;
       keys.push({ service: entry.service, generation: entry.generation, node: n.node, sha256 });
@@ -589,7 +600,10 @@ class Deployment {
       const maximum = Math.max(high, tombstone?.generation ?? 0, ...slots.map((s) => s.generation));
       const entry = replay ?? { ...wanted, generation: Math.max(next.generation, maximum + 1) };
       if (!generation(entry.generation)) { refuse("generation"); continue; }
-      const material = replay ? verifiers.filter((k) => sameSlot(k, replay)) : await this.keys(entry, active, rollback);
+      // Slots that never became active: newer than the Worker's active generation (none, before a first activation).
+      const floor = status ? status.generation ?? 0 : Infinity;
+      const superseded = slots.filter((s) => s !== active && s !== rollback && s.generation > floor);
+      const material = replay ? verifiers.filter((k) => sameSlot(k, replay)) : await this.keys(entry, active, rollback, superseded);
       if (!material) { refuse("credentials"); continue; }
       if (status?.candidate && status.candidate.generation !== entry.generation) this.withdrawing.add(service);
       services = services.filter((s) => s.service !== service || s === active);
@@ -728,9 +742,9 @@ class Deployment {
   private async activateCohort(change: Change) {
     const { entry, previous, rollout, proofs } = change;
     const { service, generation } = entry;
-    const before = await this.read(service);
+    let before = await this.read(service);
     if (before.generation !== generation) {
-      const c = before.candidate;
+      let c = before.candidate;
       if (before.generation !== previous || c?.generation !== generation) fail("verification");
       // Capture exactly the local switch proofs being checked, before approvals or
       // journal I/O. Never adopt a replacement boot from a later status read.
@@ -739,7 +753,33 @@ class Deployment {
         if (!proof) fail("proof");
         return { node, bootId: proof.bootId, switchedAt: proof.switchedAt };
       });
-      if (!entry.nodes.every((n) => !n.version || fresh(n, c, this.deps.now(), proofs.get(n.node)))) {
+      const stale = (s: NonNullable<Status["candidate"]>) =>
+        entry.nodes.filter((n) => n.version && !fresh(n, s, this.deps.now(), proofs.get(n.node))).map((n) => n.node);
+      // The cohort's own members proved their beat before this call. A member left unchanged beats on its own interval and
+      // may not have beaten since the candidate was prepared: wait for it, bounded by HEARTBEAT_DEADLINE_MS (the bound apply
+      // gives any agent's beat) from the preparation and from the start of the wait, polling at the heartbeat pace.
+      // Only a member with no beat since the preparation, or only an old one, can be fixed by waiting. A recent beat of
+      // another pair or without its ready features is the agent's answer, and the row fails at once as before.
+      const late = (s: NonNullable<Status["candidate"]>, node: string) => {
+        const beat = s.heartbeats[node];
+        return !beat || beat.at < s.preparedAt || this.deps.now() - beat.at > ACTIVATION_WINDOW_MS;
+      };
+      const prepared = c;
+      if (rollout.cohort.length && stale(prepared).length && stale(prepared).every((node) => !rollout.cohort.includes(node) && late(prepared, node))) {
+        const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+        const start = this.deps.now();
+        const deadline = Math.min(start + HEARTBEAT_DEADLINE_MS, Math.max(start, c.preparedAt + HEARTBEAT_DEADLINE_MS + MAX_CLOCK_SKEW_MS));
+        for (let polls = 0; stale(c).length && this.deps.now() < deadline && polls < Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS); polls++) {
+          await sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - this.deps.now())));
+          // A failed poll is only a missed poll: the next one, or the final check on the last good read, decides.
+          const next = await this.read(service).catch(() => undefined);
+          if (!next) continue;
+          if (next.generation !== previous || next.candidate?.generation !== generation || next.candidate.hash !== c.hash) fail("verification");
+          before = next;
+          c = next.candidate;
+        }
+      }
+      if (stale(c).length) {
         if (rollout.cohort.length) fail("heartbeat");
         return; // Unchanged agents can mirror fresh beats; retry on the next reconciliation.
       }
