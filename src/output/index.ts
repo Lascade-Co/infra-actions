@@ -43,6 +43,26 @@ export function renderLogLine(r: RunReport): string {
   return parts.join(" | ");
 }
 
+/**
+ * What a person needs to see why a run failed or held something, for a SEALED log only (cli.ts --sealed-log): it names
+ * droplets and hosts. Failed stages, errors, failed and held rows, every monitoring row, and the run's trace. Each line is one
+ * line behind a fixed prefix, so no text from an API can start a workflow command.
+ */
+export function renderSealedLog(r: RunReport): string[] {
+  const row = (op: PlanOp) => `${op.provider} ${op.kind} ${op.key}`;
+  return [
+    ...r.stages.filter((s) => s.status === "failed" || s.status === "skipped").map((s) => `stage ${s.stage}: ${s.status}${s.error ? `: ${s.error}` : ""}`),
+    ...allDiagnostics(r).filter((d) => d.level === "error").map((d) => `error ${formatDiagnostic(d)}`),
+    ...r.plans.flatMap((p) => p.ops.filter((op) => op.provider === "monitoring").map((op) => `plan ${op.action} ${row(op)}: ${op.reason}`)),
+    ...r.applied.flatMap((a) => [
+      ...a.applied.map((op) => `applied ${op.action} ${row(op)}`),
+      ...a.failed.map((f) => `FAILED ${row(f.op)}: ${f.error}`),
+      ...a.skipped.filter((s) => s.op.action !== "report" || s.op.provider === "monitoring").map((s) => `skipped ${row(s.op)}: ${s.reason}`),
+    ]),
+    ...(r.trace ?? []).map((t) => `trace ${t}`),
+  ].map((line) => `diag: ${line.replace(/[\r\n\u2028\u2029]+/g, " ")}`);
+}
+
 const opLine = (op: PlanOp): string =>
   `| ${op.action} | ${op.provider} | ${op.kind} | \`${op.key}\` | ${op.droplet ?? ""} | ${op.reason.replace(/\|/g, "\\|")} |`;
 
