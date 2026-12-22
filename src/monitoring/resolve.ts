@@ -246,5 +246,16 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     else resolve(entry);
   }
   for (const entry of links) resolve(entry);
+
+  // Interim guard, until apply can retire an edge-only service from the Worker: a live service with no agent node
+  // would keep paging once opted out. Shadow stays allowed. The node stays resolved, so the plan never reads it as an
+  // opt-out; the error alone stops apply.
+  for (const entry of config.droplets) {
+    const node = nodes.get(entry.file.name);
+    if (!node || node.service !== node.node || node.mode !== "live") continue;
+    if ([...nodes.values()].some((n) => n.service === node.service && n.needsAgent)) continue;
+    diagnostics.push({ level: "error", code: "monitoring-live-edge-only", file: entry.source, droplet: node.node, path: "monitoring.mode",
+      message: "mode: live needs an agent node in the service: apply cannot yet retire an edge-only service from the Worker, so once opted out it would keep paging. Use mode: shadow" });
+  }
   return { nodes, diagnostics };
 }

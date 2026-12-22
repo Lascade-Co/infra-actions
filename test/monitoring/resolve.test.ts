@@ -293,6 +293,34 @@ describe("service membership", () => {
     rejected(cohort({ checks: { flapping: { enabled: false } } }), worker, "monitoring.checks.flapping");
   });
 
+  describe("interim guard: live needs an agent node in the service", () => {
+    const why = "mode: live needs an agent node in the service: apply cannot yet retire an edge-only service from the Worker, so once opted out it would keep paging. Use mode: shadow";
+    it("refuses a live edge-only service, in resolution and in check, and keeps the node resolved", () => {
+      const c = config({ profile: "web", mode: "live" });
+      const { nodes, diagnostics } = resolveMonitoring(c);
+      expect(errorsIn(diagnostics)).toEqual([{ level: "error", code: "monitoring-live-edge-only", file: `droplets/${shop}.yaml`, droplet: shop,
+        path: "monitoring.mode", message: why }]);
+      expect(nodes.get(shop)).toMatchObject({ mode: "live", needsAgent: false });
+      expect(errorsIn(checkConfig(c)).map((d) => [d.code, d.message])).toEqual([["monitoring-live-edge-only", why]]);
+    });
+    it("allows a shadow edge-only service", () => {
+      for (const input of ["web", { profile: "web", mode: "shadow" }] as const) {
+        const c = config(input);
+        expect(valid(c).nodes.get(shop)).toMatchObject({ mode: "shadow", needsAgent: false });
+        expect(errorsIn(checkConfig(c))).toEqual([]);
+      }
+    });
+    it("allows a live service with an agent node: a linked member's, or the root's own", () => {
+      const linked = cohort({ mode: "live" });
+      root(linked).monitoring = { profile: "web", mode: "live" };
+      expect(valid(linked).nodes.get(shop)).toMatchObject({ mode: "live", needsAgent: false });
+      expect(errorsIn(checkConfig(linked))).toEqual([]);
+      const own = config({ profile: "docker", mode: "live" });
+      expect(valid(own).nodes.get(shop)).toMatchObject({ mode: "live", needsAgent: true });
+      expect(errorsIn(checkConfig(own))).toEqual([]);
+    });
+  });
+
   it("rejects_bad_links", () => {
     rejected(cohort({ service: "brand.example.com" }), worker, "monitoring.service");
     rejected(cohort({ service: worker }), worker, "monitoring.service");

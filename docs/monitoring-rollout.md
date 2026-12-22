@@ -372,10 +372,15 @@ publication, privacy, rollback and the live paging tests all passed. An approval
 
    # droplets/service-a-worker.example.net.yaml (linked node)
    monitoring:
-     profile: web
+     profile: docker
      service: service-a.example.net
+     workloads: [service-a/tasks]
      mode: live
    ```
+
+   For now `mode: live` also needs at least one node in the service that runs an agent. Check and apply reject a
+   live service whose nodes are all edge-only (`monitoring-live-edge-only`): apply cannot yet retire an edge-only
+   service from the Worker, so once opted out it would keep paging. Such a service stays in `mode: shadow`.
 
    The description links the sign-off and the gate result, and lists every access grant the change adds, including
    indirect ones. A shared profile edit changes every node that uses the profile, so keep profile edits out of this
