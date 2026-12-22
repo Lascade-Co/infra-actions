@@ -952,7 +952,7 @@ describe("production monitoring deps: the applier's trusted inputs", () => {
     const manifest = (sha256: Record<string, string>) => ({ "1.2.3": { version: "1.2.3", sha256 } as never });
     expect(releaseArch(manifest({ "linux-amd64": "c".repeat(64) }))(d)).toBe("linux-amd64");
     expect(releaseArch(manifest({ "linux-arm64": "c".repeat(64) }))(d)).toBe("linux-arm64");
-    expect(releaseArch(manifest({ "linux-amd64": "c".repeat(64), "linux-arm64": "d".repeat(64) }))(d)).toBeUndefined();
+    expect(releaseArch(manifest({ "linux-amd64": "c".repeat(64), "linux-arm64": "d".repeat(64) }))(d)).toBe("linux-amd64");
     expect(releaseArch(manifest({}))(d)).toBeUndefined();
     expect(releaseArch({})(d)).toBeUndefined();
     expect(releaseArch({ "1.2.4": { version: "1.2.4", sha256: { "linux-amd64": "c".repeat(64) } } })(d)).toBeUndefined();

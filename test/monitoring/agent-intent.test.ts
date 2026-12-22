@@ -154,7 +154,10 @@ describe("approved agent intent", () => {
         case "denied": change.set(shop, { ...target, access: access.denied }); break;
         case "revoked": change.set(shop, { ...target, access: { ...access.both, block: "revoked" } }); break;
         case "missing architecture": change.set(shop, { ...target, arch: undefined }); break;
-        case "unreviewed architecture": change.set(shop, { ...target, arch: "linux-arm64" }); break;
+        case "unreviewed architecture":
+          for (const c of [f.base, f.head.config]) c!.agentReleases["1.2.3"] = { version: "1.2.3", sha256: { "linux-amd64": digest } };
+          change.set(shop, { ...target, arch: "linux-arm64" });
+          break;
         case "missing generation": change.set(shop, { ...target, credentialGeneration: undefined }); break;
         case "bad generation": change.set(shop, { ...target, credentialGeneration: -1 }); break;
         case "generation regression": entry.credentialGeneration = 1; break;
