@@ -897,6 +897,31 @@ access:
     expect(changesOf(await go(w, "check", head, head))).toEqual([]);
   });
 
+  it("a hostname that can't be detached keeps its login; the next merge leaves both, and the same apply run again finishes", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: TWO_HOSTS } });
+    const w = await settled(base);
+    let down = true;
+    w.workers.failWhen((c) => down && c.method === "DELETE");
+    const both = ["docs.example.com", "www.example.com"];
+
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(false);
+    expect(hostnames(w)).toEqual(both);
+    expect(workerLogins(w)).toContain(login("docs.example.com"));
+
+    // The next merge's base doesn't list the hostname any more, so nothing says it was the tool's to detach.
+    down = false;
+    const next = await go(w, "apply", head, head);
+    expect(reportPassed(next)).toBe(true);
+    expect(codes(next)).toEqual(["warning worker-login-kept"]);
+    expect(hostnames(w)).toEqual(both);
+    expect(workerLogins(w)).toContain(login("docs.example.com"));
+    expect(codes(await go(w, "drift", head, head))).toContain("warning worker-hostname-unlisted");
+
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    expect(hostnames(w)).toEqual(["www.example.com"]);
+    expect(workerLogins(w)).not.toContain(login("docs.example.com"));
+  });
+
   it("the droplet planner neither changes nor mentions a Worker login", async () => {
     const account = await readFile(join(EXAMPLE_DIR, "account.yaml"), "utf8");
     // The previews login lets staff in without the WARP session: what the WARP note is about.
