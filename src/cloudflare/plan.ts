@@ -135,7 +135,8 @@ export interface Cfg {
    * app): never a trusted row, never attached from. The reason names no value; the gate row as for unrecorded.
    */
   installerHeldRecords?: ReadonlyMap<string, { reason: string; gate?: InstallerAuthority; keep?: InstallerAuthority }>;
-  /** Why no new derived grant may be attached this run (an apply input is missing). Names only, never values. */
+  /** Why no new derived grant may be attached this run (the agent transport is closed in this build, or an apply input
+   * is missing). Names only, never values. */
   installerHold?: string;
   /**
    * Monitoring is on but the installer inventory could not be read (records, the account's policies or the state

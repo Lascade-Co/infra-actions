@@ -14,7 +14,7 @@ import { RunResults, type PlanOp, type RunContext, type RunMode } from "../../sr
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
-import { AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
+import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
 import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
@@ -951,6 +951,14 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
     for (const [value, on] of [["true", true], ["TRUE", false], ["1", false], ["true ", false], ["", false], [undefined, false]] as const) {
       const env: Record<string, string> = { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", ...(value === undefined ? {} : { MONITORING_AGENTS_ENABLED: value }) };
       expect([value, createProductionInstallerDeps(ctx("apply", gh.fetch), env).rolloutEnabled]).toEqual([value, on]);
+    }
+  });
+
+  it("carries this build's closed agent transport (AGENT_TRANSPORT_AVAILABLE), whatever the switch says", () => {
+    const gh = fakeGitHub({});
+    expect(AGENT_TRANSPORT_AVAILABLE).toBe(false);
+    for (const env of [{}, { MONITORING_AGENTS_ENABLED: "true" }, { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" }]) {
+      expect(createProductionInstallerDeps(ctx("apply", gh.fetch), env).transportAvailable).toBe(AGENT_TRANSPORT_AVAILABLE);
     }
   });
 

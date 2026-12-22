@@ -30,7 +30,7 @@ import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
 import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
 import { withVerifiedAgent } from "./download.js";
-import { BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type MonitoringDeps, type MonitoringInventory } from "./index.js";
+import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type MonitoringDeps, type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS, type Remote } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
 import { retainedOnly, type AgentAccess } from "./plan.js";
@@ -121,6 +121,8 @@ export interface ApplierSeams {
   uploader?: WorkerUploader;
   /** The SSH transport (default: createSshRemote). Given exactly the options production would use. */
   remote?: (options: SshRemoteOptions) => SshRemote;
+  /** Whether the agent transport is open (default: AGENT_TRANSPORT_AVAILABLE). Gates the removal's grant detach. */
+  transportAvailable?: boolean;
 }
 
 /**
@@ -256,14 +258,16 @@ function stateOpener(ctx: RunContext, token: string | undefined, writable: boole
 
 /**
  * The Cloudflare provider's installer grant inputs: Monitoring state (writable in apply only, so apply can record
- * the attachments it makes and the revocations it finds; read-only in check and drift) and the rollout approval,
- * exactly MONITORING_AGENTS_ENABLED === "true", read once here. Nothing is opened until the provider asks, which
- * it does only when monitoring is on.
+ * the attachments it makes and the revocations it finds; read-only in check and drift), the rollout approval,
+ * exactly MONITORING_AGENTS_ENABLED === "true", read once here, and whether this build has the agent transport
+ * (AGENT_TRANSPORT_AVAILABLE: while it is false every new grant is held). Nothing is opened until the provider asks,
+ * which it does only when monitoring is on.
  */
 export function createProductionInstallerDeps(ctx: RunContext, env: NodeJS.ProcessEnv = process.env): CloudflareInstallerDeps {
   const secrets = new Secrets(env);
   const token = secrets.has("INFRA_GH_TOKEN") ? secrets.require("INFRA_GH_TOKEN") : undefined;
-  return { rolloutEnabled: env["MONITORING_AGENTS_ENABLED"] === "true", state: stateOpener(ctx, token, ctx.mode === "apply"),
+  return { rolloutEnabled: env["MONITORING_AGENTS_ENABLED"] === "true", transportAvailable: AGENT_TRANSPORT_AVAILABLE,
+    state: stateOpener(ctx, token, ctx.mode === "apply"),
     ...(token ? {} : { missing: "INFRA_GH_TOKEN" }) };
 }
 
@@ -525,7 +529,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       worker,
       inventory: session.inventory,
       cleanup: removalCleanup({ credentials: store, deploy, committed: () => committedReceipts(s), held: holdOut,
-        serving: () => uploader.serving(), operator, rolloutEnabled: true,
+        serving: () => uploader.serving(), operator, rolloutEnabled: true, transportAvailable: seams.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE,
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
     return { deps, remote };
@@ -1011,6 +1015,8 @@ export interface RemovalCleanupOptions {
   operator: { origin: string; readToken: string; fetch: FetchFn };
   /** Exactly MONITORING_AGENTS_ENABLED === "true", read once for the run. The grant detach is gated by it too. */
   rolloutEnabled: boolean;
+  /** Exactly AGENT_TRANSPORT_AVAILABLE in production. Absent or false: the grant detach is held, never attempted. */
+  transportAvailable?: boolean;
   /** Monitoring state (writable) and the Cloudflare account, for the derived grant. */
   installer: {
     state: StateBranch;
@@ -1130,6 +1136,7 @@ export function removalCleanup(o: RemovalCleanupOptions): AgentApplyDeps["cleanu
     // 5. Only the derived grant, and only alone: next to an independent grant it is never touched (held as an overlap).
     if (operation !== "revoke") throw new Error("an independent grant overlaps the derived grant");
     if (!o.rolloutEnabled) throw new Error("the rollout switch is off");
+    if (o.transportAvailable !== true) throw new Error("the agent transport is not available in this build");
     const { state, cf, zoneNames } = o.installer;
     const principal = o.installer.principalId ? lc(o.installer.principalId) : undefined;
     const record = parseInstallerRecord(await state.read(installerFile(node)), node);

@@ -4,10 +4,13 @@ This runbook describes how one service moves from shadow monitoring to live pagi
 uptime monitors are finally retired. It is for the person running the rollout and for the reviewers of each per-service
 pull request.
 
-**Apply is live for agent changes, behind a switch.** Once the one-time bootstrap has run (see "Worker bootstrap") and
-the repository variable `MONITORING_AGENTS_ENABLED` is `true`, apply installs, upgrades and removes agents on opted-in
-nodes and deploys new monitoring Worker versions. With the switch off, every agent change is held. Live paging is still a
-separate, per-service decision (see "Cutover"). Changing a service's YAML alone never enables paging.
+**Agent changes wait for the agent transport, then for a switch.** This build has no agent transport: apply installs,
+upgrades and removes no agent, and it attaches or detaches no installer SSH grant, whatever the repository variable
+`MONITORING_AGENTS_ENABLED` says. The switch has no effect until the agent transport ships (PR 2 of the monitoring
+hookup); leave it unset until then. After that, once the one-time bootstrap has run (see "Worker bootstrap") and the
+switch is `true`, apply installs, upgrades and removes agents on opted-in nodes and deploys new monitoring Worker
+versions. With the switch off, every agent change is held. Live paging is still a separate, per-service decision (see
+"Cutover"). Changing a service's YAML alone never enables paging.
 
 Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
 `service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
@@ -127,7 +130,7 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
    `MONITORING_VERIFIERS`), copies the apply secrets, including `MONITORING_WORKER_TOKEN`, to the GitHub `production`
    environment through stdin, and creates the `monitoring-state` branch.
 4. If it stops part way, run it again with `--resume`. It reads the values back from Infisical and generates nothing new.
-5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. Then set the repository variable `MONITORING_AGENTS_ENABLED` to `true`, only when you want apply to start changing agents.
+5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. Leave the repository variable `MONITORING_AGENTS_ENABLED` unset until the agent transport ships (PR 2): before that it has no effect, and every agent change and installer grant stays held with "the agent transport is not available in this build". Once it has shipped, set the variable to `true` only when you want apply to start changing agents.
 
 The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
 secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,

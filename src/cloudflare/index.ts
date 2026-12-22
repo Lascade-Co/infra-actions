@@ -3,7 +3,7 @@
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
-import { monitoringRelevant } from "../monitoring/index.js";
+import { monitoringRelevant, TRANSPORT_CLOSED_HOLD } from "../monitoring/index.js";
 import { installerFile, parseInstallerRecord, putAttachedRecord, putRevokedRecord, readInstallerRecords, type InstallerRecord } from "../monitoring/installer-records.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import { StateBranchError, type StateBranch } from "../monitoring/state-branch.js";
@@ -87,6 +87,9 @@ export interface CloudflareInstallerDeps {
   state: () => Promise<StateBranch | undefined>;
   /** Exactly MONITORING_AGENTS_ENABLED === "true", read once per run. */
   rolloutEnabled: boolean;
+  /** Exactly AGENT_TRANSPORT_AVAILABLE in production (createProductionInstallerDeps). Absent or false: every new
+   * installer grant attach is held (TRANSPORT_CLOSED_HOLD), whatever the switch says. */
+  transportAvailable?: boolean;
   /** An input the state needs is absent (its name, e.g. INFRA_GH_TOKEN): the inventory is unread, never empty. */
   missing?: string;
 }
@@ -104,6 +107,8 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   const holds: string[] = [];
   const rollout = deps.rolloutEnabled;
   const held = (why: string) => ({ rollout, hold: [...holds, why].join("; ") });
+  // No grant for an agent this build cannot install: the switch alone never widens SSH access.
+  if (deps.transportAvailable !== true) holds.push(TRANSPORT_CLOSED_HOLD);
   if (ctx.mode === "apply" && !ctx.run) holds.push("no approved run (apply was not given the dispatched infra commit)");
   // Without the token the records are unknown, not absent: reading them as none could drop a recorded link.
   if (deps.missing) return held(`Monitoring state could not be read (${deps.missing} is not set)`);

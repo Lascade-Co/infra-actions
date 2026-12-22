@@ -47,6 +47,21 @@ export function monitoringRelevant(desired: DesiredState, review: readonly Monit
   return desired.droplets.some((d) => d.monitoring) || !!desired.account.monitoring || !!review?.some((d) => d.oldPin !== undefined);
 }
 
+/**
+ * Whether this build has the agent transport: the one source of truth for "transport closed". PR 2 (Task 9) flips it
+ * here when it ships the transport, and nowhere else. While it is false:
+ * - the monitoring module's apply refuses every op (AgentTransportDisabledError);
+ * - the Cloudflare provider holds every new installer grant attach (TRANSPORT_CLOSED_HOLD), whatever
+ *   MONITORING_AGENTS_ENABLED says (createProductionInstallerDeps passes it as CloudflareInstallerDeps.transportAvailable);
+ * - the applier's removal cleanup never detaches an installer grant (RemovalCleanupOptions.transportAvailable).
+ * People and group Access changes never depend on it.
+ */
+export const AGENT_TRANSPORT_AVAILABLE: boolean = false;
+
+/** Why every new installer grant is held while AGENT_TRANSPORT_AVAILABLE is false. Names the cause, never a value. */
+export const TRANSPORT_CLOSED_HOLD =
+  "the agent transport is not available in this build (MONITORING_AGENTS_ENABLED has no effect on installer grants until it ships)";
+
 export class AgentTransportDisabledError extends Error {
   constructor() {
     super("monitoring agent changes are disabled in this build: no agent transport exists, nothing was installed");
@@ -117,8 +132,10 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
     },
     diff: (desired, observed) => holdRows(planAgents(desired, observed), observed),
     async apply(ops: PlanOp[]): Promise<ApplyResult> {
-      if (ops.length) throw new AgentTransportDisabledError();
-      return { module: "monitoring", applied: [], failed: [], skipped: [] };
+      if (!ops.length) return { module: "monitoring", applied: [], failed: [], skipped: [] };
+      if (!AGENT_TRANSPORT_AVAILABLE) throw new AgentTransportDisabledError();
+      // Task 9 wires the applier here in the same change that opens the transport. Until then, never a silent success.
+      throw new Error("monitoring agent changes have no applier wired in this build; nothing was installed");
     },
   };
 }

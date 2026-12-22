@@ -917,7 +917,7 @@ async function removalRun(c: Client, world: ReturnType<typeof removalWorld>, h: 
     deploy: (config, committed) => h.deployer(sha2, session, committed, new Set(o.holdOut)).deployWorker(source, config),
     committed: () => committedReceipts(h.state), serving: () => h.uploader.serving(), held: new Set(o.holdOut),
     operator: { origin, readToken: read, fetch: h.fetch },
-    rolloutEnabled: o.rolloutAllowed ?? true, installer: { state: h.state, cf: h.cf, principalId: tokenId, zoneNames },
+    rolloutEnabled: o.rolloutAllowed ?? true, transportAvailable: true, installer: { state: h.state, cf: h.cf, principalId: tokenId, zoneNames },
     now: h.now, sleep: o.sleep ?? (async () => { for (const node of beating()) expect((await h.beat(node, world.tokenOf(node, 0))).status).toBe(200); }),
   });
   const verified = { ...cleanup, revokeNode: async (node: string, entry: ApplyEnrollment) => { await cleanup.revokeNode(node, entry); h.events.push(`verified ${node}`); } };
@@ -1403,7 +1403,7 @@ describe("the production applier", () => {
       const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
       const ctx: RunContext = { mode: "apply", account, secrets: new Secrets({}), fetch, allowWrites: true, now: () => new Date(now), sleep,
         run: { approvedSha, head: infra, base }, results };
-      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote });
+      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, transportAvailable: true });
       expect(deps.missing).toEqual([]);
       const desired = desiredOf(infra);
       // The same inputs, independently: the approved intent over the journal, the single credentialGenerations map

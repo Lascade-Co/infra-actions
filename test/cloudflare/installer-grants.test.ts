@@ -12,6 +12,7 @@ import { isChange, type ModulePlan, type PlanOp, type RunContext } from "../../s
 import { freezeOps } from "../../src/engine.js";
 import { deleteInstallerRecord, installerFile, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
+import { AGENT_TRANSPORT_AVAILABLE, TRANSPORT_CLOSED_HOLD } from "../../src/monitoring/index.js";
 import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
 import { freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
@@ -93,6 +94,9 @@ interface Opts {
   /** Opted-in nodes (monitoring intent and a derived grant). Default: A. */
   want?: string[];
   rollout?: boolean;
+  /** Whether the agent transport is open (CloudflareInstallerDeps.transportAvailable). Default true: these tests
+   * exercise the grant itself; this build ships it closed (AGENT_TRANSPORT_AVAILABLE). */
+  transport?: boolean;
   run?: boolean;
   state?: StateBranch | undefined;
   /** Whether the provider is given installer deps at all. */
@@ -115,7 +119,7 @@ async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {})
   }
   const ctx: RunContext = { ...testContext(f, acct, !o.check), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.run ?? true ? { run: approvedRun } : {}) };
   let stateCalls = 0;
-  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; },
+  const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, transportAvailable: o.transport ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; },
     ...(o.missing ? { missing: o.missing } : {}) };
   const provider = createCloudflareProvider(ctx, o.deps === false ? {} : { installer: deps });
   const observed: CloudflareObserved = await provider.observe(desired);
@@ -145,6 +149,41 @@ describe("installer grants: the rollout switch", () => {
     expect((await r.apply()).failed).toEqual([]);
     expect(linked(f)).toBe(false);
     expect(state.files.size).toBe(0);
+  });
+
+  it("switch on but the agent transport closed (this build): no attach, no record write, the grant held with the cause named", async () => {
+    expect(AGENT_TRANSPORT_AVAILABLE).toBe(false);
+    for (const check of [false, true]) {
+      const f = fake();
+      const state = new MemState();
+      expect((await (await run(f, state, { want: [] })).apply()).failed).toEqual([]);
+      const before = state.commits;
+      const r = await run(f, state, { transport: false, check });
+      expect(JSON.stringify(r.plan.ops)).not.toContain(POLICY);
+      expect(r.ready.filter((op) => op.ids?.["installerAttach"])).toEqual([]);
+      expect(notes(r.plan)).toContain(`SSH: add ${INSTALLER_TOKEN} (needed by monitoring): held: ${TRANSPORT_CLOSED_HOLD}`);
+      expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+      if (!check) expect((await r.apply()).failed).toEqual([]);
+      expect(linked(f)).toBe(false);
+      expect(state.commits).toBe(before);
+      expect(state.files.size).toBe(0);
+    }
+  });
+
+  it("the transport closed never blocks people changes or a recorded attachment: they proceed as with it open", async () => {
+    const { f, state } = await attached();
+    const files = structuredClone([...state.files]);
+    f.ssh[A] = ["dev@example.com"]; // admins removed: a revocation of people's access
+    const closed = await run(f, state, { transport: false });
+    const open = await run(f, state);
+    expect(ssh(closed.ready)).toHaveLength(1);
+    expect(ssh(closed.ready)).toEqual(ssh(open.ready));
+    expect((await closed.apply()).failed).toEqual([]);
+    const policies = JSON.stringify(live(f).policies);
+    expect(policies).toContain("dev@example.com");
+    expect(policies).not.toContain("admin@example.com");
+    expect(linked(f)).toBe(true);
+    expect([...state.files]).toEqual(files);
   });
 
   it.each([
@@ -581,10 +620,10 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
   const errors = (p: ModulePlan) => p.diagnostics.filter((d) => d.level === "error");
   const never = async (): Promise<never> => { throw new Error("not this step"); };
   /** The production grant step, over the fake account through the real Cloudflare client. */
-  function grantStep(f: FakeCloudflare, state: MemState, rolloutEnabled = true) {
+  function grantStep(f: FakeCloudflare, state: MemState, rolloutEnabled = true, transportAvailable = true) {
     const cf = cloudflareClient(testContext(f, account()));
     const cleanup = removalCleanup({ credentials: { revokeFirst: never }, deploy: never, committed: never, serving: never, held: new Set(),
-      operator: { origin: "https://operator.example.test", readToken: "r", fetch: never }, rolloutEnabled,
+      operator: { origin: "https://operator.example.test", readToken: "r", fetch: never }, rolloutEnabled, transportAvailable,
       installer: { state, cf, principalId: INSTALLER, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
     const access = async (want: string[] = []) => {
       const desired = (await run(f, state, { want })).desired;
@@ -648,11 +687,15 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(await access([A])).toBeUndefined();
   });
 
-  it("refuses the grant write when the switch is off, access changed since the recheck, or an independent grant overlaps", async () => {
+  it("refuses the grant write when the switch is off, the agent transport is closed, access changed since the recheck, or an independent grant overlaps", async () => {
     const { f, state } = await attached();
     const { access } = grantStep(f, state);
     const seen = (await access())!;
     await expect(grantStep(f, state, false).cleanup.reconcileDerived(A, seen, "revoke")).rejects.toThrow(/switch/);
+    // The agent transport closed (this build): never a detaching mark or a detach.
+    const commits = state.commits;
+    await expect(grantStep(f, state, true, false).cleanup.reconcileDerived(A, seen, "revoke")).rejects.toThrow(/agent transport/);
+    expect(state.commits).toBe(commits);
     await expect(grantStep(f, state).cleanup.reconcileDerived(A, seen, "detach")).rejects.toThrow(/independent/);
     await expect(grantStep(f, state).cleanup.reconcileDerived(A, { ...seen, revision: "0".repeat(64) }, "revoke")).rejects.toThrow(/changed/);
     expect(linked(f)).toBe(true);
