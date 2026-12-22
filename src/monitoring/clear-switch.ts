@@ -39,7 +39,7 @@ export async function clearStuckSwitch(o: {
   node: string;
   session: {
     observed: ReadonlyMap<string, ApplyEnrollment>;
-    journal: { pending(): Promise<PendingActivation[]> };
+    journal: { pending(): Promise<readonly PendingActivation[]> };
     clearSwitch(input: SwitchClearance): Promise<"cleared" | "not-cleared" | "unknown">;
   };
   /** The node's own status over the installer's SSH transport. */
