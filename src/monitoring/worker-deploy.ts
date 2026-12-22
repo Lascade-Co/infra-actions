@@ -443,19 +443,28 @@ class Deployment {
   private recoverActivations(pending: readonly PendingActivation[]): PendingActivation[] {
     const settled: PendingActivation[] = [];
     const seen = new Set<string>();
+    const proposed = new Set(names(this.desired));
     for (const intent of pending) {
       const { service, generation: target, previous } = intent;
+      if (seen.has(service)) fail("verification");
+      seen.add(service);
       const status = this.statuses.get(service);
       const slots = this.current.config.services.filter((s) => s.service === service);
       const entry = slots.find((s) => s.generation === target);
       const predecessor = slots.find((s) => s.generation !== target);
-      if (seen.has(service) || !status || !entry || !sha.test(intent.approvedSha) || status.highWater !== target ||
-          intent.hash !== slotHash(this.current, service, target) || (predecessor?.generation ?? null) !== previous ||
-          intent.previousHash !== slotHash(this.current, service, previous)) fail("verification");
-      seen.add(service);
-      const active = status.activeHash === intent.hash;
-      if (!active && status.activeHash !== intent.previousHash) fail("verification");
-      if (status.candidate && status.candidate.hash !== intent.hash) fail("verification");
+      // A row inconsistent with what the Worker serves is contained to its service when the proposal leaves it out:
+      // nothing of it is touched (its slots and verifiers are carried) and its row stays. Asked to change it, stop.
+      const inconsistent = !status || !entry || !sha.test(intent.approvedSha) || status.highWater !== target ||
+        intent.hash !== slotHash(this.current, service, target) || (predecessor?.generation ?? null) !== previous ||
+        intent.previousHash !== slotHash(this.current, service, previous) ||
+        (status.activeHash !== intent.hash && status.activeHash !== intent.previousHash) ||
+        (!!status.candidate && status.candidate.hash !== intent.hash);
+      if (inconsistent) {
+        if (proposed.has(service)) fail("verification");
+        this.rollouts.set(service, { service, generation: target, state: "activation-pending", failure: "verification", cohort: [], heldOut: [] });
+        continue;
+      }
+      const active = status!.activeHash === intent.hash;
       if (!status.candidate && (!active || this.committed.get(service) === intent.hash)) {
         // The restore or the inventory transaction finished before the previous process exited. A restored row is
         // reported as such: the reviewed slot does not serve.
@@ -493,7 +502,6 @@ class Deployment {
     // the proposal leaves out (the caller holds it) is carried byte for byte, its slots and verifiers, while the others
     // deploy; asked to change it, the whole deployment stops.
     const unresolved = [...this.recovery.values()].filter((c) => c.rollout.state === "activation-pending" && !this.resends.includes(c));
-    const proposed = new Set(names(this.desired));
     if (unresolved.some((c) => proposed.has(c.entry.service))) fail("activation-pending");
     return settled;
   }

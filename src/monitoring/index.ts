@@ -202,7 +202,7 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
 function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: ReadonlySet<string>, switched?: ReadonlySet<string>,
   resumed = false): "done" | { held: string } | { error: string } {
   const rollout = pass?.services.get(service);
-  const detail = pass?.notes?.get(service) ?? pass?.reason ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
+  const detail = pass?.notes?.get(service) ?? pass?.reason ?? rollout?.failure ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
   if (pending.has(service)) {
     return { error: `activation pending: still unresolved after this run (${detail}); see the runbook's "If an agent rollout stops midway"` };
   }

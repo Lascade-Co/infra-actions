@@ -1338,6 +1338,24 @@ describe("deployment recovery", () => {
       expect(fake.pending.size).toBe(0);
     });
 
+    it("contains a pending row inconsistent with the serving Worker to its service when the proposal leaves it out", async () => {
+      fake.seed(empty());
+      await timedOut(edge, []);
+      fake.closingOut = 0;
+      const row = fake.pending.get(blog)!;
+      fake.pending.set(blog, { ...row, hash: "e".repeat(64) }); // Not the slot the Worker serves or holds.
+      const before = fake.config().services.filter((s) => s.service === blog);
+      const shopOnly = { ...empty(), services: next().services.filter((s) => s.service === shop) };
+      const contained = await deploy(shopOnly, { sleep: async (ms) => { fake.now += ms; } });
+      expect(contained.outcome).toBe("deployed");
+      expect(contained.services.get(blog)).toMatchObject({ state: "activation-pending", failure: "verification" });
+      expect(contained.services.get(shop)).toMatchObject({ state: "prepared" });
+      expect(fake.config().services.filter((s) => s.service === blog)).toEqual(before);
+      expect(fake.pending.get(blog)).toMatchObject({ hash: "e".repeat(64) });
+      // Asked to change that service, the whole pass still stops.
+      expect(await deploy(edge(), { sleep: async (ms) => { fake.now += ms; } })).toMatchObject({ outcome: "failed", reason: "verification" });
+    });
+
     it("never resends for a service held out after the timeout", async () => {
       fake.seed(empty());
       const sent = await timedOut(edge, []);
