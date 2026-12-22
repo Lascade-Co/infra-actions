@@ -2,6 +2,7 @@
 import monitoringSchema from "../../schema/monitoring.schema.json" with { type: "json" };
 import eventSchema from "../../schema/monitoring-event.schema.json" with { type: "json" };
 import type { Diagnostic, Level } from "../core/diagnostics.js";
+import type { DesiredState } from "../core/desired.js";
 import type { AccountConfig, DropletEntry, DropletFile, InfraConfig } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
 import { validate, validateMonitoringSettings } from "../core/schema.js";
@@ -15,6 +16,17 @@ export function monitoringWorkerOrigin(account: AccountConfig): string | undefin
   const hostname = account.monitoring?.worker?.hostname;
   return hostname === undefined ? undefined : `https://${hostname}`;
 }
+
+/** The monitoring Worker's name in Cloudflare. */
+export const MONITORING_WORKER = "monitoring-worker";
+
+/**
+ * The hostnames the Worker files claim, the monitoring Worker's own file left out: the operator
+ * credentials must never be sent to a name that another Worker serves.
+ */
+export const otherWorkerHostnames = (desired: DesiredState): string[] =>
+  desired.workers.filter((w) => w.name !== MONITORING_WORKER).flatMap((w) => w.hosts.map((h) => h.hostname));
+
 const monitoringDomain = new RegExp(monitoringSchema.definitions.domain.pattern);
 const maxHosts = eventSchema.definitions.edge.properties.hosts.maxItems;
 

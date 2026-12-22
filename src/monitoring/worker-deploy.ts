@@ -8,6 +8,7 @@ import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
+import { otherWorkerHostnames } from "./resolve.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
   HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
@@ -186,6 +187,7 @@ export function rolloutInputs(desired: DesiredState, observed: Pick<AgentObserve
       if (name) declaredHostnames.add(name);
     }
   }
+  for (const name of otherWorkerHostnames(desired)) declaredHostnames.add(name);
   return { credentialGenerations, holdOut, declaredHostnames };
 }
 

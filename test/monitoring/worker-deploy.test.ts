@@ -1,4 +1,6 @@
 // Synthetic data only: an in-memory operator Worker and uploader; no network, wrangler or secrets.
+import { WORKER_SCRIPT } from "../../src/monitoring/bootstrap.js";
+import { MONITORING_WORKER } from "../../src/monitoring/resolve.js";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1591,6 +1593,12 @@ describe("deployment recovery", () => {
     desired.droplets[0]!.spec.allow.tunnel.push({ route: "operator.example.net", who: [], port: { from: 443, to: 443, protocol: "tcp", raw: "443" } });
     const { declaredHostnames } = rolloutInputs(desired, { inventory });
     expect(declaredHostnames.has("ssh-shop.example.com")).toBe(true);
+    // A hostname of another Worker's file is declared too; the monitoring Worker's own file may list its endpoint.
+    const claimed = (name: string) => rolloutInputs({ ...desired, droplets: [], workers: [{ name, source: `workers/${name}.yaml`, frozen: false,
+      hosts: [{ hostname: "operator.example.net", zone: "example.net", access: [] }] }] }, { inventory }).declaredHostnames;
+    expect(await errorCode(deploy(next(), { declaredHostnames: claimed("site-web") }))).toBe("origin");
+    expect(WORKER_SCRIPT).toBe(MONITORING_WORKER);
+    expect(claimed(MONITORING_WORKER).has("operator.example.net")).toBe(false);
     expect(await errorCode(deploy(next(), { declaredHostnames }))).toBe("origin");
     expect(await errorCode(deploy(next(), { mode: "check" as "apply" }))).toBe("mode");
     expect(fake.requests).toHaveLength(0);
