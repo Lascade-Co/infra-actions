@@ -14,7 +14,7 @@
 //   revocation. Any other record is held, never attached from, adopted or marked revoked. A detaching record (attached:false, the removal's write-ahead mark) only
 //   ever moves toward detach and completion: it is held too, never attached from.
 import { createHash } from "node:crypto";
-import type { DesiredDroplet } from "../core/desired.js";
+import { optedOut, type DesiredDroplet } from "../core/desired.js";
 import { flattenName } from "../core/naming.js";
 import { canonicalJson } from "../monitoring/canonical-json.js";
 import type { InstallerRecord } from "../monitoring/installer-records.js";
@@ -158,7 +158,7 @@ export function installerView(i: InstallerInputs): InstallerView {
     // The removal's own detach on an opted-out node whose app is gone altogether: no attachment can remain and
     // nothing gates or quarantines the hostname, so the record is not held (its completion deletes it). A re-opt-in
     // still holds it until then.
-    if (!r.attached && !(d?.monitoring || d?.derivedInstaller) && bareHost(i.apps, host, r.appId)) continue;
+    if (!r.attached && optedOut(d) && bareHost(i.apps, host, r.appId)) continue;
     const why = !r.attached ? "detaching" as const
       : r.policyId !== view.policyId || apps.length !== 1 || apps[0]!.id !== r.appId ? "mismatch" as const : undefined;
     // Checked before revocation: a record that does not match is held as it is, never marked revoked.
@@ -238,7 +238,8 @@ export const INSTALLER_HOLDS = {
  * The monitoring module's view of one node's installer access, from the same classification: the access entry
  * (undefined: unknown) and a hold. A held node keeps its existing Worker entry as is (planAgents).
  *
- * `droplets` (the approved head) tells which nodes still want monitoring. Without it every node counts as wanted.
+ * `droplets` (the approved head) tells which nodes still want an agent (not optedOut, the definition monitoring uses
+ * too: an edge-only node no longer wants one). Without it every node counts as wanted.
  * A node that no longer wants it is being removed, and its removal must be able to finish:
  * - a detaching record (the removal's own write-ahead mark): the link still there, exactly the installer policy alone on
  *   the record's app, is derived access, so the removal detaches it again; the link affirmatively gone is no derived
@@ -256,7 +257,8 @@ export function installerAccess(view: InstallerView, i: Pick<InstallerInputs, "a
   const apps = host ? hostApps(i.apps, host) : [];
   const independent = !!principal && independentOn(apps, principal);
   const d = i.droplets?.find((x) => x.name === node);
-  const wanted = !i.droplets || !!(d?.monitoring || d?.derivedInstaller);
+  // The shared opt-out definition (an edge-only node no longer wants an agent): its removal must be able to finish.
+  const wanted = !i.droplets || !optedOut(d);
   // No app of any kind on the hostname, in a complete read: nothing can grant access there.
   const bare = !!host && bareHost(i.apps, host);
   if (view.revoked.has(node)) return { access: { derived: false, independent, block: "revoked" }, hold: INSTALLER_HOLDS.revoked };

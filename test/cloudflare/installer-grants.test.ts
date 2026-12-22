@@ -6,7 +6,7 @@ import { ATTACH_UNCONFIRMED, ATTACH_UNRECORDED } from "../../src/cloudflare/appl
 import { cloudflareClient, createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
 import { INSTALLER_HOLDS, installerAccess, installerView, RECORD_HOLDS } from "../../src/cloudflare/installer-inventory.js";
 import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
-import type { DesiredState } from "../../src/core/desired.js";
+import { optedOut, type DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, InfraConfig } from "../../src/core/model.js";
 import { isChange, type ModulePlan, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { freezeOps } from "../../src/engine.js";
@@ -106,6 +106,8 @@ interface Opts {
   missing?: string;
   /** A check run (read-only, no writes) instead of an apply. */
   check?: boolean;
+  /** Edge-only nodes: monitoring on, no agent (so no derived grant). */
+  edge?: string[];
 }
 
 /** Observe, plan (frozen as the engine does) and, on request, apply through the production provider. */
@@ -113,6 +115,11 @@ async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {})
   const acct = account(o.fleet ?? true);
   const desired: DesiredState = desiredFor(f, acct);
   for (const d of desired.droplets) {
+    if (o.edge?.includes(d.name)) {
+      d.derivedInstaller = false;
+      d.monitoring = { needsAgent: false } as NonNullable<typeof d.monitoring>;
+      continue;
+    }
     if (!(o.want ?? [A]).includes(d.name)) continue;
     d.derivedInstaller = true;
     d.monitoring = {} as NonNullable<typeof d.monitoring>;
@@ -576,6 +583,41 @@ describe("installer grants: an unrecorded link never blocks people changes", () 
     expect((await r.apply()).failed).toEqual([]);
     expect(JSON.stringify(live(f).policies)).toContain("admin@example.com");
     expect(state.files.size).toBe(0);
+  });
+});
+
+describe("installer grants: one opted-out definition (an agent node switched to edge-only)", () => {
+  /** A's installer access as the monitoring module reads it, for A opted out entirely and for A switched to edge-only. */
+  async function both(f: FakeCloudflare, state: MemState) {
+    const out: unknown[] = [];
+    for (const o of [{ want: [] }, { want: [], edge: [A] }] as Opts[]) {
+      const r = await run(f, state, o);
+      const view = r.observed.installer!.view!;
+      expect(optedOut(r.desired.droplets.find((d) => d.name === A))).toBe(true);
+      out.push({ held: view.heldRecords.has(A), access: installerAccess(view, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"], droplets: r.desired.droplets }, A) });
+    }
+    expect(out[1]).toEqual(out[0]);
+    return out[0];
+  }
+
+  it("an edge-only node no longer wants an agent: its removal can detach, complete and release its record like any opt-out", async () => {
+    const { f, state } = await attached();
+    // The removal's write-ahead mark, link still there: derived access, so the removal detaches it again.
+    await state.transaction((tx) => putDetachingRecord(tx, A));
+    expect(await both(f, state)).toEqual({ held: true, access: { access: { derived: true, independent: false } } });
+    // The detach landed: no derived access, so the removal completes.
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    expect(await both(f, state)).toEqual({ held: true, access: { access: { derived: false, independent: false } } });
+    // The app is gone altogether: the detaching record is released, nothing is held.
+    f.apps = f.apps.filter((a) => a.domain !== SSH_A);
+    expect(await both(f, state)).toEqual({ held: false, access: { access: { derived: false, independent: false } } });
+  });
+
+  it("the definition: a node opts out when it has no monitoring or monitoring without an agent", () => {
+    expect(optedOut(undefined)).toBe(true);
+    expect(optedOut({ name: A } as DesiredState["droplets"][number])).toBe(true);
+    expect(optedOut({ name: A, monitoring: { needsAgent: false }, derivedInstaller: false } as unknown as DesiredState["droplets"][number])).toBe(true);
+    expect(optedOut({ name: A, monitoring: { needsAgent: true }, derivedInstaller: true } as unknown as DesiredState["droplets"][number])).toBe(false);
   });
 });
 

@@ -19,7 +19,7 @@ import { cloudflareClient, type CloudflareInstallerDeps } from "../cloudflare/in
 import { detachedAppBody, installerPolicyShape } from "../cloudflare/installer-access.js";
 import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost } from "../cloudflare/installer-inventory.js";
 import type { AccessApp } from "../cloudflare/types.js";
-import type { DesiredDroplet, DesiredState } from "../core/desired.js";
+import { optedOut, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
 import { Secrets } from "../core/secrets.js";
@@ -358,8 +358,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       if (a.access) access.set(node, a.access);
       // An emergency revocation on an opted-out node is not a hold: its removal is cut off at the Worker (no route
       // needed), then stops for a person (its access block says so). On an opted-in node it holds as before.
-      const optedOut = !desired.droplets.find((d) => d.name === node)?.monitoring?.needsAgent;
-      if (a.hold && !(a.access?.block === "revoked" && optedOut)) hold(node, a.hold);
+      if (a.hold && !(a.access?.block === "revoked" && optedOut(desired.droplets.find((d) => d.name === node)))) hold(node, a.hold);
     }
     return access;
   }
