@@ -1799,7 +1799,8 @@ describe("the production applier", () => {
         expect(r.ready).toEqual([]);
         const rows = r.plan.ops.filter((op) => op.kind === "agent-installation");
         expect(rows.map((op) => [op.key, op.action, op.heldAction])).toEqual([[shop, "report", "create"], [W1, "report", undefined]]);
-        expect(rows[0]!.reason).toMatch(/^held: its service's cohort is held by the approved agent plan: would install/);
+        // The sibling's row names the held node and its reason (Minor 6a), even though W1 has no planned op.
+        expect(rows[0]!.reason).toMatch(new RegExp(`^held: its service's cohort is held by the approved agent plan: ${W1.replace(/\./g, "\\.")} is held \\(.+\\): would install`));
         expect(r.result).toBeUndefined();
         expect(h.events).toEqual([]);
         expect([...h.state.files]).toEqual(files);

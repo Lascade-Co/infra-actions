@@ -248,8 +248,11 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
     if ("held" in gate) return gate.held;
     if (gate.ops.has(name)) return undefined;
     const service = byName.get(name)?.monitoring?.service ?? inventory?.get(name)?.service;
+    // A sibling names each held node of its service (with its reason), even one with no change of its own.
+    const by = service ? [...gate.holds].filter(([n]) => n !== name &&
+      (byName.get(n)?.monitoring?.service ?? inventory?.get(n)?.service) === service).map(([n, w]) => `${n} is held (${w})`) : [];
     const why = gate.holds.get(name) ?? (service && gate.heldServices.has(service)
-      ? "its service's cohort is held by the approved agent plan" : "not a change in the approved agent plan");
+      ? `its service's cohort is held by the approved agent plan${by.length ? `: ${by.join("; ")}` : ""}` : "not a change in the approved agent plan");
     const pending = (after as { grant?: unknown } | null)?.grant === true;
     return `held: ${why}${pending ? `; ${GRANT_PENDING}` : ""}`;
   };
