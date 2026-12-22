@@ -200,7 +200,11 @@ case $scenario in
     run rollback; expect ok; old_pair; retained ;;
   disable)
     recordings; run rollback; expect disabled; retained
-    [ -f "$config" ] && [ -f "$creds" ] && [ -f "$verdir/1.0.0/infra-agent" ] && [ ! -f "$main.active" ] && [ ! -f "$helper.active" ] || fail 'disable did not only stop units' ;;
+    [ -f "$config" ] && [ -f "$creds" ] && [ -f "$verdir/1.0.0/infra-agent" ] && [ ! -f "$main.active" ] && [ ! -f "$helper.active" ] || fail 'disable did not only stop units'
+    # What the next apply does after a first install whose service did not activate: the same pair again, over what was kept.
+    run status; expect not-ready
+    run install; expect ok; old_pair; retained
+    grep -q "^IAR-SWITCH [0-9]* 1.0.0 $old_hash boot-" reply || fail 'install after a disable did not prove the actual switch' ;;
   unsafe-ready)
     grep -q unprivileged /tmp/read-check || fail 'readiness not read as agent'
     mv "$ready" /run/test/real-ready
