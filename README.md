@@ -378,7 +378,7 @@ Logins are made before the hostname is attached, and a hostname is detached befo
 
 A pull request that causes more detaches and login deletions, counted together, than `cloudflare.guards.max_worker_deletes` (default 5) fails with `worker-delete-guard`. Every login counts, one per hostname and path: removing one hostname with five path logins is six. Retiring a Worker counts its `workers.dev` login too. Raise the guard first for a larger removal. Leftover logins that the pull request didn't cause never fail it: when they would go over the limit they are kept and reported (warning `worker-leftover-logins`).
 
-A detach or a move between Workers that failed is not tried again by later merges: their base no longer lists the hostname under the Worker it was on. Until it is done the hostname stays where it is with its login. To finish it:
+A detach or a move between Workers that failed, or that was skipped because an earlier module failed, is not tried again by later merges: their base no longer lists the hostname under the Worker it was on. Until it is done the hostname stays where it is with its login. To finish it:
 
 - if nothing else was merged since, re-run the failed `apply` run before merging anything;
 - otherwise start `apply.yml` by hand on `main`, with `sha` = the current head of infra's `main` (it accepts no other) and `before` = the commit `main` was at before the merge that removed or moved the hostname. That older base also makes everything merged since count as new, so a problem that is only a warning by now can be an error in that run;
