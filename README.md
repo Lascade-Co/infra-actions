@@ -331,7 +331,7 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
 
   It holds no secrets.
 
-No droplet file may use the UI hostname (`infra.<main zone>`). The Infra UI's Access app and CNAME already hold it, and the PR check's hostname-taken rule rejects a droplet file that names it.
+No droplet file may use the UI hostname (`infra.<main zone>`). The Infra UI's Access app and DNS record already hold it, and the PR check's hostname-taken rule rejects a droplet file that names it.
 
 Every schema key carries a `description`, and each multi-value enum an `x-enum-descriptions` map with per-value help; the staff UI shows both.
 
@@ -346,7 +346,7 @@ See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 | `apply.yml` | `repository_dispatch` `infra-apply` (`sha`, `before`) from infra's `dispatch-apply`, or by hand | first (after the seal step) fails unless the repository variable `INFRA_APPLY_ENABLED` is `true` (see "Switch-over"); the commit must be the **head** of infra's `main` (checked before the fetch and again right before the apply, so a stale or out-of-order dispatch applies nothing); `validate --notify apply` with only the Telegram token and chat, then `apply --base <before>`. One concurrency group `infra-apply`, never cancelled. Telegram summary from the tool. Then "Refresh the Infra UI" (below). |
 | `drift.yml` | daily 03:30 UTC, or by hand | ends early with a success while infra's `main` has no `account.yaml` (the message is in the sealed log at https://ci.lascade.com/?repo=infra-actions); otherwise `validate --notify drift` with only the Telegram token and chat, then `drift` on infra's `main`. Telegram summary from the tool. Then "Refresh the Infra UI" (below). |
 
-**Refresh the Infra UI.** After the apply or drift step, a step runs `.github/scripts/ui-deploy-hook.sh` with the optional repository secret `UI_DEPLOY_HOOK`, the Cloudflare Pages deploy hook URL of the Infra UI's production branch, so the UI rebuilds with the fresh snapshot. With no secret it does nothing. It never fails the job and never prints the URL. In `apply.yml` it runs whenever the infra commit was fetched, even if the apply did not pass; in `drift.yml`, whenever the head check said ready.
+**Refresh the Infra UI.** After the apply or drift step, a step runs `.github/scripts/ui-deploy-hook.sh` with the optional repository secret `UI_DEPLOY_HOOK`, the Cloudflare Workers Builds deploy hook URL of the Infra UI's `main` branch, so the UI rebuilds with the fresh snapshot. With no secret it does nothing. It never fails the job and never prints the URL. In `apply.yml` it runs whenever the infra commit was fetched, even if the apply did not pass; in `drift.yml`, whenever the head check said ready.
 
 **One-time setup of the snapshot branch** (admins, once, from a clone of `infra`; the contents API can't create a branch). Until it exists the write warns `snapshot-not-written`:
 
@@ -384,7 +384,7 @@ Rules kept by all of them (decision 7):
 
 ## Infra UI
 
-[`ui/`](ui/) is a staff web page on Cloudflare Pages, behind Access. It reads the `infra` files and the droplet snapshot at build time and runs the tool's loader and checks in the browser. It shows the map, droplets, profiles and account, and sends changes as GitHub links, one file per pull request. It makes no third-party requests. `apply.yml` and `drift.yml` rebuild it through the `UI_DEPLOY_HOOK` secret. Setup, the Access apps and the go-live gate are in [`ui/README.md`](ui/README.md).
+[`ui/`](ui/) is a staff web page on a Cloudflare Worker (static assets only), behind Access. It reads the `infra` files and the droplet snapshot at build time and runs the tool's loader and checks in the browser. It shows the map, droplets, profiles and account, and sends changes as GitHub links, one file per pull request. It makes no third-party requests. `apply.yml` and `drift.yml` rebuild it through the `UI_DEPLOY_HOOK` secret. Setup and the go-live gate are in [`ui/README.md`](ui/README.md), and its ["Hostname and login"](ui/README.md#hostname-and-login) section covers the login.
 
 ## Run it locally
 

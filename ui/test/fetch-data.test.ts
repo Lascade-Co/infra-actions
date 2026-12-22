@@ -9,7 +9,7 @@ import { buildData, run, summaryLine } from "../scripts/fetch-data.ts";
 
 const examples = join(dirname(fileURLToPath(import.meta.url)), "../../examples/infra");
 const token = "tok-123";
-const env = { CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" };
+const env = { WORKERS_CI_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" };
 const snapshot = { version: 1, generated_at: "2026-01-01T00:00:00Z", droplets: [{ name: "a.example.com" }] };
 
 let tmp: string;
@@ -85,7 +85,7 @@ const withAccount = (yaml: string) => rawTar([["org-infra-abc123/account.yaml", 
 describe("buildData", () => {
   it("uses examples off main", async () => {
     const f = vi.fn();
-    const d = await buildData({ ...env, CF_PAGES_BRANCH: "preview-x" }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ ...env, WORKERS_CI_BRANCH: "preview-x" }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(d.commit).toBeNull();
     expect(Object.keys(d.files)).toContain("account.yaml");
@@ -93,9 +93,16 @@ describe("buildData", () => {
     expect(f).not.toHaveBeenCalled();
   });
 
+  it("uses examples when only CF_PAGES_BRANCH says main", async () => {
+    const f = vi.fn();
+    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    expect(d.source).toBe("examples");
+    expect(f).not.toHaveBeenCalled();
+  });
+
   it("uses examples without token", async () => {
     const f = vi.fn();
-    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
@@ -103,7 +110,7 @@ describe("buildData", () => {
 
   it("uses examples without INFRA_REPO", async () => {
     const f = vi.fn();
-    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_DATA_TOKEN: token }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();

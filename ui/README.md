@@ -12,7 +12,7 @@ npm test
 npm run typecheck
 ```
 
-Locally there is no `CF_PAGES_BRANCH`, so the page shows `examples/infra` and a visible "examples" badge.
+Locally there is no `WORKERS_CI_BRANCH`, so the page shows `examples/infra` and a visible "examples" badge.
 
 Adding a dependency to `ui/` needs `npm install --before=2026-11-17`: npm 10.9.3 crashes on an unpublished vitest peer. `npm ci` is unaffected.
 
@@ -20,48 +20,52 @@ Adding a dependency to `ui/` needs `npm install --before=2026-11-17`: npm 10.9.3
 
 `scripts/fetch-data.ts` runs before `dev`, `build` and `typecheck` and writes `src/generated/data.json`. It uses real data only when all of these hold:
 
-- `CF_PAGES_BRANCH` is `main`
+- `WORKERS_CI_BRANCH` is `main`
 - `INFRA_DATA_TOKEN` is set
 - `INFRA_REPO` is set (`owner/infra`)
 
 Otherwise it reads `examples/infra` and the page shows the "examples" badge. With real data it fetches the head commit of `main` (sha and date), then the `infra` tarball at that commit, so the files and the commit always match, and `snapshot.json` from the branch named by `github.snapshot_branch` in `account.yaml` (default `snapshot`), through the GitHub contents API. Only a 404 on the snapshot is tolerated (the map then falls back to the files). As in the tool's loader, a link or a file over 256 KiB in `account.yaml`, `droplets/` or `profiles/` fails the build. Any other failure fails the build too, with a message naming the step. The build logs counts only.
 
-## The Pages project (owner's setup)
+## The Worker (owner's setup)
 
-Cloudflare Pages, Git integration on `infra-actions`:
+The page is served by a Cloudflare Worker named `infra-ui` that has static assets only (`wrangler.jsonc`), built by Workers Builds with `infra-actions` connected:
 
 | Setting | Value |
 |---|---|
 | Production branch | `main` |
 | Root directory | `ui` |
 | Build command | `npm ci --prefix .. && npm ci && npm run build` |
-| Build output directory | `dist` |
+| Deploy command | `npx wrangler@4 deploy` |
+| Build variable `NODE_VERSION` | `22` |
 | Build watch paths | `ui/**`, `src/**`, `schema/**`, `examples/**`, `package.json`, `package-lock.json` |
-| `NODE_VERSION` | `22` |
+| Preview (non-production branch) builds | off |
+
+Non-production branch builds stay off. Before anyone turns them on, check that they cannot read `INFRA_DATA_TOKEN`.
 
 The build command installs the root dependencies first because `ui/` resolves `ajv` and `yaml` from the repo-root `node_modules`.
 
-### Environment variables
+### Build variables
 
-- Production only: `INFRA_REPO` (`owner/infra`) and `INFRA_DATA_TOKEN`, a fine-grained token with read-only `contents` on the `infra` repo only.
-- Previews: none. A preview build always shows examples.
+Set `INFRA_REPO` (`owner/infra`) and `INFRA_DATA_TOKEN`, a fine-grained token with read-only `contents` on the `infra` repo only, in the production build settings only, and only at step 4 of the go-live gate. Store `INFRA_DATA_TOKEN` as an encrypted secret, not a plain variable. Workers Builds sets `WORKERS_CI_BRANCH` to the branch being built.
 
-### Access apps
+### Hostname and login
 
-Put the custom hostname (`infra.<main zone>`) and the `*.pages.dev` hostnames (production and previews) under the staff Access policy. Pages previews are public by default, so each of these needs its own app.
+`wrangler.jsonc` names no hostname, and turns off the `workers.dev` name and the version URLs: every production build holds real `infra` data. The hostname (`infra.<main zone>`) and the staff login are added by a Worker file in the `infra` repo (`workers/infra-ui.yaml`), not by hand and not in this repo.
 
 ### The deploy hook
 
-In the Pages project, Settings, Builds, add a deploy hook for the production branch. Store its URL in the `UI_DEPLOY_HOOK` secret of this repo. `apply.yml` and `drift.yml` call it in their "Refresh the Infra UI" step, so the page rebuilds with the fresh snapshot. An unset hook is a no-op.
+In the Worker's Workers Builds settings, add a deploy hook for `main`. Store its URL in the `UI_DEPLOY_HOOK` secret of this repo. `apply.yml` and `drift.yml` call it in their "Refresh the Infra UI" step, so the page rebuilds with the fresh snapshot. An unset hook is a no-op.
 
 ## Go-live gate
 
 Do these in order. Do not skip ahead.
 
-1. Deploy with no `INFRA_DATA_TOKEN`, so the page shows examples.
-2. From a browser with no Access session, open the custom domain, the production `*.pages.dev` URL and one preview URL. Each must demand a login.
-3. Only then add `INFRA_DATA_TOKEN` to Production and redeploy.
+1. Run the first deploy with no `INFRA_DATA_TOKEN`. The build log must say `data: examples`.
+2. Check that neither the `workers.dev` name nor the version URL serves the page.
+3. Add the hostname and staff login through `workers/infra-ui.yaml` in the `infra` repo. From a browser with no session, check that the page asks for a login.
+4. Only then add `INFRA_REPO` and the read-only `INFRA_DATA_TOKEN` to the production build settings.
+5. Create a deploy hook for `main`, store its URL in the `UI_DEPLOY_HOOK` secret, trigger it, and check that the build log says `data: infra`.
 
 ## Owner's steps
 
-Steps 1 to 3 above and the Cloudflare and GitHub setup (the token, the Pages project, the Access apps, the deploy hook secret) are the owner's to do. The implementation does not create tokens, Pages projects or Access apps.
+The go-live gate and the Cloudflare and GitHub setup (the token, the Worker and its Workers Builds connection, the `infra` Worker file, the deploy hook secret) are the owner's to do. The implementation does not create tokens, Workers or Access apps.

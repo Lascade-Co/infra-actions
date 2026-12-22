@@ -85,7 +85,7 @@ export async function buildData(
 ): Promise<UiData> {
   const token = env.INFRA_DATA_TOKEN;
   const repo = env.INFRA_REPO;
-  if (env.CF_PAGES_BRANCH !== "main" || !token || !repo) {
+  if (env.WORKERS_CI_BRANCH !== "main" || !token || !repo) {
     return { source: "examples", files: await readExamples(examplesDir), commit: null, snapshot: null };
   }
   // Only a 404 may be tolerated (notFoundOk); any other failure fails the build, naming the step only.

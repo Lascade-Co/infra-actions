@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Asks Cloudflare Pages to rebuild the Infra UI, so it picks up the fresh snapshot.
+# Asks Cloudflare Workers Builds to rebuild the Infra UI, so it picks up the fresh snapshot.
 #
 #   ui-deploy-hook.sh
 #
-# Needs UI_DEPLOY_HOOK (the Pages deploy hook URL, a secret). Never fails: an unset hook is a
-# no-op, and a failed request is a warning. The URL is never printed, and tracing stays off:
-# curl's stderr goes to /dev/null (on a malformed URL curl echoes it), and -o /dev/null drops
-# the response body; the warning line is the only failure output.
+# Needs UI_DEPLOY_HOOK (the Workers Builds deploy hook URL, a secret). Never fails: an unset
+# hook is a no-op, and a failed request is a warning. The URL is never printed, and tracing
+# stays off: curl's stderr goes to /dev/null (on a malformed URL curl echoes it), and
+# -o /dev/null drops the response body; the warning line is the only failure output.
 set -uo pipefail
 
 if [ -z "${UI_DEPLOY_HOOK:-}" ]; then
