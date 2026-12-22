@@ -1070,8 +1070,8 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     for (const i of [intent({ ops: [op] }), intent({ held: [shop] })]) {
       expect(dueWork({ intent: i, base: off, head, pending: [], committed: new Map() }).worker).toEqual(new Map());
     }
-    // An unchanged agent service with a committed receipt has nothing due. A service gone from head has no trigger: the
-    // Worker pass retires a service only with its agents' removals, which carry it (an edge-only one is not retired).
+    // An unchanged agent service with a committed receipt has nothing due. A service gone from head that the Worker
+    // never served (no committed receipt) has nothing to retire.
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
@@ -1092,6 +1092,35 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     const content = new Map([[shop, "0".repeat(64)]]);
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
+  });
+
+  it("retires a service the journal says the Worker serves once head no longer publishes it and no agent of it is enrolled", () => {
+    const edge = config(1);
+    const file = edge.droplets[0]!.file;
+    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+      checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
+    const committed = new Map([[shop, "a".repeat(64)]]);
+    // Gone from head (opted out, its droplet deleted, or monitoring off): the edge-only service retires, with or
+    // without a reviewed base (the journal and the checkout are all it reads).
+    for (const base of [edge, undefined]) {
+      expect(dueWork({ intent: intent(), ...(base ? { base } : {}), head: off, pending: [], committed }).worker).toEqual(new Map([[shop, DUE.retire]]));
+    }
+    // A finished retained-data marker carries no work: it does not keep the service.
+    const retained = { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "retained", retained: true } as const;
+    expect(dueWork({ intent: intent({ inventory: [[W, retained]] }), base: edge, head: off, pending: [], committed }).worker)
+      .toEqual(new Map([[shop, DUE.retire]]));
+    // Still published: nothing to retire. Never in the Worker (no receipt): nothing to retire either.
+    expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), base: edge, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
+    // An agent still enrolled in it (its removal in progress): today's rule, its removal carries the retirement.
+    expect(dueWork({ intent: intent({ inventory: [[shop, { ...enrolled(), ...tomb }]] }), base: head, head: off, pending: [], committed }).worker)
+      .toEqual(new Map());
+    // A held service, or one whose agent change carries its Worker step: no row.
+    expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending: [], committed }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent({ ops: [op] }), base: edge, head: off, pending: [], committed }).worker).toEqual(new Map());
+    // A pending activation is resumed first; the retirement is planned once it is settled.
+    const pending = [{ service: shop, generation: 2, hash: "a".repeat(64), previous: 1, previousHash: "b".repeat(64), approvedSha: sha }];
+    expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending, committed }).worker).toEqual(new Map([[shop, DUE.pending(2)]]));
   });
 
   it("names a switch an earlier run left unjournaled (transitions, no pending row), even for its held service", () => {

@@ -743,6 +743,8 @@ export const DUE = {
   worker: "deploy the reviewed Worker change: no agent change in this service",
   differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
   first: "deploy the service's first Worker generation: it has no agent",
+  retire: "retire the service from the Worker: head no longer publishes it and it has no agent node (revoked under a new " +
+    "tombstone generation, read back, then recorded in its journal)",
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
   optOut: "record the reviewed opt-out: its removal is held (see its row)",
@@ -751,7 +753,8 @@ export const DUE = {
 /**
  * The work only the applier's run performs that no agent change op triggers: the Worker pass for a service with a
  * pending activation (recovery and resend), a reviewed Worker change with no agent change in its service (in practice an
- * edge-only service: an agent node's setting change is an agent change), and an edge-only service never committed yet; and the journal-only
+ * edge-only service: an agent node's setting change is an agent change), an edge-only service never committed yet, and a
+ * service gone from head that the Worker still serves with no agent enrolled (its retirement); and the journal-only
  * changes applyAgents makes with no op (forget a retained marker, cancel a re-opted-in node's tombstone, record a held
  * removal's opt-out). Readable in check: journal rows, committed receipts and the two checkouts, no Worker read.
  */
@@ -780,13 +783,20 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   };
   // No reviewed base (never a ready intent in production): no base-to-head change, so no change-derived trigger.
   const before = byService(o.base), after = byService(o.head);
-  for (const service of [...new Set([...before.keys(), ...after.keys()])].sort(byCodePoint)) {
+  // A live enrollment (anything but a finished retained-data marker), by service: its removal carries the service.
+  const enrolled = new Set([...intent.approvedPlan.inventory.values()].flatMap((e) => (retainedOnly(e) ? [] : [e.service])));
+  for (const service of [...new Set([...before.keys(), ...after.keys(), ...o.committed.keys()])].sort(byCodePoint)) {
     if (worker.has(service) || carried.has(service) || intent.heldServices.has(service)) continue;
     const b = before.get(service), a = after.get(service);
     const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
-    // A service gone from head has no trigger: retiringServices retires only a service whose agent nodes are all being
-    // removed (their delete ops carry it), so the Worker pass would not retire an edge-only one; a trigger would claim it.
-    if (o.base && a && key(b) !== key(a)) worker.set(service, DUE.worker);
+    // A service gone from head whose journal still holds a committed receipt (the Worker serves it) and no live
+    // enrollment: the Worker pass retires it (an edge-only service, or one whose agents' removals all finished). A
+    // service with an enrolled agent keeps today's rule: its agents' delete ops carry the retirement.
+    if (!a) {
+      if (o.committed.has(service) && !enrolled.has(service) && !intent.holds.has(service)) worker.set(service, DUE.retire);
+      continue;
+    }
+    if (o.base && key(b) !== key(a)) worker.set(service, DUE.worker);
     else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
     // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
     // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
