@@ -385,6 +385,38 @@ describe("service rollout journal", () => {
     expect(reopened.observed).toEqual(new Map([[service, a.entry], [sibling, b.entry]]));
   });
 
+  it.each(["unknown", "tombstone"] as const)("never adopts a switch with a member marked %s", async (mark) => {
+    const storage = local();
+    const first = await open(storage);
+    await first.inventory.save(service, attempt(a));
+    await first.inventory.save(sibling, attempt(b));
+    // Marked in the stored state itself, as an unverified rollback (unknown) or an opt-out (tombstone) leaves it.
+    const raw = JSON.parse(String(storage.db.prepare("SELECT value FROM kv WHERE key='rollout-v1'").get()!.value));
+    raw.agents[sibling][mark] = true;
+    storage.db.prepare("UPDATE kv SET value=? WHERE key='rollout-v1'").run(JSON.stringify(raw));
+    const later = await open(storage, otherSha).catch(() => undefined);
+    if (later) {
+      expect(await later.adoptSwitched({ ...activation, approvedSha: otherSha }, [service, sibling])).not.toBe("begun");
+      expect(await later.journal.pending()).toEqual([]);
+    }
+    expect(JSON.parse(String(storage.db.prepare("SELECT value FROM kv WHERE key='rollout-v1'").get()!.value)).pending).toBeUndefined();
+  });
+
+  it("adopts over a cleared activation only the same slot or a later generation", async () => {
+    const storage = local();
+    const first = await open(storage);
+    await first.inventory.save(service, attempt(a));
+    await first.inventory.save(sibling, attempt(b));
+    await first.journal.begin(activation);
+    await first.journal.clear(activation);
+    const later = await open(storage, otherSha);
+    const row = { ...activation, approvedSha: otherSha };
+    expect(await later.adoptSwitched({ ...row, hash: "e".repeat(64) }, [service, sibling])).not.toBe("begun");
+    expect(await later.journal.pending()).toEqual([]);
+    expect(await later.adoptSwitched(row, [service, sibling])).toBe("begun");
+    expect(await later.journal.pending()).toEqual([row]);
+  });
+
   it("adopts a switch an earlier approval left unjournaled, as this approval's own pending activation, only for exactly its switched cohort", async () => {
     const storage = local();
     const first = await open(storage);
