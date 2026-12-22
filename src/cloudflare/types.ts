@@ -115,6 +115,8 @@ export interface DnsRecord {
   proxied?: boolean;
   comment?: string | null;
   ttl?: number;
+  /** origin_worker_id: a Worker custom domain's own record (workers module). */
+  meta?: { origin_worker_id?: string };
 }
 
 /** A read that failed for one tunnel or zone: blocks deletions (fail closed), as in the Worker. */

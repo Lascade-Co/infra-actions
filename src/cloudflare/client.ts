@@ -35,7 +35,8 @@ export class CfClient {
     return `/accounts/${this.accountId}`;
   }
 
-  private async listAll<T>(path: string, query: Record<string, string>, perPage: number): Promise<T[]> {
+  /** Every page of a paged listing. Public for workers/client.ts. */
+  async listAll<T>(path: string, query: Record<string, string>, perPage: number): Promise<T[]> {
     const out: T[] = [];
     for (let page = 1; page <= MAX_PAGES; page++) {
       const body = await this.api.get<Envelope<T[]>>(path, { ...query, per_page: perPage, page });

@@ -1,0 +1,53 @@
+// Cloudflare API v4, the Workers endpoints, over cloudflare/client.ts. Domains and scripts take no
+// paging parameters: one request returns them all.
+
+import type { CfClient } from "../cloudflare/client.js";
+import type { DnsRecord } from "../cloudflare/types.js";
+import type { WorkerDomain } from "./observe.js";
+
+export interface ApiWorker {
+  id: string;
+  name: string;
+  /** url is there even when the workers.dev address is off. */
+  subdomain: { enabled: boolean; previews_enabled: boolean; url: string };
+}
+
+export interface ApiScript {
+  /** The Worker's name (not its id). */
+  id: string;
+  routes?: Array<{ pattern: string }> | null;
+}
+
+export class WorkersClient {
+  private readonly acct: string;
+
+  constructor(
+    private readonly cf: CfClient,
+    accountId: string,
+  ) {
+    this.acct = `/accounts/${accountId}`;
+  }
+
+  private async getAll<T>(path: string, query?: Record<string, string>): Promise<T[]> {
+    const body = await this.cf.api.get<{ result?: T[] | null }>(path, query);
+    return body.result ?? [];
+  }
+
+  listWorkers(): Promise<ApiWorker[]> {
+    return this.cf.listAll<ApiWorker>(`${this.acct}/workers/workers`, {}, 100);
+  }
+  listScripts(): Promise<ApiScript[]> {
+    return this.getAll<ApiScript>(`${this.acct}/workers/scripts`);
+  }
+  listDomains(): Promise<WorkerDomain[]> {
+    return this.getAll<WorkerDomain>(`${this.acct}/workers/domains`);
+  }
+  /** The zone's records of exactly this name, of every type. */
+  listRecords(zoneId: string, name: string): Promise<DnsRecord[]> {
+    return this.getAll<DnsRecord>(`/zones/${zoneId}/dns_records`, { "name.exact": name });
+  }
+  /** per_page is at most 10 here. */
+  listPagesProjects(): Promise<Array<{ name: string }>> {
+    return this.cf.listAll<{ name: string }>(`${this.acct}/pages/projects`, {}, 10);
+  }
+}
