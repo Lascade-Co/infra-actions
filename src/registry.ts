@@ -30,9 +30,9 @@ export interface Modules {
   /**
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
-   * before any route is published), cloudflare (needs the droplets' IPs), workers (its droplet
-   * callers need the IPs too), oneuptime (sites exist; inside it policies before the monitors that
-   * page them), sshconfig (last).
+   * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
+   * inside it policies before the monitors that page them), sshconfig, workers (last: nothing waits
+   * for it, so a Worker change that fails stops neither the monitors nor the ssh config).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -55,9 +55,9 @@ export function createModules(ctx: RunContext): Modules {
     providers: [
       createFirewallProvider(ctx),
       createCloudflareProvider(ctx),
-      createWorkersProvider(ctx),
       createOneUptimeProvider(ctx),
       createSshConfigProvider(ctx),
+      createWorkersProvider(ctx),
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },

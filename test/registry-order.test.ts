@@ -33,8 +33,8 @@ const noFetch: EngineOptions["fetch"] = async () => {
 };
 
 describe("registry order", () => {
-  it("droplets first, then firewall before cloudflare, then workers, oneuptime and sshconfig", async () => {
-    expect(await realOrder()).toEqual(["firewall", "cloudflare", "workers", "oneuptime", "sshconfig"]);
+  it("droplets first, then firewall before cloudflare, then oneuptime and sshconfig, and workers last", async () => {
+    expect(await realOrder()).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig", "workers"]);
   });
 
   it.each(["failure", "pending"] as const)("stops before Cloudflare publishes anything when the firewall has a %s", async (caseType) => {

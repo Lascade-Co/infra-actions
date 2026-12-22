@@ -353,6 +353,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     if (base) {
       desired.introducedHostnames = introducedHostnames(base, config);
       desired.baseWorkers = base.workers;
+      desired.baseProtectsPreviews = base.account.cloudflare.protect_worker_previews;
     }
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
     const frozenWorkers = frozenWorkerNames(config, base);
@@ -580,7 +581,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   if (mode !== "check") {
     if (config.account.telegram && secrets.has("TELEGRAM_BOT_TOKEN")) {
       await stages.run("notify telegram", async () => {
-        await modules.notifier.sendTelegram(ctx, modules.notifier.renderTelegram(report));
+        // The modules redact the errors they keep; this catches one that doesn't.
+        await modules.notifier.sendTelegram(ctx, modules.notifier.renderTelegram(report).map((m) => secrets.redact(m)));
       });
     } else {
       stages.skip("notify telegram", "no telegram chat in account.yaml or no TELEGRAM_BOT_TOKEN");

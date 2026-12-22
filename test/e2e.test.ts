@@ -230,7 +230,7 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(first.stages.filter((s) => s.status === "failed" || s.status === "not-implemented")).toEqual([]);
     expect(first.applied.flatMap((a) => a.failed)).toEqual([]);
     expect(reportPassed(first)).toBe(true);
-    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "workers", "oneuptime", "sshconfig"]);
+    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "oneuptime", "sshconfig", "workers"]);
     // The two new droplets, in their environment's region, with a private IP for the rest.
     const created = w.doApi.droplets.filter((d) => d.id >= 9000);
     expect(created.map((d) => [d.name, d.region?.slug])).toEqual([
@@ -872,7 +872,7 @@ access:
     expect(w.telegram.join()).toContain("Worker site-web still exists");
   });
 
-  it("a hostname that can't be attached: its logins stay, the later modules don't run, and the next apply finishes", async () => {
+  it("a hostname that can't be attached: its logins stay, every other module has run, and the next apply finishes", async () => {
     const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
     const w = await world();
     let down = true;
@@ -882,9 +882,10 @@ access:
     expect(reportPassed(first)).toBe(false);
     expect(first.applied.flatMap((a) => a.failed).map((f) => `${f.op.kind} ${f.op.key}`)).toEqual(["worker-domain www.example.com"]);
     expect([hostnames(w), workerLogins(w)]).toEqual([[], [login(DEV), login("www.example.com/ops")]]);
-    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "workers"]);
-    for (const m of ["oneuptime", "sshconfig"]) expect(first.stages.filter((s) => s.stage === `apply ${m}`).map((s) => s.status)).toEqual(["skipped"]);
-    expect(w.writes()).toMatchObject({ oneuptime: 0, github: 0 });
+    expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "oneuptime", "sshconfig", "workers"]);
+    const after = w.writes();
+    expect(after.oneuptime).toBeGreaterThan(0);
+    expect(after.github).toBeGreaterThan(0);
 
     // The next merge: main already has the file.
     down = false;
@@ -892,8 +893,7 @@ access:
     const next = await go(w, "apply", head, head);
     expect(reportPassed(next)).toBe(true);
     expect(w.cfWrites).toEqual(["PUT domain www.example.com"]);
-    expect(w.writes().oneuptime).toBeGreaterThan(0);
-    expect(w.writes().github).toBeGreaterThan(0);
+    expect(w.writes().oneuptime).toBe(after.oneuptime);
     expect(changesOf(await go(w, "check", head, head))).toEqual([]);
   });
 
@@ -943,6 +943,87 @@ access:
     expect(w.cf.apps).toEqual(before);
   });
 
+  it("a droplet that takes a private Worker's hostname opens nothing on it while the Worker serves it, in later merges too", async () => {
+    const DOCS = "docs.example.com";
+    const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
+    const { base, head } = await checkouts({
+      base: { [SITE_FILE]: TWO_HOSTS },
+      head: { "droplets/shop.example.com.yaml": shop.replace("hostnames: [shop.example.net]", `hostnames: [shop.example.net, ${DOCS}]`) },
+    });
+    const w = await settled(base);
+    const docsApps = () => w.cf.apps.filter((a) => a.domain?.startsWith(DOCS)).map((a) => a.name);
+
+    expect(codes(await go(w, "check", head, base))).toContain("error hostname-taken");
+    // Merged anyway: that apply is blocked too.
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(false);
+    expect(w.cfWrites).toEqual([]);
+
+    // The next merge: main already has the name, so it isn't introduced any more.
+    const next = await go(w, "apply", head, head);
+    expect(reportPassed(next)).toBe(true);
+    expect(hostnames(w)).toContain(DOCS);
+    expect(docsApps()).toEqual([login(DOCS)]);
+    const plan = planOf(next, "cloudflare");
+    expect(plan.ops.filter((o) => o.kind !== "waf-rule" && JSON.stringify([o.key, o.after]).includes(DOCS))).toEqual([]);
+    expect(plan.diagnostics.filter((d) => d.code === "cloudflare-conflict").map((d) => d.message)).toEqual([expect.stringMatching(/docs\.example\.com.*Worker/)]);
+  });
+
+  it("keeps the encoded-slash block on a removed hostname until its login is gone", async () => {
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: TWO_HOSTS.replace("  docs.example.com:\n    /: [staff]\n", "  docs.example.com:\n    /: [everyone]\n    /private: [staff]\n") } });
+    const w = await settled(base);
+    const rule = () => w.cf.waf["zone-com"]!.rules!.map((r) => r.expression).join();
+    expect(rule()).toContain("docs.example.com");
+    let down = true;
+    w.workers.failWhen((c) => down && c.method === "DELETE");
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(false);
+    expect(hostnames(w)).toContain("docs.example.com");
+    expect(rule()).toContain("docs.example.com");
+
+    down = false;
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    expect(rule()).toContain("docs.example.com");
+    // The login is gone, so the next run takes the hostname out.
+    expect(reportPassed(await go(w, "apply", head, head))).toBe(true);
+    expect(rule()).not.toContain("docs.example.com");
+    expect(changesOf(await go(w, "check", head, head))).toEqual([]);
+  });
+
+  it("someone else's previews login fails only the pull request that turns the flag on", async () => {
+    const account = await readFile(join(EXAMPLE_DIR, "account.yaml"), "utf8");
+    const on = { "account.yaml": account.replace("cloudflare:\n", "cloudflare:\n  protect_worker_previews: true\n") };
+    const { base, head } = await checkouts({ head: on });
+    const w = await settled(base);
+    w.cf.apps.push({ id: "hand-made", name: "hand-made previews", type: "self_hosted", destinations: [{ type: "all_preview_workers" }], policies: [] });
+
+    const turnsOn = await go(w, "check", head, base);
+    expect(reportPassed(turnsOn)).toBe(false);
+    expect(codes(turnsOn)).toContain("error worker-previews-taken");
+    const later = await go(w, "apply", head, head);
+    expect(reportPassed(later)).toBe(true);
+    expect(codes(later)).toContain("warning worker-previews-taken");
+    expect(changesOf(later)).toEqual([]);
+    expect(codes(await go(w, "drift", head, head))).toContain("warning worker-previews-taken");
+  });
+
+  it("keeps the login of a hostname that something other than a Worker answers on", async () => {
+    const DOCS = "docs.example.com";
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: TWO_HOSTS } });
+    const w = await settled(base);
+    // By hand: detached from the Worker and pointed at another origin.
+    w.workers.domains.splice(w.workers.domains.findIndex((d) => d.hostname === DOCS), 1);
+    const zone = w.cf.dns["zone-com"]!;
+    zone.splice(zone.findIndex((r) => r.name === DOCS), 1, { id: "dns-hand", name: DOCS, type: "A", content: "198.51.100.7", proxied: true });
+
+    const kept = await go(w, "apply", head, base);
+    expect(reportPassed(kept)).toBe(true);
+    expect(codes(kept)).toContain("warning worker-login-kept");
+    expect(workerLogins(w)).toContain(login(DOCS));
+
+    zone.splice(zone.findIndex((r) => r.name === DOCS), 1);
+    expect(reportPassed(await go(w, "apply", head, head))).toBe(true);
+    expect(workerLogins(w)).not.toContain(login(DOCS));
+  });
+
   it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {
     const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
     const w = await settled(base);
@@ -955,7 +1036,7 @@ access:
     expect(w.cfWrites.indexOf("PATCH waf rule")).toBeLessThan(w.cfWrites.indexOf("PUT domain www.example.com"));
   });
 
-  it("no secret value reaches a report, a comment or a Telegram text, even when Cloudflare's error repeats the tokens", async () => {
+  it("no secret value reaches a report, a comment or a Telegram text when the error of a Worker hostname's attach repeats the tokens", async () => {
     const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
     const w = await world();
     let down = true;
@@ -974,14 +1055,39 @@ access:
     for (const [name, value] of Object.entries(WORKER_ENV)) expect([name, texts.filter((t) => t.includes(value)).length]).toEqual([name, 0]);
   });
 
-  // KNOWN BUG: observeWorkers keeps a failed Pages read as its raw error text, which drift then
-  // reports without redacting it. Make this a plain `it` once that is fixed.
-  it.fails("no secret value reaches the drift report or Telegram when the Pages read's error repeats the token", async () => {
+  /** Fails every Cloudflare request `match` picks, with an error that repeats the token. */
+  function echoing(w: World, match: (method: string, path: string) => boolean) {
+    const { fetch } = w;
+    w.fetch = async (input, init) => {
+      const u = new URL(input);
+      if (u.hostname !== "api.cloudflare.com" || !match(init?.method ?? "GET", u.pathname)) return fetch(input, init);
+      return json(400, { success: false, errors: [{ code: 10000, message: `bad request with ${CF_TOKEN}` }] });
+    };
+  }
+  const leaks = (w: World, reports: RunReport[]) =>
+    [...reports.flatMap((r) => [JSON.stringify(r), renderDetail(r), ...renderTelegram(r)]), ...w.telegram].filter((t) => t.includes(CF_TOKEN));
+
+  it.each<[string, RegExp]>([
+    ["Pages", /\/pages\/projects$/],
+    ["tunnel", /\/cfd_tunnel\/[^/]+\/configurations$/],
+    ["DNS", /\/dns_records$/],
+    ["WAF", /\/rulesets\/phases\//],
+    ["Gateway", /\/gateway\/rules$/],
+  ])("no secret value reaches the drift report or Telegram when the %s read's error repeats the token", async (_what, path) => {
     const { head } = await checkouts({});
     const w = await settled(head);
-    const echo = { success: false, errors: [{ code: 10000, message: `bad request with ${CF_TOKEN}` }] };
-    w.workers.failWhen((c) => (c.path.endsWith("/pages/projects") ? { status: 400, body: echo } : undefined));
+    echoing(w, (method, p) => method === "GET" && path.test(p));
     const report = await go(w, "drift", head, head);
-    expect([JSON.stringify(report), renderDetail(report), ...w.telegram].filter((t) => t.includes(CF_TOKEN))).toEqual([]);
+    expect(JSON.stringify(report)).toContain("bad request with ***");
+    expect(leaks(w, [report])).toEqual([]);
+  });
+
+  it("no secret value reaches the apply report or Telegram when a failed Cloudflare write repeats the token", async () => {
+    const { head } = await checkouts({});
+    const w = await world();
+    echoing(w, (method, p) => method !== "GET" && p.endsWith("/access/apps"));
+    const report = await go(w, "apply", head, head);
+    expect(report.applied.find((a) => a.module === "cloudflare")!.failed[0]!.error).toContain("bad request with ***");
+    expect(leaks(w, [report])).toEqual([]);
   });
 });

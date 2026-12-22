@@ -36,6 +36,8 @@ export function cloudflareClient(ctx: RunContext): CfClient {
  */
 export async function observeCloudflare(ctx: RunContext): Promise<CloudflareObserved> {
   const cf = cloudflareClient(ctx);
+  // A kept error is reported later as it is, and Cloudflare's may repeat a token.
+  const kept = (e: unknown) => ({ error: ctx.secrets.redact(errText(e)) });
   const zones = await cf.listZones();
   if (!zones.length) throw new Error("Cloudflare returned zero zones; refusing to plan");
   const targets = await cf.listTargets();
@@ -45,7 +47,7 @@ export async function observeCloudflare(ctx: RunContext): Promise<CloudflareObse
     try {
       tunnels[tid] = await cf.getTunnelConfig(tid);
     } catch (e) {
-      tunnels[tid] = { error: errText(e) };
+      tunnels[tid] = kept(e);
     }
   }
   const dns: CloudflareObserved["dns"] = {};
@@ -53,7 +55,7 @@ export async function observeCloudflare(ctx: RunContext): Promise<CloudflareObse
     try {
       dns[z.id] = await cf.listDnsRecords(z.id);
     } catch (e) {
-      dns[z.id] = { error: errText(e) };
+      dns[z.id] = kept(e);
     }
   }
   const waf: CloudflareObserved["waf"] = {};
@@ -61,14 +63,14 @@ export async function observeCloudflare(ctx: RunContext): Promise<CloudflareObse
     try {
       waf[z.id] = await cf.getWafEntrypoint(z.id);
     } catch (e) {
-      waf[z.id] = { error: errText(e) };
+      waf[z.id] = kept(e);
     }
   }
   let gateway: CloudflareObserved["gateway"];
   try {
     gateway = await cf.listGatewayRules();
   } catch (e) {
-    gateway = { error: errText(e) };
+    gateway = kept(e);
   }
   return { zones, targets, apps, tunnels, dns, waf, gateway };
 }
@@ -160,7 +162,12 @@ function hostnameTaken(desired: DesiredState, taken: readonly TakenHostname[]): 
 
 /** Performs the ops in the Worker's fail-closed order (create: target -> app -> ingress -> DNS; delete: DNS -> ingress -> app -> target), then the WAF rules. */
 export async function applyCloudflare(ctx: RunContext, ops: PlanOp[], _observed: CloudflareObserved): Promise<ApplyResult> {
-  return applyOps(cloudflareClient(ctx), ops);
+  const result = await applyOps(cloudflareClient(ctx), ops);
+  return {
+    ...result,
+    failed: result.failed.map((f) => ({ ...f, error: ctx.secrets.redact(f.error) })),
+    skipped: result.skipped.map((s) => ({ ...s, reason: ctx.secrets.redact(s.reason) })),
+  };
 }
 
 export function createCloudflareProvider(ctx: RunContext): Provider<CloudflareObserved> {
