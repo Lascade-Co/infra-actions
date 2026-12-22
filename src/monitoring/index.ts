@@ -164,10 +164,11 @@ function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], built:
       else if (pass.outcome === "refused") out.skipped.push({ op, reason: `held: the Worker pass refused the deployment (${pass.reason ?? rollout?.reason ?? "refused"})` });
       else if (rollout?.state === "refused") out.skipped.push({ op, reason: `held: the Worker refused this service (${rollout.reason ?? "refused"})` });
       else if (rollout?.state === "activation-pending") out.failed.push({ op, error: "activation pending: the Worker activation is still unresolved" });
-      // A resumed host cohort's activation landed, but only its installer commits it, and that is a separately
-      // authorized recovery session (the runbook's "If an agent rollout stops midway"): never reported as done.
+      // A resumed activation that landed but that this run cannot commit (a host cohort, whose installer commits it, or
+      // another approval's edge activation): a separately authorized recovery session (the runbook's "If an agent
+      // rollout stops midway"). Never reported as done.
       else if (op.reason.startsWith(PENDING_DUE) && rollout?.state === "activated") {
-        out.failed.push({ op, error: "activation pending: the Worker activated the host cohort; its commit is a separately authorized recovery" });
+        out.failed.push({ op, error: "activation pending: the Worker activated it, but this run cannot commit it; its commit is a separately authorized recovery" });
       }
       else out.applied.push(op);
       continue;

@@ -98,14 +98,14 @@ describe("the applier-only work: trigger ops (U3)", () => {
     expect(got.applied).toEqual([]);
   });
 
-  it("a resumed host cohort's landed activation is never reported done: its commit is a separately authorized recovery", async () => {
+  it("a resumed activation this run cannot commit is never reported done: its commit is a separately authorized recovery", async () => {
     const resume = { worker: new Map([[shop, `${PENDING_DUE} (generation 2): synthetic`]]), records: new Map() };
     for (const [state, applied] of [["activated", false], ["unchanged", true]] as const) {
       const r = provider({ gate: { ...open([]), due: resume }, built: { due: new Set([`monitoring-worker:${shop}`]), pass: pass("unchanged", [[shop, { state }]]) } });
       const { observed, plan } = await r.plan();
       const got = await r.p.apply(changes(plan.ops), observed);
       expect(got.applied.length > 0).toBe(applied);
-      if (!applied) expect(got.failed.map((f) => f.error)).toEqual(["activation pending: the Worker activated the host cohort; its commit is a separately authorized recovery"]);
+      if (!applied) expect(got.failed.map((f) => f.error)).toEqual(["activation pending: the Worker activated it, but this run cannot commit it; its commit is a separately authorized recovery"]);
     }
   });
 

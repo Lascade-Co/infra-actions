@@ -13,15 +13,31 @@ a service's YAML alone never enables paging.
 
 **What the plan shows.** With the switch on, the PR check and apply plan the same agent changes: each change row is the
 exact change apply will make, and every other node's row says why it is held. Apply works out those changes again from
-fresh reads right before it acts. If anything changed in between (a grant attached earlier in the same run, a link
-removed in the dashboard, a journal moved), it makes no agent change in that run and every change is skipped with
-"held: the planned agent changes do not match the approved agent plan". Run apply again.
+fresh reads right before it acts. A node whose change differs (a link removed in the dashboard, a grant the plan expected
+that was not attached, a journal moved) holds its own service: that service's changes are skipped, each saying which
+node and which change differed ("held: the planned create (install 1.2.3) of <node> differs at apply time ..." or "...
+is not in the approved agent plan at apply time: <why>", and "held: its service's cohort is held at apply time: <node>
+changed between the plan and the apply" for its siblings). Every other service goes ahead. Only when a difference
+cannot be tied to a node is every change skipped with "held: the planned agent changes do not match the approved agent
+plan". Run apply again; it plans from the new state.
 
-**A node's first install takes two applies.** The apply that attaches a node's installer grant plans the agent changes
-before the grant exists, so it installs nothing on that node (its row says "no installer grant on the node yet"). The
-next apply installs it. If no push to `main` follows, dispatch apply by hand. When other nodes have agent changes in the
-same run as an attach, that run holds every agent change (the plans differ, as above), and the next apply makes all of
-them.
+**A held apply still succeeds.** Skipped changes are not failures: an apply whose agent changes were all held exits 0
+and its check is green. Look at the apply summary (the "Skipped: <reason>" sections) or the Telegram message (the
+"Skipped" list) for the held rows and their reasons.
+
+**A node's first install happens in one apply.** The Cloudflare stage runs before monitoring in the same apply. When its
+plan attaches a node's installer grant, the monitoring plan of that run expects the grant and plans the install, and
+the monitoring apply, which reads the grant afresh, makes it. If the attach did not happen, that node's service is held
+as above and the next apply installs it. A node whose grant the run does not attach (the attach is held, for example)
+says "no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant".
+
+**Work with no agent change still runs.** Some work is done only by apply's monitoring step: resuming a Worker
+activation an earlier run left pending, deploying a Worker change of a service with no agent change (an edge-only
+service, a check threshold, a mode change), forgetting the retained-data marker of a gone node, cancelling the removal of
+a node opted in again, and recording a held removal's opt-out. The plan shows each as a change row of its own, naming its
+cause: a "Monitoring Worker cohorts" row per service, a "Monitoring agent records" row per node. That row is what
+makes apply run the step. A row whose work was already done by the time apply acts is skipped with "no longer due at
+apply time".
 
 Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
 `service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
@@ -242,8 +258,10 @@ Traces stay off during the pilot. A node with traces on is held.
 | A node held with "attached without its record in Monitoring state" | The node's SSH app carries an `infra-monitoring` grant that Monitoring state has no record of: an attach worked but its record did not save, or someone added the grant by hand. Remove the grant in the Access dashboard. The next apply attaches it again and records it. Meanwhile the node's agent changes stay held, and people and group changes on its SSH app, revocations included, still go through with the grant left exactly as it is. Only when the app is in some other shape (the grant not last, or another link next to it) is the app held as a whole until you clean it up. |
 | Nodes held because no installer policy was found, or several | Apply finds the policy itself: the one reusable account Access policy whose only rule is the `infra-monitoring` service token. Make sure exactly one exists. Do not create a second. |
 | A node held as a replacement | See "Removing a node and replacement nodes". |
-| Every agent change skipped with "held: the planned agent changes do not match the approved agent plan" | Something the plan read changed before apply acted: an installer grant attached earlier in the same run, a link removed in the dashboard, or a journal moved. Nothing was written. Run apply again; it plans from the new state. |
-| A node's row says "no installer grant on the node yet" | Expected on the apply that attaches its grant. The next apply installs the agent (dispatch it by hand if no push follows). |
+| A service's agent changes skipped with "differs at apply time", "is not in the approved agent plan at apply time" or "its service's cohort is held at apply time" | Something the plan read for the named node changed before apply acted: a link removed in the dashboard, a planned grant attach that did not happen, or a journal moved. That service wrote nothing; other services went ahead. The run still exits 0. Run apply again (dispatch it by hand if no push follows); it plans from the new state. |
+| Every agent change skipped with "held: the planned agent changes do not match the approved agent plan" | A difference apply could not tie to a node. Nothing was written. Run apply again. |
+| A node's row says "no installer grant on the node yet" | This run's Cloudflare plan attaches no grant for the node (the attach is held, or the node is not ready for one). The install is planned in the apply that attaches it. |
+| A node's row says "activation pending" | An earlier run's Worker activation of this service is unresolved. The plan's "Monitoring Worker cohorts" row for the service makes apply resume it (see "If an agent rollout stops midway"). The service's agent changes wait until it is resolved. |
 | Every agent row held with "rollout guard closed" or "monitoring is not configured: ..." | The switch is not exactly `true`, or an apply input is missing (the reason names it). The plan has no agent change, so nothing is written and no SSH connection is made. |
 
 ## Heartbeat privacy and operator access
@@ -372,6 +390,18 @@ rollout is on hold.
 | `transport reported unchanged` | The agent already matched the target, but this run cannot prove who switched it or when. Check the whole service, including any sibling nodes that switched earlier in the run. |
 | `Worker service activation is pending` | Read back the actual serving generation and its configuration hash. A lost response is not evidence of a failed activation. |
 | `cohort commit is unknown` | Reopen the durable journal and check whether the entire group committed. Do not clear an individual node's record to force a retry. |
+
+**What the next apply does by itself.** A row in the journal's `pending` slot makes the next plan show a "Monitoring
+Worker cohorts" row for the service ("resume the Worker activation an earlier run left pending"), so the next apply runs
+the Worker pass for it even with no agent change. What that pass can do depends on where the earlier run stopped:
+
+| Where the run stopped (cancelled, timed out or failed) | What the next apply does |
+|---|---|
+| Before the Worker prepared anything, or after preparing it but before the activation was journaled | Nothing is pending. The next apply plans the same change again and reuses the prepared candidate. |
+| A node's switch started (its journal entry has a transition) | The node and its service are held ("recovery is unresolved"). Manual: use the recovery session below. |
+| An edge-only service's activation (no agent nodes) journaled | Re-run the cancelled apply (the same commit). The Worker pass reads the slot back: a landed activation is committed, a restored one is cleared, and the row is applied. A later commit's apply cannot commit it: its row fails with "this run cannot commit it", and the recovery session below settles it. A candidate still waiting to activate fails the row with "activation pending" (the Worker pass stops with `activation-pending`). |
+| An activation still closing out (`activation-pending` after OneUptime could not be reached) | Re-run the same commit's apply: it resends the same switch. An edge-only service is then committed. For a service with agents the row fails with "this run cannot commit it": the Worker switched, and the cohort's commit is the recovery session below. |
+| A host cohort's activation journaled and not committed (the run stopped between the activation and the cohort commit) | The row fails ("activation pending" or "this run cannot commit it"). Manual: use the recovery session below. Apply never commits a host cohort it did not switch in the same run. |
 
 Use a separately authorized recovery session. Match the journal to the original approved revision and confirm the current
 approval, service membership, freeze state and access. Verify each node's running release and configuration against the
