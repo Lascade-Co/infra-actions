@@ -8,12 +8,12 @@ import type { WorkerFile } from "../../src/core/model.js";
 import type { ModulePlan, PlanOp, RunMode } from "../../src/core/plan.js";
 import { observeWorkers } from "../../src/workers/observe.js";
 import { PHASE } from "../../src/workers/phase.js";
+import type { LoginInput, planLogins } from "../../src/workers/logins.js";
 import { noLogins, planWorkers } from "../../src/workers/plan.js";
 import { Z_COM, Z_NET } from "../cloudflare/fake.js";
 import { ctxFor, desiredWith, FakeWorkers, site, worker } from "./fake.js";
 
-type Logins = NonNullable<Parameters<typeof planWorkers>[3]>;
-type LoginInput = Parameters<Logins>[0];
+type Logins = typeof planLogins;
 
 const WWW = "www.example.com";
 const SITE = worker({ hostnames: [WWW] });
@@ -34,7 +34,7 @@ interface Opts {
   logins?: Logins;
 }
 
-async function plan({ head, base, mode = "check", logins }: Opts): Promise<ModulePlan> {
+async function plan({ head, base, mode = "check", logins = noLogins }: Opts): Promise<ModulePlan> {
   const desired = desiredWith({ workers: head, ...(base ? { base } : {}) });
   const p = planWorkers(desired, await observeWorkers(ctxFor(f, mode), desired), mode, logins);
   // Freezing depends on it: every op of this planner names its Worker, in every case below.
