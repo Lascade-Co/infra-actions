@@ -2310,7 +2310,8 @@ describe("the production applier", () => {
         const again = await h.planApply(sha2, infra, infra);
         expect(again.result!.failed).toEqual([]);
         expect(again.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", shop]]);
-        expect(await c.status(shop)).toMatchObject({ generation: expect.any(Number), candidate: null });
+        // The prepared candidate was reused: generation 1 activated, no new generation.
+        expect(await c.status(shop)).toMatchObject({ generation: 1, highWater: 1, candidate: null });
         const after = await h.planApply(sha2, infra, infra, { mode: "check" });
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
@@ -2369,6 +2370,50 @@ describe("the production applier", () => {
         const again = await h.planApply(sha2, infra, infra);
         expect(again.result!.failed.map((f) => f.error)).toEqual([UNBINDABLE]);
         expect((await journalOf(h))!.agents[shop]!.transition).toBeUndefined();
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it.each([
+      ["a first install, then a commit with another agent release: green on a new generation", "first", "release", 2],
+      ["an upgrade, then a commit with a third release: green on a new generation", "upgrade", "release", 3],
+      ["a first install, then a commit adding a member (the node's own config unchanged): the pinned gap", "first", "joins", null],
+    ] as const)("after a person clears %s", async (_name, path, change, generation) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const release = (infra: InfraConfig, version: string) => {
+          infra.agentReleases[version] = { version, sha256: { "linux-amd64": "d".repeat(64) } };
+          infra.account.monitoring = { ...infra.account.monitoring!, agent: { version } };
+          return infra;
+        };
+        let infra = head([W1]);
+        if (path === "upgrade") {
+          expect((await h.planApply(sha, infra, head([shop, W1]))).result!.failed).toEqual([]);
+          const up = release(head([W1]), "1.2.4");
+          h.control.cancelInstallOf = shop;
+          await h.planApply(sha2, up, infra);
+          infra = up;
+        } else {
+          h.control.cancelInstallOf = shop;
+          await h.planApply(sha, infra, head([shop, W1]));
+        }
+        h.control.dead = false;
+        h.control.cancelInstallOf = "";
+        expect(await h.clear(shop, infra)).toEqual({ outcome: "cleared", service: shop });
+        // The Worker still holds the cleared switch's candidate prepared; the next commit's apply replaces it.
+        expect(await c.status(shop)).toMatchObject({ candidate: { generation: path === "upgrade" ? 2 : 1 } });
+        const next = change === "joins" ? head() : release(path === "upgrade" ? release(head([W1]), "1.2.4") : head([W1]), "1.2.5");
+        const again = await h.planApply("f".repeat(40), next, infra);
+        if (generation === null) {
+          // shop's verifier is still bound in the prepared candidate's slot, so the new generation cannot bind it again.
+          expect(again.result!.failed.map((f) => f.error)).toEqual([UNBINDABLE]);
+          expect(await c.status(shop)).toMatchObject({ generation: null, candidate: { generation: 1 } });
+        } else {
+          expect(again.result!.failed).toEqual([]);
+          expect(again.result!.applied.map((op) => op.key)).toEqual([shop]);
+          expect(h.running.get(shop)!.state.version).toBe("1.2.5");
+          expect(await c.status(shop)).toMatchObject({ generation, candidate: null });
+        }
         expect(h.unexpected).toEqual([]);
       });
     });
