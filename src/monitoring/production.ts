@@ -724,7 +724,7 @@ export function mainProposal(o: {
       const change = o.approved.changes.get(n.node), kept = prior.get(n.node);
       prior.delete(n.node);
       const approved = !!n.version && change?.kind === "deploy" && change.config.service === service && change.config.node === n.node &&
-        configHash(change.config) === n.configHash;
+        approvedHash(change.config) === n.configHash;
       if (approved) nodes.push(n);
       else if (kept?.version) nodes.push(kept);
       else if (!n.version) nodes.push(n);
@@ -736,6 +736,11 @@ export function mainProposal(o: {
     services.push({ ...next, generation: active?.generation ?? next.generation, nodes });
   }
   return { v: 1, services, tombstones: [] };
+}
+
+/** The configHash of an approved config, or undefined when it is not a valid one. */
+function approvedHash(config: Parameters<typeof configHash>[0]): string | undefined {
+  try { return configHash(config); } catch { return undefined; }
 }
 
 /**

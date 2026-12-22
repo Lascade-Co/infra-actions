@@ -14,12 +14,13 @@ import { RunResults, type PlanOp, type RunContext, type RunMode } from "../../sr
 import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
-import { AgentTransportDisabledError, createMonitoringProvider, stateUnreadable } from "../../src/monitoring/index.js";
+import { AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
 import { planAgents } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import {
-  createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
-  MALFORMED_CREDENTIALS, MONITORING_ENV, operatorHeartbeat, productionRecheck, rolloutServices, TRACES_HELD, transportEnrollment, workerBundle,
+  APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, HEARTBEAT_POLL_MS,
+  MALFORMED_CREDENTIALS, mainProposal, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
+  TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, shop, tokenId, workerName } from "./fake-transport.js";
@@ -208,6 +209,10 @@ describe("production monitoring deps: gate closed", () => {
     expect(rows.every((op) => op.action === "report")).toBe(true);
     await expect(r.provider.apply([], r.observed)).resolves.toEqual({ module: "monitoring", applied: [], failed: [], skipped: [] });
     await expect(r.provider.apply([{ ...rows[0]!, action: "create" }], r.observed)).rejects.toBeInstanceOf(AgentTransportDisabledError);
+    // The applier is built (apply, nothing missing) but the gated apply never calls it: no write, no Worker call.
+    expect(r.deps.applier).toBeTypeOf("function");
+    expect(r.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+    expect(r.gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
   });
 
   it("holds every row, without failing observe, when state cannot be read or a file is malformed, naming only the error class", async () => {
@@ -626,6 +631,188 @@ describe("production monitoring deps: applier pieces", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("production monitoring deps: the applier", () => {
+  const op = (key: string): PlanOp => ({ provider: "monitoring", module: "monitoring", kind: "agent-installation", key, droplet: key,
+    action: "create", before: null, after: { version: "1.2.3", configHash: "d".repeat(64), service: shop, step: "install" }, reason: "approved agent change" });
+  const withResults = (ctx: RunContext) => {
+    const results = new RunResults();
+    results.publishOneUptime(new Map());
+    results.publishCloudflare([{ id: "0".repeat(32), name: "example.com" }]);
+    return { ...ctx, results };
+  };
+  /** The applier of an apply with every input, over the read-only GitHub fake; `edit` changes the run context. */
+  async function built(env: Record<string, string>, edit: (ctx: RunContext) => RunContext = withResults, ops: readonly PlanOp[] = [op(shop)]) {
+    const f = pilot();
+    const gh = fakeGitHub({ [BOOTSTRAP_FILE]: bootstrap, [`rollout/${shop}.json`]: rollout({}) });
+    const ctx = edit(ctxOf("apply", f.head, gh.fetch, f.observed.review));
+    const deps = createProductionMonitoringDeps(ctx, env);
+    expect(gh.calls).toEqual([]);
+    const result = await deps.applier!({ desired: f.desired, ops });
+    return { gh, result };
+  }
+  const on = (): Record<string, string> => ({ ...allEnv(), MONITORING_AGENTS_ENABLED: "true", GITHUB_SHA: "f".repeat(40) });
+
+  it("holds every change, reading and writing nothing, while the rollout switch is off", async () => {
+    for (const value of [undefined, "false", "TRUE", "1"]) {
+      const env = on();
+      if (value === undefined) delete env["MONITORING_AGENTS_ENABLED"];
+      else env["MONITORING_AGENTS_ENABLED"] = value;
+      const { gh, result } = await built(env);
+      expect(result.held).toBe(APPLIER_HELD.switchOff);
+      expect(gh.calls).toEqual([]);
+      expect(gh.cfCalls).toEqual([]);
+      // Inert: no approved plan (applyAgents skips every op), and nothing it could call does anything.
+      expect(await result.deps.approvedPlan()).toBeUndefined();
+      expect(result.deps.worker.services.size).toBe(0);
+      expect(await result.remote.run(shop, "status", {} as never)).toMatchObject({ ok: false });
+      await expect(result.deps.recheck([shop])).rejects.toThrow(APPLIER_HELD.switchOff);
+    }
+  });
+
+  it("names a missing approved run and tells no base from a base that failed to load, reading nothing", async () => {
+    const cases: [(ctx: RunContext) => RunContext, string][] = [
+      [(ctx) => ({ ...withResults(ctx), run: undefined }), NO_APPROVED_RUN],
+      [(ctx) => ({ ...withResults(ctx), run: { approvedSha: ctx.run!.approvedSha, head: ctx.run!.head, baseUnavailable: "none" } }), `held: ${BASE_UNKNOWN.none}`],
+      [(ctx) => ({ ...withResults(ctx), run: { approvedSha: ctx.run!.approvedSha, head: ctx.run!.head, baseUnavailable: "unloadable" } }), `held: ${BASE_UNKNOWN.unloadable}`],
+      [(ctx) => ctx, APPLIER_HELD.results],
+      [(ctx) => { const r = withResults(ctx); r.results.publishCloudflare(undefined); return r; }, APPLIER_HELD.results],
+    ];
+    for (const [edit, reason] of cases) {
+      const { gh, result } = await built(on(), edit);
+      expect(result.held).toBe(reason);
+      expect(gh.calls).toEqual([]);
+    }
+  });
+
+  it("names only the missing inputs: the OneUptime URL, the bundle commit, the Cloudflare token", async () => {
+    const env = on();
+    delete env["GITHUB_SHA"];
+    const { gh, result } = await built(env, (ctx) => {
+      const r = withResults(ctx);
+      return { ...r, account: { ...r.account, oneuptime: undefined }, secrets: new Secrets({}) };
+    });
+    expect(result.held).toBe("monitoring is not configured: account.oneuptime.url, GITHUB_SHA, CF_API_TOKEN");
+    expect(gh.calls).toEqual([]);
+  });
+
+  it("holds, after reading only, when the planned changes are not the approved plan's, or the operator tokens are not the bootstrap's", async () => {
+    // The bootstrap fixture's digests are not those of allEnv's synthetic tokens.
+    const tokens = await built(on());
+    expect(tokens.result.held).toBe(APPLIER_HELD.tokens);
+    expect(tokens.gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+    const env = on();
+    const digests = { read: createHash("sha256").update(env["MONITORING_OPERATOR_READ_TOKEN"]!).digest("hex"),
+      write: createHash("sha256").update(env["MONITORING_OPERATOR_TOKEN"]!).digest("hex") };
+    const f = fixture();
+    f.head.monitoringProfiles["web"]!.diagnostics.traces = { enabled: false, slow_request_seconds: 5 };
+    f.desired = desiredOf(f.head);
+    const gh = fakeGitHub({ [BOOTSTRAP_FILE]: { ...bootstrap, operatorDigests: digests }, [`rollout/${shop}.json`]: rollout({}) });
+    const deps = createProductionMonitoringDeps(withResults(ctxOf("apply", f.head, gh.fetch, f.observed.review)), env);
+    // No architecture source yet: the intent holds every install, so a planned install is not an approved change.
+    const result = await deps.applier!({ desired: f.desired, ops: [op(shop)] });
+    expect(result.held).toBe(APPLIER_HELD.ops);
+    expect(gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
+    expect(gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
+    expect(JSON.stringify(result.held)).not.toContain(env["MONITORING_OPERATOR_TOKEN"]!);
+  });
+
+  it("accepts a manifest with one or two slots per service, in any number of services, and nothing trust() refuses", async () => {
+    const { encodeWorkerBindings } = await import("../../src/monitoring/worker-bindings.js");
+    const { workerConfigJson } = await import("../../src/monitoring/worker-config.js");
+    const slot = (service: string, generation: number) => ({ service, generation, mode: "shadow" as const, hosts: [],
+      nodes: [{ node: service, version: "1.2.3", configHash: "e".repeat(64), workloads: ["app/web"], settings: pilot().desired.droplets[0]!.monitoring!.settings }] });
+    const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+    const encode = (services: ReturnType<typeof slot>[]) => ({ ...encodeWorkerBindings(workerConfigJson({ v: 1, services, tombstones: [] }),
+      JSON.stringify(services.map((s) => ({ service: s.service, generation: s.generation, node: s.service, sha256: digest(`${s.service}:${s.generation}`) }))), 7),
+      OPERATOR_READ_SHA256: digest("read"), OPERATOR_WRITE_SHA256: digest("write") });
+    expect(workerPreflight(encode([slot(shop, 1)]))).toBe(true);
+    expect(workerPreflight(encode([slot(shop, 1), slot(shop, 2)]))).toBe(true);
+    expect(workerPreflight(encode([slot(shop, 1), slot(shop, 2), slot("other.example.com", 1)]))).toBe(true);
+    expect(workerPreflight(encode([]))).toBe(true);
+    expect(workerPreflight(encode([slot(shop, 1), slot(shop, 2), slot(shop, 3)]))).toBe(false);
+    expect(workerPreflight({})).toBe(false);
+  });
+
+  it("compares the planned agent changes with the approved ops as applyAgents matches them", () => {
+    const a = op(shop), b = op(workerName(1));
+    const report = { ...op(workerName(2)), action: "report" as const };
+    const worker: PlanOp = { ...op(shop), kind: "monitoring-worker" };
+    expect(sameChanges([b, a, report, worker], [a, b])).toBe(true);
+    expect(sameChanges([a], [a, b])).toBe(false);
+    expect(sameChanges([a, b], [a])).toBe(false);
+    expect(sameChanges([{ ...a, after: { ...(a.after as object), version: "1.2.4" } }], [a])).toBe(false);
+    expect(sameChanges([{ ...a, heldAction: "create" }], [a])).toBe(false);
+    expect(sameChanges([], [])).toBe(true);
+  });
+});
+
+describe("production monitoring deps: the applier's trusted inputs", () => {
+  const W1 = workerName(1), W2 = workerName(2);
+  const derived = new Map([[shop, access.derived], [W1, access.derived], [W2, access.derived]]);
+
+  it("gives opted-in nodes their live ID, arch, generation and access, and an enrolled opted-out node its RECORDED ID", () => {
+    const f = fixture(3);
+    // W2 opted out; its droplet is now a new instance (id 99) under the same name.
+    delete f.head.droplets.find((d) => d.file.name === W2)!.file.monitoring;
+    const desired = desiredOf(f.head);
+    desired.droplets.find((d) => d.name === W2)!.observed!.id = 99;
+    const entries = new Map([[W2, enrolled() as ApplyEnrollment]]);
+    const allow = trustedAllowlist({ desired, entries, instanceIds: new Map([[W2, 3]]), credentialGenerations: new Map([[shop, 0], [W1, 4]]),
+      access: derived, arch: () => "linux-amd64" });
+    expect(allow).toEqual(new Map([[shop, new Map([
+      [shop, { instanceId: 1, arch: "linux-amd64", credentialGeneration: 0, access: access.derived }],
+      [W1, { instanceId: 2, arch: "linux-amd64", credentialGeneration: 4, access: access.derived }],
+      [W2, { instanceId: 3, access: access.derived }],
+    ])]]));
+  });
+
+  it("never overrides a live ID with a recorded one: an opted-in replacement stays unproven and held", () => {
+    const f = fixture(2);
+    const desired = desiredOf(f.head);
+    desired.droplets.find((d) => d.name === W1)!.observed!.id = 77;
+    const allow = trustedAllowlist({ desired, entries: new Map([[W1, enrolled() as ApplyEnrollment]]), instanceIds: new Map([[W1, 2]]),
+      credentialGenerations: new Map(), access: derived, arch: () => undefined });
+    expect(allow.get(shop)?.get(W1)).toEqual({ instanceId: 77, access: access.derived });
+  });
+
+  it("carries a held node's active entry byte for byte, adds nothing unapproved and keeps an unquiesced removal", () => {
+    const settings = pilot().desired.droplets[0]!.monitoring!.settings;
+    const entry = (node: string, hash: string) => ({ node, version: "1.2.3", configHash: hash.repeat(64), workloads: ["app/web"], settings: structuredClone(settings) });
+    const active = { service: shop, generation: 3, mode: "shadow" as const, hosts: [], nodes: [entry(shop, "1"), entry(W1, "2"), entry(W2, "3")] };
+    const serving = { versionId: "v", source: "b".repeat(40), config: { v: 1 as const, services: [active], tombstones: [] }, verifiers: [] };
+    // Desired: shop changed (approved), W1 changed (held: no approved change), W2 removed (not quiesced), W3 new (not approved).
+    const W3 = workerName(3);
+    const desired = { v: 1 as const, tombstones: [], services: [{ ...active, generation: 1, nodes: [entry(shop, "4"), entry(W1, "5"), entry(W3, "6")] }] };
+    const config = { ...desired.services[0]!.nodes[0]!, service: shop } as unknown;
+    const changes = new Map<string, unknown>([[shop, { kind: "deploy", config }], [W2, { kind: "remove" }]]);
+    const proposal = mainProposal({ desired, serving, active: new Map([[shop, 3]]), approved: { changes } as never, heldServices: new Set() });
+    // shop's approved entry is taken only when its configHash is the approved config's (the install e2e takes one): here
+    // the approved config is not a valid one, so shop is carried as well.
+    expect(proposal.services[0]!.nodes).toEqual([entry(shop, "1"), entry(W1, "2"), entry(W2, "3")]);
+    expect(proposal.services[0]!.generation).toBe(3);
+    // A held service is left out entirely; an unknown active slot is left out too.
+    expect(mainProposal({ desired, serving, active: new Map([[shop, 3]]), approved: { changes } as never, heldServices: new Set([shop]) }).services).toEqual([]);
+    expect(mainProposal({ desired, serving, active: new Map(), approved: { changes } as never, heldServices: new Set() }).services).toEqual([]);
+  });
+
+  it("retires a service only when every node of it is an admitted, unheld removal, above the high-water mark and any tombstone", () => {
+    const node = (n: string) => ({ node: n, version: "1.2.3", configHash: "1".repeat(64), workloads: [], settings: {} as never });
+    const slot = { service: shop, generation: 2, mode: "shadow" as const, hosts: [], nodes: [node(shop), node(W1)] };
+    const serving = { versionId: "v", source: "b".repeat(40), config: { v: 1 as const, services: [slot], tombstones: [{ service: shop, generation: 7 }] }, verifiers: [] };
+    const desired = { v: 1 as const, services: [], tombstones: [] };
+    const both = new Map([[shop, { kind: "remove" }], [W1, { kind: "remove" }]]) as never;
+    const base = { serving, desired, highWater: new Map([[shop, 4]]), heldServices: new Set<string>(), holdOut: new Set<string>(), enrolled: new Map() };
+    expect(retiringServices({ ...base, approved: { changes: both } })).toEqual(new Map([[shop, { nodes: [shop, W1], generation: 8 }]]));
+    expect(retiringServices({ ...base, approved: { changes: new Map([[shop, { kind: "remove" }]]) as never } })).toEqual(new Map());
+    expect(retiringServices({ ...base, approved: { changes: both }, holdOut: new Set([W1]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, approved: { changes: both }, heldServices: new Set([shop]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, approved: { changes: new Map([[shop, { kind: "remove" }], [W1, { kind: "remove", held: true }]]) as never } })).toEqual(new Map());
+    // A node enrolled in it but in no slot must be an admitted removal too.
+    expect(retiringServices({ ...base, approved: { changes: both }, enrolled: new Map([[W2, enrolled() as ApplyEnrollment]]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, approved: { changes: both }, highWater: new Map() })).toEqual(new Map());
   });
 });
 

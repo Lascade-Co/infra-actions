@@ -11,16 +11,16 @@ import { describe, expect, it } from "vitest";
 import { reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { buildDesired } from "../../src/core/desired.js";
+import type { InfraConfig } from "../../src/core/model.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { canonicalJson, configHash } from "../../src/monitoring/canonical.js";
 import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from "../../src/monitoring/credentials.js";
 import { installerFile, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import {
   bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, freshInstallerAccess, MONITORING_ENV, removalCleanup, removalStorage,
-  trustedAllowlist,
 } from "../../src/monitoring/production.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
-import { RunResults, type RunContext } from "../../src/core/plan.js";
+import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import type { SshRemote, SshRemoteOptions } from "../../src/monitoring/remote.js";
 import type { StateBranch, StateTx } from "../../src/monitoring/state-branch.js";
@@ -1290,15 +1290,13 @@ it("an emergency revocation after the SSH remove does not stop the removal: it c
 });
 
 describe("the production applier", () => {
-  /** The pilot head (traces off), its opt-in base, and a run context whose network edges are all fakes. */
-  function applierWorld() {
+  /** The pilot head (traces off) with the given nodes opted out, and the run context's fakes. */
+  function head(optedOut: readonly string[] = []) {
     const infra = config(2);
     // The pilot's setting: traces off (a node with traces on is held until the receiver token exists).
     infra.monitoringProfiles["web"]!.diagnostics.traces = { enabled: false, slow_request_seconds: 5 };
-    const base = structuredClone(infra);
-    for (const { file } of base.droplets) delete file.monitoring;
-    const desired = desiredOf(infra);
-    return { infra, base, desired, names: desired.droplets.map((d) => d.name) };
+    for (const { file } of infra.droplets) if (optedOut.includes(file.name)) delete file.monitoring;
+    return infra;
   }
   const zones = [{ id: "a".repeat(32), name: "example.com" }];
   const env = (): Record<string, string> => ({
@@ -1306,126 +1304,187 @@ describe("the production applier", () => {
     INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_CREDENTIAL_KEY: Buffer.from(credentialKey).toString("base64url"),
     MONITORING_OPERATOR_READ_TOKEN: read, MONITORING_OPERATOR_TOKEN: write, MONITORING_AGENTS_ENABLED: "true", GITHUB_SHA: source,
   });
+  const empty = { v: 1 as const, services: [], tombstones: [] };
 
-  it("installs a new cohort end to end through applier(): upload and promote, prepare, SSH install with the derived credentials, beat, activate", async () => {
-    const world = applierWorld();
-    const { infra, base, desired, names } = world;
-    const empty = { v: 1 as const, services: [], tombstones: [] };
-    await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-      let now = start;
-      const advance = () => c.control("advance", ++now, undefined, shop);
-      const events: string[] = [], unexpected: string[] = [], github: string[] = [];
-      const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
-      const state = new MemState();
-      await state.transaction(async (tx) => {
-        await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
-          operatorDigests: { read: hash(read), write: hash(write) }, versionId: "00000000-0000-4000-8000-000000000001" });
-        // Task 5c attached each node's derived grant: installer access is derived.
-        for (const node of names) {
-          await tx.put(installerFile(node), { v: 1, node, appId: `app-${label(node)}`, policyId: POLICY_ID, principalId: tokenId, attached: true, revoked: false });
-        }
-      });
-      state.commits.length = 0;
-      const cfApps = names.map((n) => sshApp(n, desired.account.cloudflare.zones));
-      const cf = { listAccessApps: async () => structuredClone(cfApps), listAccessPolicies: async () => [installerPolicy()],
-        updateApp: forbid("unexpected Access write") };
-      // The Worker version edge: in memory, promote rebinds the Worker (its Durable Object storage kept).
-      let serving: ServingWorker = { versionId: "example-v1", source, config: empty, verifiers: [] };
-      const versions = new Map<string, { worker: ServingWorker; config: string }>();
-      const uploader: DeployDeps["uploader"] = {
-        serving: async () => structuredClone(serving), compatible: async () => true,
-        upload: async (u) => {
-          const id = `example-v${versions.size + 2}`;
-          versions.set(id, { worker: { versionId: id, source: u.source, config: JSON.parse(u.config), verifiers: u.verifiers }, config: u.config });
-          events.push("worker upload");
-          return id;
-        },
-        staged: async (id) => structuredClone(versions.get(id)!.worker),
-        promote: async (id, expected) => {
-          expect(expected).toBe(serving.versionId);
-          const v = versions.get(id)!;
-          await c.rebind(bindingsOf(v.config, v.worker.verifiers));
-          serving = v.worker;
-          events.push("worker promote");
-        },
-      };
-      // The SSH edge: the agent switches, then beats with the coordinator token its credentials.env carries.
-      const switched = new WeakMap<RemoteStatus, { switchedAt: number }>();
-      const ready = new Map<string, AgentState>();
-      let given: SshRemoteOptions | undefined;
-      const remote = (options: SshRemoteOptions) => {
-        given = options;
-        return { transportEvidence: (reply: RemoteStatus) => switched.get(reply), async run(node: string, operation: string, payload: Record<string, unknown>) {
-          events.push(`ssh ${operation} ${node}`);
-          if (operation === "status") return { ok: true, current: ready.get(node) };
-          if (operation !== "install") return forbid(`unexpected ${operation}`)();
-          const input = JSON.parse(String(payload["config"])) as { credentialGeneration: number };
-          const credentials = await options.enrollment!(node, input.credentialGeneration, String(payload["configHash"]));
-          expect(payload["arch"]).toBe("linux-amd64");
-          expect(credentials).toMatchObject({ coordinatorOrigin: "https://monitor.example.test", otlpOrigin: "https://status.example.com" });
-          await advance();
-          const current = { version: String(payload["version"]), configHash: String(payload["configHash"]), bootId: `boot:${node}`, active: true };
-          ready.set(node, current);
-          const reply = { ok: true, current } as const;
-          switched.set(reply, { switchedAt: now });
-          await advance();
-          const beat = await c.event({ v: 1, id: `beat:${node}:${now}`, service: shop, node, at: now, kind: "heartbeat",
-            payload: { version: current.version, configHash: current.configHash, bootId: current.bootId, features: ["host_metrics"],
-              telemetryDrops: 0, recordingBytes: 0 } }, credentials!.coordinatorToken);
-          expect(beat.status).toBe(200);
-          return reply;
-        } } as unknown as SshRemote;
-      };
-      const fetch: RunContext["fetch"] = async (url, init) => {
-        if (url.startsWith("https://api.github.com/")) {
-          github.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
-          return new Response(JSON.stringify({ object: { sha } }), { status: 200, headers: { "content-type": "application/json" } });
-        }
-        if (!url.startsWith("https://monitor.example.test/")) return forbid(`unexpected fetch ${new URL(url).host}`)();
-        if (init?.method && init.method !== "GET") events.push(`worker ${JSON.parse(String(init.body)).action}`);
-        return c.mf.dispatchFetch(url, init);
-      };
+  /** Every network edge of one Worker, Monitoring state, Cloudflare Access, the SSH hosts and GitHub, in memory. */
+  async function harness(c: Client) {
+    let now = start, main = sha;
+    const names = [shop, W1];
+    const advance = () => c.control("advance", ++now, undefined, shop);
+    const events: string[] = [], unexpected: string[] = [], github: string[] = [];
+    const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
+    const state = new MemState();
+    await state.transaction(async (tx) => {
+      await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
+        operatorDigests: { read: hash(read), write: hash(write) }, versionId: "00000000-0000-4000-8000-000000000001" });
+      // Task 5c attached each node's derived grant: installer access is derived.
+      for (const node of names) {
+        await tx.put(installerFile(node), { v: 1, node, appId: `app-${label(node)}`, policyId: POLICY_ID, principalId: tokenId, attached: true, revoked: false });
+      }
+    });
+    state.log = (paths) => events.push(`commit ${paths.join(" + ")}`);
+    const cfApps = names.map((n) => sshApp(n, head().account.cloudflare.zones));
+    const cf = { listAccessApps: async () => structuredClone(cfApps), listAccessPolicies: async () => [installerPolicy()],
+      updateApp: async (id: string, body: unknown) => {
+        events.push(`access detach ${id}`);
+        const i = cfApps.findIndex((a) => a.id === id);
+        cfApps[i] = { ...structuredClone(body as AccessApp), id };
+        return structuredClone(cfApps[i]!);
+      } };
+    // The Worker version edge: in memory, promote rebinds the Worker (its Durable Object storage kept).
+    let serving: ServingWorker = { versionId: "example-v1", source, config: empty, verifiers: [] };
+    const versions = new Map<string, { worker: ServingWorker; config: string }>();
+    const uploader: DeployDeps["uploader"] = {
+      serving: async () => structuredClone(serving), compatible: async () => true,
+      upload: async (u) => {
+        const id = `example-v${versions.size + 2}`;
+        versions.set(id, { worker: { versionId: id, source: u.source, config: JSON.parse(u.config), verifiers: u.verifiers }, config: u.config });
+        events.push("worker upload");
+        return id;
+      },
+      staged: async (id) => structuredClone(versions.get(id)!.worker),
+      promote: async (id, expected) => {
+        expect(expected).toBe(serving.versionId);
+        const v = versions.get(id)!;
+        await c.rebind(bindingsOf(v.config, v.worker.verifiers));
+        serving = v.worker;
+        events.push("worker promote");
+      },
+    };
+    // The SSH edge: an install switches the agent, which then beats with the coordinator token of its credentials.env.
+    const switched = new WeakMap<RemoteStatus, { switchedAt: number }>();
+    const running = new Map<string, { state: AgentState; token: string }>();
+    const beat = async (node: string) => {
+      const { state: s, token } = running.get(node)!;
+      await advance();
+      return c.event({ v: 1, id: `beat:${node}:${now}`, service: shop, node, at: now, kind: "heartbeat",
+        payload: { version: s.version, configHash: s.configHash, bootId: s.bootId, features: ["host_metrics"], telemetryDrops: 0, recordingBytes: 0 } }, token);
+    };
+    let given: SshRemoteOptions | undefined;
+    const remote = (options: SshRemoteOptions) => {
+      given = options;
+      return { transportEvidence: (reply: RemoteStatus) => switched.get(reply), async run(node: string, operation: string, payload: Record<string, unknown>) {
+        events.push(`ssh ${operation} ${node}`);
+        if (operation === "status") return { ok: true, current: running.get(node)?.state };
+        if (operation === "remove") { running.delete(node); return retained; }
+        if (operation !== "install") return forbid(`unexpected ${operation}`)();
+        const input = JSON.parse(String(payload["config"])) as { credentialGeneration: number };
+        const credentials = await options.enrollment!(node, input.credentialGeneration, String(payload["configHash"]));
+        expect(payload["arch"]).toBe("linux-amd64");
+        expect(credentials).toMatchObject({ coordinatorOrigin: "https://monitor.example.test", otlpOrigin: "https://status.example.com" });
+        await advance();
+        const current = { version: String(payload["version"]), configHash: String(payload["configHash"]), bootId: `boot:${node}`, active: true };
+        running.set(node, { state: current, token: credentials!.coordinatorToken });
+        const reply = { ok: true, current } as const;
+        switched.set(reply, { switchedAt: now });
+        expect((await beat(node)).status).toBe(200);
+        return reply;
+      } } as unknown as SshRemote;
+    };
+    const fetch: RunContext["fetch"] = async (url, init) => {
+      if (url.startsWith("https://api.github.com/")) {
+        github.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+        return new Response(JSON.stringify({ object: { sha: main } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (!url.startsWith("https://monitor.example.test/")) return forbid(`unexpected fetch ${new URL(url).host}`)();
+      if (init?.method && init.method !== "GET") events.push(`worker ${JSON.parse(String(init.body)).action}`);
+      return c.mf.dispatchFetch(url, init);
+    };
+    /** One apply run: the engine's context for the approved head and base, the deps, and applier(). */
+    async function run(approvedSha: string, infra: InfraConfig, base: InfraConfig, ops?: readonly PlanOp[], runEnv = env()) {
+      main = approvedSha;
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
       const results = new RunResults();
       results.publishOneUptime(new Map());
       results.publishCloudflare(zones);
-      const ctx: RunContext = { mode: "apply", account, secrets: new Secrets({}), fetch, allowWrites: true, now: () => new Date(now),
-        sleep: async () => { await advance(); }, run: { approvedSha: sha, head: infra, base }, results };
-      const deps = createProductionMonitoringDeps(ctx, env(), { state: async () => state, cf, uploader, remote, arch: () => "linux-amd64" });
+      // A wait is time passing: every agent still running beats once.
+      const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
+      const ctx: RunContext = { mode: "apply", account, secrets: new Secrets({}), fetch, allowWrites: true, now: () => new Date(now), sleep,
+        run: { approvedSha, head: infra, base }, results };
+      const deps = createProductionMonitoringDeps(ctx, runEnv, { state: async () => state, cf, uploader, remote, arch: () => "linux-amd64" });
       expect(deps.missing).toEqual([]);
-
-      // The same inputs, independently: the approved plan applier() hands the applier is exactly the intent's.
-      const session = await openRolloutJournal(sha, [{ service: shop, nodes: names, storage: removalStorage(state, shop), instanceIds: new Map(names.map((n, i) => [n, i + 1])) }]);
+      const desired = desiredOf(infra);
+      // The same inputs, independently: the approved intent over the journal, the single credentialGenerations map
+      // and a trusted allowlist built by hand (live IDs for opted-in nodes, the recorded ID for a removal).
+      const session = await openRolloutJournal(approvedSha, [{ service: shop, nodes: names, storage: removalStorage(state, shop),
+        instanceIds: new Map(names.map((n, i) => [n, i + 1])) }]);
       const { credentialGenerations } = rolloutInputs(desired, { inventory: session.observed });
-      const targets = new Map(names.map((n, i) => [n, { instanceId: i + 1, arch: "linux-amd64" as const, credentialGeneration: credentialGenerations.get(n), access: access.derived }]));
-      const intent = reconstructAgentIntent({ approvedSha: sha, base, head: { sha, config: infra }, desired,
+      const targets = new Map(names.map((n, i) => [n, { instanceId: i + 1, access: access.derived,
+        ...(desired.droplets.find((d) => d.name === n)?.monitoring ? { arch: "linux-amd64" as const, credentialGeneration: credentialGenerations.get(n) } : {}) }]));
+      const intent = reconstructAgentIntent({ approvedSha, base, head: { sha: approvedSha, config: infra }, desired,
         inventory: { complete: true, entries: session.observed, instanceIds: session.instanceIds }, allowlist: new Map([[shop, targets]]),
-        credentialGenerations, frozen: new Set(), pendingServices: new Set() });
+        credentialGenerations, frozen: new Set(), pendingServices: new Set((await session.journal.pending()).map((p) => p.service)) });
       if (intent.status !== "ready") throw new Error(`intent held: ${intent.reason}`);
-      expect(intent.ops.map((op) => [op.key, op.action])).toEqual(names.map((n) => [n, "create"]));
+      const built = await deps.applier!({ desired, ops: ops ?? intent.ops });
+      return { built, intent, desired };
+    }
+    return { state, events, unexpected, github, run, given: () => given, serving: () => serving, running, cfApps };
+  }
 
-      const built = await deps.applier!({ desired, ops: intent.ops });
+  it("installs a new cohort end to end through applier(): upload and promote, prepare, SSH install with the derived credentials, beat, activate", async () => {
+    await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+      const h = await harness(c);
+      const names = [shop, W1];
+      const infra = head(), base = head(names);
+      const { built, intent, desired } = await h.run(sha, infra, base);
+      expect(intent.ops.map((op) => [op.key, op.action])).toEqual(names.map((n) => [n, "create"]));
       expect(built.held).toBeUndefined();
       expect(await built.deps.approvedPlan()).toEqual(intent.approvedPlan);
-      expect(given).toMatchObject({ user: "ubuntu", targets: new Map(names.map((n) => [n, desired.droplets.find((d) => d.name === n)!.sshHostname])) });
+      expect(h.given()).toMatchObject({ user: "ubuntu", targets: new Map(names.map((n) => [n, desired.droplets.find((d) => d.name === n)!.sshHostname])) });
       // The run's own pass prepared exactly the approved cohort, after one upload and promote carrying the new verifiers.
       expect(built.deps.worker.services.get(shop)).toMatchObject({ state: "prepared", generation: 1, cohort: names });
-      expect(serving.verifiers.map((v) => v.node)).toEqual(names);
+      expect(h.serving().verifiers.map((v) => v.node)).toEqual(names);
       const result = await createAgentApplier(built.deps).applyAgents(intent.ops, built.remote);
       expect(result.failed).toEqual([]);
       expect(result.applied.map((op) => op.key)).toEqual(names);
-      expect(unexpected).toEqual([]);
-      expect(events).toEqual(["worker upload", "worker promote", "worker prepare", ...names.flatMap((n) => [`ssh status ${n}`, `ssh install ${n}`]), "worker activate"]);
+      expect(h.unexpected).toEqual([]);
+      expect(h.events).toEqual([...names.map((n) => `commit credentials/${n}.json`), "worker upload", "worker promote", "worker prepare",
+        ...names.flatMap((n) => [`ssh status ${n}`, `ssh install ${n}`]), "worker activate"]);
       expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
       // Monitoring state: each node's credential record and the committed journal; never a secret value.
-      const files = [...state.files.keys()].sort();
-      expect(files).toEqual([BOOTSTRAP_FILE, ...names.map((n) => `credentials/${n}.json`), ...names.map((n) => installerFile(n)), `rollout/${shop}.json`].sort());
-      const text = [...state.files.values()].join("\n");
+      expect([...h.state.files.keys()].sort()).toEqual([BOOTSTRAP_FILE, ...names.map((n) => `credentials/${n}.json`),
+        ...names.map((n) => installerFile(n)), `rollout/${shop}.json`].sort());
+      const text = [...h.state.files.values()].join("\n");
       const { MONITORING_AGENTS_ENABLED: _switch, GITHUB_SHA: _source, ...secretValues } = env();
       for (const value of Object.values(secretValues)) expect(text).not.toContain(value);
-      expect((await openRolloutJournal(sha, [{ service: shop, nodes: names, storage: removalStorage(state, shop), instanceIds: new Map(names.map((n, i) => [n, i + 1])) }])).committed.get(shop)).toBeDefined();
-      expect(github.every((g) => g.startsWith("GET "))).toBe(true);
+      expect(h.github.every((g) => g.startsWith("GET "))).toBe(true);
+    });
+  });
+
+  it("removes an opted-out node through applier(): the main pass carries it, then bump, cut-off, SSH remove, grant detach, record delete", async () => {
+    await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+      const h = await harness(c);
+      const names = [shop, W1];
+      const first = await h.run(sha, head(), head(names));
+      expect((await createAgentApplier(first.built.deps).applyAgents(first.intent.ops, first.built.remote)).failed).toEqual([]);
+      const gen1 = structuredClone(h.serving());
+      h.events.length = 0;
+
+      // The head drops W1's opt-in. Its allowlist entry carries its recorded instance ID (it has no opt-in entry).
+      const { built, intent } = await h.run(sha2, head([W1]), head());
+      expect(intent.ops.map((op) => [op.key, op.action])).toEqual([[W1, "delete"]]);
+      expect(built.held).toBeUndefined();
+      expect(await built.deps.approvedPlan()).toEqual(intent.approvedPlan);
+      // The run's own pass kept W1's entry (its removal has not quiesced): nothing to deploy.
+      expect(built.deps.worker.services.get(shop)?.state ?? "unchanged").toBe("unchanged");
+      expect(h.serving()).toEqual(gen1);
+      expect(h.events).toEqual([]);
+      const result = await createAgentApplier(built.deps).applyAgents(intent.ops, built.remote);
+      expect(result.failed).toEqual([]);
+      expect(h.unexpected).toEqual([]);
+      const W1_APP = `app-${label(W1)}`;
+      expect(h.events).toEqual([`commit credentials/${W1}.json`, "worker upload", "worker promote", "worker prepare", "worker activate",
+        `ssh remove ${W1}`, `commit ${installerFile(W1)}`, `access detach ${W1_APP}`, `commit ${installerFile(W1)} + rollout/${shop}.json`]);
+      const after = h.serving();
+      const active = (await c.status(shop)).generation!;
+      expect(active).toBe(2);
+      // The rollback slot (generation 1) keeps W1's verifier until a later pass releases it; the active one has none.
+      expect(entryOf(after, 2, W1)).toEqual({ entry: undefined, verifier: undefined });
+      expect(entryOf(after, 1, W1)).toEqual(entryOf(gen1, 1, W1));
+      expect(entryOf(gen1, 1, W1).verifier).toMatch(/^[0-9a-f]{64}$/);
+      expect(entryOf(after, 2, shop)).toEqual(entryOf(gen1, 1, shop));
+      expect(await h.state.read(installerFile(W1))).toBeUndefined();
     });
   });
 });
