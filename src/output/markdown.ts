@@ -568,7 +568,9 @@ export function renderPrComment(r: RunReport): string {
     verdict = "**Checks failed. Don't merge:** the installer SSH preview is incomplete. Split this pull request before merging; the review limit is enforced by check only.";
   } else if (!passed && onlyDeferredErrors(r)) {
     // Deferred errors are contained to their nodes: the apply still writes everything else, then ends failed.
-    verdict = `❌ **Checks failed:** the errors below are contained to the nodes they name. Merging still applies the ${changes.length} change(s) below; those nodes stay held and the apply ends failed until a person resolves them.`;
+    verdict = changes.length
+      ? `❌ **Checks failed:** the errors below are contained to the nodes they name. Merging still applies the ${changes.length} change(s) below; those nodes stay held and the apply ends failed until a person resolves them.`
+      : "❌ **Checks failed:** the errors below are contained to the nodes they name. This PR changes nothing; those nodes stay held and every run ends failed until a person resolves them.";
   } else if (!passed) {
     verdict =
       "❌ **Checks failed. Don't merge this yet:** fix the errors below first. GitHub won't stop the merge. The apply after it repeats these checks and writes nothing while one fails, with one gap: a removed droplet file whose droplet still exists is caught only on the merge that removes the file.";

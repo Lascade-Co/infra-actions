@@ -195,6 +195,11 @@ describe("renderPrComment", () => {
     expect(md).not.toContain("writes nothing while one fails");
     expect(md).toContain("### ❌ Errors (1)");
     expect(md).toContain("shop.example.com: a revoked installer grant was re-added by hand");
+    // A PR with no changes, while the finding stands: no "0 change(s)".
+    for (const p of r.plans) p.ops = [];
+    const none = renderPrComment(r);
+    expect(none).toContain("❌ **Checks failed:** the errors below are contained to the nodes they name. This PR changes nothing; those nodes stay held and every run ends failed until a person resolves them.");
+    expect(none).not.toContain("0 change(s)");
   });
 
   it("does not suggest a phone escalation for a single-level nonrepeating policy, including observe mode", () => {

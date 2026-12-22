@@ -298,6 +298,14 @@ describe("engine: apply", () => {
     expect(reportPassed(report)).toBe(false);
   });
 
+  it("a blocking error a module raises during apply (with nothing failed) still stops the modules after it", async () => {
+    const blocking = { level: "error" as const, code: "cloudflare-synthetic", message: "shop.example.com: synthetic blocking error" };
+    const { report, calls } = await run("apply", { applyDiagnostics: { cloudflare: [blocking] } });
+    expect(calls.filter((c) => c.startsWith("apply"))).toEqual(["apply droplets 2", "apply cloudflare 5"]);
+    expect(report.diagnostics).toContainEqual(blocking);
+    expect(reportPassed(report)).toBe(false);
+  });
+
   it("never applies in drift mode, and sends the drift summary to Telegram", async () => {
     const { report, calls, contexts, telegram } = await run("drift", {}, { TELEGRAM_BOT_TOKEN: "x-telegram-token" });
     expect(contexts[0]!.allowWrites).toBe(false);
