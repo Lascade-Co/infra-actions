@@ -64,6 +64,33 @@ export interface InstallerView {
   policyId?: string;
 }
 
+/** One installer read: the records in Monitoring state and complete reads of the account's Access apps and reusable
+ * policies, or why it could not be made (names only). */
+export type InstallerRead =
+  | { records: ReadonlyMap<string, InstallerRecord>; apps: readonly AccessApp[]; policies: readonly AccessPolicy[] }
+  | { unread: string };
+
+/**
+ * The installer read of one plan round, made once by the Cloudflare provider's observe and classified again, the same
+ * way (installerView), by the monitoring inventory that observes after it. So monitoring and Cloudflare never disagree
+ * on a node's installer access: a link removed between two reads, or one read failing while the other succeeds, can
+ * no longer make one hold what the other trusts. The applier's own fresh read (apply time) does not use it.
+ */
+export class InstallerReadShare {
+  private read: InstallerRead | undefined;
+  /** A new plan round (the Cloudflare provider's observe starts): the last round's read is never used again. */
+  begin(): void {
+    this.read = undefined;
+  }
+  publish(read: InstallerRead): void {
+    this.read = read;
+  }
+  /** This round's read; undefined when Cloudflare made none (monitoring then reads for itself). */
+  current(): InstallerRead | undefined {
+    return this.read;
+  }
+}
+
 /** Only the fields that decide who matches: read-only metadata (app_count, timestamps) never enters a row, so
  * the proof a protected write re-checks stays the same across this run's own attachments. */
 function core(p: AccessPolicy): AccessPolicy {

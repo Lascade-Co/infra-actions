@@ -17,7 +17,7 @@ import { isOwnedApp, lc } from "../cloudflare/bodies.js";
 import type { CfClient } from "../cloudflare/client.js";
 import { cloudflareClient, type CloudflareInstallerDeps } from "../cloudflare/index.js";
 import { detachedAppBody, installerPolicyShape } from "../cloudflare/installer-access.js";
-import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost } from "../cloudflare/installer-inventory.js";
+import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost, type InstallerRead, type InstallerReadShare } from "../cloudflare/installer-inventory.js";
 import type { AccessApp } from "../cloudflare/types.js";
 import { optedOut, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
@@ -125,6 +125,9 @@ export interface ApplierSeams {
   transportAvailable?: boolean;
   /** Where the default uploader reads the built Worker module (default: WORKER_BUNDLE_PATH). */
   bundlePath?: string;
+  /** The Cloudflare provider's installer read of the same plan round (registry.ts): the observe-time inventory
+   * classifies that read instead of making its own, so both modules agree on every node's installer access. */
+  installerReads?: InstallerReadShare;
 }
 
 /**
@@ -297,7 +300,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   // Reads the rollout journal of every service in Monitoring state (rolloutServices), so a tombstone in a
   // service named by neither checkout is found too. Only called when monitoring is on either side
   // (index.ts): a legacy run lists and reads nothing.
-  async function inventory(asked: readonly string[], desired: DesiredState): Promise<MonitoringInventory> {
+  /** fresh: read installer access anew (the applier, at apply time), never the plan round's shared read. */
+  async function inventory(asked: readonly string[], desired: DesiredState, fresh = false): Promise<MonitoringInventory> {
     const found = new Map<string, ApplyEnrollment>();
     /** node -> every service whose journal enrolls it (a hold must cover each). */
     const services = new Map<string, string[]>();
@@ -322,7 +326,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     for (const d of desired.droplets) {
       if (d.monitoring?.needsAgent && d.monitoring.settings.diagnostics.traces?.enabled && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
     }
-    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, holds);
+    const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, holds, fresh ? undefined : seams.installerReads?.current());
     const enrolledIn = new Map([...services].filter(([, list]) => list.length > 1));
     return { inventory: found, access, ...(absent.length ? { missing: absent } : {}), ...(holds.size ? { holds } : {}),
       ...(enrolledIn.size ? { enrolledIn } : {}) };
@@ -333,19 +337,25 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
    * Access apps and reusable policies (installer-inventory.ts, the classification the Cloudflare plan uses).
    * Every node with a record is included. A node held here keeps its existing Worker entry as is; a hold already
    * set for a node stays. Any failed read: every node held, no access known. Never throws.
+   * `shared`: the Cloudflare provider's read of this plan round, classified here instead of a read of its own (an
+   * unread one holds every node as unreadable, as Cloudflare holds every installer change).
    */
   async function installerAccessMap(s: StateBranch | undefined, asked: readonly string[], desired: DesiredState,
-    holds: Map<string, string>): Promise<Map<string, AgentAccess>> {
+    holds: Map<string, string>, shared?: InstallerRead): Promise<Map<string, AgentAccess>> {
     const access = new Map<string, AgentAccess>();
     const hold = (node: string, why: string) => { if (!holds.has(node)) holds.set(node, why); };
     let records: ReadonlyMap<string, InstallerRecord> = new Map();
     let apps, policies;
     try {
-      if (s) records = (await readInstallerRecords(s)).records;
-      const cf = cfAccount();
-      if (!cf) throw new Error("no Cloudflare token");
-      apps = await cf.listAccessApps();
-      policies = await cf.listAccessPolicies();
+      if (shared && "unread" in shared) throw new Error("installer read failed");
+      if (shared) ({ records, apps, policies } = shared);
+      else {
+        if (s) records = (await readInstallerRecords(s)).records;
+        const cf = cfAccount();
+        if (!cf) throw new Error("no Cloudflare token");
+        apps = await cf.listAccessApps();
+        policies = await cf.listAccessPolicies();
+      }
     } catch {
       for (const node of new Set([...asked, ...records.keys()])) hold(node, INSTALLER_HOLDS.unreadable);
       return access;
@@ -413,7 +423,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (sha256(readToken) !== bootstrap.operatorDigests.read || sha256(writeToken) !== bootstrap.operatorDigests.write) return hold(APPLIER_HELD.tokens);
 
     // The observe-time reader again, fresh: per-node holds (malformed state, traces, installer) and installer access.
-    const read = await inventory(desired.droplets.filter((d) => d.monitoring).map((d) => d.name).sort(), desired);
+    const read = await inventory(desired.droplets.filter((d) => d.monitoring).map((d) => d.name).sort(), desired, true);
     if (read.missing?.length) return hold(notConfigured(read.missing));
     const holds = read.holds ?? new Map<string, string>();
 

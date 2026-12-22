@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { ATTACH_UNCONFIRMED, ATTACH_UNRECORDED } from "../../src/cloudflare/apply.js";
 import { cloudflareClient, createCloudflareProvider, REVOCATION_UNRECORDED, type CloudflareInstallerDeps } from "../../src/cloudflare/index.js";
-import { INSTALLER_HOLDS, installerAccess, installerView, RECORD_HOLDS } from "../../src/cloudflare/installer-inventory.js";
+import { INSTALLER_HOLDS, installerAccess, InstallerReadShare, installerView, RECORD_HOLDS, type InstallerView } from "../../src/cloudflare/installer-inventory.js";
 import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
 import { optedOut, type DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, InfraConfig } from "../../src/core/model.js";
@@ -14,7 +14,7 @@ import { deleteInstallerRecord, installerFile, putDetachingRecord, readInstaller
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { AGENT_TRANSPORT_AVAILABLE, TRANSPORT_CLOSED_HOLD } from "../../src/monitoring/index.js";
 import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
-import { freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
+import { createProductionMonitoringDeps, freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
 import { StateBranchError, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
 import { apiPolicyDefaults, desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
@@ -108,6 +108,8 @@ interface Opts {
   check?: boolean;
   /** Edge-only nodes: monitoring on, no agent (so no derived grant). */
   edge?: string[];
+  /** The run's installer read, shared with the monitoring inventory (CloudflareInstallerDeps.share). */
+  share?: InstallerReadShare;
 }
 
 /** Observe, plan (frozen as the engine does) and, on request, apply through the production provider. */
@@ -127,7 +129,7 @@ async function run(f: FakeCloudflare, state: MemState | undefined, o: Opts = {})
   const ctx: RunContext = { ...testContext(f, acct, !o.check), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.run ?? true ? { run: approvedRun } : {}) };
   let stateCalls = 0;
   const deps: CloudflareInstallerDeps = { rolloutEnabled: o.rollout ?? true, transportAvailable: o.transport ?? true, state: async () => { stateCalls++; return "state" in o ? o.state : state; },
-    ...(o.missing ? { missing: o.missing } : {}) };
+    ...(o.missing ? { missing: o.missing } : {}), ...(o.share ? { share: o.share } : {}) };
   const provider = createCloudflareProvider(ctx, o.deps === false ? {} : { installer: deps });
   const observed: CloudflareObserved = await provider.observe(desired);
   const plan = freezeOps(provider.diff(desired, observed), new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name)));
@@ -618,6 +620,55 @@ describe("installer grants: one opted-out definition (an agent node switched to 
     expect(optedOut({ name: A } as DesiredState["droplets"][number])).toBe(true);
     expect(optedOut({ name: A, monitoring: { needsAgent: false }, derivedInstaller: false } as unknown as DesiredState["droplets"][number])).toBe(true);
     expect(optedOut({ name: A, monitoring: { needsAgent: true }, derivedInstaller: true } as unknown as DesiredState["droplets"][number])).toBe(false);
+  });
+});
+
+describe("installer grants: monitoring and Cloudflare classify the same read", () => {
+  type Says = "trusted" | "revoked" | "held" | "unknown" | "none";
+  /** Cloudflare's classification of A, from what its observe read. */
+  const cfSays = (v: InstallerView | undefined): Says => !v ? "unknown" : v.revoked.has(A) ? "revoked"
+    : v.unrecorded.has(A) || v.heldRecords.has(A) || v.unmapped.has(A) ? "held" : v.inventory.get(A)?.attached ? "trusted" : "none";
+  /** The monitoring inventory's view of A: its access entry and hold. */
+  const monSays = (access: { derived: boolean; block?: string } | undefined, hold: string | undefined): Says =>
+    hold === INSTALLER_HOLDS.unreadable ? "unknown" : access?.block === "revoked" ? "revoked" : hold ? "held" : access?.derived ? "trusted" : "none";
+
+  /** One plan round as the engine runs it: Cloudflare observes (and shares its read), then the monitoring inventory reads. */
+  async function round(f: FakeCloudflare, state: MemState, between?: () => void) {
+    const share = new InstallerReadShare();
+    const r = await run(f, state, { share });
+    between?.();
+    const ctx = testContext(f, account(), false);
+    const deps = createProductionMonitoringDeps(ctx, { INFRA_GH_TOKEN: "synthetic-infra-gh-token" }, { state: async () => state, cf: cloudflareClient(ctx), installerReads: share });
+    // A rejected inventory read holds every monitoring row (the provider's stateUnreadable): unknown access.
+    const inv = await deps.inventory!([A], r.desired).catch(() => undefined);
+    return [cfSays(r.observed.installer?.view), inv ? monSays(inv.access.get(A), inv.holds?.get(A)) : "unknown"];
+  }
+
+  const removeLink = (f: FakeCloudflare) => { live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 })); };
+  const putLink = (f: FakeCloudflare) => {
+    const app = live(f);
+    app.policies = [...app.policies!, { ...apiPolicyDefaults(), ...structuredClone(f.reusablePolicies[POLICY]), precedence: app.policies!.length + 1 }];
+  };
+  const cases: Array<[string, Says, (w: { f: FakeCloudflare; state: MemState }) => Promise<void> | void, ((w: { f: FakeCloudflare; state: MemState }) => void)?]> = [
+    ["a recorded attachment", "trusted", () => {}],
+    ["a newly revoked attachment", "revoked", ({ f }) => removeLink(f)],
+    ["a recorded revocation", "revoked", async ({ f, state }) => { removeLink(f); expect((await (await run(f, state)).apply()).failed).toEqual([]); }],
+    ["a revoked grant re-added by hand", "revoked", async ({ f, state }) => { removeLink(f); await (await run(f, state)).apply(); putLink(f); }],
+    ["an unrecorded link", "held", async ({ state }) => { await state.transaction((tx) => deleteInstallerRecord(tx, A)); }],
+    ["a record that does not match", "held", ({ state }) => { state.files.set(installerFile(A), { ...state.record(A)!, policyId: OTHER }); }],
+    ["a detaching record", "held", async ({ state }) => { await state.transaction((tx) => putDetachingRecord(tx, A)); }],
+    ["unreadable records", "unknown", ({ state }) => { state.failList = true; }],
+    ["unreadable policies", "unknown", ({ f }) => { f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined)); }],
+    // Two separate reads could disagree here; the shared one cannot.
+    ["a policies read that fails for Cloudflare only", "unknown", ({ f }) => {
+      f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/access/policies") ? { status: 500 } : undefined));
+    }, ({ f }) => { f.failers.length = 0; }],
+    ["a link removed between the two modules' reads", "trusted", () => {}, ({ f }) => removeLink(f)],
+  ];
+  it.each(cases)("%s: both say %s", async (_, says, setup, between) => {
+    const w = await attached();
+    await setup(w);
+    expect(await round(w.f, w.state, between && (() => between(w)))).toEqual([says, says]);
   });
 });
 

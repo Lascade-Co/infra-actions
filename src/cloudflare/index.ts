@@ -10,7 +10,7 @@ import { StateBranchError, type StateBranch } from "../monitoring/state-branch.j
 import { applyOps } from "./apply.js";
 import { CfClient } from "./client.js";
 import { unrecordedKeep, type ReadInstaller } from "./installer-access.js";
-import { attachmentGone, installerView, RECORD_HOLDS } from "./installer-inventory.js";
+import { attachmentGone, installerView, RECORD_HOLDS, type InstallerReadShare } from "./installer-inventory.js";
 import { toOps } from "./ops.js";
 import { PHASE } from "./ops.js";
 import { adaptDroplets, buildPlan, cfgFrom, snapshotFrom, type Cfg } from "./plan.js";
@@ -92,6 +92,8 @@ export interface CloudflareInstallerDeps {
   transportAvailable?: boolean;
   /** An input the state needs is absent (its name, e.g. INFRA_GH_TOKEN): the inventory is unread, never empty. */
   missing?: string;
+  /** Where observe publishes its installer read for the monitoring inventory of the same plan round (registry.ts). */
+  share?: InstallerReadShare;
 }
 
 const stateCode = (e: unknown) => (e instanceof StateBranchError ? e.code : "unexpected error");
@@ -106,7 +108,10 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   if (!monitoringRelevant(desired, ctx.monitoringReview?.())) return undefined;
   const holds: string[] = [];
   const rollout = deps.rolloutEnabled;
-  const held = (why: string) => ({ rollout, hold: [...holds, why].join("; ") });
+  const held = (why: string) => {
+    deps.share?.publish({ unread: why });
+    return { rollout, hold: [...holds, why].join("; ") };
+  };
   if (ctx.mode === "apply" && !ctx.run) holds.push("no approved run (apply was not given the dispatched infra commit)");
   // Without the token the records are unknown, not absent: reading them as none could drop a recorded link.
   if (deps.missing) return held(`Monitoring state could not be read (${deps.missing} is not set)`);
@@ -132,6 +137,7 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   } catch {
     return held("the account's Access policies could not be read");
   }
+  deps.share?.publish({ records, apps, policies });
   const view = installerView({ records, apps, policies, principalId: principalOf(ctx), zoneNames: zones.map((z) => z.name), droplets: desired.droplets });
   // No grant for an agent this build cannot install: the switch alone never widens SSH access. Added only here: an
   // unread inventory (the returns above) holds every attach anyway, and its cause text stays about the read.
@@ -335,6 +341,7 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
     module: "cloudflare",
     observe: (desired) => {
       results?.publishCloudflare(undefined);
+      installer?.share?.begin();
       return observeCloudflare(ctx, { desired, ...(installer ? { installer } : {}) });
     },
     diff: (desired, observed) => {
