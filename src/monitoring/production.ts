@@ -595,7 +595,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       : await deployMain(proposal, receipts));
     // A row the pass resent and the Worker now reads back active: settle it the same way (only those: a row that did not
     // land before the pass is not waited on twice).
-    const resent = new Set([...worker.services].flatMap(([service, r]) => (r.state === "activated" ? [service] : [])));
+    // A row the evidence check already refused before the pass (landed, members unproven) is not waited on twice.
+    const sent = (note: string | undefined) => note === undefined || note.startsWith("the activation has not landed") || note.startsWith("adopted");
+    const resent = new Set([...worker.services].flatMap(([service, r]) => (r.state === "activated" && sent(first.notes.get(service)) ? [service] : [])));
     if (resent.size && (await session.journal.pending().catch(() => [])).some((p) => resent.has(p.service))) {
       serving = await uploader.serving().catch(() => undefined);
       for (const [service, note] of (await resume(serving, resent)).notes) notes.set(service, note);
