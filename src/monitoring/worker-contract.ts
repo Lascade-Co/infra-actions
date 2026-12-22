@@ -182,3 +182,38 @@ export function trust(env: object) {
   check(unused.size === 0 && names.size <= 64);
   return { deployments, names, tombstones: data.tombstones };
 }
+
+// Heartbeat values: the one rule set for the Worker's pipeline heartbeat (monitoring-worker/src/index.ts)
+// and the bootstrap that creates them (src/monitoring/bootstrap.ts). Checks against the other bindings'
+// values and digests stay with each caller: the Worker hashes with WebCrypto, the bootstrap with Node.
+
+/** Reject obviously weak or header-unsafe values; independent random generation is a deploy requirement. */
+export function heartbeatCredential(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{32,256}$/.test(value) && new Set(value.toLowerCase()).size >= 8;
+}
+
+/** The parsed heartbeat URL and its path key, or why the Worker must not ping with these values. */
+export function heartbeatTarget(raw: unknown, origin: unknown, secret: unknown): { url: URL; pathSecret: string } | { problem: string } {
+  if (!heartbeatCredential(secret)) return { problem: "the heartbeat secret is not a strong header value" };
+  if (typeof raw !== "string" || raw.length > 2048 || !raw.startsWith("https://") || /[^\x21-\x7e]|[%@?#\\]/.test(raw)) {
+    return { problem: "the heartbeat URL is not a plain HTTPS URL" };
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { problem: "the heartbeat URL does not parse" };
+  }
+  if (url.port || url.origin !== origin) return { problem: "the heartbeat URL has a port or another origin" };
+  // Compare the bare canonical origin above and reject path aliases before the fetch can normalize them.
+  const startOfPath = raw.indexOf("/", "https://".length);
+  if (startOfPath <= "https://".length) return { problem: "the heartbeat URL has no path" };
+  const path = raw.slice(startOfPath);
+  if (url.pathname !== path || !/^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+$/.test(path)) return { problem: "the heartbeat URL path is not plain" };
+  const pathSecret = path.slice(path.lastIndexOf("/") + 1);
+  if (!heartbeatCredential(pathSecret)) return { problem: "the heartbeat URL does not end in a strong key" };
+  if (url.href.toLowerCase().includes(secret.toLowerCase()) || secret.toLowerCase().includes(pathSecret.toLowerCase())) {
+    return { problem: "the heartbeat secret and URL key overlap" };
+  }
+  return { url, pathSecret };
+}

@@ -6,8 +6,9 @@ import { createHash } from "node:crypto";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stringify } from "yaml";
+import { parse as parseYaml, stringify } from "yaml";
 import { dropletFromData, loadInfraDir, loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
+import { monitoringWorkerOrigin } from "../../src/monitoring/resolve.js";
 import { validate, validateAgentObservation, validateMonitoringSettings } from "../../src/core/schema.js";
 import type { Settings } from "../../src/monitoring/types.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
@@ -342,4 +343,36 @@ it("supplies independently derived canonical JSON hash goldens for the other run
     expect(createHash("sha256").update(JSON.stringify(canonical(input)), "utf8").digest("hex")).toBe(configHash);
   }
   expect(v1.events.accepted[0]!.event.payload.configHash).toBe(v1.hashCases[0]!.configHash);
+});
+
+describe("account monitoring.worker", () => {
+  const account = async (monitoring: string) => `${(await exampleWith({}))["account.yaml"]}\nmonitoring:\n${monitoring}`;
+  const accountIssues = async (monitoring: string) => validate("account", parseYaml(await account(monitoring)));
+
+  it("accepts monitoring.worker.hostname", async () => {
+    const files = await exampleWith({});
+    files["account.yaml"] = await account("  agent: { version: 1.2.3 }\n  worker: { hostname: monitor.example.com }\n");
+    const result = loadInfraFiles(files);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.config!.account.monitoring).toEqual({ agent: { version: "1.2.3" }, worker: { hostname: "monitor.example.com" } });
+  });
+
+  it("rejects an uppercase or scheme-prefixed hostname", async () => {
+    for (const hostname of ["Monitor.example.com", "https://monitor.example.com", "monitor.example.com/path", "203.0.113.7"]) {
+      expect(await accountIssues(`  agent: { version: 1.2.3 }\n  worker: { hostname: "${hostname}" }\n`), hostname).not.toEqual([]);
+    }
+  });
+
+  it("rejects unknown keys under worker and a worker without a hostname", async () => {
+    expect(await accountIssues("  agent: { version: 1.2.3 }\n  worker: { hostname: monitor.example.com, port: 443 }\n")).not.toEqual([]);
+    expect(await accountIssues("  agent: { version: 1.2.3 }\n  worker: {}\n")).not.toEqual([]);
+  });
+
+  it("monitoringWorkerOrigin returns the https origin, or nothing without a worker", async () => {
+    const { config } = loadInfraFiles(await exampleWith({}));
+    const base = config!.account;
+    expect(monitoringWorkerOrigin(base)).toBeUndefined();
+    expect(monitoringWorkerOrigin({ ...base, monitoring: { agent: { version: "1.2.3" } } })).toBeUndefined();
+    expect(monitoringWorkerOrigin({ ...base, monitoring: { agent: { version: "1.2.3" }, worker: { hostname: "monitor.example.com" } } })).toBe("https://monitor.example.com");
+  });
 });

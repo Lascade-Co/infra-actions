@@ -25,13 +25,18 @@ export interface ApplyEnrollment extends Enrollment {
   retained?: boolean;
   /** A prior disable-only rollback acknowledged by the transport. */
   disabled?: boolean;
+  /** Set only by a person's service reset (monitoring-clear-switch): the next install goes over whatever agent this
+   * tool's own installation on the node runs, with new credentials. Dropped when that install commits. */
+  reinstall?: boolean;
   /** Write ahead of dispatch. Surviving journals hold writes until the cohort is reconciled. */
   transition?: AgentTransition;
 }
 
 export type ApprovedAgentChange =
   | { kind: "deploy"; config: ConfigHashInput; pin: ReleaseManifest; arch: AgentArch }
-  | { kind: "remove"; held?: boolean };
+  | { kind: "remove"; held?: boolean;
+    /** The recorded instance is affirmatively gone (the agent went with the droplet): no SSH remove. */
+    gone?: boolean };
 
 export interface ApprovedAgentPlan {
   sha: string;
@@ -144,6 +149,16 @@ const retentionPending = (reply: RemoteStatus) => "retention" in reply && reply.
 const activationPending = (state: string | undefined) => state === "activation-pending";
 
 class Stop extends Error {}
+/**
+ * A cleanup step's own failure (the production removalCleanup): a fixed, value-free cause. The applier reports it as
+ * it is ("cleanup pending: <cause>"), never as the generic cleanup fallback, so the failure keeps its class.
+ */
+export class CleanupError extends Stop {
+  constructor(cause: string) {
+    super(`cleanup pending: ${cause}`);
+    this.name = "CleanupError";
+  }
+}
 const requireCondition: (ok: unknown, reason: string) => asserts ok = (ok, reason) => {
   if (!ok) throw new Stop(reason);
 };
@@ -160,7 +175,9 @@ const remoteCode = (reply: RemoteStatus) => {
     default: return "failed";
   }
 };
-const report = (node = "unverified-agent-operation"): PlanOp => ({ module: "monitoring", provider: "monitoring",
+/** The key of applyAgents' report row for a failure or skip that names no node. */
+export const UNNAMED_AGENT_OP = "unverified-agent-operation";
+const report = (node = UNNAMED_AGENT_OP): PlanOp => ({ module: "monitoring", provider: "monitoring",
   kind: "agent-installation", key: node, action: "report", before: null, after: null, reason: "agent operation not performed" });
 const opFor = (node: string, action: PlanOp["action"], before: Json, after: Json): PlanOp => ({ ...report(node),
   droplet: node, action, before, after, reason: "approved agent change" });
@@ -174,7 +191,7 @@ interface Deploy {
   payload: RemoteRelease;
   credentialGeneration: number;
 }
-interface Remove { kind: "remove"; node: string; op: PlanOp }
+interface Remove { kind: "remove"; node: string; op: PlanOp; gone: boolean }
 type Work = Deploy | Remove;
 interface Attempt { work: Deploy; previous: ApplyEnrollment | undefined; transition: AgentTransition; reply?: RemoteStatus;
   proof?: { ready: AgentState; heartbeat: Heartbeat; switchedAt: number } }
@@ -240,7 +257,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
           removals.add(node);
           if (change.held) continue;
           requireCondition(!old.unknown && !old.transition, "agent recovery is unresolved");
-          expected.set(node, { kind: "remove", node, op: opFor(node, "delete",
+          expected.set(node, { kind: "remove", node, gone: change.gone === true, op: opFor(node, "delete",
             { service: old.service, ...(old.deployed ? identity(old.deployed) : {}) }, null) });
         } else {
           requireCondition(change.kind === "deploy" && approved.wanted.has(node), REFUSED);
@@ -295,14 +312,24 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       }
       return snapshot;
     };
-    function accessFor(snapshot: Awaited<ReturnType<typeof check>>, node: string, needsRoute: boolean) {
+    /** needsRoute "known": a removal step that needs known access but no SSH route and goes ahead after an emergency
+     * revocation: the counter bump and Worker cut-off, every step of a removal whose instance is gone, and the steps
+     * after the SSH remove. Only the SSH remove of a present instance needs a person after a revocation. */
+    function accessFor(snapshot: Awaited<ReturnType<typeof check>>, node: string, needsRoute: boolean | "known", cutOffDone = false) {
       const a = snapshot.access.get(node);
       requireCondition(!snapshot.frozen.has(node), "pending: node is frozen");
-      requireCondition(a?.block !== "revoked", "cleanup manual: installer access was explicitly revoked");
+      if (needsRoute === "known") {
+        requireCondition(a && a.revision && (!a.block || a.block === "revoked"), "pending: fresh installer access unavailable");
+        return a;
+      }
+      requireCondition(a?.block !== "revoked", `cleanup manual: installer access was explicitly revoked; ${cutOffDone ? "its token is revoked and the Worker no longer accepts it; " : ""}a person must uninstall the agent by hand, then remove the node's opt-in and delete the droplet or restore its access`);
+      requireCondition(!(cutOffDone && needsRoute && a?.revision && !a.block && !a.derived && !a.independent),
+        "cleanup pending: no SSH route to the node; its token is revoked and the Worker no longer accepts it; a person must restore its SSH access or delete the droplet");
       requireCondition(a && a.revision && !a.block && (!needsRoute || a.derived || a.independent), "pending: fresh installer access unavailable");
       return a;
     }
-    const fresh = async (node: string, needsRoute = true, forward = true) => accessFor(await check([node], forward), node, needsRoute);
+    const fresh = async (node: string, needsRoute: boolean | "known" = true, forward = true, cutOffDone = false) =>
+      accessFor(await check([node], forward), node, needsRoute, cutOffDone);
     const invoke = async <O extends RemoteOperation>(node: string, op: O, payload: RemotePayloads[O]): Promise<RemoteStatus> => {
       try { return await remote.run(node, op, payload); } catch { return { ok: false, code: "failed" }; }
     };
@@ -329,8 +356,10 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       const baseline = await invoke(node, "status", {});
       const old = previous?.deployed;
       requireCondition(baseline.code !== "timeout", "pending: SSH readiness was not confirmed (timeout)");
-      // A first install may go over retained recordings only for a node whose durable marker says so.
+      // A first install may go over retained recordings only for a node whose durable marker says so, and over an
+      // agent this tool installed (any pair, ready or not) only after a person reset the service.
       requireCondition(old ? baseline.ok && active(baseline.current, old) :
+        previous?.reinstall === true ? baseline.ok || baseline.code === "not-ready" || retentionPending(baseline) :
         !baseline.current && !baseline.previous && (baseline.ok || (previous?.disabled && baseline.code === "not-ready") ||
           (previous?.retained === true && retentionPending(baseline))),
       `remote baseline does not match approved inventory (${remoteCode(baseline)})`);
@@ -452,37 +481,44 @@ export function createAgentApplier(deps: AgentApplyDeps) {
     }
 
     async function remove(work: Remove) {
-      const { node } = work;
+      const { node, gone } = work;
       let entry = inventory.get(node)!;
       if (!entry.cleanup) {
-        await fresh(node);
+        await fresh(node, "known");
         entry = { ...entry, cleanup: "quiescing" };
         await save(node, entry);
       }
       if (entry.cleanup === "quiescing") {
-        await fresh(node);
+        await fresh(node, "known");
         await deps.cleanup.quiesce(node, entry);
         entry = { ...entry, cleanup: "quiesced" };
         await save(node, entry);
       }
       if (entry.cleanup === "quiesced") {
-        await fresh(node);
-        const reply = await invoke(node, "remove", {});
-        // Revoke, keep data: retention-pending proves the units and files are gone. Continue the cleanup,
-        // but record that recordings remain; this tool never deletes them.
-        const retained = retentionPending(reply);
-        requireCondition(retained || (reply.ok && !reply.current && !reply.previous), `cleanup pending: remote remove not confirmed (${remoteCode(reply)})`);
-        const { deployed: _pair, ready: _state, heartbeat: _hb, disabled: _disabled, ...rest } = entry;
-        entry = { ...rest, cleanup: "removed", ...(retained ? { retained: true } : {}) };
+        // From here the agent is gone or going: a person's reinstall marker has nothing left to install over.
+        const { deployed: _pair, ready: _state, heartbeat: _hb, disabled: _disabled, reinstall: _reinstall, ...rest } = entry;
+        if (gone) {
+          // The instance is affirmatively gone, and the agent with it (its recordings too): nothing to remove over SSH.
+          await fresh(node, "known", true, true);
+          entry = { ...rest, cleanup: "removed" };
+        } else {
+          await fresh(node, true, true, true);
+          const reply = await invoke(node, "remove", {});
+          // Revoke, keep data: retention-pending proves the units and files are gone. Continue the cleanup,
+          // but record that recordings remain; this tool never deletes them.
+          const retained = retentionPending(reply);
+          requireCondition(retained || (reply.ok && !reply.current && !reply.previous), `cleanup pending: remote remove not confirmed (${remoteCode(reply)})`);
+          entry = { ...rest, cleanup: "removed", ...(retained ? { retained: true } : {}) };
+        }
         await save(node, entry);
       }
       if (entry.cleanup === "removed") {
-        await fresh(node, false);
+        await fresh(node, "known", true, true);
         await deps.cleanup.revokeNode(node, entry);
         entry = { ...entry, cleanup: "node-revoked" };
         await save(node, entry);
       }
-      const access = await fresh(node, false);
+      const access = await fresh(node, "known", true, true);
       if (access.derived) await deps.cleanup.reconcileDerived(node, access, access.independent ? "detach" : "revoke");
       if (entry.retained) {
         // Keep the marker instead of clearing: later applies skip the node, and a person is told once here.
@@ -513,6 +549,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       // Persist independent opt-outs before a denied re-enrollment can stop this reconciliation.
       for (const node of removals) {
         const e = inventory.get(node)!;
+        // A reinstall marker stays: if head opts the node in again, the cancel keeps it and the install goes over the agent.
         if (!e.tombstone) await save(node, { ...e, tombstone: true });
       }
       for (const node of approved.wanted) {
@@ -546,8 +583,10 @@ export function createAgentApplier(deps: AgentApplyDeps) {
         const snapshot = await check(batch.map((w) => w.node));
         for (const work of batch) {
           try {
-            const needsRoute = work.kind === "deploy" || !["removed", "node-revoked", "retained"].includes(inventory.get(work.node)?.cleanup ?? "");
-            accessFor(snapshot, work.node, needsRoute);
+            const stage = inventory.get(work.node)?.cleanup;
+            // Only the SSH remove of a present instance (stage "quiesced") needs the route.
+            const needsRoute = work.kind === "deploy" ? true : stage === "quiesced" && !work.gone ? true : "known" as const;
+            accessFor(snapshot, work.node, needsRoute, work.kind === "remove" && stage !== undefined && stage !== "quiescing");
             if (work.kind === "deploy") await deploy(work); else await remove(work);
             open.delete(work);
           } catch (error) {

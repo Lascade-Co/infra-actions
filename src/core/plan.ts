@@ -6,12 +6,14 @@
 
 import type { Diagnostic } from "./diagnostics.js";
 import type { DesiredState } from "./desired.js";
-import type { AccountConfig } from "./model.js";
+import type { AccountConfig, InfraConfig } from "./model.js";
 import type { Secrets } from "./secrets.js";
 import type { FetchFn } from "./http.js";
 import type { CredentialStatus } from "./report.js";
 import type { MonitoringDelta } from "../monitoring/preview.js";
 import type { MonitoringDrift } from "../monitoring/drift.js";
+import type { Zone } from "../cloudflare/types.js";
+import type { OneUptimeRefs, RoutingIds } from "../oneuptime/refs.js";
 
 export type ProviderName = "digitalocean" | "cloudflare" | "oneuptime" | "github" | "monitoring";
 
@@ -36,8 +38,11 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
  *  github       ssh-config        "<repo>@<branch>:<file>"
- *  monitoring   agent-installation node name (droplet name); report-only, never applied by this build
- *  monitoring   monitoring-worker  service name (its Worker cohort generation); report-only
+ *  monitoring   agent-installation node name (droplet name); the approved agent plan's own change op, or a held report
+ *  monitoring   monitoring-worker  service name (its Worker cohort generation); a report, or an update when only the
+ *                                  applier's Worker pass has work for it (a pending activation, a Worker-only change)
+ *  monitoring   agent-record      node name; a journal-only change the applier makes with no agent op (forget a
+ *                                  retained marker, cancel a tombstone, record a held removal's opt-out)
  */
 export type ResourceKind =
   | "droplet"
@@ -57,7 +62,8 @@ export type ResourceKind =
   | "on-call-policy"
   | "ssh-config"
   | "agent-installation"
-  | "monitoring-worker";
+  | "monitoring-worker"
+  | "agent-record";
 
 /**
  * - create / update / delete: apply performs it.
@@ -136,6 +142,11 @@ export interface ApplyResult {
   failed: OpFailure[];
   /** Ops not performed: report ops, frozen droplets and Workers, steps after a failure... */
   skipped: Array<{ op: PlanOp; reason: string }>;
+  /**
+   * Deferred errors raised during apply (Diagnostic.deferred): the engine adds them to the report, so the run fails,
+   * while the module still counts as applied (no failed op) and the modules after it apply.
+   */
+  diagnostics?: Diagnostic[];
 }
 
 export type RunMode = "check" | "apply" | "drift";
@@ -156,6 +167,97 @@ export interface RunContext {
    * undefined when there is no base or the preview failed. Reviewed intent only, never a grant.
    */
   monitoringReview?: () => readonly MonitoringDelta[] | undefined;
+  /**
+   * apply only, and only when the engine was given the dispatched infra commit (a full 40-hex SHA):
+   * what the run was approved for. Set after the base checkout is read and before anything is
+   * observed, so read it from observe onwards, never while a module is created. check and drift
+   * never get it.
+   */
+  run?: ApprovedRun;
+  /**
+   * check and drift only, and only when the engine was given the run's infra commit (a full 40-hex SHA): that commit
+   * and its checkouts, for read-only planning (the monitoring module plans the agent changes the head would be
+   * approved for). Never an approval: nothing may be written from it. Set like `run`; apply never gets it.
+   */
+  proposed?: ProposedRun;
+  /** apply only: what earlier providers verified in their own apply this run. Getters only: the writer
+   * (RunResultsWriter) is handed to the Cloudflare and OneUptime providers alone (registry.ts). */
+  results?: RunResultsReader;
+}
+
+/** The commit an apply was dispatched for, and the checkouts it planned from. */
+export interface ApprovedRun {
+  /** The infra commit apply was dispatched for (EngineOptions.infraCommit), never read from the environment here. */
+  readonly approvedSha: string;
+  /** That commit's checkout. */
+  readonly head: InfraConfig;
+  /** The commit main was at before the push, when its checkout loaded. */
+  readonly base?: InfraConfig;
+  /** Why base is absent: "none" (the run was given no base checkout) or "unloadable" (it failed to load). */
+  readonly baseUnavailable?: "none" | "unloadable";
+}
+
+/** The commit a check or drift run was given, and its checkouts (read-only planning only). */
+export interface ProposedRun {
+  /** The infra commit the run is pinned to (EngineOptions.infraCommit). */
+  readonly sha: string;
+  /** That commit's checkout. */
+  readonly head: InfraConfig;
+  /** The base checkout (check's --base), when it loaded. Drift has none. */
+  readonly base?: InfraConfig;
+}
+
+/** The verified OneUptime routing getter after its apply (the Worker config's RoutingSource). */
+export type VerifiedRouting = Pick<OneUptimeRefs, "monitoringIds">;
+/** The account's zones as the Cloudflare provider observed them (the Worker config's zones input). */
+export type VerifiedZones = readonly Pick<Zone, "id" | "name">[];
+
+/** The read side of RunResults: all any module sees through ctx.results. */
+export interface RunResultsReader {
+  oneuptimeRefs(): VerifiedRouting | undefined;
+  cloudflareZones(): VerifiedZones | undefined;
+}
+/** The write side of RunResults: each method is handed only to the provider it names. */
+export interface RunResultsWriter {
+  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined): void;
+  publishCloudflare(zones: readonly Pick<Zone, "id" | "name">[] | undefined): void;
+}
+
+/**
+ * Results of earlier providers' apply in this run, for the monitoring module (after them in the registry)
+ * to read. Each getter answers undefined ("unavailable") until its provider's apply in this run
+ * finished with no failed op, and again as soon as that provider observes, plans or applies anew.
+ * Never a value from an earlier plan, a failed apply or a partial one. Only the named provider
+ * publishes or withdraws its own entry.
+ */
+export class RunResults implements RunResultsReader, RunResultsWriter {
+  #routes: ReadonlyMap<string, RoutingIds> | undefined;
+  #zones: VerifiedZones | undefined;
+
+  /** OneUptime's verified routing ids, or undefined when unavailable. An unknown owner set is a separate undefined from monitoringIds. */
+  oneuptimeRefs(): VerifiedRouting | undefined {
+    const routes = this.#routes;
+    if (!routes) return undefined;
+    return { monitoringIds: (setId) => {
+      const ids = routes.get(setId);
+      return ids && structuredClone(ids);
+    } };
+  }
+
+  /** The observed account zones (id and name only), or undefined when unavailable. */
+  cloudflareZones(): VerifiedZones | undefined {
+    return this.#zones && this.#zones.map((z) => ({ ...z }));
+  }
+
+  /** OneUptime provider only: its verified routes after an apply with no failed op; undefined withdraws them. */
+  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined): void {
+    this.#routes = routes && new Map([...routes].map(([k, v]) => [k, structuredClone(v)]));
+  }
+
+  /** Cloudflare provider only: the zones it observed, after an apply with no failed op; undefined withdraws them. */
+  publishCloudflare(zones: readonly Pick<Zone, "id" | "name">[] | undefined): void {
+    this.#zones = zones && Object.freeze(zones.map(({ id, name }) => Object.freeze({ id, name })));
+  }
 }
 
 /**

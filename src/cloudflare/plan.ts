@@ -26,7 +26,8 @@ import type { AccountConfig, EnvName, Who } from "../core/model.js";
 import { flattenName } from "../core/naming.js";
 import { normPath } from "../core/values.js";
 import { dropletCallerAddresses, resolvedWho, unknownTokenProblem } from "../core/who.js";
-import { installerDecision, provenSshGate, suspectInstaller, type InstallerAuthority, type InstallerBinding } from "./installer-access.js";
+import { couldBeInstaller, installerDecision, provenSshGate, suspectInstaller, type InstallerAuthority, type InstallerBinding } from "./installer-access.js";
+import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import {
   type AppBody,
   appBody,
@@ -113,17 +114,42 @@ export interface Cfg {
   /** account.yaml groups and email_domain (who-lists). */
   account: AccountConfig;
   /**
-   * Monitoring rollout approval for newly derived installer grants. Never set from account.yaml or
-   * the environment (cfgFrom leaves it unset): in this build every new derived grant is held.
+   * Monitoring rollout approval for newly derived installer grants: exactly MONITORING_AGENTS_ENABLED === "true",
+   * read once per run by the production provider. Never set from account.yaml (cfgFrom leaves it unset).
    */
   installerRollout?: "approved";
-  /** Trusted per-node controller data only. Neither cfgFrom nor the production provider supplies it. */
+  /** Trusted per-node controller data only: the installer grant records in Monitoring state plus a fresh Access
+   * read (installer-inventory.ts), supplied by the production provider. cfgFrom leaves it unset. */
   installerInventory?: ReadonlyMap<string, InstallerAuthority>;
   /**
-   * Nodes whose installer access an operator revoked, or whose cleanup is marked manual, from the
-   * monitoring inventory (wired later). The plan never adds the derived grant back for them.
+   * Nodes whose installer access an operator revoked (an emergency revocation: recorded, or the recorded
+   * attachment found gone). The plan never adds the derived grant back for them.
    */
   installerRevoked?: ReadonlySet<string>;
+  /** Keep rows for revoked nodes: people writes proceed with the installer link kept absent. */
+  installerRevokedKeep?: ReadonlyMap<string, InstallerAuthority>;
+  /**
+   * Nodes whose SSH app carries an installer link with no record in Monitoring state: held, never adopted. The
+   * row (when the link is verifiably the installer policy alone) lets the gate check prove the rest of the app, and
+   * its keep row (unrecordedKeep) lets people and group writes proceed with the link left exactly as it is.
+   */
+  installerUnrecorded?: ReadonlyMap<string, InstallerAuthority | undefined>;
+  /**
+   * Nodes whose record is held as it is (detaching, or not naming the one account policy and the node's one SSH
+   * app): never a trusted row, never attached from. The reason names no value; the gate row as for unrecorded.
+   */
+  installerHeldRecords?: ReadonlyMap<string, { reason: string; gate?: InstallerAuthority; keep?: InstallerAuthority }>;
+  /** Why no new derived grant may be attached this run (the agent transport is closed in this build, or an apply input
+   * is missing). Names only, never values. */
+  installerHold?: string;
+  /**
+   * Monitoring is on but the installer inventory could not be read (records, the account's policies or the state
+   * itself): why, names only. Every SSH app whose links could be the installer grant (an unexpanded link, one
+   * listing the installer principal, or the historical name) then counts as having installer evidence: such a link
+   * is never dropped by a legacy replacement (which a later readable run would mistake for an emergency
+   * revocation) or adopted. Other apps plan as before.
+   */
+  installerUnread?: string;
 }
 
 /** A droplet as the planner sees it (the Worker's Droplet, built from a droplet file). */
@@ -289,6 +315,8 @@ export interface Diag {
   code: string;
   message: string;
   droplet?: string;
+  /** A deferred error (Diagnostic.deferred): fails the run, blocks no write. planCloudflare carries it. */
+  deferred?: true;
 }
 
 export interface Plan {
@@ -587,10 +615,15 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
     const f = flattenName(lc(name), zoneNames);
     if (f.ok) evidenceHosts.add(f.sshHostname);
   }
-  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (!!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
-    !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name));
+  const installerId = lc(cfg.serviceTokens[INSTALLER_TOKEN]) || undefined;
+  const unreadEvidence = (apps: readonly AccessApp[]) => !!cfg.installerUnread && apps.some((a) => couldBeInstaller(a, installerId));
+  const known = (c: (typeof unique)[number] | undefined) => !!c && (!!c.drop.dd?.monitoring || !!c.drop.dd?.derivedInstaller ||
+    !!cfg.installerRevoked?.has(c.name) || !!cfg.installerInventory?.has(c.name) || !!cfg.installerUnrecorded?.has(c.name) ||
+    !!cfg.installerHeldRecords?.has(c.name));
+  const nodeEvidence = (c: (typeof unique)[number] | undefined) => !!c && (known(c) || unreadEvidence(ownedAppByHost.get(c.sshHostname) ?? []));
   for (const a of snap.apps) {
-    if (!suspectInstaller(a, appDomains(a).some((h) => evidenceHosts.has(h) || nodeEvidence(candidates.get(h))))) continue;
+    const evidence = appDomains(a).some((h) => evidenceHosts.has(h) || known(candidates.get(h))) || unreadEvidence([a]);
+    if (!suspectInstaller(a, evidence)) continue;
     const domains = appDomains(a);
     if (!isOwnedApp(a) && !domains.some((h) => h.startsWith("ssh-"))) continue;
     if (isOwnedApp(a) && domains.length === 1 && candidates.has(domains[0]!)) continue;
@@ -884,11 +917,21 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   // verified replacement, block the run and surface the exposure even if its tunnel fell out of
   // the mapping (a surviving DNS record can still point at it). A path-only app is insufficient.
   const expectedGates = new Map(Array.from(cfg.installerInventory?.values() ?? [], (row) => [row.host, row]));
+  // An unrecorded link that is verifiably the installer policy alone leaves a provable gate: held, not unprotected.
+  for (const row of cfg.installerUnrecorded?.values() ?? []) if (row && !expectedGates.has(row.host)) expectedGates.set(row.host, row);
+  for (const { gate } of cfg.installerHeldRecords?.values() ?? []) if (gate && !expectedGates.has(gate.host)) expectedGates.set(gate.host, gate);
+  // A revoked grant re-added by hand, verifiably the installer policy alone: a provable gate too. Contained to its node
+  // (a deferred security finding, installerDiagnostics), never this blocking error.
+  for (const row of cfg.installerRevokedKeep?.values() ?? []) if (row.attached && !expectedGates.has(row.host)) expectedGates.set(row.host, row);
   for (const host of installerHolds) {
     if (provenSshGate(host, snap.apps, expectedGates.get(host))) continue;
     const routed = Object.values(snap.tunnels).some((tc) => !isErr(tc) && sshIngressIn(tc).includes(host));
     if (!routed && !dnsByName.has(host)) continue;
-    diag("error", "cloudflare-installer-unprotected", `${host}: missing or unverifiable Access gate; treat the SSH route as unprotected and potentially reachable. Immediate manual remediation required. Blocking the run does not protect the host.`, candidates.get(host)?.name);
+    // While the inventory is unread no host has a trusted gate row: name that cause and how to clear it.
+    const unread = cfg.installerUnread && !expectedGates.has(host)
+      ? ` Cause: the installer inventory could not be read (${cfg.installerUnread}); its links are kept, not dropped. Fix: restore the read (INFRA_GH_TOKEN, the monitoring-state branch, or the Cloudflare token's Access policy read) and re-run.`
+      : "";
+    diag("error", "cloudflare-installer-unprotected", `${host}: missing or unverifiable Access gate; treat the SSH route as unprotected and potentially reachable. Immediate manual remediation required. Blocking the run does not protect the host.${unread}`, candidates.get(host)?.name);
   }
 
   // Ordinary SSH routes with no Access app on their name: unprotected until repaired. A warning,

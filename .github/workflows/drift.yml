@@ -90,6 +90,8 @@ jobs:
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # The same switch apply reads (a repository variable, not a secret), so the plan shows what apply will do.
+          MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
         run: node dist/cli.js drift "$RUNNER_TEMP/infra-head" --commit "$SHA" --out "$RUNNER_TEMP/infra-report.md"
 
       - name: Refresh the Infra UI

@@ -1,6 +1,7 @@
 // Guards on the workflow files themselves: the gates that keep an accidental push to infra's
 // main from writing anything must stay where they are.
 
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -66,7 +67,8 @@ describe("test.yml", () => {
   it("installs the Worker package before A can import it, then typechecks and tests the Worker", async () => {
     const all = await steps("test.yml");
     const commands = all.map((s) => s.run);
-    const installWorker = commands.indexOf("npm ci --prefix monitoring-worker");
+    // The exact install apply.yml runs (no install script at all), so CI exercises that variant on Linux.
+    const installWorker = commands.indexOf("npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund");
     const typecheckWorker = commands.indexOf("npm --prefix monitoring-worker run typecheck");
     const testWorker = commands.indexOf("npm --prefix monitoring-worker test");
     expect([installWorker, typecheckWorker, testWorker]).not.toContain(-1);
@@ -78,6 +80,21 @@ describe("test.yml", () => {
       expect(all[index]!.if).toBeUndefined();
       expect(all[index]!["continue-on-error"]).toBeUndefined();
     }
+  });
+
+  it("installs and bundles the Worker with exactly apply.yml's two commands", async () => {
+    const all = await steps("test.yml");
+    const commands = all.map((s) => s.run);
+    const applyBundle = (await steps("apply.yml")).find((s) => s.name === "Bundle the monitoring Worker")!;
+    const [install, bundleCommand] = applyBundle.run!.split("\n").filter((l) => l.includes("npm ")).map((l) => l.trim().replace(/ &&$/, "")) as [string, string];
+    const installAt = commands.indexOf(install);
+    const bundle = commands.indexOf(bundleCommand);
+    expect(installAt).toBeGreaterThan(-1);
+    expect(bundle).toBeGreaterThan(installAt);
+    // The only Worker install: nothing in test.yml installs it with scripts.
+    expect(commands.filter((c) => c?.includes("monitoring-worker") && c.includes(" ci"))).toEqual([install]);
+    expect(all[bundle]!.if).toBeUndefined();
+    expect(all[bundle]!["continue-on-error"]).toBeUndefined();
   });
 
   it("runs synthetic tests on push and PR with read-only permissions and sealed output", async () => {
@@ -105,7 +122,60 @@ describe("test.yml", () => {
   });
 });
 
+// Task 5 owns MONITORING_ENV; the names are repeated here so the workflow can't drift from them.
+const monitoringSecrets = [
+  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS",
+  "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_WORKER_TOKEN",
+  "MONITORING_OPERATOR_TOKEN", "MONITORING_OPERATOR_READ_TOKEN",
+];
+
 describe("apply.yml", () => {
+  it("passes every monitoring secret and the agents switch to the Apply step only, and bundles the Worker before it with no secret", async () => {
+    const wf = await workflow("apply.yml");
+    const all = wf.jobs.apply!.steps;
+    const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
+    for (const n of monitoringSecrets) expect(apply.env?.[n]).toBe(`\${{ secrets.${n} }}`);
+    expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+    for (const s of all.filter((x) => x !== apply)) {
+      expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+    }
+    const build = all.find((s) => s.name === "Build")!;
+    expect(build.run?.trim().split("\n")).toEqual(["npm ci --no-audit --no-fund", "npm run build"]);
+    // The applier uploads the bundled Worker (monitoring-worker/dist/worker.js; missing, every agent change is held).
+    // Only esbuild runs (the deploy uses our own uploader, never wrangler), so the Worker's packages are installed with
+    // no install script at all, in a step of its own with no secret and no condition, before any secret is used. A failure
+    // is a warning, never a failed job: DNS, Access and people changes run in the same apply.
+    const i = all.findIndex((s) => s.name === "Bundle the monitoring Worker");
+    const bundle = all[i]!;
+    expect(bundle.run?.trim().split("\n")).toEqual([
+      "if ! {",
+      "  npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund &&",
+      "  npm --prefix monitoring-worker run bundle",
+      "}; then",
+      "  rm -f monitoring-worker/dist/worker.js",
+      '  echo "::warning::The monitoring Worker could not be bundled: every agent change is held in this run. Everything else applies."',
+      "fi",
+    ]);
+    // Run as the workflow's shell does (bash -e), with a stand-in npm: either command failing is one warning and exit 0.
+    for (const [fails, warned] of [["ci", true], ["run", true], ["none", false]] as const) {
+      const out = execFileSync("bash", ["-e", "-c", `npm() { [ "$3" != "${fails}" ]; }; rm() { :; }\n${bundle.run}`], { encoding: "utf8" });
+      expect(out.startsWith("::warning::")).toBe(warned);
+    }
+    expect(i).toBe(all.indexOf(build) + 1);
+    // No step up to and including this one names a secret anywhere (env, with or run).
+    const firstSecret = all.findIndex((s) => JSON.stringify(s).includes("secrets."));
+    expect(firstSecret).toBeGreaterThan(i);
+    expect(i).toBeLessThan(all.indexOf(apply));
+    expect(bundle.env).toBeUndefined();
+    expect(bundle.with).toBeUndefined();
+    expect(bundle.uses).toBeUndefined();
+    expect(bundle.if).toBeUndefined();
+    expect(bundle["continue-on-error"]).toBeUndefined();
+    expect(bundle.shell).toBeUndefined();
+    // monitoring-worker appears nowhere else: no other install, and its scripts never run.
+    expect(all.filter((s) => JSON.stringify(s).includes("monitoring-worker"))).toEqual([bundle]);
+  });
+
   it("first (after the seal step) refuses unless INFRA_APPLY_ENABLED is true, before any checkout or secret", async () => {
     const all = await steps("apply.yml");
     // The seal step uses only the job token: no with, no env, so no secret before the switch.
@@ -154,6 +224,21 @@ describe("apply.yml", () => {
   });
 });
 
+// Check and drift plan with the same switch apply reads, so a reviewed plan never says "held" for a grant the apply
+// of the same commit attaches. A repository variable, never a secret: no MONITORING_ secret reaches either workflow.
+it.each([["check.yml", "Check"], ["drift.yml", "Drift"]])("%s passes the agents switch to its %s step only, as apply.yml does", async (file, name) => {
+  const all = await steps(file);
+  const step = all.find((s) => s.name === name)!;
+  expect(step.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+  const apply = (await steps("apply.yml")).find((s) => s.name === "Apply" && s.id === "apply")!;
+  expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe(step.env?.["MONITORING_AGENTS_ENABLED"]);
+  for (const s of all.filter((x) => x !== step)) expect(JSON.stringify(s)).not.toMatch(/MONITORING_/);
+  const wf = await workflow(file);
+  expect(JSON.stringify(wf)).not.toMatch(/secrets\.MONITORING_/);
+  expect(Object.keys(wf.on)).not.toContain("pull_request");
+  expect(Object.keys(wf.on)).not.toContain("pull_request_target");
+});
+
 describe("drift.yml", () => {
   it("skips validate and drift when infra's main has no account.yaml", async () => {
     const all = await steps("drift.yml");
@@ -182,6 +267,17 @@ describe("drift.yml", () => {
 });
 
 describe("check.yml", () => {
+  it("fails a PR into an apply-owned branch before the infra checkouts, with the base read through the API", async () => {
+    const all = await steps("check.yml");
+    const i = all.findIndex((s) => s.run?.includes("apply-owned-branch.sh"));
+    expect(i).toBeGreaterThan(all.findIndex((s) => s.id === "in"));
+    // The script lives in this repo's checkout, so the step must run after it.
+    expect(i).toBeGreaterThan(all.findIndex((s) => s.uses?.startsWith("actions/checkout@")));
+    expect(i).toBeLessThan(all.findIndex((s) => s.id === "head"));
+    expect(all[i]!.env).toEqual({ GH_TOKEN: "\${{ secrets.INFRA_GH_TOKEN }}", PR: "\${{ steps.in.outputs.pr }}" });
+    expect(all[i]!.run).toContain('"$PR"');
+  });
+
   it("runs the tool's check (never apply) and names the one OneUptime write in its header", async () => {
     const all = await steps("check.yml");
     const runs = all.map((s) => s.run ?? "").join("\n");

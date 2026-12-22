@@ -209,6 +209,22 @@ describe("renderPrComment", () => {
     expect(md).toContain("- plan firewall: **not-implemented**");
   });
 
+  it("a check failed only on deferred (contained) errors says merging still applies the changes, and lists them as errors", () => {
+    const r = checkReport();
+    r.plans[1]!.diagnostics.push({ level: "error", deferred: true, code: "cloudflare-installer-readded", droplet: "shop.example.com",
+      message: "shop.example.com: a revoked installer grant was re-added by hand" });
+    const md = renderPrComment(r);
+    expect(md).toContain("❌ **Checks failed:** the errors below are contained to the nodes they name. Merging still applies the 7 change(s) below");
+    expect(md).not.toContain("writes nothing while one fails");
+    expect(md).toContain("### ❌ Errors (1)");
+    expect(md).toContain("shop.example.com: a revoked installer grant was re-added by hand");
+    // A PR with no changes, while the finding stands: no "0 change(s)".
+    for (const p of r.plans) p.ops = [];
+    const none = renderPrComment(r);
+    expect(none).toContain("❌ **Checks failed:** the errors below are contained to the nodes they name. This PR changes nothing; those nodes stay held and every run ends failed until a person resolves them.");
+    expect(none).not.toContain("0 change(s)");
+  });
+
   it("does not suggest a phone escalation for a single-level nonrepeating policy, including observe mode", () => {
     const r = cleanReport("check");
     r.plans.push({ module: "oneuptime", unchanged: 0, diagnostics: [], ops: [op({
@@ -389,6 +405,19 @@ describe("renderApplySummary", () => {
     expect(md).toContain("<details><summary>Legacy firewall rules: report only (1 on 1 droplet(s))</summary>");
     expect(md.indexOf("### ❌ Errors")).toBeLessThan(md.indexOf("### Applied"));
     balanced(md);
+  });
+
+  it("an apply that applied everything but failed on a deferred error says so and lists the error", () => {
+    const r = applyReport();
+    r.applied[1] = { ...r.applied[1]!, applied: [...r.applied[1]!.applied, OPS.oldApp], failed: [] };
+    r.diagnostics.push({ level: "error", deferred: true, code: "cloudflare-revocation-unrecorded", droplet: "shop.example.com",
+      message: "shop.example.com: emergency revocation of installer access not yet recorded in Monitoring state; recorded on the next run" });
+    const md = renderApplySummary(r);
+    expect(md.split("\n")[0]).toBe("## infra apply: ❌ applied, with errors that need a person");
+    expect(md).toContain("### ❌ Errors (1)");
+    expect(md).toContain("emergency revocation of installer access not yet recorded in Monitoring state");
+    expect(renderTelegram(r)[0]).toMatch(/^❌ /);
+    expect(renderTelegram(r).join("\n")).toContain("emergency revocation of installer access not yet recorded in Monitoring state");
   });
 
   it("says plainly when apply was blocked, and what it would have done", () => {

@@ -97,6 +97,20 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
+      # The Worker module the monitoring applier uploads (monitoring-worker/dist/worker.js; without it every agent
+      # change is held). Only esbuild runs: the deploy uses this repo's own uploader, never wrangler, so the
+      # Worker's packages are installed without running any install script. No secret here. A failure is only a warning:
+      # the DNS, Access and people changes below never wait for the Worker, and the missing module holds the agent changes.
+      - name: Bundle the monitoring Worker
+        run: |
+          if ! {
+            npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund &&
+            npm --prefix monitoring-worker run bundle
+          }; then
+            rm -f monitoring-worker/dist/worker.js
+            echo "::warning::The monitoring Worker could not be bundled: every agent change is held in this run. Everything else applies."
+          fi
+
       - name: The commit must be the head of infra's main
         env:
           GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
@@ -155,6 +169,16 @@ jobs:
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MONITORING_CREDENTIAL_KEY: ${{ secrets.MONITORING_CREDENTIAL_KEY }}
+          MONITORING_OTLP_TOKEN: ${{ secrets.MONITORING_OTLP_TOKEN }}
+          MONITORING_SSH_KEY: ${{ secrets.MONITORING_SSH_KEY }}
+          MONITORING_KNOWN_HOSTS: ${{ secrets.MONITORING_KNOWN_HOSTS }}
+          MONITORING_ACCESS_ID: ${{ secrets.MONITORING_ACCESS_ID }}
+          MONITORING_ACCESS_SECRET: ${{ secrets.MONITORING_ACCESS_SECRET }}
+          MONITORING_WORKER_TOKEN: ${{ secrets.MONITORING_WORKER_TOKEN }}
+          MONITORING_OPERATOR_TOKEN: ${{ secrets.MONITORING_OPERATOR_TOKEN }}
+          MONITORING_OPERATOR_READ_TOKEN: ${{ secrets.MONITORING_OPERATOR_READ_TOKEN }}
+          MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
         run: |
           base=()
           if [ "$HAS_BASE" = true ]; then base=(--base "$RUNNER_TEMP/infra-base"); fi

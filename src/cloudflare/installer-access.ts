@@ -1,5 +1,6 @@
-// Installer access is an independently owned attachment, never an inline rule. No production
-// inventory reader is registered. A matching name is a quarantine signal, not provenance.
+// Installer access is an independently owned attachment, never an inline rule. The production inventory
+// comes from the installer grant records in Monitoring state (installer-inventory.ts); a matching name or
+// shape is a quarantine signal, never provenance.
 import { createHash } from "node:crypto";
 import { NAME_PREFIX } from "../core/constants.js";
 import type { PlanOp } from "../core/plan.js";
@@ -24,7 +25,18 @@ export interface InstallerAuthority {
   revoked: boolean;
   frozen: boolean;
   policy: AccessPolicy;
+  /** A keep row (a held record's, a revoked node's or an unrecorded link's): people and group writes may proceed with
+   * the link exactly as observed (kept, or kept absent). It never authorizes an attachment, a detach or an adoption. */
+  held?: true;
 }
+/**
+ * The keep row of an unrecorded link that is verifiably the installer policy alone on the node's one app (its gate
+ * row): people and group writes on that app proceed with the link kept exactly as observed. It never authorizes an
+ * attach, a detach or an adoption (held), and no record is ever written from it. Undefined otherwise: the plan then
+ * quarantines the app.
+ */
+export const unrecordedKeep = (gate: InstallerAuthority | undefined): InstallerAuthority | undefined => gate && { ...gate, held: true };
+
 /** Must read current approval, ownership, emergency state and account policy, not a cached row. */
 export type ReadInstaller = (node: string) => Promise<InstallerAuthority | undefined>;
 export interface InstallerBinding {
@@ -69,8 +81,13 @@ function value(rule: unknown, key: string, field: string): string | undefined {
   return typeof v === "string" && v ? v : undefined;
 }
 const token = (r: unknown) => value(r, "service_token", "token_id");
-const exact = (p: AccessPolicy, auth: InstallerAuthority) => simple(p) && p.reusable === true && p.id === auth.policyId
-  && p.decision === "non_identity" && p.include.length === 1 && token(p.include[0]) === auth.principalId;
+/** The service token id a rule names, when the rule is exactly one service_token rule. */
+export const ruleToken = token;
+/** An account policy that admits exactly the installer principal and nothing else: reusable Service Auth with one
+ * service_token rule, no condition this reconciler cannot express. Its id is checked separately. */
+export const installerPolicyShape = (p: AccessPolicy, principalId: string) => !!p && typeof p === "object" && simple(p) &&
+  p.reusable === true && !!p.id && p.decision === "non_identity" && p.include.length === 1 && token(p.include[0]) === principalId;
+const exact = (p: AccessPolicy, auth: InstallerAuthority) => installerPolicyShape(p, auth.principalId) && p.id === auth.policyId;
 const ci = new Set([sshTokenPolicyName(), sshTokenPolicyName("prod"), sshTokenPolicyName("staging"), sshTokenPolicyName("internal")]);
 const knownLocal = (p: AccessPolicy) => simple(p) && (p.reusable === undefined || p.reusable === false) && !!p.id && (
   (p.name === SSH_LIST_POLICY && p.decision === "allow" && p.include.every((r) => value(r, "email", "email") || value(r, "email_domain", "domain"))) ||
@@ -93,6 +110,11 @@ const installerShaped = (app: AccessApp) => (app.policies ?? []).some((p) => (p.
  * intent, trusted inventory or a cleanup tombstone. Without it only the historical installer name
  * counts, so a node that never opted in plans exactly as before (no change without opt-in). */
 export const suspectInstaller = (app: AccessApp, evidence: boolean) => namedInstaller(app) || (evidence && installerShaped(app));
+/** While the installer inventory is unread: an app whose links could be the installer grant. That is an unexpanded
+ * link, a reusable one listing the installer principal, or the historical installer name. An expanded link for
+ * another principal is known not to be it. */
+export const couldBeInstaller = (app: AccessApp, principal: string | undefined) => namedInstaller(app) ||
+  (app.policies ?? []).some((p) => !p || !p.decision || (p.reusable === true && !!principal && (p.include ?? []).some((r) => lc(token(r)) === principal)));
 /** A link the plan did not see: reusable or unexpanded, not a positively identified human Allow. */
 const unseenLink = (app: AccessApp, seen: ReadonlySet<string>) => (app.policies ?? []).some((p) =>
   (p.reusable || !p.decision) && !humanLink(p) && !(p.id && seen.has(p.id)));
@@ -144,10 +166,14 @@ const APP_NOOP: Record<string, (v: unknown) => boolean> = {
 const plainApp = (app: AccessApp) => !!app && typeof app === "object" && !Array.isArray(app) && Object.entries(app).every(([k, v]) =>
   APP_CORE.includes(k) || APP_METADATA.includes(k) || (Object.hasOwn(APP_NOOP, k) && APP_NOOP[k]!(v)));
 
+/** A held row whose link is absent pins only that absence: the app's shape and no link to the recorded policy ID. Its
+ * account policy may be gone (deleted after an emergency revocation): no installer state ever blocks a human access
+ * change. Such a row never authorizes an attach (checkInstallerWrite refuses one under any held row). */
+const keptAbsent = (auth: InstallerAuthority) => auth.held === true && auth.attached === false;
 function verified(auth: InstallerAuthority, node: string, host: string, app: AccessApp): boolean {
   if (auth.node !== node || auth.host !== host || !app.id || auth.appId !== app.id || !auth.principalId || !auth.policyId ||
     auth.policyId === auth.principalId || auth.approved !== true || auth.revoked !== false || typeof auth.frozen !== "boolean" ||
-    typeof auth.attached !== "boolean" || !auth.policy || !exact(auth.policy, auth)) return false;
+    typeof auth.attached !== "boolean" || (!keptAbsent(auth) && (!auth.policy || !exact(auth.policy, auth)))) return false;
   // PUT replaces the app. Don't drop an IdP restriction or loosen session settings merely to
   // attach a policy. Unknown provider fields require review, not normalization.
   if (!plainApp(app) ||
@@ -161,6 +187,27 @@ function verified(auth: InstallerAuthority, node: string, host: string, app: Acc
   return (!auth.attached || exact(ps.at(-1)!, auth)) && local.length >= 1 && local.length <= 2 &&
     local.at(-1)!.name === SSH_LIST_POLICY && (local.length === 1 || ci.has(local[0]!.name)) &&
     local.every((p) => p.id !== auth.policyId && knownLocal(p));
+}
+
+/** The plan's own check of a trusted row against the node's one owned SSH app (installerDecision quarantines an app that
+ * fails it). The monitoring inventory holds such a node too, so the two never disagree on it. */
+export const verifiedInstallerApp = (auth: InstallerAuthority, node: string, host: string, app: AccessApp): boolean => verified(auth, node, host, app);
+
+/**
+ * The PUT body that removes exactly this recorded attachment from the node's SSH app, for apply's own removal
+ * (monitoring cleanup). `auth` is the attached row; the app must be in exactly the shape a recorded attachment
+ * leaves (verified): its one or two familiar local policies, then the link last. The body keeps every local policy
+ * as it is and drops only the link, so no other access changes. Undefined when the app is in any other shape.
+ */
+export function detachedAppBody(auth: InstallerAuthority, node: string, host: string, app: AccessApp): AppBody | undefined {
+  if (!auth.attached || !verified(auth, node, host, app)) return undefined;
+  const local = (app.policies ?? []).slice(0, -1);
+  return {
+    name: app.name!, type: "self_hosted", domain: app.domain!, app_launcher_visible: false, session_duration: "24h",
+    allow_authenticate_via_warp: true,
+    policies: local.map((p, i) => ({ id: p.id, name: p.name, decision: p.decision, include: p.include,
+      ...(p.exclude?.length ? { exclude: p.exclude } : {}), ...(p.require?.length ? { require: p.require } : {}), precedence: i + 1 })),
+  };
 }
 
 const digest = (x: unknown) => createHash("sha256").update(canonicalJson(JSON.parse(JSON.stringify(x)))).digest("hex");
@@ -182,7 +229,45 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   const id = lc(cfg.serviceTokens[INSTALLER_TOKEN]);
   const add = `SSH: add ${INSTALLER_TOKEN} (needed by monitoring)`;
   const manual = (why: string) => ({ block: `${INSTALLER_TOKEN} held: ${why}; pending manual cleanup` });
-  if (cfg.installerRevoked?.has(node) || auth?.revoked) return manual("emergency revocation; access is not recreated");
+  if (cfg.installerRevoked?.has(node) || auth?.revoked) {
+    // Never re-added, and never a reason to block people and group changes: they proceed with the link kept absent.
+    const keep = cfg.installerRevokedKeep?.get(node);
+    if (keep?.held && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      // A person put the revoked grant back by hand: contained to the node. The link is left exactly as it is (never used,
+      // adopted, recorded or removed), the node stays revoked, and people and group changes on the app proceed.
+      if (keep.attached) {
+        return { binding: binding(keep, apps[0]!, true),
+          note: `${INSTALLER_TOKEN} held: emergency revocation, but its grant was re-added by hand; the link is left as it is and never used, the node stays revoked (pending manual cleanup); people and group changes proceed` };
+      }
+      return { binding: binding(keep, apps[0]!, false),
+        note: `${INSTALLER_TOKEN} held: emergency revocation; access is not recreated (pending manual cleanup); people and group changes proceed` };
+    }
+    return manual("emergency revocation; access is not recreated");
+  }
+  // Never adopted by shape: a person removes it, then a later apply attaches and records it. Meanwhile it never blocks
+  // people and group changes on the app: when the link is verifiably the installer policy alone, they proceed with the
+  // link left exactly as it is (never adopted, removed or recorded). Only an app whose shape proves less is quarantined.
+  if (cfg.installerUnrecorded?.has(node)) {
+    const unrecorded = "attached without its record in Monitoring state; remove it in Cloudflare Access so apply can attach and record it";
+    const keep = unrecordedKeep(cfg.installerUnrecorded.get(node));
+    if (keep && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      return { binding: binding(keep, apps[0]!, true),
+        note: `${INSTALLER_TOKEN} held: ${unrecorded}; its link is kept as it is (pending manual cleanup); people and group changes proceed` };
+    }
+    return manual(unrecorded);
+  }
+  const heldRecord = cfg.installerHeldRecords?.get(node);
+  if (heldRecord) {
+    // A held record (a removal detaching, or a record that does not match) never blocks people and group changes on the
+    // app: they proceed as for a node without monitoring, with the installer link left exactly as it is (kept, or kept
+    // absent). Only when the app's shape proves neither is the chain quarantined.
+    const keep = heldRecord.keep;
+    if (keep?.held && apps.length === 1 && keep.frozen === frozen && keep.principalId === id && verified(keep, node, host, apps[0]!)) {
+      return { binding: binding(keep, apps[0]!, keep.attached),
+        note: `${INSTALLER_TOKEN} held: ${heldRecord.reason}; its link is kept as it is (pending manual cleanup); people and group changes proceed` };
+    }
+    return manual(heldRecord.reason);
+  }
   if (!want && !protectedApp && !auth) return {};
   if (!id) return protectedApp || auth ? manual("principal not in account.yaml cloudflare.service_tokens")
     : { note: `${add}: held: not in account.yaml cloudflare.service_tokens` };
@@ -194,21 +279,28 @@ export function installerDecision(cfg: Cfg, node: string, host: string, frozen: 
   const independent = explicit.includes(id);
   const alsoListed = apps.some((a) => a.policies?.some((p) => !p.reusable && p.include?.some((r) => lc(token(r)) === id)));
   if (auth?.attached && (independent || alsoListed)) return manual("independent grant overlaps the attachment");
-  const open = cfg.installerRollout === "approved" && cfg.account.oneuptime?.mode === "apply";
-  if (!auth?.attached && (independent || !want)) {
-    if (!auth) return {};
-    return open ? { binding: binding(auth, apps[0]!, false) } : manual("rollout approval unavailable");
+  // The switch (and the run's other inputs) gates only a NEW attachment (and, in 5d, a detach). A verified,
+  // recorded attachment is kept as it is whatever they say, and people and group changes on its app, additions and
+  // revocations alike, proceed exactly as for a node without monitoring: the switch never blocks a human revocation.
+  if (auth?.attached) {
+    return { binding: binding(auth, apps[0]!), ...(!want ? { note: `SSH: keep ${INSTALLER_TOKEN}; pending manual cleanup after teardown` } : {}) };
+  }
+  const open = cfg.installerRollout === "approved" && !cfg.installerHold && cfg.account.oneuptime?.mode === "apply";
+  if (independent || !want) {
+    // Nothing to attach: bind the observed absence so a people write keeps it absent.
+    return auth ? { binding: binding(auth, apps[0]!, false) } : {};
   }
   if (!open || !auth) {
     if (protectedApp) return manual("rollout or inventory approval unavailable");
     const why = cfg.account.oneuptime?.mode !== "apply" ? "held: oneuptime.mode observe or unconfigured"
+      : cfg.installerHold ? `held: ${cfg.installerHold}`
       : cfg.installerRollout === "approved" ? "held: trusted per-node inventory required" : AGENT_GUARD_REASON;
     // A local people edit still replaces the entire app. Bind the observed absence of a link
     // even when the rollout itself is held, so a late attachment cannot be overwritten.
     return { note: `${add}: ${why}`, ...(auth ? { binding: binding(auth, apps[0]!, false) } : {}) };
   }
-  if (frozen && !auth.attached) return { note: `${add}: held: frozen droplet`, binding: binding(auth, apps[0]!, false) };
-  return { binding: binding(auth, apps[0]!), note: !want ? `SSH: keep ${INSTALLER_TOKEN}; pending manual cleanup after teardown` : auth.attached ? undefined : add };
+  if (frozen) return { note: `${add}: held: frozen droplet`, binding: binding(auth, apps[0]!, false) };
+  return { binding: binding(auth, apps[0]!), note: add };
 }
 
 /** Only the link crosses the write boundary. Never copy expanded account policy fields into a PUT. */
@@ -218,12 +310,16 @@ export function sshReplacement(body: AppBody, pin?: InstallerBinding) {
     return { body: { ...body, policies }, ids: {} as Record<string, string> };
   }
   const linked = pin.policyId ? { ...body, policies: [...body.policies, { id: pin.policyId, precedence: body.policies.length + 1 }] } : body;
-  return { body: linked, ids: { installerProof: digest([pin.snapshot, linked]) } };
+  // installerAttach: this write adds the link, so apply records the grant right after it (never a keep).
+  const ids: Record<string, string> = { installerProof: digest([pin.snapshot, linked]) };
+  if (pin.policyId && !pin.attached) ids["installerAttach"] = pin.policyId;
+  return { body: linked, ids };
 }
 
-/** A normal production apply has no reader and refuses protected PUTs. Re-read both authorities
- * immediately before writing: the trusted row and the complete app, not the lossy plan view. */
-export async function checkInstallerWrite(op: PlanOp, read: ReadInstaller | undefined, list: () => Promise<AccessApp[]>): Promise<void> {
+/** Without a reader every protected PUT is refused. Re-read both authorities immediately before writing:
+ * the trusted row and the complete app, not the lossy plan view. Returns the row a protected write was
+ * checked against (undefined for a legacy write). */
+export async function checkInstallerWrite(op: PlanOp, read: ReadInstaller | undefined, list: () => Promise<AccessApp[]>): Promise<InstallerAuthority | undefined> {
   const proof = op.ids?.installerProof;
   const refused = () => new Error("monitoring installer write held: missing authorization or changed Access app; replan");
   try {
@@ -269,6 +365,9 @@ export async function checkInstallerWrite(op: PlanOp, read: ReadInstaller | unde
     const app = matches[0];
     if (matches.length !== 1 || !app || app.id !== op.ids?.id || !verified(auth, op.droplet, op.key, app)
       || digest([binding(auth, app).snapshot, op.after]) !== proof) throw refused();
+    // An attaching write must attach exactly the row's policy to an app it does not already carry.
+    if (op.ids?.installerAttach !== undefined && (auth.held || auth.attached || op.ids.installerAttach !== auth.policyId)) throw refused();
+    return auth;
   } catch {
     throw refused(); // no inventory or API error payloads
   }

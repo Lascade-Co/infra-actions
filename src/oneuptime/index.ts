@@ -18,7 +18,7 @@
 
 import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
+import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
 import { readOnlyPeopleClient } from "./api-people.js";
 import { listAlertSeverities, type NamedSeverity } from "./api.js";
 import { acceptedMembers, adminEmails, observeMembers, planMembers, type MembersObserved, TEAM_MEMBER_KIND } from "./members.js";
@@ -173,7 +173,7 @@ export interface OneUptimeProvider extends Provider<OneUptimeAllObserved> {
  * applyPolicies sees only on-call-policy ops and applyMonitors only monitor ops; invites are skipped
  * (the check sends them).
  */
-export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
+export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResultsWriter, "publishOneUptime">): OneUptimeProvider {
   // A successful diff authorizes one apply of that snapshot. The verified ids
   // survive success for the coordinator, but never authorize another write.
   let pending: { desired: DesiredState; observed: OneUptimeAllObserved; changes: Set<PlanOp> } | undefined;
@@ -184,11 +184,13 @@ export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
     observe: (desired) => {
       pending = undefined;
       routes.clear();
+      results?.publishOneUptime(undefined);
       return observeOneUptime(ctx, desired);
     },
     diff: (desired, observed) => {
       pending = undefined;
       routes.clear();
+      results?.publishOneUptime(undefined);
       const refs = buildRefs(observed.members, observed.policies, observed.monitors.routingSeverities ?? [], observed.alertSeverities);
       const { plan, routing } = planWithRoutes(desired, observed, refs);
       if (!plan.diagnostics.some((d) => d.level === "error")) {
@@ -203,6 +205,10 @@ export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
       pending = undefined;
       let verified = routes;
       routes = new Map();
+      // Withdraw first. After an apply with no failed op the run's results carry the routes read back after
+      // this apply's policy writes, or, when it wrote no policy (or no droplet wants monitoring), the routes this
+      // run's own diff observed. Never a previous run's or a failed apply's.
+      results?.publishOneUptime(undefined);
       if (ctx.mode !== "apply" || !ctx.allowWrites || ctx.account.oneuptime?.mode !== "apply") {
         result.skipped = ops.map((op) => ({ op, reason: "OneUptime writes disabled for this run" }));
         return result;
@@ -265,7 +271,10 @@ export function createOneUptimeProvider(ctx: RunContext): OneUptimeProvider {
         throw new Error("Live monitoring routing could not be verified after OneUptime policy reconciliation");
       }
       merge(result, await applyMonitors(ctx, ready, refs));
-      if (!result.failed.length) routes = verified;
+      if (!result.failed.length) {
+        routes = verified;
+        results?.publishOneUptime(verified);
+      }
       return result;
     },
   };

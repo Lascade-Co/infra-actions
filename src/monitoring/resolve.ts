@@ -9,6 +9,12 @@ import { parseWhoList } from "../core/values.js";
 import type { MonitoringMode, MonitoringOverrides, MonitoringProfile, Settings } from "./types.js";
 
 export const INSTALLER_TOKEN = "infra-monitoring";
+
+/** `https://<hostname>` of the monitoring Worker's Custom Domain, or undefined while the account file records none. */
+export function monitoringWorkerOrigin(account: AccountConfig): string | undefined {
+  const hostname = account.monitoring?.worker?.hostname;
+  return hostname === undefined ? undefined : `https://${hostname}`;
+}
 const monitoringDomain = new RegExp(monitoringSchema.definitions.domain.pattern);
 const maxHosts = eventSchema.definitions.edge.properties.hosts.maxItems;
 

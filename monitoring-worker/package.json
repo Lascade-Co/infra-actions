@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "vitest run",
+    "bundle": "esbuild src/index.ts --bundle --format=esm --platform=neutral '--external:cloudflare:*' --outfile=dist/worker.js",
     "types": "WRANGLER_SEND_METRICS=false WRANGLER_LOG=error wrangler types --strict-vars=false",
     "typecheck": "tsc --noEmit"
   },

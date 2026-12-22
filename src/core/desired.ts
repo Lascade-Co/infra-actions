@@ -175,6 +175,15 @@ export interface DesiredState {
 }
 
 /** Only legacy droplets are created with the environment's firewall tag. */
+/**
+ * The one definition of "opted out" of agent monitoring: the node has no monitoring, or monitoring without an agent
+ * (edge-only). Monitoring (its removals and holds) and the installer inventory (which records and links a removal may
+ * still release) both use it, so an agent node switched to edge-only is removed like any opt-out. A desired node
+ * carries the agent twice (monitoring.needsAgent and derivedInstaller, set equal by buildDesired): either one wants it.
+ */
+export const optedOut = (d: Pick<DesiredDroplet, "monitoring" | "derivedInstaller"> | undefined): boolean =>
+  !(d?.derivedInstaller === true || d?.monitoring?.needsAgent === true);
+
 export function desiredTags(spec: DropletFile): string[] {
   return spec.env && !spec.firewall ? [FIREWALL_TAGS[spec.env]] : [];
 }

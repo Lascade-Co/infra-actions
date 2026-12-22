@@ -12,10 +12,11 @@ import { InviteOnlyClient } from "../src/oneuptime/api-people.js";
 import { OBSERVE_MODE_LABEL } from "../src/output/markdown.js";
 import { main } from "../src/cli.js";
 import { loadInfraFiles } from "../src/core/loader.js";
-import { isChange } from "../src/core/plan.js";
+import { isChange, type PlanOp } from "../src/core/plan.js";
 import { reportPassed, type RunReport } from "../src/core/report.js";
 import { renderDetail, renderTelegram } from "../src/output/index.js";
 import { runEngine } from "../src/engine.js";
+import { createModules } from "../src/registry.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
 import { EXAMPLE_DIR, exampleFiles } from "./helpers.js";
@@ -1126,5 +1127,87 @@ access:
     const report = await go(w, "apply", head, head);
     expect(report.applied.find((a) => a.module === "cloudflare")!.failed[0]!.error).toContain("bad request with ***");
     expect(leaks(w, [report])).toEqual([]);
+  });
+});
+
+describe("end to end: run results reach monitoring in the real registry order", () => {
+  /** The example with shop.example.com opted into monitoring (shadow), so OneUptime verifies real routing ids. */
+  async function monitored(): Promise<string> {
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const dir = join(tmp, "infra");
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    await mkdir(join(dir, "monitoring"));
+    await writeFile(join(dir, "monitoring", "web.yaml"),
+      "name: web\nchecks: { http_unavailable: { enabled: true, severity: critical, duration_minutes: 3 } }\ndiagnostics: {}\nincident: { recovery_minutes: 30 }\n");
+    const shop = join(dir, "droplets", "shop.example.com.yaml");
+    await writeFile(shop, `${(await readFile(shop, "utf8")).trimEnd()}\nmonitoring: { profile: web, mode: shadow }\n`);
+    return dir;
+  }
+
+  it("monitoring, before workers, sees the zones Cloudflare and the routes OneUptime published in this apply", async () => {
+    const dir = await monitored();
+    const w = await world();
+    w.ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
+    const order: string[] = [];
+    const seen: { zones?: unknown; routes?: unknown; refs?: boolean } = {};
+    let setId: string | undefined;
+    const report = await runEngine({
+      mode: "apply", infraDir: dir, infraCommit: "a".repeat(40), env: ENV, fetch: w.fetch,
+      now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      modules: (ctx, results) => {
+        const m = createModules(ctx, results);
+        order.push(...m.providers.map((p) => p.module));
+        // Monitoring's own apply only runs with a change op; this one reads what the earlier applies published.
+        const forged: PlanOp = { provider: "monitoring", module: "monitoring", kind: "agent-installation", key: "shop.example.com", action: "create", before: null, after: {}, reason: "test" };
+        m.providers[m.providers.findIndex((p) => p.module === "monitoring")] = {
+          module: "monitoring",
+          observe: async (desired) => {
+            setId = desired.droplets.find((d) => d.name === "shop.example.com")?.monitoring?.ownerSetId;
+            return {};
+          },
+          diff: () => ({ module: "monitoring", ops: [forged], unchanged: 0, diagnostics: [] }),
+          apply: async () => {
+            seen.zones = ctx.results?.cloudflareZones();
+            const refs = ctx.results?.oneuptimeRefs();
+            seen.refs = !!refs;
+            seen.routes = setId && refs?.monitoringIds(setId);
+            return { module: "monitoring", applied: [], failed: [], skipped: [] };
+          },
+        };
+        return m;
+      },
+    });
+    expect(order).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig", "monitoring", "workers"]);
+    expect(report.stages.filter((s) => s.status === "failed")).toEqual([]);
+    expect(report.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "oneuptime", "sshconfig", "monitoring", "workers"]);
+    expect(seen.zones).toEqual(w.cf.zones.map(({ id, name }) => ({ id, name })));
+    expect(seen.refs).toBe(true);
+    expect(setId).toBeDefined();
+    const routes = seen.routes as Record<string, { policyId: string; severityId: string }> | undefined;
+    expect(routes).toBeDefined();
+    // The ids are the ones OneUptime holds: each level pages a policy that exists.
+    const policies = new Set(w.ou.people.policies.map((p) => p["_id"]));
+    for (const level of ["critical", "major", "minor"]) expect(policies.has(routes![level]!.policyId)).toBe(true);
+  });
+
+  it("a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", async () => {
+    const w = await world();
+    const urls: string[] = [];
+    const fetch = (input: string, init?: RequestInit) => {
+      urls.push(`${init?.method ?? "GET"} ${new URL(input).pathname}`);
+      return w.fetch(input, init);
+    };
+    // The production installer and monitoring deps read the process environment.
+    vi.stubEnv("MONITORING_AGENTS_ENABLED", "true");
+    vi.stubEnv("INFRA_GH_TOKEN", "synthetic-infra-gh-token-value");
+    try {
+      const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, infraCommit: "a".repeat(40), env: ENV, fetch,
+        now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+      expect(reportPassed(report)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // Opening the state branch starts with its ref: never read here.
+    expect(urls.filter((u) => u.includes("monitoring-state") || u.endsWith("/access/policies"))).toEqual([]);
   });
 });

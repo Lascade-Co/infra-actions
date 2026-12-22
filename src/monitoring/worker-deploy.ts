@@ -8,8 +8,9 @@ import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
+import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
-  HISTORY_BUDGET, historyBytes, workerConfigJson,
+  HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
   type ServiceConfig, type Tombstone, type VerifierMaterial, type WorkerConfigV1, type WorkerNode,
 } from "./worker-config.js";
 
@@ -71,6 +72,8 @@ export interface PendingActivation {
   /** Set only by markClosingOut after a close-out timed out: the exact switch proofs dispatched, so the same
    * approval can resend the same activation next run. A lost or in-flight PUT never carries them. */
   closeOutProofs?: ActivationProof[];
+  /** serviceContent of the slot activated: carried to the committed row, so a plan can compare it with desired state. */
+  content?: string;
 }
 export interface ActivationJournal {
   /** All outstanding records across runs, including services no longer requested by the checkout. */
@@ -101,6 +104,13 @@ export interface DeployDeps {
   holdOut?: ReadonlySet<string>;
   /** Durable installer journal: only a committed active slot hash releases its rollback pair for replacement. */
   committed?: ReadonlyMap<string, string>;
+  /** Whether this approval desires exactly the given pending slot's content: only then may it resend a closing-out
+   * activation that an earlier approval journaled (its own are always resent). Absent: only its own. */
+  resendable?(service: string, entry: ServiceConfig): boolean;
+  /** Per service, activation proofs the caller built from its members' fresh evidence for a pending row that journaled
+   * none (the run stopped before its activation request, or an adopted switch). Sent as a resend would be; a refusal
+   * keeps the row (the members' switch stays journaled). */
+  recovered?: ReadonlyMap<string, ActivationProof[]>;
   now(): number;
   /** Waits between close-out retries. Defaults to a real timer. */
   sleep?(ms: number): Promise<void>;
@@ -117,6 +127,8 @@ export interface ServiceRollout {
   generation: number;
   state: RolloutState;
   reason?: RefusalReason;
+  /** Why a contained service failed in a pass that otherwise went ahead (its resend was definitely refused). */
+  failure?: DeployFailure;
   /** Only changed agents need an installer switch. Every versioned node still needs a fresh candidate heartbeat. */
   cohort: string[];
   heldOut: string[];
@@ -142,6 +154,8 @@ export class WorkerDeployError extends Error {
 }
 function fail(code: DeployErrorCode): never { throw new WorkerDeployError(code); }
 
+/** A heartbeat older than this is never fresh for an activation. Assumes the agent's 1-minute interval (infra-agent
+ * v0.1.1; see HEARTBEAT_DEADLINE_MS in installer.ts). */
 export const ACTIVATION_WINDOW_MS = 2 * 60_000;
 const digest = /^[0-9a-f]{64}$/, sha = /^[0-9a-f]{40}$/;
 const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -154,10 +168,10 @@ const isDigest = (x: unknown): x is string => typeof x === "string" && digest.te
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const byService = (a: Tombstone, b: Tombstone) => compare(a.service, b.service) || a.generation - b.generation;
 const sameSlot = (a: Tombstone, b: Tombstone) => a.service === b.service && a.generation === b.generation;
-const sameContent = (a: ServiceConfig, b: ServiceConfig) => canonicalJson({ ...a, generation: b.generation }) === canonicalJson(b);
+export const sameContent = (a: ServiceConfig, b: ServiceConfig) => canonicalJson({ ...a, generation: b.generation }) === canonicalJson(b);
 const sameAgent = (a: WorkerNode, b: WorkerNode) => a.node === b.node && a.version === b.version && a.configHash === b.configHash;
 /** Versioned nodes the installer must switch: absent from, or changed since, the predecessor slot. */
-const cohortOf = (entry: ServiceConfig, previous?: ServiceConfig) =>
+export const cohortOf = (entry: ServiceConfig, previous?: ServiceConfig) =>
   entry.nodes.filter((n) => n.version && !previous?.nodes.some((p) => sameAgent(p, n))).map((n) => n.node);
 const names = (c: WorkerConfigV1) => [...new Set([...c.services, ...c.tombstones].map((s) => s.service))].sort();
 
@@ -183,7 +197,7 @@ interface Status {
   activeHash: string | null;
   candidate: { generation: number; hash: string; preparedAt: number; heartbeats: Record<string, Beat> } | null;
 }
-function parseStatus(x: unknown): Status | undefined {
+export function parseStatus(x: unknown): Status | undefined {
   if (!object(x) || x.installed !== true || !integer(x.highWater)) return;
   if (x.generation === null ? x.activeHash !== null : !generation(x.generation) || x.generation > x.highWater || !isDigest(x.activeHash)) return;
   const c = x.candidate;
@@ -254,7 +268,7 @@ function operatorClient(deps: DeployDeps, desired: WorkerConfigV1) {
 
 // Identity of a durable slot includes its exact verifier map, not just its generation or public config.
 type Bindings = Pick<ServingWorker, "config" | "verifiers">;
-function slotHash(w: Bindings, service: string, generation: number | null) {
+export function slotHash(w: Bindings, service: string, generation: number | null) {
   if (generation === null) return null;
   const entry = w.config.services.find((s) => s.service === service && s.generation === generation);
   if (!entry) return undefined;
@@ -280,6 +294,8 @@ interface Change {
   rollout: ServiceRollout;
   proofs: Map<string, SwitchProof>;
   intent?: PendingActivation;
+  /** A recovered activation's resend: its journaled close-out proofs, or the caller's evidence-built ones. */
+  resendProofs?: ActivationProof[];
 }
 
 /** One serialized apply. Never drop a slot on the strength of a transport response alone. */
@@ -405,8 +421,16 @@ class Deployment {
     this.deps.log?.("worker-uploaded", { services: w.config.services.length });
   }
 
-  private async keys(entry: ServiceConfig, active?: ServiceConfig, rollback?: ServiceConfig) {
-    const bound = this.current.verifiers;
+  /**
+   * `superseded`: this service's slots newer than the Worker's active generation, which this deployment drops (a prepared
+   * candidate it replaces, or one the Worker withdrew). None of them is active or a rollback target, so their bindings
+   * leave the uploaded config with them, and a digest bound only there may be bound again to the new generation (the
+   * Worker's trust() still requires the same identity). Every other binding, the active and rollback slots' and other
+   * services', keeps refusing a digest the node does not carry from it.
+   */
+  private async keys(entry: ServiceConfig, active: ServiceConfig | undefined, rollback: ServiceConfig | undefined, superseded: readonly ServiceConfig[]) {
+    const all = this.current.verifiers;
+    const bound = all.filter((k) => !superseded.some((s) => sameSlot(k, s)));
     const keys: VerifierMaterial[] = [];
     for (const n of entry.nodes) {
       if (!n.version) continue;
@@ -418,7 +442,7 @@ class Deployment {
       const agent = active?.nodes.some((p) => p.node === n.node && p.version);
       const slot = active?.nodes.some((p) => sameAgent(p, n)) ? active
         : agent && rollback?.nodes.some((p) => sameAgent(p, n)) ? rollback : undefined;
-      const sha256 = slot ? bound.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
+      const sha256 = slot ? all.find((k) => sameSlot(k, slot) && k.node === n.node)?.sha256
         : await this.deps.credentials.verifier(entry.service, n.node, entry.generation, n.configHash).catch(() => undefined);
       if (!isDigest(sha256) || (!slot && bound.some((k) => k.sha256 === sha256))) return;
       keys.push({ service: entry.service, generation: entry.generation, node: n.node, sha256 });
@@ -430,23 +454,34 @@ class Deployment {
   private recoverActivations(pending: readonly PendingActivation[]): PendingActivation[] {
     const settled: PendingActivation[] = [];
     const seen = new Set<string>();
+    const proposed = new Set(names(this.desired));
     for (const intent of pending) {
       const { service, generation: target, previous } = intent;
+      if (seen.has(service)) fail("verification");
+      seen.add(service);
       const status = this.statuses.get(service);
       const slots = this.current.config.services.filter((s) => s.service === service);
       const entry = slots.find((s) => s.generation === target);
       const predecessor = slots.find((s) => s.generation !== target);
-      if (seen.has(service) || !status || !entry || !sha.test(intent.approvedSha) || status.highWater !== target ||
-          intent.hash !== slotHash(this.current, service, target) || (predecessor?.generation ?? null) !== previous ||
-          intent.previousHash !== slotHash(this.current, service, previous)) fail("verification");
-      seen.add(service);
-      const active = status.activeHash === intent.hash;
-      if (!active && status.activeHash !== intent.previousHash) fail("verification");
-      if (status.candidate && status.candidate.hash !== intent.hash) fail("verification");
+      // A row inconsistent with what the Worker serves is contained to its service when the proposal leaves it out:
+      // nothing of it is touched (its slots and verifiers are carried) and its row stays. Asked to change it, stop.
+      const inconsistent = !status || !entry || !sha.test(intent.approvedSha) || status.highWater !== target ||
+        intent.hash !== slotHash(this.current, service, target) || (predecessor?.generation ?? null) !== previous ||
+        intent.previousHash !== slotHash(this.current, service, previous) ||
+        (status.activeHash !== intent.hash && status.activeHash !== intent.previousHash) ||
+        (!!status.candidate && status.candidate.hash !== intent.hash);
+      if (inconsistent) {
+        if (proposed.has(service)) fail("verification");
+        this.rollouts.set(service, { service, generation: target, state: "activation-pending", failure: "verification", cohort: [], heldOut: [] });
+        continue;
+      }
+      const active = status!.activeHash === intent.hash;
       if (!status.candidate && (!active || this.committed.get(service) === intent.hash)) {
-        // The restore or the inventory transaction finished before the previous process exited.
+        // The restore or the inventory transaction finished before the previous process exited. A restored row is
+        // reported as such: the reviewed slot does not serve.
         settled.push(intent);
-        this.rollouts.delete(service);
+        if (active) this.rollouts.delete(service);
+        else this.rollouts.set(service, { service, generation: target, state: "restored", cohort: [], heldOut: [] });
         continue;
       }
       if (active && !status.candidate && intent.approvedSha === this.deps.approval.sha && !cohortOf(entry, predecessor).length) {
@@ -465,15 +500,20 @@ class Deployment {
       // prepared candidate (verified above). A different approval or candidate, or a service or node held
       // out since, stays a refusal to proceed.
       const hold = this.deps.holdOut ?? new Set<string>();
-      if (!active && status.candidate?.hash === intent.hash && intent.approvedSha === this.deps.approval.sha &&
+      const approved = intent.approvedSha === this.deps.approval.sha || this.deps.resendable?.(service, structuredClone(entry)) === true;
+      const proofs = intent.closeOutProofs ?? this.deps.recovered?.get(service);
+      if (!active && status.candidate?.hash === intent.hash && approved &&
           !hold.has(service) && !entry.nodes.some((n) => hold.has(n.node)) &&
-          Array.isArray(intent.closeOutProofs) &&
-          isCommand({ v: 1, service, generation: target, action: "activate", proofs: intent.closeOutProofs })) {
+          Array.isArray(proofs) && isCommand({ v: 1, service, generation: target, action: "activate", proofs })) {
+        change.resendProofs = structuredClone(proofs);
         this.resends.push(change);
       }
     }
-    // A candidate GET is not a fence against a late activation. Leave every binding in place.
-    if ([...this.recovery.values()].some((c) => c.rollout.state === "activation-pending" && !this.resends.includes(c))) fail("activation-pending");
+    // A candidate GET is not a fence against a late activation. Leave every binding of that service in place: a service
+    // the proposal leaves out (the caller holds it) is carried byte for byte, its slots and verifiers, while the others
+    // deploy; asked to change it, the whole deployment stops.
+    const unresolved = [...this.recovery.values()].filter((c) => c.rollout.state === "activation-pending" && !this.resends.includes(c));
+    if (unresolved.some((c) => proposed.has(c.entry.service))) fail("activation-pending");
     return settled;
   }
 
@@ -551,7 +591,10 @@ class Deployment {
       const maximum = Math.max(high, tombstone?.generation ?? 0, ...slots.map((s) => s.generation));
       const entry = replay ?? { ...wanted, generation: Math.max(next.generation, maximum + 1) };
       if (!generation(entry.generation)) { refuse("generation"); continue; }
-      const material = replay ? verifiers.filter((k) => sameSlot(k, replay)) : await this.keys(entry, active, rollback);
+      // Slots that never became active: newer than the Worker's active generation (none, before a first activation).
+      const floor = status ? status.generation ?? 0 : Infinity;
+      const superseded = slots.filter((s) => s !== active && s !== rollback && s.generation > floor);
+      const material = replay ? verifiers.filter((k) => sameSlot(k, replay)) : await this.keys(entry, active, rollback, superseded);
       if (!material) { refuse("credentials"); continue; }
       if (status?.candidate && status.candidate.generation !== entry.generation) this.withdrawing.add(service);
       services = services.filter((s) => s.service !== service || s === active);
@@ -641,22 +684,27 @@ class Deployment {
   }
 
   /** A pending activation that timed out closing out: resend the same proofs, for the same approval and the
-   * same prepared candidate only. Success leaves it as a verified activation for the usual settlement. */
-  private async resend(change: Change) {
+   * same prepared candidate only. Success leaves it as a verified activation for the usual settlement. A resend
+   * that does not land returns the failure, for the caller to contain to its service or stop the pass. */
+  private async resend(change: Change): Promise<DeployFailure | undefined> {
     const intent = change.intent!;
     await this.approve();
-    const { code, after } = await this.dispatch(intent, intent.closeOutProofs!);
+    const { code, after } = await this.dispatch(intent, change.resendProofs!);
     if (!after || after.generation !== intent.generation || after.candidate || after.activeHash !== intent.hash) {
       // A definite refusal (say a node rebooted while waiting, so its proof no longer matches) with the Worker
-      // untouched: clear the row, as for a first refusal, so later runs are not held forever.
-      if (code === 409 && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
-        await this.deps.journal.clear(intent).catch(() => fail("activation-pending"));
-        delete change.intent;
-        this.recovery.delete(intent.service);
-        change.rollout.state = "prepared";
-        fail("activation-refused");
+      // untouched: clear the row, as for a first refusal, so later runs are not held forever. Only for the journaled
+      // close-out proofs: an evidence-built resend keeps its row, and the next run builds fresh evidence.
+      if (code === 409 && intent.closeOutProofs && after?.activeHash === intent.previousHash && after.candidate?.hash === intent.hash) {
+        if (await this.deps.journal.clear(intent).then(() => true, () => false)) {
+          delete change.intent;
+          this.recovery.delete(intent.service);
+          change.rollout.state = "failed";
+          change.rollout.failure = "activation-refused";
+          return "activation-refused";
+        }
       }
-      fail("activation-pending");
+      change.rollout.state = "activation-pending";
+      return "activation-pending";
     }
     change.rollout.state = "activated";
     this.statuses.set(intent.service, after);
@@ -667,9 +715,9 @@ class Deployment {
   private async activateCohort(change: Change) {
     const { entry, previous, rollout, proofs } = change;
     const { service, generation } = entry;
-    const before = await this.read(service);
+    let before = await this.read(service);
     if (before.generation !== generation) {
-      const c = before.candidate;
+      let c = before.candidate;
       if (before.generation !== previous || c?.generation !== generation) fail("verification");
       // Capture exactly the local switch proofs being checked, before approvals or
       // journal I/O. Never adopt a replacement boot from a later status read.
@@ -678,12 +726,38 @@ class Deployment {
         if (!proof) fail("proof");
         return { node, bootId: proof.bootId, switchedAt: proof.switchedAt };
       });
-      if (!entry.nodes.every((n) => !n.version || fresh(n, c, this.deps.now(), proofs.get(n.node)))) {
+      const stale = (s: NonNullable<Status["candidate"]>) =>
+        entry.nodes.filter((n) => n.version && !fresh(n, s, this.deps.now(), proofs.get(n.node))).map((n) => n.node);
+      // The cohort's own members proved their beat before this call. A member left unchanged beats on its own interval and
+      // may not have beaten since the candidate was prepared: wait for it, bounded by HEARTBEAT_DEADLINE_MS (the bound apply
+      // gives any agent's beat) from the preparation and from the start of the wait, polling at the heartbeat pace.
+      // Only a member with no beat since the preparation, or only an old one, can be fixed by waiting. A recent beat of
+      // another pair or without its ready features is the agent's answer, and the row fails at once as before.
+      const late = (s: NonNullable<Status["candidate"]>, node: string) => {
+        const beat = s.heartbeats[node];
+        return !beat || beat.at < s.preparedAt || this.deps.now() - beat.at > ACTIVATION_WINDOW_MS;
+      };
+      const prepared = c;
+      if (rollout.cohort.length && stale(prepared).length && stale(prepared).every((node) => !rollout.cohort.includes(node) && late(prepared, node))) {
+        const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+        const start = this.deps.now();
+        const deadline = Math.min(start + HEARTBEAT_DEADLINE_MS, Math.max(start, c.preparedAt + HEARTBEAT_DEADLINE_MS + MAX_CLOCK_SKEW_MS));
+        for (let polls = 0; stale(c).length && this.deps.now() < deadline && polls < Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS); polls++) {
+          await sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - this.deps.now())));
+          // A failed poll is only a missed poll: the next one, or the final check on the last good read, decides.
+          const next = await this.read(service).catch(() => undefined);
+          if (!next) continue;
+          if (next.generation !== previous || next.candidate?.generation !== generation || next.candidate.hash !== c.hash) fail("verification");
+          before = next;
+          c = next.candidate;
+        }
+      }
+      if (stale(c).length) {
         if (rollout.cohort.length) fail("heartbeat");
         return; // Unchanged agents can mirror fresh beats; retry on the next reconciliation.
       }
       const intent: PendingActivation = { service, generation, hash: c.hash, previous, previousHash: before.activeHash,
-        approvedSha: this.deps.approval.sha };
+        approvedSha: this.deps.approval.sha, content: serviceContent(entry) };
       await this.approve();
       await this.deps.journal.begin(intent).catch(() => fail("journal"));
       try { await this.approve(); } catch (error) {
@@ -776,10 +850,21 @@ class Deployment {
       this.preflight(this.current, false);
       this.statuses = await this.scan(this.current).catch(() => fail(pending.length ? "activation-pending" : "verification"));
       const settled = this.recoverActivations(pending);
+      // A resend that does not land is contained to its service when the proposal leaves that service out (the caller
+      // holds it): its bindings stay byte for byte, its row stays (unless definitely refused), and its trigger row fails.
+      // Asked to change it, the whole deployment stops, as for any unresolved activation.
+      const proposed = new Set(names(this.desired));
       for (const change of this.resends) {
-        await this.resend(change);
+        const failure = await this.resend(change);
+        if (failure) {
+          if (proposed.has(change.entry.service)) fail(failure);
+          continue;
+        }
         const { entry, previous, intent } = change;
-        if (cohortOf(entry, this.current.config.services.find((s) => s.service === entry.service && s.generation === previous)).length) continue;
+        // A host cohort is settled by its installer's evidence, and another approval's row by the caller's settleLanded
+        // (on the Worker's readback): never committed here.
+        if (cohortOf(entry, this.current.config.services.find((s) => s.service === entry.service && s.generation === previous)).length ||
+            intent!.approvedSha !== this.deps.approval.sha) continue;
         // An edge-only activation has no installer commit: settle it in publish, as a verified edge.
         this.edges.push(intent!);
         this.committed.set(entry.service, intent!.hash);

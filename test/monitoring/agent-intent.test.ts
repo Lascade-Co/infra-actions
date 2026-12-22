@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildDesired } from "../../src/core/desired.js";
-import { reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
+import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "../../src/monitoring/agent-intent.js";
 import { createAgentApplier, type AgentApplyDeps, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { planAgents } from "../../src/monitoring/plan.js";
@@ -42,6 +42,12 @@ function ready(input: Parameters<typeof reconstructAgentIntent>[0]) {
   if (result.status !== "ready") throw Error(`Intent unexpectedly held: ${result.reason}`);
   return result;
 }
+
+const replacementHold = (recorded: number, live: number) => `replacement detected: recorded instance ${recorded}, live instance ${live}; ` +
+  'held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")';
+/** A built allowlist with the fields its caller merges in from their own trusted sources. */
+const withTrustedFields = (built: ReturnType<typeof buildAgentAllowlist>) =>
+  new Map([...built].map(([service, nodes]) => [service, new Map([...nodes].map(([node, scope]) => [node, { ...target, ...scope }]))]));
 
 const expectNoOps = (f: Input) => expect(reconstructAgentIntent(f).ops).toEqual([]);
 
@@ -314,7 +320,17 @@ describe("approved agent intent", () => {
     expect(result.heldServices.has(shop)).toBe(true);
   });
 
-  it.each(["absent", "replacement", "ambiguous"])("does not remotely remove a dropped file's former instance when the unmanaged observation is %s", (what) => {
+  it("cuts off a dropped file's former instance that is affirmatively gone, with no SSH remove (its agent went with it)", () => {
+    const f = fixture();
+    optOut(f);
+    f.head.config.droplets = [];
+    f.desired = buildDesired(f.head.config, []);
+    const result = ready(f);
+    expect(result.approvedPlan.changes.get(shop)).toEqual({ kind: "remove", gone: true });
+    expect(result.ops).toMatchObject([{ key: shop, action: "delete" }]);
+  });
+
+  it.each(["replacement", "ambiguous"])("does not remotely remove a dropped file's former instance when the unmanaged observation is %s", (what) => {
     const f = fixture();
     optOut(f);
     const instance = f.desired.droplets[0]!.observed!;
@@ -357,7 +373,7 @@ describe("approved agent intent", () => {
     f.allowlist.get(shop)!.set(gone, { instanceId: goneInstanceId, access: access.none });
     record(f, gone, { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "removed" });
     const { approvedPlan, ops } = ready(f);
-    expect(approvedPlan.changes.get(gone)).toEqual({ kind: "remove" });
+    expect(approvedPlan.changes.get(gone)).toEqual({ kind: "remove", gone: true });
     expect(ops).toMatchObject([{ key: gone, action: "delete", before: { service: shop }, after: null }]);
   });
 
@@ -374,7 +390,7 @@ describe("approved agent intent", () => {
     expect(ops).toEqual([]);
   });
 
-  it.each(["base-frozen", "frozen", "denied", "revoked", "transition"])("retains verified cleanup intent held by %s", (why) => {
+  it.each(["base-frozen", "frozen", "denied", "revoked after the cut-off", "transition"])("retains verified cleanup intent held by %s", (why) => {
     const f = fixture();
     optOut(f);
     if (why === "base-frozen") {
@@ -383,11 +399,28 @@ describe("approved agent intent", () => {
       f.desired = desiredOf(f.head.config);
     }
     if (why === "frozen") f.frozen.add(shop);
-    if (why === "denied" || why === "revoked") f.allowlist.get(shop)!.set(shop, { ...target, access: access[why] });
+    if (why === "denied") f.allowlist.get(shop)!.set(shop, { ...target, access: access.denied });
+    if (why === "revoked after the cut-off") {
+      f.allowlist.get(shop)!.set(shop, { ...target, access: access.revoked });
+      f.inventory.entries.get(shop)!.tombstone = true;
+      f.inventory.entries.get(shop)!.cleanup = "quiesced";
+    }
     if (why === "transition") f.inventory.entries.get(shop)!.transition = { generation: 2, candidate: expected, startedAt: now };
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove", held: true });
     expect(ops).toEqual([]);
+  });
+
+  it.each([undefined, "quiescing"] as const)("admits the cut-off of a removal (stage %s) with no SSH route or after an emergency revocation", (stage) => {
+    for (const a of [access.revoked, access.none]) {
+      const f = fixture();
+      optOut(f);
+      f.allowlist.get(shop)!.set(shop, { ...target, access: a });
+      if (stage) Object.assign(f.inventory.entries.get(shop)!, { tombstone: true, cleanup: stage });
+      const { approvedPlan, ops } = ready(f);
+      expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove" });
+      expect(ops.map((op) => [op.key, op.action])).toEqual([[shop, "delete"]]);
+    }
   });
 
   it.each(["out of scope", "unowned", "wrong service"])("does not seed a new tombstone for %s", (why) => {
@@ -585,6 +618,7 @@ describe("approved agent intent", () => {
     expect(result.ops).toEqual([]);
     expect(result.approvedPlan.changes.has(shop)).toBe(false);
     expect(result.heldServices.has(shop)).toBe(true);
+    expect(result.holds.get(shop)).toBe(replacementHold(target.instanceId, replacement));
   });
 
   it.each([undefined, 0, 1.25])("does not cancel a wanted tombstone without a valid enrolled instance ID (%s)", (id) => {
@@ -592,7 +626,13 @@ describe("approved agent intent", () => {
     record(f, shop, { ...enrolled(), tombstone: true });
     if (id === undefined) f.inventory.instanceIds.delete(shop);
     else f.inventory.instanceIds.set(shop, id);
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
+    // Held per service: the node waits with its service, out of wanted and with no change, so nothing cancels it.
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(approvedPlan.changes.has(shop)).toBe(false);
+    expect(heldServices.has(shop)).toBe(true);
+    expect(holds.get(shop)).toBeDefined();
+    expect(ops).toEqual([]);
   });
 
   it("does not admit apply from a snapshot lacking an enrollment ID journal", () => {
@@ -619,15 +659,203 @@ describe("approved agent intent", () => {
     expect(result.heldServices.size).toBe(0);
   });
 
-  it("never passes an unsafe re-opt-in to the applier, which would otherwise write inventory for wanted nodes", () => {
+  it("cancels a re-opted-in node's tombstone only when its removal has not started", () => {
     const f = fixture();
-    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiescing" });
-    expect(reconstructAgentIntent(f)).toMatchObject({ status: "held", ops: [] });
-    delete f.inventory.entries.get(shop)!.cleanup;
+    record(f, shop, { ...enrolled(), tombstone: true });
     const { approvedPlan, ops } = ready(f);
     expect(approvedPlan.wanted.has(shop)).toBe(true);
     expect(approvedPlan.changes.has(shop)).toBe(false);
     expect(ops).toEqual([]);
+  });
+
+  const bare = { managed: true, service: shop, credentialGeneration: 0, tombstone: true };
+  const underWay: [string, ApplyEnrollment][] = [
+    ["quiescing", { ...enrolled(), tombstone: true, cleanup: "quiescing" }], ["quiesced", { ...enrolled(), tombstone: true, cleanup: "quiesced" }],
+    ["removed", { ...bare, cleanup: "removed" }], ["node-revoked", { ...bare, cleanup: "node-revoked" }]];
+  it.each(underWay)("finishes a re-opted-in node's removal that is under way (%s): the removal's own op, never wanted, never cancelled", (_stage, entry) => {
+    const f = fixture();
+    record(f, shop, entry);
+    const { approvedPlan, ops, heldServices } = ready(f);
+    expect(ops).toMatchObject([{ key: shop, action: "delete", reason: "finishing the removal before reinstalling" }]);
+    expect(approvedPlan.changes.get(shop)).toEqual({ kind: "remove" });
+    expect(approvedPlan.wanted.has(shop)).toBe(false);
+    expect(heldServices.size).toBe(0);
+  });
+
+  it.each(["frozen", "denied", "revoked", "unknown"])("holds a removal under way on a re-opted-in node: %s", (why) => {
+    const f = fixture();
+    record(f, shop, { ...enrolled(), tombstone: true, cleanup: "quiesced", ...(why === "unknown" ? { unknown: true } : {}) });
+    if (why === "frozen") f.frozen.add(shop);
+    if (why === "denied" || why === "revoked") f.allowlist.get(shop)!.set(shop, { ...target, access: access[why] });
+    const { approvedPlan, ops, heldServices, holds } = ready(f);
+    expect(ops).toEqual([]);
+    expect(holds.get(shop)).toBeDefined();
+    expect(heldServices.has(shop)).toBe(true);
+    expect(approvedPlan.changes.get(shop) ?? { held: true }).toMatchObject({ held: true });
+  });
+});
+
+describe("buildAgentAllowlist", () => {
+  const live = (...droplets: [string, number][]) => droplets.map(([name, id]) => ({ id, name, region: "nyc1", tags: [], status: "active" }));
+  const seen = (...droplets: [string, number][]) => new Map(droplets.map(([name, id]) => [name, { id, status: "active" }]));
+  const worker = workerName(1);
+
+  it("binds an opted-in node to its single live instance", () => {
+    const head = config(2);
+    const allowlist = buildAgentAllowlist(buildDesired(head, live([shop, 101], [worker, 102])), seen([shop, 101], [worker, 102]));
+    expect(allowlist).toEqual(new Map([[shop, new Map([[shop, { instanceId: 101 }], [worker, { instanceId: 102 }]])]]));
+  });
+
+  it("omits a name that two live droplets share", () => {
+    const head = config(2);
+    // A name-keyed observation can carry only one of them; the desired state still knows there are two.
+    const desired = buildDesired(head, live([shop, 101], [shop, 103], [worker, 102]));
+    expect(buildAgentAllowlist(desired, seen([shop, 103], [worker, 102]))).toEqual(new Map([[shop, new Map([[worker, { instanceId: 102 }]])]]));
+  });
+
+  it("omits a node absent from inventory", () => {
+    const head = config(2);
+    const desired = buildDesired(head, live([worker, 102]));
+    expect(buildAgentAllowlist(desired, seen([worker, 102]))).toEqual(new Map([[shop, new Map([[worker, { instanceId: 102 }]])]]));
+    // Present in the desired state but not in the live observation: nothing to bind either.
+    expect(buildAgentAllowlist(buildDesired(head, live([shop, 101], [worker, 102])), seen([worker, 102])).get(shop)?.has(shop)).toBe(false);
+  });
+
+  it("omits a node whose live ID disagrees with the desired state or is not a positive ID", () => {
+    const head = config(1), desired = buildDesired(head, live([shop, 101]));
+    for (const id of [202, 0, -1, 1.5]) expect(buildAgentAllowlist(desired, seen([shop, id]))).toEqual(new Map());
+  });
+
+  it("omits a droplet with no monitoring opt-in", () => {
+    const head = config(1);
+    delete head.droplets[0]!.file.monitoring;
+    expect(buildAgentAllowlist(buildDesired(head, live([shop, 101])), seen([shop, 101]))).toEqual(new Map());
+  });
+
+  describe("replacement nodes", () => {
+    const enrolledOn = (desired: ReturnType<typeof buildDesired>, observed: ReturnType<typeof seen>) => {
+      const f = fixture();
+      record(f, shop, enrolled(), 101);
+      f.desired = desired;
+      f.allowlist = withTrustedFields(buildAgentAllowlist(desired, observed));
+      return f;
+    };
+
+    it("holds enrolled on instance 101, live is 202, with the replacement reason and no ops", () => {
+      const result = ready(enrolledOn(buildDesired(config(1), live([shop, 202])), seen([shop, 202])));
+      expect(result.holds.get(shop)).toBe(
+        'replacement detected: recorded instance 101, live instance 202; held until replacement support lands (see docs/monitoring-rollout.md "Replacement nodes")');
+      expect(result.ops).toEqual([]);
+      expect(result.approvedPlan.changes.has(shop)).toBe(false);
+      expect(result.heldServices.has(shop)).toBe(true);
+    });
+
+    it("unchanged: same instance -> no ops and no hold", () => {
+      const result = ready(enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101])));
+      expect(result.ops).toEqual([]);
+      expect(result.holds).toEqual(new Map());
+    });
+
+    it.each([
+      // The frozen fence is recorded first, then the installer-scope hold reports it for the node.
+      ["frozen", (f: Input) => { f.frozen.add(shop); }, "agent is outside the ready, allowed installer scope"],
+      // A service with an unresolved Worker activation names that cause, not a scope problem.
+      ["pending", (f: Input) => { f.pendingServices.add(shop); }, ACTIVATION_PENDING],
+      // Frozen and pending: held for its scope (the pending reason never hides it).
+      ["frozen and pending", (f: Input) => { f.frozen.add(shop); f.pendingServices.add(shop); }, "agent is outside the ready, allowed installer scope"],
+    ] as const)("keeps its own reason for a %s node on its recorded instance", (_name, mutate, reason) => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      mutate(f);
+      const result = ready(f);
+      expect(result.holds.get(shop)).toBe(reason);
+      expect(result.ops).toEqual([]);
+    });
+
+    it("names the pending activation for a member its pending activation switched, so the Worker pass may resend and settle it", () => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.pendingServices.add(shop);
+      expect(ready(f).holds.get(shop)).toBe(ACTIVATION_PENDING);
+      // Without a pending activation, the switch an earlier run never journaled names that (the Worker pass adopts it).
+      f.pendingServices.delete(shop);
+      expect(ready(f).holds.get(shop)).toBe(SWITCH_UNJOURNALED);
+      // An unknown entry (an unverified rollback) stays an unresolved recovery.
+      f.inventory.entries.get(shop)!.unknown = true;
+      expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
+    });
+
+    const SCOPE = "agent is outside the ready, allowed installer scope";
+    const scopes = [
+      ["frozen", (f: Input) => { f.frozen.add(shop); }],
+      ["revoked", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: { ...access.both, block: "revoked" } }); }],
+      ["denied", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: access.denied }); }],
+      ["no grant", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: access.none }); }],
+      ["unknown access", (f: Input) => { f.allowlist.get(shop)!.set(shop, { ...f.allowlist.get(shop)!.get(shop)!, access: undefined }); }],
+      ["missing from scope", (f: Input) => { f.allowlist.get(shop)!.delete(shop); }],
+    ] as const;
+    describe.each([["switched", true], ["unswitched", false]] as const)("a %s member of a pending service", (_kind, switched) => {
+      it.each(scopes)("is held for its scope, never for the pending activation alone, when %s", (_name, mutate) => {
+        const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+        if (switched) f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+        f.pendingServices.add(shop);
+        mutate(f);
+        const reason = ready(f).holds.get(shop);
+        expect(reason).toBe(_name === "missing from scope" ? "durable agent enrollment does not match the trusted instance scope" : SCOPE);
+        expect(reason).not.toBe(ACTIVATION_PENDING);
+      });
+    });
+    it("keeps an unowned switched member's own reason", () => {
+      const f = enrolledOn(buildDesired(config(1), live([shop, 101])), seen([shop, 101]));
+      f.inventory.entries.get(shop)!.transition = { generation: 2, startedAt: now, candidate: expected };
+      f.inventory.entries.get(shop)!.managed = false;
+      f.pendingServices.add(shop);
+      expect(ready(f).holds.get(shop)).toBe("agent ownership, service or recovery is unresolved");
+    });
+
+    describe("a retained-data marker re-opted in behind a new instance", () => {
+      const marker = { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "retained", retained: true } as const;
+      const reopted = () => {
+        const f = enrolledOn(buildDesired(config(1), live([shop, 202])), seen([shop, 202]));
+        delete f.base.droplets[0]!.file.monitoring;
+        record(f, shop, { ...marker }, 101);
+        return f;
+      };
+
+      it.each([
+        ["frozen", (f: Input) => { f.frozen.add(shop); }],
+        ["pending", (f: Input) => { f.pendingServices.add(shop); }],
+      ] as const)("is held with the retained-marker reason, not the replacement reason, while %s", (_name, mutate) => {
+        const f = reopted();
+        mutate(f);
+        const result = ready(f);
+        expect(result.holds.get(shop)).toBe("retained marker cannot be cleared yet: frozen, pending, unbound or ambiguous observation");
+        expect(result.holds.get(shop)).not.toMatch(/replacement detected/);
+        expect(result.ops).toEqual([]);
+        expect(result.approvedPlan.forget).toEqual(new Set());
+      });
+
+      it("installs fresh on the new instance once nothing blocks the marker", () => {
+        const result = ready(reopted());
+        expect(result.approvedPlan.forget).toEqual(new Set([shop]));
+        expect(result.ops).toMatchObject([{ key: shop, action: "create", before: null, after: { step: "install" } }]);
+        expect(result.holds).toEqual(new Map());
+      });
+    });
+
+    it("keeps its own reason for a duplicated name", () => {
+      // Two live droplets of one name are a desired-state error: the whole intent holds, not a replacement.
+      expect(reconstructAgentIntent(enrolledOn(buildDesired(config(1), live([shop, 101], [shop, 202])), seen([shop, 202]))))
+        .toEqual({ status: "held", reason: "post-provision desired state has errors", ops: [] });
+    });
+  });
+
+  it("scopes a first install once the other trusted inputs are added", () => {
+    const f = fixture();
+    f.desired = buildDesired(f.head.config, live([shop, 101]));
+    f.allowlist = withTrustedFields(buildAgentAllowlist(f.desired, seen([shop, 101])));
+    const result = ready(f);
+    expect(result.ops).toMatchObject([{ key: shop, action: "create" }]);
+    expect(result.holds).toEqual(new Map());
   });
 });
 

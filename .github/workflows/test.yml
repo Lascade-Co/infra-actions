@@ -28,12 +28,15 @@ jobs:
           node-version: 22
           package-manager-cache: false
       - run: npm ci
-      # Some tool tests import Worker modules, which resolve dependencies from this package.
-      - run: npm ci --prefix monitoring-worker
+      # Some tool tests import Worker modules, which resolve dependencies from this package. Installed exactly as
+      # apply.yml installs it (no install script runs), so this job proves that variant on the runner.
+      - run: npm --prefix monitoring-worker ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
       - run: npm --prefix monitoring-worker run typecheck
       - run: npm --prefix monitoring-worker test
+      # Fail a broken Worker bundle here, before apply.yml builds it with these same two commands.
+      - run: npm --prefix monitoring-worker run bundle
       - run: npm ci --prefix ui
       - run: npm --prefix ui run typecheck
       - run: npm --prefix ui test

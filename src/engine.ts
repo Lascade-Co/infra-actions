@@ -8,12 +8,20 @@
 //        re-observe them and re-plan the rest (new droplets now have IPs), stopping if that plan
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped.
+//        The one exception: a deferred error (Diagnostic.deferred, a failure contained to one node)
+//        blocks no write. It fails the run, whether found by the plan or raised by a module's apply
+//        (ApplyResult.diagnostics, added to the report), and the modules after it still apply. It
+//        stops neither the snapshot write nor a check's OneUptime invites.
+//   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
+//        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
+//        monitoring module (last) to read. check and drift get neither; given a full --commit they
+//        get ctx.proposed instead (the commit and its checkouts, for read-only planning only).
 //   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
-//        last observed droplets: drift whenever the droplets were observed, apply only when the
-//        run passed, check never. A failed write is a warning; it never fails the run.
+//        last observed droplets: drift whenever the droplets were observed, apply only when nothing
+//        blocked the run (a deferred-only failure still writes it), check never. A failed write is a warning; it never fails the run.
 //   apply and drift: always end with the Telegram summary (also when apply was blocked).
 //   check with account.oneuptime.mode apply: after the plan, send the planned OneUptime invites
-//        through the invite-only client (decision 23), only when the check otherwise passed.
+//        through the invite-only client (decision 23), only when nothing but deferred errors failed the check.
 //
 // OneUptime writes are gated here, not in the module (F1.3). With `oneuptime.mode: observe` every
 // OneUptime change becomes a report op (observeModeOps), the module's apply is never called and no
@@ -28,13 +36,13 @@
 
 import { introducedHostnames } from "./checks/index.js";
 import { buildDesired, type DesiredState } from "./core/desired.js";
-import { hasErrors, NotImplementedError } from "./core/diagnostics.js";
+import { hasBlockingErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
 import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
-import { isChange, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode } from "./core/plan.js";
-import { newReport, PublicCodeError, reportPassed, type RunReport } from "./core/report.js";
+import { isChange, RunResults, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
+import { newReport, PublicCodeError, reportUnblocked, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
 import { inDomain } from "./oneuptime/api-people.js";
@@ -56,8 +64,8 @@ export interface EngineOptions {
   fetch: FetchFn;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
-  /** Injectable for tests; defaults to the registry. */
-  modules?: (ctx: RunContext) => Modules;
+  /** Injectable for tests; defaults to the registry. results: the run's results writer (apply only). */
+  modules?: (ctx: RunContext, results?: RunResultsWriter) => Modules;
   /**
    * validate only: the run this validation guards (the workflows validate without the API
    * tokens first). When the checkout doesn't load, send the load-failure alert to Telegram as
@@ -66,6 +74,7 @@ export interface EngineOptions {
   notifyLoadFailure?: "apply" | "drift";
 }
 
+const FULL_SHA = /^[0-9a-f]{40}$/;
 const errText = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
 
 class Stages {
@@ -317,6 +326,9 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   let ouUntrusted: string | undefined;
   // Declared before ctx: monitoringReview reads it, and a module may call that while it is created.
   let base: InfraConfig | undefined;
+  // apply only. ctx carries its getters; the writer goes to the registry, which hands each publish method to its
+  // own provider (Cloudflare, OneUptime) alone.
+  const results = mode === "apply" ? new RunResults() : undefined;
   const ctx: RunContext = {
     mode,
     account: config.account,
@@ -330,8 +342,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
     // Reviewed intent only exists against a loaded base whose preview ran (step 2 below).
     monitoringReview: () => (base && report.monitoring) || undefined,
+    // Filled only by the providers that verified something in their own apply (core/plan.ts).
+    ...(results ? { results } : {}),
   };
-  const modules = (opts.modules ?? createModules)(ctx);
+  const modules = (opts.modules ?? createModules)(ctx, results);
 
   // 2. Offline checks.
   const checked = await stages.run("checks", () => modules.checks.checkConfig(config));
@@ -340,6 +354,17 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const b = await stages.run("load base", () => loadInfraDir(opts.baseDir!));
     if (b.ok && b.value.config) base = b.value.config;
     else if (b.ok) stages.skip("checks against base", "the base checkout does not load");
+  }
+  // What this apply was dispatched for: only with the commit's full SHA, after the base is read and
+  // before any module observes. check and drift never get it. Without a base it says why: none given,
+  // or given but it did not load.
+  if (mode === "apply" && typeof opts.infraCommit === "string" && FULL_SHA.test(opts.infraCommit)) {
+    ctx.run = Object.freeze({ approvedSha: opts.infraCommit, head: config,
+      ...(base ? { base } : { baseUnavailable: opts.baseDir ? "unloadable" as const : "none" as const }) });
+  }
+  // check and drift: the same commit and checkouts, for read-only planning only (never an approval).
+  if (mode !== "apply" && typeof opts.infraCommit === "string" && FULL_SHA.test(opts.infraCommit)) {
+    ctx.proposed = Object.freeze({ sha: opts.infraCommit, head: config, ...(base ? { base } : {}) });
   }
   if (mode === "check") {
     ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);
@@ -431,7 +456,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     // first: the checkout loads, every check ran without an error (checkConfig, checkDesired,
     // and checkChange when --base is given) and every module observed and planned without an
     // error. The PR check runs the same code, but merging is not blocked by a failed check.
-    if (!reportPassed(report) || hasErrors(report.diagnostics)) {
+    // A deferred error (contained to one node) is the one error that blocks no write; it still fails the run.
+    if (!reportUnblocked(report)) {
       stages.skip("apply", "the plan has errors or failed stages; nothing applied");
       return;
     }
@@ -451,9 +477,9 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         return true;
       }
       if (p.provider.module === "monitoring" && !ready.length && !notReady.length) {
-        // Agent changes are held report ops in this build. A legacy run (no op at all) records
-        // nothing; any change op would still reach the module's apply, which refuses it.
-        if (p.plan.ops.length) stages.skip("apply monitoring", "monitoring agent changes are held: this build has no agent transport");
+        // No agent change op (every row held or a report): the module's apply, which builds the applier, is never
+        // called. A legacy run (no op at all) records nothing.
+        if (p.plan.ops.length) stages.skip("apply monitoring", "no monitoring agent change to apply: every agent row is held or a report");
         return true;
       }
       if (oneuptime) ouWindow = "write";
@@ -470,7 +496,10 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       if (!res.ok) return false;
       res.value.skipped.push(...notReady.map((op) => ({ op, reason: "waiting for a droplet that isn't up yet" })));
       report.applied.push(res.value);
-      return res.value.failed.length === 0;
+      // Deferred errors raised during the apply fail the run, never the module: the modules after it still apply.
+      const raised = res.value.diagnostics ?? [];
+      report.diagnostics.push(...raised);
+      return res.value.failed.length === 0 && !hasBlockingErrors(raised);
     };
 
     // All-or-nothing, part 2: the first module that fails stops the run. The modules after it
@@ -503,7 +532,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       const all = [state.droplets, ...state.others];
       record(state.desired, all);
       const broken = report.stages.slice(firstStage).some((st) => st.status === "failed" || st.status === "not-implemented");
-      if (broken || hasErrors(fresh) || hasErrors(all.flatMap((p) => p.plan?.diagnostics ?? []))) {
+      if (broken || hasBlockingErrors(fresh) || hasBlockingErrors(all.flatMap((p) => p.plan?.diagnostics ?? []))) {
         stop(state.others, "the plan made again after the droplet changes has errors or failed stages; nothing else applied");
         return;
       }
@@ -519,8 +548,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
 
   // 4b. The check's one write (decision 23): invite the owners the plan says are missing, through
   //     the invite-only client, before the merge makes their monitors live. Only in
-  //     oneuptime.mode apply (in observe the invites are report ops), and only when the check
-  //     otherwise passed: an invitation email can't be taken back.
+  //     oneuptime.mode apply (in observe the invites are report ops), and only when nothing but
+  //     deferred errors failed the check: an invitation email can't be taken back.
   //     Where and whom it invites is never up to the pull request: the mode, team, OneUptime
   //     project and email domain come from the base checkout's account.yaml (--base), and the run
   //     invites nobody when the pull request changes any of them (inviteSettingsChange). Owners
@@ -537,7 +566,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         stages.skip("invite oneuptime", reason);
       };
       const changed = inviteSettingsChange(base?.account, config.account);
-      if (!reportPassed(report)) {
+      // A deferred error (contained to its node, a live-state finding) never stops this PR's own invites.
+      if (!reportUnblocked(report)) {
         skipAll("the check has errors: nobody is invited until it passes");
       } else if (changed) {
         const reason = `invites wait until this account.yaml change is merged (${changed})`;
@@ -569,15 +599,16 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   }
 
   // 4c. The droplet snapshot for the Infra UI: every observed droplet, written to the snapshot
-  //     branch when the droplets changed. check never writes it; apply only when the run passed;
-  //     drift whenever the droplets were observed. No observed droplets (a failed observe, or an
+  //     branch when the droplets changed. check never writes it; apply only when nothing blocked
+  //     the run (deferred errors do not); drift whenever the droplets were observed. No observed droplets (a failed observe, or an
   //     empty list) means no write. A failure is a warning and never fails the run (the stage is
   //     skipped, not failed).
   if (modules.snapshot) {
     const stage = "write snapshot";
     if (mode === "check") {
       stages.skip(stage, "check runs never write the snapshot");
-    } else if (mode === "apply" && !reportPassed(report)) {
+    } else if (mode === "apply" && !reportUnblocked(report)) {
+      // A deferred error blocks nothing: the snapshot of what was applied is still written; the run still fails.
       stages.skip(stage, "the apply did not pass: snapshot not written");
     } else if (lastObserved?.length === 0) {
       // An empty answer from DigitalOcean must never blank the snapshot.

@@ -8,8 +8,9 @@ import type { ObservedDroplet } from "../../src/core/observed.js";
 import type { RoutingIds } from "../../src/oneuptime/refs.js";
 import { configHash, type ConfigHashInput } from "../../src/monitoring/canonical.js";
 import type { Settings } from "../../src/monitoring/types.js";
+import { resolveMonitoring } from "../../src/monitoring/resolve.js";
 import {
-  HISTORY_BUDGET, historyBytes, workerConfig, WorkerConfigError, workerConfigJson,
+  desiredEdgeContent, HISTORY_BUDGET, historyBytes, serviceContent, workerConfig, WorkerConfigError, workerConfigJson,
   type ServiceConfig, type VerifierMaterial, type WorkerConfigInputs, type WorkerConfigV1,
 } from "../../src/monitoring/worker-config.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
@@ -368,5 +369,39 @@ describe("workerConfig", () => {
     const config = infra();
     config.droplets[2]!.file.web!.hostnames = ["shop.eu.example.com"];
     expect(codes(() => workerConfig(desiredOf(config), verified, inputs()))).toEqual(["monitoring-worker-ownership"]);
+  });
+});
+
+describe("serviceContent: a slot's reviewed config, independent of zones, routing and generation (the read-only plan comparison)", () => {
+  const nodesOf = (config: InfraConfig, service: string) => [...resolveMonitoring(config).nodes.values()].filter((n) => n.service === service);
+  const slot = (config = infra(), over: Partial<WorkerConfigInputs> = {}) =>
+    workerConfig(desiredOf(config), verified, inputs(over)).services.find((x) => x.service === blog)!;
+
+  it("computes from desired, with no zone or routing, exactly what the published edge-only slot carries", () => {
+    expect(desiredEdgeContent(blog, nodesOf(infra(), blog))).toBe(serviceContent(slot()));
+    // Generations, zone tags and routing are not content.
+    const other = slot(infra(), { generations: new Map([[shop, 7], [blog, 9]]) });
+    expect(serviceContent(other)).toBe(serviceContent(slot()));
+    expect(serviceContent({ ...slot(), hosts: slot().hosts.map((h) => ({ ...h, zoneTag: zone.org })), routing: undefined } as ServiceConfig))
+      .toBe(serviceContent(slot()));
+  });
+
+  it("differs when a reviewed setting, mode or host changes", () => {
+    const changed = infra();
+    (changed.monitoringProfiles["edge"] as unknown as { checks: Record<string, unknown> }).checks["http_5xx"] = { min_errors: 9 };
+    expect(desiredEdgeContent(blog, nodesOf(changed, blog))).not.toBe(serviceContent(slot()));
+    const shadow = infra();
+    (shadow.droplets[2]!.file.monitoring as { mode: string }).mode = "shadow";
+    expect(desiredEdgeContent(blog, nodesOf(shadow, blog))).not.toBe(serviceContent(slot()));
+    const hosted = infra();
+    hosted.droplets[2]!.file.web!.hostnames = ["blog.eu.example.com"];
+    expect(desiredEdgeContent(blog, nodesOf(hosted, blog))).not.toBe(serviceContent(slot()));
+  });
+
+  it("has no desired content for a service with an agent, or one not published", () => {
+    expect(desiredEdgeContent(shop, nodesOf(infra(), shop))).toBeUndefined();
+    const off = infra();
+    (off.droplets[2]!.file.monitoring as { mode: string }).mode = "off";
+    expect(desiredEdgeContent(blog, nodesOf(off, blog))).toBeUndefined();
   });
 });

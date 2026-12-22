@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlanOp } from "../../src/core/plan.js";
-import { planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, old, shop, tokenId, workerName } from "./fake-transport.js";
@@ -28,7 +28,10 @@ describe("planAgents", () => {
       action: "report", heldAction: "create", before: null,
       after: { service: shop, version: "1.2.3", configHash: expected.configHash, step: "install", grant: true },
     });
-    expect(install!.reason).toMatch(/^held: .*transport.*would install agent 1\.2\.3/);
+    expect(install!.reason).toMatch(/^held: .*MONITORING_AGENTS_ENABLED.*would install agent 1\.2\.3/);
+    // With the transport in this build, the guard names its one cause: the switch (the runbook quotes it).
+    expect(install!.reason.startsWith(AGENT_GUARD_REASON)).toBe(true);
+    expect(AGENT_GUARD_REASON).toBe('held: rollout guard closed: MONITORING_AGENTS_ENABLED is not "true"');
     expect(worker).toMatchObject({ kind: "monitoring-worker", key: shop, action: "report", heldAction: "update", after: { nodes: [shop], steps: ["prepare", "activate"] } });
     expect(plan.ops.every((op) => op.action === "report" && !op.appliesWhenFrozen && !op.sshAccess && !op.ids && !op.pending)).toBe(true);
     const text = JSON.stringify(plan);
@@ -96,7 +99,7 @@ describe("planAgents", () => {
     };
     blocked((f) => { f.desired.droplets[0]!.frozen = true; }, /^frozen droplet, would upgrade agent/);
     blocked((f) => f.observed.access.set(shop, access.denied), /installer access denied/);
-    blocked((f) => f.observed.access.set(shop, { ...access.both, block: "revoked" }), /emergency revocation.*not recreated.*manual/);
+    blocked((f) => f.observed.access.set(shop, { ...access.both, block: "revoked" }), /emergency revocation.*not recreated.*uninstall the agent by hand/);
     blocked((f) => f.observed.access.delete(shop), /installer access unknown/);
     blocked((f) => { f.observed.inventory.get(shop)!.managed = false; }, /did not install.*ambiguous/);
     // A rollback whose recovery was never verified: the deployed pair is unknown, not "previous".
@@ -165,8 +168,24 @@ describe("planAgents", () => {
     f.observed.inventory.get(shop)!.managed = false;
     expect(planAgents(f.desired, f.observed).ops[0]!.reason).toMatch(/did not install/);
     f.observed.inventory.get(shop)!.managed = true;
+    // An emergency revocation or no SSH route: the cut-off still goes ahead (no route needed), saying what follows.
+    for (const a of [access.revoked, access.none]) {
+      f.observed.access.set(shop, a);
+      expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ heldAction: "delete", before: { tombstone: true },
+        reason: expect.stringMatching("block" in a ? /removal pending: cutting the node off at the Worker; then a person must uninstall the agent by hand/
+          : /removal pending: cutting the node off at the Worker; then a person must restore its SSH access or delete the droplet/) });
+      expect(planAgents(f.desired, f.observed).ops[0]!.reason).not.toMatch(/token is revoked/);
+    }
+    // Once cut off, the removal waits for a person, and now says the token is revoked.
+    f.observed.inventory.get(shop)!.cleanup = "quiesced";
+    f.observed.inventory.get(shop)!.tombstone = true;
     f.observed.access.set(shop, access.revoked);
-    expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ reason: expect.stringMatching(/emergency revocation.*manual/), before: { tombstone: true } });
+    const manual = planAgents(f.desired, f.observed).ops[0]!;
+    expect(manual.heldAction).toBeUndefined();
+    expect(manual.reason).toMatch(/emergency revocation.*its token is revoked and the Worker no longer accepts it.*uninstall the agent by hand/);
+    f.observed.access.set(shop, access.none);
+    expect(planAgents(f.desired, f.observed).ops[0]!.reason).toMatch(/^cleanup pending: no SSH route to the node; its token is revoked and the Worker no longer accepts it; a person must restore its SSH access or delete the droplet/);
+    delete f.observed.inventory.get(shop)!.cleanup;
     f.observed.access.set(shop, access.both);
     expect(planAgents(f.desired, f.observed).ops[0]).toMatchObject({ heldAction: "delete", before: { access: "derived+independent" } });
   });
@@ -199,5 +218,92 @@ describe("planAgents", () => {
     const ops = planAgents(desired, { at: now, review: observed.review, access: new Map() }).ops;
     expect(ops.map((op) => [op.key, op.action, op.heldAction])).toEqual([[shop, "report", undefined], [workerName(1), "report", undefined]]);
     expect(ops[0]!.reason).toMatch(/inventory is not configured/);
+  });
+});
+
+describe("planAgents: the open agent gate (AgentObserved.gate)", () => {
+  /** The applier's own change op for a node, as reconstructAgentIntent builds it. */
+  const change = (node: string, action: "create" | "update" | "delete", before: PlanOp["before"], after: PlanOp["after"]): PlanOp => ({
+    module: "monitoring", provider: "monitoring", kind: "agent-installation", key: node, droplet: node, action, before, after, reason: "approved agent change",
+  });
+  const install = (node = shop) => change(node, "create", null, { service: shop, version: "1.2.3", configHash: expected.configHash, step: "install" });
+  const ready = (ops: PlanOp[], holds: [string, string][] = [], heldServices: string[] = []) =>
+    ({ ops: new Map(ops.map((op) => [op.key, op])), holds: new Map(holds), heldServices: new Set(heldServices) });
+
+  it("emits the approved change op itself for an actionable node, and a plain report for its Worker cohort", () => {
+    const f = fixture();
+    f.observed.access.set(shop, access.derived);
+    const op = install();
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([op]) });
+    expect(plan.ops[0]).toBe(op);
+    expect(plan.ops.filter((o) => o.action !== "report")).toEqual([op]);
+    const worker = plan.ops[1]!;
+    expect(worker).toMatchObject({ kind: "monitoring-worker", key: shop, action: "report", after: { nodes: [shop], steps: ["prepare", "activate"] } });
+    expect(worker.heldAction).toBeUndefined();
+    expect(worker.reason).not.toMatch(/^held/);
+  });
+
+  it("holds an actionable node the approved plan does not change, with the plan's reason; a node without a grant yet says it installs later", () => {
+    const f = fixture(2);
+    f.observed.access.set(shop, access.derived);
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([], [[shop, "agent release or architecture is unverified"]]) });
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+    const [a, b] = agentOps(plan.ops);
+    expect(held(a)).toEqual(["report", "create"]);
+    expect(a!.reason).toBe("held: agent release or architecture is unverified: would install agent 1.2.3");
+    expect(held(b)).toEqual(["report", "create"]);
+    expect(b!.reason).toMatch(/^held: not a change in the approved agent plan; no installer grant on the node yet: it installs in the apply whose Cloudflare plan attaches the grant: would install agent 1\.2\.3$/);
+    // No Worker cohort without a change in it.
+    expect(plan.ops.filter((op) => op.kind === "monitoring-worker")).toEqual([]);
+  });
+
+  it("holds every actionable row with the gate's run-wide reason when the approved plan is held", () => {
+    const f = fixture(1, undefined);
+    f.observed.access.set(shop, access.derived);
+    const plan = planAgents(f.desired, { ...f.observed, gate: { held: "held: reviewed base is unavailable" } });
+    expect(agentOps(plan.ops).map(held)).toEqual([["report", "create"]]);
+    expect(plan.ops[0]!.reason).toBe("held: reviewed base is unavailable: would install agent 1.2.3");
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+  });
+
+  it("holds the service of an approved change this plan cannot act on, naming the node and op (they must match exactly)", () => {
+    const f = fixture(2);
+    for (const name of [shop, workerName(1)]) f.observed.access.set(name, access.derived);
+    f.desired.droplets[1]!.frozen = true; // the plan holds a frozen node; an approved op for it must not slip through
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([install(), install(workerName(1))]) });
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+    const [a, b] = agentOps(plan.ops);
+    expect(a!.reason).toBe(`held: its service's cohort is held: the approved create (install 1.2.3) of ${workerName(1)} cannot be planned here: would install agent 1.2.3`);
+    expect(b!.reason).toBe("frozen droplet, would install agent 1.2.3: held");
+    // Also when this plan would make no change at all.
+    const none = fixture(2);
+    none.desired.droplets[1]!.frozen = true;
+    const only = planAgents(none.desired, { ...none.observed, gate: ready([install(workerName(1))]) });
+    expect(only.ops.every((op) => op.action === "report")).toBe(true);
+    expect(agentOps(only.ops)[0]!.reason).toMatch(new RegExp(`^held: its service's cohort is held: the approved create \\(install 1\\.2\\.3\\) of ${workerName(1).replace(/\./g, "\\.")} cannot be planned here`));
+  });
+
+  it("an approved change this plan cannot act on holds only its own service: another service's change is still planned", () => {
+    const f = fixture(2);
+    const w1 = workerName(1);
+    for (const name of [shop, w1]) f.observed.access.set(name, access.derived);
+    // worker-1 is the root of a service of its own here, and frozen.
+    f.desired.droplets[1]!.monitoring!.service = w1;
+    f.desired.droplets[1]!.frozen = true;
+    const theirs = change(w1, "create", null, { service: w1, version: "1.2.3", configHash: "e".repeat(64), step: "install" });
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([install(), theirs]) });
+    expect(plan.ops.filter((op) => op.action !== "report")).toEqual([install()]);
+    expect(agentOps(plan.ops).find((op) => op.key === w1)!.reason).toBe("frozen droplet, would install agent 1.2.3: held");
+  });
+
+  it("never turns a blocked or held row into a change, whatever the gate says", () => {
+    const f = fixture();
+    f.observed.access.set(shop, access.revoked);
+    expect(planAgents(f.desired, { ...f.observed, gate: ready([]) }).ops.every((op) => op.action === "report")).toBe(true);
+    const h = fixture();
+    h.observed.access.set(shop, access.derived);
+    const plan = planAgents(h.desired, { ...h.observed, holds: new Map([[shop, "held: synthetic"]]), gate: ready([]) });
+    expect(plan.ops.every((op) => op.action === "report")).toBe(true);
+    expect(agentOps(plan.ops)[0]!.reason).toMatch(/^held: synthetic; would install/);
   });
 });
