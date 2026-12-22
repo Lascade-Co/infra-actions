@@ -13,7 +13,7 @@
 
 | Repo | Visibility | Holds |
 |---|---|---|
-| `Lascade-Co/infra` | private | **Data only.** `account.yaml`, `droplets/*.yaml`, `profiles/*.yaml` with `profiles/user-data/*`, and the `ssh-config` branch. Staff propose changes by pull request from a fork. Nothing in it is ever executed. |
+| `Lascade-Co/infra` | private | **Data only.** `account.yaml`, `droplets/*.yaml`, `workers/*.yaml`, `profiles/*.yaml` with `profiles/user-data/*`, and the `ssh-config` branch. Staff propose changes by pull request from a fork. Nothing in it is ever executed. |
 | `Lascade-Co/infra-actions` (this repo) | public | **All code and workflows.** `infra` dispatches its pull requests (check) and its pushes to `main` (apply) here; each run is pinned to the dispatched `infra` commit. |
 
 Because this repo is public:
@@ -88,7 +88,8 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 
 | Variable | Used by | For |
 |---|---|---|
-| `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules (permissions below) |
+| `CF_API_TOKEN` | cloudflare, workers | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules; reading Workers, their custom domains and routes, and Pages projects (permissions below) |
+| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo; its expiry is in the drift report |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites, on-call policies and monitors (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
@@ -96,9 +97,9 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
 | `TELEGRAM_CHAT_ID` | load-failure alert | optional fallback chat id when `account.yaml` is missing or unreadable; the workflows pass the repository **secret** `TELEGRAM_CHAT_ID` (a secret because GitHub prints each step's env in the public log and masks only secrets) |
 
-`validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN`; a missing one fails that module's read, and the run fails.
+`validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN` and `CF_WORKERS_TOKEN` (above); a missing one fails that module's read, and the run fails.
 
-**Cloudflare token permissions** (one token, decision 14; `check` and `drift` only read with it). API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
+**Cloudflare token permissions.** `CF_API_TOKEN` (decision 14; `check` and `drift` only read with it) is used for everything but the Worker hostname writes, which have their own token, `CF_WORKERS_TOKEN`: its permissions are exactly "Workers Scripts Write". API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
 
 | Scope | Permission | For |
 |---|---|---|
@@ -108,6 +109,8 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | Zone, all zones | DNS Write | `ssh-`, `vpc-` and site records; reading every record |
 | Zone, all zones | Zone Read | listing the zones (and their plan, for the WAF rule limit) |
 | Zone, all zones | **Zone WAF Write** ("Zone WAF: Edit" in the dashboard) | the WAF custom rule that blocks encoded slashes (decision 21): reading each zone's `http_request_firewall_custom` entry point ruleset, adding, changing and deleting the tool's one rule. Cloudflare's docs list Zone WAF Read or Write for the read and Zone WAF Write for the writes ([custom rulesets](https://developers.cloudflare.com/waf/custom-rules/custom-rulesets/), [permission names](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)). Without it every zone's WAF read fails: an error in the check, and nothing is applied. |
+| Account | Workers Scripts Read | listing Workers, their custom domains and their routes ([Worker files](#the-worker-file)); used only once the repo has a Worker file or `protect_worker_previews` |
+| Account | Pages Read | the drift report's list of Pages projects; used only under the same condition |
 
 ## Modules
 
@@ -116,6 +119,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries, `allow.tunnel` people), owners, monitored paths, UDP with service tokens, swarm rules, removed files | pure; errors block check and apply |
 | `droplets` (B4) | creates droplets from profiles; only legacy droplets get the env's firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` service-token routes and one Gateway WARP rule per `allow.tunnel` port with people (decision 38), one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
+| `workers` | custom domains of Cloudflare Workers and the Access apps in front of them (`infra-sync: worker …`), and the one login on every Worker preview | what `workers/<name>.yaml` asks for ([The Worker file](#the-worker-file)); never deploys a Worker; runs after `cloudflare`; see [`src/workers/README.md`](src/workers/README.md) |
 | `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | report-only unless the droplet [opts in by name](src/firewall/README.md) |
 | `oneuptime` (B5, F1) | one monitor per site name and per `health:` entry, one on-call policy per owner set (owners, then `admins` after 15 minutes), owners invited to the project from the check | `oneuptime.mode: observe` plans and writes nothing; down only after 3 failing minutes; owned monitors and policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
@@ -225,13 +229,13 @@ A list that mixes them is one app with up to four policies, in this order: Bypas
 
 So the loader rejects what would make a rule mean something else: `*` (a wildcard), `%` (Access doesn't decode), `//`, and two spellings of one path. The tunnel's 404 rule on extra hostnames is a regular expression on the path as written (`^/admin(/.*)?$`), and cloudflared matches it with case, so on an extra hostname `/ADMIN` would reach the origin (inferred from the regex, not observed: the probe could not tell the tunnel's 404 from the origin's). A path open without a login under a path that answers 404 there is 404 there too (a warning).
 
-**Encoded slashes are blocked (decision 21).** Every hostname with a path-level login app (a `web.access` path other than `/` whose list has a person: `staff`, a group or an email) is in its zone's one WAF custom rule `infra-sync: block encoded slashes`, which blocks a request whose path contains `%2F` or `%5C` in any case:
+**Encoded slashes are blocked (decision 21).** Every hostname with a path-level login app (a `web.access` path, or a path of a [Worker file's](#the-worker-file) `access`, other than `/` whose list has a person: `staff`, a group or an email) is in its zone's one WAF custom rule `infra-sync: block encoded slashes`, which blocks a request whose path contains `%2F` or `%5C` in any case:
 
 ```
 (lower(http.host) in {"a.example.com" "b.example.com"}) and (lower(raw.http.request.uri.path) contains "%2f" or lower(raw.http.request.uri.path) contains "%5c")
 ```
 
-- **Which hostnames:** the droplet's own name; its extra hostnames only when `/` is not `[everyone]` (on a public site those paths answer 404 in the tunnel there, with no Access app). A frozen droplet's hostnames are left out (frozen means no change). The query string is not part of the path, so `?next=%2Fadmin` is never blocked.
+- **Which hostnames:** the droplet's own name; its extra hostnames only when `/` is not `[everyone]` (on a public site those paths answer 404 in the tunnel there, with no Access app). A Worker's hostname is in it at any depth, the bare zone name too. A frozen droplet's or Worker's hostnames are left out (frozen means no change). The query string is not part of the path, so `?next=%2Fadmin` is never blocked.
 - **Ownership:** the rule is the tool's by its exact description. Every other custom rule in the zone is left alone. A new rule is added first in the zone's list (no earlier `skip` rule can bypass it); a zone with no custom rules gets its entry point ruleset created with only this rule. A zone with no such hostname has no rule (the tool's is deleted).
 - **Limits:** Free zones have 5 custom rules (Pro 20, Business 100, Enterprise 1,000), counted over every rule of the phase. A zone already at its limit gets a conflict warning and a report op instead, and an expression over 4,096 characters too. The PR comment shows the rule with the hosts as its detail.
 - **Reads:** a zone whose custom rules can't be read (for example a token without Zone WAF: Edit) is an error: the check fails, still posts its comment, and the apply writes nothing.
@@ -313,7 +317,8 @@ This replaces the Worker's single app (`infra-sync: SSH targets`: every admin on
   - the tunnel per region;
   - the staff policy id;
   - the service tokens by name (every `token:<name>` a who-list may use, CI's included);
-  - the delete guard rails (`cloudflare.guards`): `max_deletes` (default 20) and `max_delete_fraction` (default 0.3) for the whole run, which hold the deletes back as report-only items; and, per tunnel, `max_tunnel_deletes` (default 5) and `allow_emptying_tunnels` (default false): a run that would delete more routes than that from one tunnel, or every route of a tunnel, fails the check and the apply (decision 37). To let such a run through, raise the value (or set `allow_emptying_tunnels: true`) in its own pull request first, and put it back afterwards;
+  - `cloudflare.protect_worker_previews` (optional, default `false`): the staff login on every Worker preview ([The Worker file](#the-worker-file));
+  - the delete guard rails (`cloudflare.guards`): `max_deletes` (default 20) and `max_delete_fraction` (default 0.3) for the whole run, which hold the deletes back as report-only items; and, per tunnel, `max_tunnel_deletes` (default 5) and `allow_emptying_tunnels` (default false): a run that would delete more routes than that from one tunnel, or every route of a tunnel, fails the check and the apply (decision 37). To let such a run through, raise the value (or set `allow_emptying_tunnels: true`) in its own pull request first, and put it back afterwards. `max_worker_deletes` (default 5) is the guard of the Worker files;
   - the region per env;
   - the OneUptime project;
   - the `infra` repo, its ssh-config branch and `github.snapshot_branch` (optional, default `snapshot`; may not be `main`, `master` or the ssh-config branch in any case, nor start with `refs/` or `heads/`);
@@ -336,6 +341,48 @@ No droplet file may use the UI hostname (`infra.<main zone>`). The Infra UI's Ac
 Every schema key carries a `description`, and each multi-value enum an `x-enum-descriptions` map with per-value help; the staff UI shows both.
 
 See [`examples/infra/`](examples/infra/) for a complete fake checkout.
+
+## The Worker file
+
+There's one file per Cloudflare Worker whose hostnames and logins the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; the tool never uploads code.
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/worker.schema.json
+name: site-web                  # = file name, and the Worker's name in Cloudflare
+description: Marketing site
+owners: [admins]                # who is responsible: groups and emails only; required
+hostnames: [www.example.com, example.com, qa.example.com]  # custom domains, in the account's zones
+access:                         # host pattern -> path -> who-list; required with hostnames
+  "*":
+    /: [everyone]
+    /ops: [staff]
+  qa.example.com:
+    /: [staff]
+frozen: false                   # true: plans show its changes, apply skips them
+```
+
+Only `name` and `owners` are required. A hostname may be the bare zone name or a name at any depth under a zone, and may not start with `ssh-` or `vpc-` or be claimed by another file.
+
+**Which rules apply.** A pattern is a hostname, `*.<suffix>` (names under the suffix, not the suffix itself) or `"*"`. A hostname uses only its most specific pattern (the hostname itself, then the longest suffix, then `"*"`); blocks are never merged. Inside a block, paths and who-lists work as in a droplet's `web.access` ([Web access rules](#web-access-rules)). Every hostname needs a matching pattern, and every pattern must apply to some hostname.
+
+**What the tool creates.**
+
+- **A custom domain** for each hostname, with preview URLs off. A hostname moved from one Worker's file to another's in one pull request is moved, not detached and attached again.
+- **One Access app per hostname and path**, `infra-sync: worker <host>` or `infra-sync: worker <host><path>`. `"/": [everyone]` makes no app on the root.
+- **A staff login on the Worker's `workers.dev` name**, for every Worker with a file, even while that name is switched off.
+- **The WAF rule** that blocks encoded slashes covers every Worker hostname with a login path below `/` (see "How Cloudflare matches paths"), at any depth. A frozen Worker's hostnames are left out.
+
+Logins are made before the hostname is attached, and a hostname is detached before its logins are deleted. A hostname whose login failed isn't attached.
+
+**Removing.** A hostname is detached only when the base checkout's file (not frozen) listed it, no file lists it now and it is still attached to that Worker; without a base nothing is detached. A login is deleted only when its path is no longer wanted on a hostname still in a file, or its hostname is attached to no Worker, or is detached in the same run; otherwise it is kept (warning `worker-login-kept`). The login on a `workers.dev` name stays while a Worker has that name. Removing a Worker's file while the Worker still exists is an error (`removed-worker-exists`). More detaches and login deletions, counted together, than `cloudflare.guards.max_worker_deletes` (default 5) is an error.
+
+**Conflicts.** A hostname is not taken over when it is attached to another Worker (`worker-hostname-elsewhere`), served by a route (`worker-hostname-route`), held by an A, AAAA or CNAME record or by a hand-made Access app (`hostname-taken`; also such an app on a path under it or on the Worker's `workers.dev` name), or attached with preview URLs on (`worker-preview-domain`). A Worker that doesn't exist is `worker-not-found`. A hostname attached to the Worker but missing from its file is `worker-hostname-unlisted`. Such a problem is an error on the pull request that introduces the hostname or the Worker, unless the Worker is frozen. Otherwise it is a warning, and nothing of that Worker is changed until it is fixed; other Workers carry on. An unlisted hostname is the exception: only `drift` warns about it, and the rest of the Worker is still planned. A who-list that can't be resolved (a droplet caller with no address) is the warning `worker-access-unresolved`, and nothing of that Worker is changed.
+
+**Previews.** With `cloudflare.protect_worker_previews: true` in `account.yaml`, one Access app, `infra-sync: worker previews`, puts the staff login on every Worker preview in the account. Setting it back to `false` only reports the app; it isn't deleted. A hand-made app for all previews is the error `worker-previews-taken`.
+
+**Drift** also warns about Workers with no file (`worker-no-file`), a `workers.dev` name that is on with no file and no login (`worker-dev-open`), and Pages projects (`pages-project`; `pages-unread` when they can't be listed).
+
+**Until the repo uses it.** While no Worker file exists (in the checkout or the base) and `protect_worker_previews` is off, the tool makes no Workers request, so the new permissions and `CF_WORKERS_TOKEN` aren't needed yet.
 
 ## Workflows
 
@@ -409,7 +456,7 @@ Without `--out` nothing is written, and a failed run only says so. The report fi
 ## Layout
 
 ```
-schema/              JSON Schemas: droplet, profile, account
+schema/              JSON Schemas: droplet, worker, profile, account
 src/cli.ts           command line (validate | check | apply | drift)
 src/engine.ts        run order, stages, frozen droplets, apply gating
 src/registry.ts      the modules and their order
@@ -421,6 +468,7 @@ src/firewall/        B3  DigitalOcean firewall plan and opted-in enforcement
 src/droplets/        B4  droplet creation (create-only; tag only legacy droplets)
 src/oneuptime/       B5  OneUptime monitors, on-call policies, members and invites (F1)
 src/sshconfig/       B6  ssh config on the ssh-config branch
+src/workers/         Worker hostnames and logins
 src/snapshot/        droplet snapshot (snapshot.json) on the snapshot branch
 src/output/          B7  PR comment, log line, Telegram, drift report, load-failure alert
 src/export/          phase D export of the Worker's live state
@@ -445,13 +493,15 @@ A plan is a list of ops:
   provider: "cloudflare",            // digitalocean | cloudflare | oneuptime | github
   module: "cloudflare",              // which module produced it
   kind: "dns-record",                // droplet | firewall | firewall-rule | infra-target | infra-app
-                                     // | access-app | tunnel-ingress | dns-record | waf-rule | gateway-rule | monitor | ssh-config
+                                     // | access-app | tunnel-ingress | dns-record | waf-rule | gateway-rule | worker-domain
+                                     // | monitor | ssh-config
   key: "A vpc-shop.example.com",     // stable per kind (conventions in src/core/plan.ts)
   action: "create",                  // create | update | delete | report (shown, never applied)
   before: null,
   after: { content: "10.0.0.11", proxied: false, ttl: 60 },
   reason: "private name for a managed droplet",
   droplet: "shop.example.com",       // groups the PR comment; frozen droplets turn into report (except SSH access)
+                                     // (a Worker's op carries worker: "<name>" instead)
   pending: true                      // optional: a value is "(known after create)"; apply re-plans first
 }
 ```
@@ -465,8 +515,8 @@ A plan is a list of ops:
 - **Apply is all-or-nothing.** `apply` writes nothing if any check fails, any read fails or any plan has an error, and the first module that fails stops the run.
 - **Taken names fail the check.** A droplet name or site hostname a pull request introduces, and that an Access app or DNS record the tool didn't create already holds, is the error `hostname-taken`. It blocks only the push that introduces the name, and only when that run has a base to compare with; without one (no `before`, a base that doesn't load, an apply superseded by a newer push) nothing is blocked. Names already on `main` only warn, and the name of an existing droplet without a site isn't checked.
 - **Create-only droplets.** The tool creates droplets but never resizes, rebuilds or deletes one.
-- **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`; in Gateway, only rules named `infra-sync: warp …`); everything else is left alone. The one exception is tunnel routes, which have no marker: every route in a tunnel listed in `account.yaml` is the tool's (decision 37), and one no droplet file wants is deleted, behind a per-tunnel delete guard. Tunnels `account.yaml` doesn't list are never read or written. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
+- **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`; in Gateway, only rules named `infra-sync: warp …`; for Workers, only Access apps named `infra-sync: worker …`, while a custom domain carries no marker and is detached only under [The Worker file](#the-worker-file)'s rules); everything else is left alone. The one exception is tunnel routes, which have no marker: every route in a tunnel listed in `account.yaml` is the tool's (decision 37), and one no droplet file wants is deleted, behind a per-tunnel delete guard. Tunnels `account.yaml` doesn't list are never read or written. Owned monitors and on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
 - **Firewall enforcement is opt-in.** Only a droplet with `firewall: enforce` may have a managed firewall created or updated, attached by the ID resolved from its name. Legacy overlap is reported as a warning. Other droplets stay report-only. No firewall is deleted or detached. A tunnel connector may opt in too, but only as an existing connector of its own region: its firewall admits SSH from the region's connectors (itself included), because SSH over WARP reaches it through whichever connector carries the flow.
 - **Frozen droplets** (`frozen: true`) are planned but never applied, except their SSH access (the `ssh-access` tag on the existing target and the people on the existing `ssh-` app; see "SSH access").
-- **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/` and `profiles/`, so a pull request can't make the tool read other files.
+- **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/`, `workers/` and `profiles/`, so a pull request can't make the tool read other files.
 - **Never add real data to this repo.**
