@@ -165,7 +165,9 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
     check(v.id === id && object(annotations) && annotations["workers/message"] === commitment && object(resources));
     const runtime = resources.script_runtime, raw = resources.bindings;
     check(object(runtime) && runtime.migration_tag === "v1" && runtime.compatibility_date === COMPATIBILITY &&
-      Array.isArray(runtime.compatibility_flags) && runtime.compatibility_flags.length === 0 && Array.isArray(raw));
+      // Cloudflare leaves compatibility_flags out of a version that has none; any flag is refused.
+      (runtime.compatibility_flags === undefined || (Array.isArray(runtime.compatibility_flags) && runtime.compatibility_flags.length === 0)) &&
+      Array.isArray(raw));
     const seen = new Map<string, Record<string, unknown>>();
     for (const b of raw as unknown[]) {
       check(object(b) && typeof b.name === "string" && !seen.has(b.name));
