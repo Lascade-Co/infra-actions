@@ -107,8 +107,6 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
   const holds: string[] = [];
   const rollout = deps.rolloutEnabled;
   const held = (why: string) => ({ rollout, hold: [...holds, why].join("; ") });
-  // No grant for an agent this build cannot install: the switch alone never widens SSH access.
-  if (deps.transportAvailable !== true) holds.push(TRANSPORT_CLOSED_HOLD);
   if (ctx.mode === "apply" && !ctx.run) holds.push("no approved run (apply was not given the dispatched infra commit)");
   // Without the token the records are unknown, not absent: reading them as none could drop a recorded link.
   if (deps.missing) return held(`Monitoring state could not be read (${deps.missing} is not set)`);
@@ -135,6 +133,9 @@ async function observeInstaller(ctx: RunContext, cf: CfClient, desired: DesiredS
     return held("the account's Access policies could not be read");
   }
   const view = installerView({ records, apps, policies, principalId: principalOf(ctx), zoneNames: zones.map((z) => z.name), droplets: desired.droplets });
+  // No grant for an agent this build cannot install: the switch alone never widens SSH access. Added only here: an
+  // unread inventory (the returns above) holds every attach anyway, and its cause text stays about the read.
+  if (deps.transportAvailable !== true) holds.push(TRANSPORT_CLOSED_HOLD);
   return { rollout, view, ...(holds.length ? { hold: holds.join("; ") } : {}) };
 }
 

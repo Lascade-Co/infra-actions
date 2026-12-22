@@ -645,16 +645,17 @@ describe("installer grants: review fixes", () => {
     expect(err?.message).not.toContain(INSTALLER);
   });
 
-  it("the unread-inventory error names its cause and fix for an opted-in node with a recorded grant", async () => {
+  it.each([true, false])("the unread-inventory error names its cause and fix for an opted-in node with a recorded grant (transport open: %s)", async (transport) => {
     const { f, state } = await attached();
-    const r = await run(f, state, { missing: "INFRA_GH_TOKEN" });
+    const r = await run(f, state, { missing: "INFRA_GH_TOKEN", transport });
     const [err, ...more] = errors(r.plan);
     expect(more).toEqual([]);
     expect(err?.message).toMatch(/^ssh-a\.example\.com: missing or unverifiable Access gate;.* Cause: the installer inventory could not be read \(Monitoring state could not be read \(INFRA_GH_TOKEN is not set\)\); its links are kept, not dropped\. Fix: restore the read/);
+    expect(err?.message).not.toContain("agent transport");
     expect(err?.message).not.toContain(POLICY);
     expect(err?.message).not.toContain(INSTALLER);
     // A readable run has no error at all.
-    expect(errors((await run(f, state)).plan)).toEqual([]);
+    expect(errors((await run(f, state, { transport })).plan)).toEqual([]);
   });
 
   it("checks the record against the discovered policy and app before revocation: a mismatched record is held, never marked revoked", async () => {
