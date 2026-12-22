@@ -10,7 +10,8 @@
 //        stops the run: the modules after it are skipped and reported as skipped.
 //        The one exception: a deferred error (Diagnostic.deferred, a failure contained to one node)
 //        blocks no write. It fails the run, whether found by the plan or raised by a module's apply
-//        (ApplyResult.diagnostics, added to the report), and the modules after it still apply.
+//        (ApplyResult.diagnostics, added to the report), and the modules after it still apply. It
+//        stops neither the snapshot write nor a check's OneUptime invites.
 //   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
 //        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
 //        monitoring module (last) to read. check and drift get neither.
@@ -40,7 +41,7 @@ import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, RunResults, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
-import { newReport, PublicCodeError, reportPassed, reportUnblocked, type RunReport } from "./core/report.js";
+import { newReport, PublicCodeError, reportUnblocked, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
 import { inDomain } from "./oneuptime/api-people.js";
@@ -541,7 +542,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         stages.skip("invite oneuptime", reason);
       };
       const changed = inviteSettingsChange(base?.account, config.account);
-      if (!reportPassed(report)) {
+      // A deferred error (contained to its node, a live-state finding) never stops this PR's own invites.
+      if (!reportUnblocked(report)) {
         skipAll("the check has errors: nobody is invited until it passes");
       } else if (changed) {
         const reason = `invites wait until this account.yaml change is merged (${changed})`;
@@ -581,7 +583,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const stage = "write snapshot";
     if (mode === "check") {
       stages.skip(stage, "check runs never write the snapshot");
-    } else if (mode === "apply" && !reportPassed(report)) {
+    } else if (mode === "apply" && !reportUnblocked(report)) {
+      // A deferred error blocks nothing: the snapshot of what was applied is still written; the run still fails.
       stages.skip(stage, "the apply did not pass: snapshot not written");
     } else if (lastObserved?.length === 0) {
       // An empty answer from DigitalOcean must never blank the snapshot.

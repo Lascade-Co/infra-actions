@@ -359,12 +359,15 @@ describe("engine: droplet snapshot", () => {
     expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "the apply did not pass: snapshot not written" }]);
   });
 
-  it("apply that failed only on a deferred error still writes no snapshot (it did not pass)", async () => {
+  it("a deferred error blocks no snapshot: an apply that failed only on one still writes it, and the run fails", async () => {
     const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", message: "a contained finding" };
-    const { report, calls } = await run("apply", { cloudflareDiagnostics: [deferred] });
-    expect(calls).toContain("apply sshconfig 0");
-    expect(calls).not.toContain("write snapshot");
-    expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "skipped", error: "the apply did not pass: snapshot not written" }]);
+    for (const opts of [{ cloudflareDiagnostics: [deferred] }, { applyDiagnostics: { cloudflare: [deferred] } }]) {
+      const { report, calls } = await run("apply", opts);
+      expect(calls).toContain("apply sshconfig 0");
+      expect(calls).toContain("write snapshot");
+      expect(snapshotStage(report)).toEqual([{ stage: "write snapshot", status: "ok" }]);
+      expect(reportPassed(report)).toBe(false);
+    }
   });
 
   it("a failed snapshot write is a warning and the run still passes", async () => {

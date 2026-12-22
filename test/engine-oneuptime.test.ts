@@ -314,11 +314,14 @@ describe("engine: oneuptime.mode apply", () => {
     expect(report.stages.find((s) => s.stage === "invite oneuptime")?.status).toBe("skipped");
   });
 
-  it("check with only a deferred (contained) error: nobody is invited either, until a person resolves it", async () => {
+  it("check with only a deferred (contained) error: the invites are still sent, and the check fails", async () => {
     const deferred = { level: "error" as const, deferred: true as const, code: "cloudflare-installer-readded", droplet: "shop.example.com", message: "shop.example.com: synthetic finding" };
     const { report, h } = await run("check", EXAMPLE_DIR, { fake: { checkErrors: [deferred] } });
-    expect(h.inviteCalls).toEqual([]);
-    expect(report.oneuptime?.invites?.skipped.map((s) => s.reason)).toEqual(["the check has errors: nobody is invited until it passes"]);
+    expect(h.inviteCalls.map((ops) => ops.map((o) => o.key))).toEqual([["dev@example.com"]]);
+    expect(writesReached(h)).toEqual(["POST /api/team-member"]);
+    expect(report.oneuptime?.invites?.applied.map((o) => o.key)).toEqual(["dev@example.com"]);
+    expect(report.stages.find((s) => s.stage === "invite oneuptime")?.status).toBe("ok");
+    expect(reportPassed(report)).toBe(false);
   });
 
   it("check: a failed invite is an error (run the check again to retry)", async () => {
