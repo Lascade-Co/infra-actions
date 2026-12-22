@@ -34,15 +34,15 @@ says "no installer grant on the node yet: it installs in the apply whose Cloudfl
 **Work with no agent change still runs.** Some work is done only by apply's monitoring step: resuming a Worker
 activation an earlier run left pending, resuming a cohort switch an earlier run left unjournaled, deploying the Worker
 change of an edge-only service (one with no agent node: its first deploy, a check threshold, or a reviewed config that
-an earlier update failed to deploy), forgetting the retained-data marker of a gone node, cancelling the removal of a
-node opted in again, and recording a held removal's opt-out. The plan shows each as a change row of its own, naming its
+an earlier update failed to deploy), retiring a service head no longer publishes (see "Retiring a service from the
+Worker"), forgetting the retained-data marker of a gone node, cancelling the removal of a node opted in again, and
+recording a held removal's opt-out. The plan shows each as a change row of its own, naming its
 cause: a "Monitoring Worker cohorts" row per service, a "Monitoring agent records" row per node. That row is what makes
 apply run the step. Apply reports each row from what the run left, read back afterwards (the journal, the Worker pass):
 a row is applied only when the work shows as done. A row whose work was already done by the time apply acts is skipped
 with "no longer due at apply time: nothing left to do"; one whose service or node is held by then is skipped with that
 hold; a Worker row whose pass had nothing to deploy for its service is skipped with "no-op: the Worker pass had nothing
-to deploy for this service". An edge-only service that opts out is not retired from the Worker by apply (no row is planned for it). Until that is
-built, do not take an edge-only service live: opted out, it would keep paging.
+to deploy for this service".
 
 Every name below is a made-up example (`staging-app.example.com`, `service-a.example.net`,
 `service-a-worker.example.net`). Real hostnames, droplet names, IDs and people belong only in the private `infra` data
@@ -256,6 +256,55 @@ ones. Remove the opt-ins first and let every removal finish. Otherwise people ch
 stale links can be misread.
 
 Traces stay off during the pilot. A node with traces on is held.
+
+## Retiring a service from the Worker
+
+A service leaves the Worker when head no longer publishes it: every node of it opts out, its droplets are deleted, or
+monitoring is turned off for it. What happens depends on whether it still has agent nodes.
+
+- **A service with agent nodes** is retired by its nodes' removals: their delete rows carry it (bump every node's counter,
+  then the Worker's retirement, then each node's removal; see "Removing a node and replacement nodes").
+- **An edge-only service** (no agent node: watched only from Cloudflare traffic, such as the `web` profile) gets a
+  "Monitoring Worker cohorts" row of its own, in check and in apply: "retire the service from the Worker: head no longer
+  publishes it and it has no agent node (revoked under a new tombstone generation, read back, then recorded in its
+  journal)". Check computes it read-only, from the service's rollout journal (it still holds the service's committed
+  Worker receipt) and the checkout.
+
+Apply retires it with the Worker deployment's own retirement, in a pass of its own after the run's main Worker pass:
+
+1. It publishes a tombstone for the service with a generation above the Worker's high-water mark, every earlier tombstone
+   and every slot.
+2. It sends the Worker's revoke for that generation. The Worker stops evaluating the service.
+3. It publishes a version without the service's slots. The tombstone stays.
+4. It reads the Worker back: no slot of the service, its status with no active generation, no candidate and the
+   high-water mark at the tombstone. Only then does it record the retirement in the service's journal (the committed
+   receipt is dropped). The row is applied only when the journal shows that record afterwards.
+
+A later plan has no row for it. A plan made before an earlier apply finished the retirement is skipped at apply time with
+"no longer due at apply time: nothing left to do". Opting the service in again later deploys a fresh first generation
+above the tombstone.
+
+**Open incidents.** The revoke does not close out an incident. If a live service has an incident open when it is
+retired, the Worker suspends its live writer: the incident stays as it is in OneUptime, and nothing resolves, notes or
+pages it from then on. Resolve it by hand in OneUptime. To have the Worker resolve it first, move the service to shadow
+in one pull request (the live-to-shadow switch closes the incident out; see "Rollback"), and remove it in a later one.
+
+**Holds and failures.** A retirement is never planned while the service has a pending activation (that is resumed
+first, then the retirement is planned) or while its service or root node is held; a frozen root droplet holds it, so
+no row shows until it is unfrozen. A node of the service held at apply time skips the row with "held: <node> is held
+(<why>)". A deleted droplet does not hold it: retirement touches only the Worker. The retirement pass names only the retiring services, so a failure
+there fails that service's row alone: every other service's changes in the same run go ahead. A failed row reads "not
+retired: <why>; the next apply resumes or records it from the Worker's readback". The next apply does exactly that:
+
+| Why | What the next apply does |
+|---|---|
+| "the Worker pass failed (revoke-failed)" or another pass failure | The service is still served (a tombstone may already be published). Apply publishes a new tombstone above it, revokes and reads back. |
+| "the journal did not record it (...)" | The Worker already retired it (the run was cancelled before the record). Apply reads it back and records it with no Worker write. |
+| "the Worker status could not be read" | Apply leaves the service exactly as it is. Restore the operator read, then re-run. |
+| "the serving Worker has no tombstone for it" or "the Worker's status does not read back its tombstone" | The Worker shows no retirement apply can prove. Compare the Worker's status for the service with its journal before re-running. |
+
+A service with agents whose removals all finished also gets this row once, after the removals. Its journal still holds
+the committed receipt, so the next apply records the retirement from the Worker's readback alone, with no Worker write.
 
 ## Apply problems and their fixes
 
