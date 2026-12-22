@@ -115,11 +115,17 @@ describe("check.yml", () => {
 });
 
 describe("the Workers token", () => {
-  it("only apply.yml has it, and only its Apply step", async () => {
-    const uses = async (f: string) => (await steps(f)).filter((s) => secretsOf(s).some((v) => v.includes("CF_WORKERS_TOKEN"))).map((s) => s.name);
-    expect(await uses("apply.yml")).toEqual(["Apply"]);
-    expect(await uses("check.yml")).toEqual([]);
-    expect(await uses("drift.yml")).toEqual([]);
+  it("only the env of apply.yml's Apply step names it: no other step, job, with: or workflow", async () => {
+    for (const file of ["apply.yml", "check.yml", "drift.yml", "test.yml"]) {
+      const path = fileURLToPath(new URL(`../.github/workflows/${file}`, import.meta.url));
+      const wf = parse(await readFile(path, "utf8")) as { jobs: Record<string, { steps: Step[] }> };
+      if (file === "apply.yml") {
+        const apply = Object.values(wf.jobs)[0]!.steps.find((s) => s.name === "Apply")!;
+        expect(apply.env?.CF_WORKERS_TOKEN).toBe("${{ secrets.CF_WORKERS_TOKEN }}");
+        delete apply.env!.CF_WORKERS_TOKEN;
+      }
+      expect(JSON.stringify(wf), file).not.toContain("CF_WORKERS_TOKEN");
+    }
   });
 });
 

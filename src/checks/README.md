@@ -6,7 +6,7 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 
 `src/core/loader.ts` handles everything inside a single file:
 
-- the layout: `workers/` is optional and, when present, a folder that holds only `<worker name>.yaml` files (lowercase, `.yaml`, no subdirectories); a file named `workers` is an error too, or every Worker file would seem to be gone (`layout`);
+- the layout: `workers/` is optional and, when present, a folder that holds only `<worker name>.yaml` files (lowercase, `.yaml`, no subdirectories); a file named `workers` is an error too, or every Worker file would seem to be gone (`layout`). A `README.md` or `.gitkeep` under `droplets/`, `profiles/` or `workers/` is ignored;
 - YAML (one document per file, no duplicate keys);
 - the JSON Schema;
 - name = file name;
@@ -78,13 +78,13 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `not-in-zone`, `reserved-name`, `worker-hostname-no-access` (Worker files) | error | `hostnames[i]` |
 | `worker-pattern-unused` | error | `access["<pattern>"]` |
 | `unknown-profile` | error | `profile` |
-| `unknown-droplet` | error | `allow.droplet[i].from`, `web.access["<path>"][i]` (`droplet:`) |
-| `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]` |
+| `unknown-droplet` | error | `allow.droplet[i].from`, `web.access["<path>"][i]` (`droplet:`), a Worker file's `access["<pattern>"]["<path>"][i]` |
+| `unknown-service-token` | error | `allow.tunnel[i].who[j]`, `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]` |
 | `udp-with-service-token` | error | `allow.tunnel[i].port` |
 | `route-unused`, `route-missing` (loader) | error | `allow.tunnel[i].route`, `allow.tunnel[i]` |
 | `tunnel-external-person` | error | `allow.tunnel[i].who[j]` |
-| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
-| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
+| `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
+| `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
 | `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`, `droplet:`) |
 | `owners-missing` | error with the `oneuptime` section, else warning | `owners` |
 | `monitor-health-weak` | error with the `oneuptime` section, else warning | `monitors[i]` or `web.health_path` |
