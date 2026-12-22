@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlanOp } from "../../src/core/plan.js";
-import { AGENT_GUARD_REASON, PLAN_MISMATCH, planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, planAgents, type AgentAccess, type AgentObserved } from "../../src/monitoring/plan.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, old, shop, tokenId, workerName } from "./fake-transport.js";
@@ -266,19 +266,34 @@ describe("planAgents: the open agent gate (AgentObserved.gate)", () => {
     expect(plan.ops.every((op) => op.action === "report")).toBe(true);
   });
 
-  it("emits no change op at all when the approved plan changes a node this plan does not act on (they must match exactly)", () => {
+  it("holds the service of an approved change this plan cannot act on, naming the node and op (they must match exactly)", () => {
     const f = fixture(2);
     for (const name of [shop, workerName(1)]) f.observed.access.set(name, access.derived);
     f.desired.droplets[1]!.frozen = true; // the plan holds a frozen node; an approved op for it must not slip through
     const plan = planAgents(f.desired, { ...f.observed, gate: ready([install(), install(workerName(1))]) });
     expect(plan.ops.every((op) => op.action === "report")).toBe(true);
-    expect(agentOps(plan.ops)[0]!.reason).toBe(`${PLAN_MISMATCH}: would install agent 1.2.3`);
+    const [a, b] = agentOps(plan.ops);
+    expect(a!.reason).toBe(`held: its service's cohort is held: the approved create (install 1.2.3) of ${workerName(1)} cannot be planned here: would install agent 1.2.3`);
+    expect(b!.reason).toBe("frozen droplet, would install agent 1.2.3: held");
     // Also when this plan would make no change at all.
     const none = fixture(2);
     none.desired.droplets[1]!.frozen = true;
     const only = planAgents(none.desired, { ...none.observed, gate: ready([install(workerName(1))]) });
     expect(only.ops.every((op) => op.action === "report")).toBe(true);
-    expect(agentOps(only.ops)[0]!.reason).toBe(`${PLAN_MISMATCH}: would install agent 1.2.3`);
+    expect(agentOps(only.ops)[0]!.reason).toMatch(new RegExp(`^held: its service's cohort is held: the approved create \\(install 1\\.2\\.3\\) of ${workerName(1).replace(/\./g, "\\.")} cannot be planned here`));
+  });
+
+  it("an approved change this plan cannot act on holds only its own service: another service's change is still planned", () => {
+    const f = fixture(2);
+    const w1 = workerName(1);
+    for (const name of [shop, w1]) f.observed.access.set(name, access.derived);
+    // worker-1 is the root of a service of its own here, and frozen.
+    f.desired.droplets[1]!.monitoring!.service = w1;
+    f.desired.droplets[1]!.frozen = true;
+    const theirs = change(w1, "create", null, { service: w1, version: "1.2.3", configHash: "e".repeat(64), step: "install" });
+    const plan = planAgents(f.desired, { ...f.observed, gate: ready([install(), theirs]) });
+    expect(plan.ops.filter((op) => op.action !== "report")).toEqual([install()]);
+    expect(agentOps(plan.ops).find((op) => op.key === w1)!.reason).toBe("frozen droplet, would install agent 1.2.3: held");
   });
 
   it("never turns a blocked or held row into a change, whatever the gate says", () => {

@@ -148,15 +148,49 @@ const RESTORE_ROUTE = "a person must restore its SSH access or delete the drople
 /** Said only once the removal's cut-off (counter bump, generation without the node) has completed. */
 const CUT_OFF = "its token is revoked and the Worker no longer accepts it";
 
+/** A planned or approved agent change in words: its action and step ("create (install 1.2.3)"). */
+export function describeOp(op: PlanOp | undefined): string {
+  if (!op) return "no change";
+  const after = op.after as { step?: unknown; version?: unknown } | null;
+  return typeof after?.step === "string" ? `${op.action} (${after.step}${typeof after.version === "string" ? ` ${after.version}` : ""})` : op.action;
+}
+/** The service an agent change op is for (after for an install or update, before for a removal). */
+export const serviceOfOp = (op: PlanOp): string | undefined => {
+  const service = (op.after as { service?: unknown } | null)?.service ?? (op.before as { service?: unknown } | null)?.service;
+  return typeof service === "string" ? service : undefined;
+};
+
 export function planAgents(desired: DesiredState, observed: AgentObserved): ModulePlan {
   const plan = planRows(desired, observed);
   const gate = observed.gate;
-  // The change ops must be exactly the approved plan's: otherwise apply would hold every agent change, so say it here.
-  // Every change op planRows emits is one of gate.ops (never another), so equal counts mean the same set.
-  if (gate && !("held" in gate) && plan.ops.filter((op) => op.action !== "report").length !== gate.ops.size) {
+  if (!gate || "held" in gate) return plan;
+  // The change ops must be exactly the approved plan's. An approved change this plan cannot act on (its row is
+  // blocked here) would be refused at apply time, and a held node holds its whole service: so hold that service's
+  // approved changes here, naming the node and op, and plan every other service's. Every change op planRows emits is
+  // one of gate.ops (never another), so the missing ones are exactly the approved changes not emitted.
+  const emitted = new Set(plan.ops.filter((op) => op.action !== "report").map((op) => op.key));
+  const missing = [...gate.ops.values()].filter((op) => !emitted.has(op.key));
+  if (!missing.length) return plan;
+  const services = new Set(missing.map(serviceOfOp));
+  if (services.has(undefined)) return planRows(desired, { ...observed, gate: { held: PLAN_MISMATCH } });
+  const holds = new Map(gate.holds);
+  const skipped = new Set(missing.map((op) => op.key));
+  const cause = (service: string | undefined) => `its service's cohort is held: ${missing.filter((m) => serviceOfOp(m) === service)
+    .map((m) => `the approved ${describeOp(m)} of ${m.key}`).join(", ")} cannot be planned here`;
+  // Every other node of those services says why (an approved change of theirs, or none): never a generic hold.
+  for (const op of gate.ops.values()) if (services.has(serviceOfOp(op)) && !skipped.has(op.key)) holds.set(op.key, cause(serviceOfOp(op)));
+  for (const d of desired.droplets) {
+    const service = d.monitoring?.service;
+    if (services.has(service) && !skipped.has(d.name) && !holds.has(d.name)) holds.set(d.name, cause(service));
+  }
+  const narrowed: AgentGate = { ops: new Map([...gate.ops].filter(([, op]) => !services.has(serviceOfOp(op)))), holds,
+    heldServices: new Set([...gate.heldServices, ...services as Set<string>]) };
+  const again = planRows(desired, { ...observed, gate: narrowed });
+  // Fail-safe: should the narrowed plan still not match, hold every agent change.
+  if (again.ops.filter((op) => op.action !== "report").length !== narrowed.ops.size) {
     return planRows(desired, { ...observed, gate: { held: PLAN_MISMATCH } });
   }
-  return plan;
+  return again;
 }
 
 function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {

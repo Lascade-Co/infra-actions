@@ -64,6 +64,9 @@ export interface BuiltApplier {
    * the Worker result is inert and the remote refuses every operation.
    */
   held?: string;
+  /** Planned agent change ops (by node) the applier does not run, with why: their node's change differs at apply time,
+   * or their service's cohort is held by such a node. Every other planned change op runs. */
+  skip?: ReadonlyMap<string, string>;
 }
 
 /** Observed agent state plus the reason this run holds every row. Per-node holds are AgentObserved.holds:
@@ -188,7 +191,12 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
       // run's own Worker pass). It re-derives the approved plan and holds everything unless the ops match it.
       const built = await deps.applier({ desired: planned, ops });
       if (built.held) return { module: "monitoring", applied: [], failed: [], skipped: ops.map((op) => ({ op, reason: built.held! })) };
-      return createAgentApplier(built.deps).applyAgents(ops, built.remote);
+      // A planned change the applier holds (its node diverged at apply time, or its service's cohort is held) is skipped
+      // with why; applyAgents gets exactly the rest, which are the re-derived approved plan's own ops.
+      const skip = built.skip ?? new Map<string, string>();
+      const held = ops.filter((op) => skip.has(op.key)).map((op) => ({ op, reason: skip.get(op.key)! }));
+      const result = await createAgentApplier(built.deps).applyAgents(ops.filter((op) => !skip.has(op.key)), built.remote);
+      return held.length ? { ...result, skipped: [...held, ...result.skipped] } : result;
     },
   };
 }

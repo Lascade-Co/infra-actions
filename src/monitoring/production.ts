@@ -434,16 +434,20 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // The observe-time reader again, fresh: per-node holds (malformed state, traces, installer) and installer access.
     const read = await inventory(desired.droplets.filter((d) => d.monitoring).map((d) => d.name).sort(), desired, true);
     if (read.missing?.length) return hold(notConfigured(read.missing));
-    const holds = read.holds ?? new Map<string, string>();
+    const holds = new Map<string, string>(read.holds ?? []);
 
     // The plan's own computation (approvedIntent) over these fresh reads, with the journal session writable (removalStorage).
     const r = await approvedIntent({ state: s, storage: (service) => removalStorage(s, service), desired, access: read.access, holds,
       approvedSha, head: i.head, base: i.base, roster: "apply" });
     if (r.status === "held") return hold(r.reason);
-    const { intent, inputs, roster } = r;
+    const { inputs, roster } = r;
     const session = r.session!;
     const { credentialGenerations } = inputs;
-    if (!sameChanges(run.ops, intent.ops)) return hold(APPLIER_HELD.ops);
+    // Node by node: a planned change that differs from the fresh derivation holds that node (and its service's cohort);
+    // the rest of the run proceeds. Holding everything stays the fail-safe when it cannot be settled per node.
+    const settled = reconcileChanges(run.ops, r.intent, holds, r.rederive);
+    if (!settled) return hold(APPLIER_HELD.ops);
+    const { intent, skip } = settled;
     const approved = intent.approvedPlan;
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
@@ -540,7 +544,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         serving: () => uploader.serving(), operator, rolloutEnabled: true, transportAvailable: seams.transportAvailable ?? AGENT_TRANSPORT_AVAILABLE,
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
-    return { deps, remote };
+    return { deps, remote, ...(skip.size ? { skip } : {}) };
   }
 
   return { missing, inventory, applier, ...gate, ...transport };
@@ -609,6 +613,8 @@ async function approvedIntent(o: {
 }): Promise<{ status: "held"; reason: string } | {
   status: "ready"; intent: ReadyIntent; inputs: ReturnType<typeof rolloutInputs>;
   roster: Omit<RolloutService, "storage">[]; session?: Awaited<ReturnType<typeof openRolloutJournal>>;
+  /** The same derivation over the same reads, with more nodes held (frozen). Never reopens the journal. */
+  rederive(holds: ReadonlyMap<string, string>): { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent };
 }> {
   const { desired, approvedSha } = o;
   const roster = await journalRoster(o.state, desired);
@@ -628,10 +634,69 @@ async function approvedIntent(o: {
   const { credentialGenerations } = inputs;
   const allowlist = trustedAllowlist({ desired, entries, instanceIds, credentialGenerations, access: o.access, arch: releaseArch(o.head.agentReleases) });
   // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
-  const intent = reconstructAgentIntent({ approvedSha, ...(o.base ? { base: o.base } : {}), head: { sha: approvedSha, config: o.head }, desired,
-    inventory: { complete: true, entries, instanceIds }, allowlist, credentialGenerations, frozen: new Set(o.holds.keys()), pendingServices });
-  if (intent.status !== "ready") return { status: "held", reason: `held: ${intent.reason}` };
-  return { status: "ready", intent, inputs, roster, ...(session ? { session } : {}) };
+  const derive = (holds: ReadonlyMap<string, string>) => {
+    const intent = reconstructAgentIntent({ approvedSha, ...(o.base ? { base: o.base } : {}), head: { sha: approvedSha, config: o.head }, desired,
+      inventory: { complete: true, entries, instanceIds }, allowlist, credentialGenerations, frozen: new Set(holds.keys()), pendingServices });
+    return intent.status === "ready" ? { status: "ready" as const, intent } : { status: "held" as const, reason: `held: ${intent.reason}` };
+  };
+  const first = derive(o.holds);
+  if (first.status === "held") return first;
+  return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, ...(session ? { session } : {}) };
+}
+
+/** A planned or approved agent change in words: its action and step ("create (install 1.2.3)"). */
+function describeOp(op: PlanOp | undefined): string {
+  if (!op) return "no change";
+  const after = op.after as { step?: unknown; version?: unknown } | null;
+  return typeof after?.step === "string" ? `${op.action} (${after.step}${typeof after.version === "string" ? ` ${after.version}` : ""})` : op.action;
+}
+const serviceOfOp = (op: PlanOp): string | undefined =>
+  ((op.after as { service?: unknown } | null)?.service ?? (op.before as { service?: unknown } | null)?.service) as string | undefined;
+
+/**
+ * Reconciles the planned agent change ops with the approved agent plan re-derived at apply time, node by node.
+ * A node whose fresh change differs from its planned one (or that has a fresh change the plan did not show) is held
+ * (frozen) and the plan derived again, until every fresh change is exactly a planned one. A held node holds its
+ * service's cohort (the carried ruling), so that service's planned changes are skipped; every other service proceeds.
+ * Returns the final derivation and, per planned op it does not run, why (naming the node and the op). undefined: the
+ * divergence could not be settled node by node (the derivation itself became held), so the caller holds everything.
+ */
+export function reconcileChanges(planned: readonly PlanOp[], first: ReadyIntent, holds: Map<string, string>,
+  rederive: (holds: ReadonlyMap<string, string>) => { status: "held"; reason: string } | { status: "ready"; intent: ReadyIntent },
+): { intent: ReadyIntent; skip: Map<string, string> } | undefined {
+  const plan = new Map(planned.filter((op) => op.kind === "agent-installation" && op.action !== "report").map((op) => [op.key, op]));
+  const differs = new Map<string, string>();
+  let intent = first;
+  for (;;) {
+    const bad = intent.ops.filter((op) => { const p = plan.get(op.key); return !p || !sameChanges([p], [op]); });
+    if (!bad.length) break;
+    for (const op of bad) {
+      const why = `the planned ${describeOp(plan.get(op.key))} of ${op.key} differs at apply time from the approved agent plan's ${describeOp(op)}`;
+      differs.set(op.key, why);
+      holds.set(op.key, why);
+    }
+    const next = rederive(holds);
+    if (next.status === "held") return undefined;
+    intent = next.intent;
+  }
+  const applied = new Set(intent.ops.map((op) => op.key));
+  const own = new Map<string, string>();
+  for (const [node, op] of plan) {
+    if (applied.has(node) || differs.has(node)) continue;
+    const reason = intent.holds.get(node);
+    if (reason) own.set(node, `the planned ${describeOp(op)} of ${node} is not in the approved agent plan at apply time: ${reason}`);
+  }
+  const causes = new Map([...differs, ...own]);
+  const skip = new Map<string, string>();
+  for (const [node, op] of plan) {
+    if (applied.has(node)) continue;
+    const cause = causes.get(node);
+    if (cause) { skip.set(node, `held: ${cause}`); continue; }
+    const service = serviceOfOp(op);
+    const by = [...causes.keys()].filter((n) => n !== node && plan.get(n) && serviceOfOp(plan.get(n)!) === service);
+    skip.set(node, `held: its service's cohort is held at apply time${by.length ? `: ${by.join(", ")} changed between the plan and the apply` : ""}`);
+  }
+  return { intent, skip };
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */

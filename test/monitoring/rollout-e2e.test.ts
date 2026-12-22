@@ -1315,11 +1315,13 @@ it("an emergency revocation after the SSH remove does not stop the removal: it c
 
 describe("the production applier", () => {
   /** The pilot head (traces off) with the given nodes opted out, and the run context's fakes. */
-  function head(optedOut: readonly string[] = []) {
+  function head(optedOut: readonly string[] = [], { own = [] as readonly string[] } = {}) {
     const infra = config(2);
     // The pilot's setting: traces off (a node with traces on is held until the receiver token exists).
     infra.monitoringProfiles["web"]!.diagnostics.traces = { enabled: false, slow_request_seconds: 5 };
     for (const { file } of infra.droplets) if (optedOut.includes(file.name)) delete file.monitoring;
+    // `own`: these nodes are the root of a service of their own (a second service), not members of shop's.
+    for (const { file } of infra.droplets) if (own.includes(file.name) && typeof file.monitoring === "object") delete file.monitoring.service;
     return infra;
   }
   const zones = [{ id: "a".repeat(32), name: "example.com" }];
@@ -1331,10 +1333,15 @@ describe("the production applier", () => {
   const empty = { v: 1 as const, services: [], tombstones: [] };
 
   /** Every network edge of one Worker, Monitoring state, Cloudflare Access, the SSH hosts and GitHub, in memory. */
-  async function harness(c: Client) {
+  async function harness(c: Client, { own = [] as readonly string[] } = {}) {
     let now = start, main = sha;
     const names = [shop, W1];
-    const advance = () => c.control("advance", ++now, undefined, shop);
+    /** The service each node beats for: shop's, or (own) its own. */
+    const serviceOf = (node: string) => (own.includes(node) ? node : shop);
+    const advance = async () => {
+      ++now;
+      for (const service of new Set([shop, ...own])) await c.control("advance", now, undefined, service);
+    };
     const events: string[] = [], unexpected: string[] = [], github: string[] = [];
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
     const state = new MemState();
@@ -1381,7 +1388,7 @@ describe("the production applier", () => {
     const beat = async (node: string) => {
       const { state: s, token } = running.get(node)!;
       await advance();
-      return c.event({ v: 1, id: `beat:${node}:${now}`, service: shop, node, at: now, kind: "heartbeat",
+      return c.event({ v: 1, id: `beat:${node}:${now}`, service: serviceOf(node), node, at: now, kind: "heartbeat",
         payload: { version: s.version, configHash: s.configHash, bootId: s.bootId, features: ["host_metrics"], telemetryDrops: 0, recordingBytes: 0 } }, token);
     };
     let given: SshRemoteOptions | undefined;
@@ -1771,7 +1778,28 @@ describe("the production applier", () => {
       });
     });
 
-    it("the applier reads installer access afresh: a link removed between the plan and the apply holds every change, before any write", async () => {
+    it("a divergence holds only its own service: the other service installs as planned", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        // Two services: shop's (shop) and worker-1's own (W1).
+        const h = await harness(c, { own: [W1] });
+        const own = { own: [W1] };
+        const r = await h.planApply(sha, head([], own), head([shop, W1], own), { between: () => {
+          // After the plan, W1's installer link is removed in the dashboard: W1 is no longer installable.
+          const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+          app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+        } });
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "create"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual([shop]);
+        expect(r.result!.skipped).toEqual([{ op: r.ready.find((op) => op.key === W1),
+          reason: `held: the planned create (install 1.2.3) of ${W1} is not in the approved agent plan at apply time: agent is outside the ready, allowed installer scope` }]);
+        expect(h.events.filter((e) => e.startsWith("ssh"))).toEqual([`ssh status ${shop}`, `ssh install ${shop}`]);
+        expect(await c.status(shop)).toMatchObject({ generation: 1, candidate: null });
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("the applier reads installer access afresh: a link removed between the plan and the apply holds that node's service", async () => {
       // With and without the plan round's shared installer read: the applier never uses the share (it reads anew).
       for (const shared of [false, true]) {
         await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
@@ -1789,8 +1817,13 @@ describe("the production applier", () => {
             app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
           } });
           expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "create"]]);
-          expect(r.result).toEqual({ module: "monitoring", applied: [], failed: [], skipped: r.ready.map((op) => ({ op, reason: APPLIER_HELD.ops })) });
-          expect(h.given()).toBeUndefined();
+          // W1 diverged; shop shares its service, and a held node holds its whole service (the carried ruling).
+          const [shopOp, w1Op] = r.ready;
+          expect(r.result).toEqual({ module: "monitoring", applied: [], failed: [], skipped: [
+            { op: shopOp, reason: `held: its service's cohort is held at apply time: ${W1} changed between the plan and the apply` },
+            { op: w1Op, reason: `held: the planned create (install 1.2.3) of ${W1} is not in the approved agent plan at apply time: agent is outside the ready, allowed installer scope` },
+          ] });
+          // No SSH operation, no Worker write and nothing recorded for either node.
           expect(h.events).toEqual([]);
           expect([...h.state.files]).toEqual(files);
         });

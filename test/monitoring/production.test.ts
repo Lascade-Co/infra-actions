@@ -756,7 +756,7 @@ describe("production monitoring deps: the applier", () => {
     expect(gh.calls).toEqual([]);
   });
 
-  it("holds, after reading only, when the planned changes are not the approved plan's, or the operator tokens are not the bootstrap's", async () => {
+  it("holds, after reading only, when the operator tokens are not the bootstrap's; a planned change the approved plan lacks holds only its node", async () => {
     // The bootstrap fixture's digests are not those of allEnv's synthetic tokens.
     const tokens = await built(on());
     expect(tokens.result.held).toBe(APPLIER_HELD.tokens);
@@ -769,9 +769,10 @@ describe("production monitoring deps: the applier", () => {
     f.desired = desiredOf(f.head);
     const gh = fakeGitHub({ [BOOTSTRAP_FILE]: { ...bootstrap, operatorDigests: digests }, [`rollout/${shop}.json`]: rollout({}) });
     const deps = createProductionMonitoringDeps(withResults(ctxOf("apply", f.head, gh.fetch, f.observed.review)), env);
-    // The planned install is not the approved plan's (the fixture's installer access is people-only: no install is approved).
+    // The planned install is not the approved plan's (the fixture's installer access is people-only: no install is
+    // approved). That holds only that node, not the run: the applier goes on (here to the Worker bundle, absent).
     const result = await deps.applier!({ desired: f.desired, ops: [op(shop)] });
-    expect(result.held).toBe(APPLIER_HELD.ops);
+    expect(result.held).toBe("monitoring is not configured: monitoring-worker/dist/worker.js");
     expect(gh.calls.every((c) => c.startsWith("GET "))).toBe(true);
     expect(gh.cfCalls.every((c) => c.startsWith("GET "))).toBe(true);
     expect(JSON.stringify(result.held)).not.toContain(env["MONITORING_OPERATOR_TOKEN"]!);
