@@ -151,9 +151,17 @@ function installerCfg(inst: InstallerObserved | undefined): Partial<Cfg> {
   };
 }
 
-function installerDiagnostics(inst: InstallerObserved | undefined): Diagnostic[] {
+/** The deferred security finding of a revoked installer grant re-added by hand (InstallerView.readded). */
+export const INSTALLER_READDED = "security finding: its revoked installer grant was re-added by hand in Cloudflare Access. Apply leaves the link as it is and never uses it: the node stays revoked (no SSH, no agent changes) and people and group changes on its app proceed. Remove the link in Cloudflare Access, then find out who re-added it";
+export const INSTALLER_READDED_CODE = "cloudflare-installer-readded";
+
+function installerDiagnostics(inst: InstallerObserved | undefined, sourceOf: ReadonlyMap<string, string>): Diagnostic[] {
   if (!inst) return [];
   const out: Diagnostic[] = [];
+  for (const node of [...inst.view?.readded ?? []].sort()) {
+    out.push({ level: "error", deferred: true, code: INSTALLER_READDED_CODE, droplet: node, ...(sourceOf.has(node) ? { file: sourceOf.get(node)! } : {}),
+      message: `${node}: ${INSTALLER_READDED}` });
+  }
   if (!inst.view) {
     out.push({ level: "warning", code: "cloudflare-installer-held", message: `installer inventory unavailable: ${inst.hold ?? "not read"}; every installer grant is held` });
   }
@@ -261,6 +269,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     level: d.level,
     code: d.code,
     message: d.message,
+    ...(d.deferred ? { deferred: true as const } : {}),
     ...(d.droplet ? { droplet: d.droplet } : {}),
     ...(d.droplet && sourceOf.has(d.droplet) ? { file: sourceOf.get(d.droplet)! } : {}),
   }));
@@ -268,7 +277,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   diagnostics.push(...warp.diagnostics);
   diagnostics.push(...warpSessionReport(observed.apps));
   diagnostics.push(...hostnameTaken(desired, plan.taken));
-  diagnostics.push(...installerDiagnostics(observed.installer));
+  diagnostics.push(...installerDiagnostics(observed.installer, sourceOf));
   return { module: "cloudflare", ops, unchanged, diagnostics };
 }
 

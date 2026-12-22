@@ -884,6 +884,73 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(linked(f)).toBe(false);
   });
 
+  /** A revoked record for A whose installer link a person then put back by hand (the link last, as apply attaches it). */
+  async function readded() {
+    const { f, state } = await attached(B);
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    expect((await (await run(f, state, { want: [A, B] })).apply()).failed).toEqual([]);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    const app = live(f);
+    app.policies = [...app.policies!, { ...apiPolicyDefaults(), ...structuredClone(f.reusablePolicies[POLICY]), precedence: app.policies!.length + 1 }];
+    expect(linked(f)).toBe(true);
+    return { f, state };
+  }
+
+  it("a revoked grant re-added by hand is contained to its node: people changes on its app apply, the link is left alone and never used, a deferred security finding names it", async () => {
+    const { f, state } = await readded();
+    const link = structuredClone(live(f).policies!.find((p) => p.id === POLICY));
+    const files = structuredClone([...state.files]);
+    f.ssh[A] = ["dev@example.com"]; // admins removed on the re-added node's app
+    f.ssh[B] = ["dev@example.com"]; // and on another node's app
+    for (const check of [true, false]) {
+      const r = await run(f, state, { check });
+      const errs = errors(r.plan);
+      expect(errs).toEqual([expect.objectContaining({ level: "error", deferred: true, code: "cloudflare-installer-readded", droplet: A, message: expect.stringContaining(A) })]);
+      expect(errs[0]!.message).toMatch(/re-added by hand/);
+      expect(r.plan.diagnostics.some((d) => d.code === "cloudflare-installer-unprotected")).toBe(false);
+      expect(r.observed.installer?.view?.revoked.has(A)).toBe(true);
+      expect(installerAccess(r.observed.installer!.view!, { apps: r.observed.apps, principalId: INSTALLER, zoneNames: ["example.com"] }, A))
+        .toEqual({ access: { derived: false, independent: false, block: "revoked" }, hold: INSTALLER_HOLDS.revoked });
+      expect(ssh(r.ready)).toHaveLength(1);
+      expect(ssh(r.ready, SSH_B)).toHaveLength(1);
+      expect(r.ready.filter((op) => op.ids?.["installerAttach"])).toEqual([]);
+      if (check) continue;
+      // The keep row never authorizes an attach (which would record the link): the same write turned into one is refused.
+      const forged = await run(f, state);
+      const [attach] = ssh(forged.ready);
+      attach!.ids = { ...attach!.ids, installerAttach: POLICY };
+      forged.ready.splice(0, forged.ready.length, attach!);
+      expect((await forged.apply()).failed.map((x) => x.op)).toEqual([attach]);
+      const res = await r.apply();
+      expect(res.failed).toEqual([]);
+    }
+    for (const host of [SSH_A, SSH_B]) {
+      const policies = JSON.stringify(live(f, host).policies);
+      expect(policies).toContain("dev@example.com");
+      expect(policies).not.toContain("admin@example.com");
+    }
+    // The link itself is left exactly as the person put it: never adopted, used, recorded or removed.
+    expect(live(f).policies!.filter((p) => p.id === POLICY)).toEqual([link]);
+    expect([...state.files]).toEqual(files);
+    // The next run converges: nothing left to change on the app, the finding stays until a person removes the link.
+    const again = await run(f, state);
+    expect(ssh(again.ready)).toEqual([]);
+    expect(errors(again.plan).map((d) => [d.code, d.deferred])).toEqual([["cloudflare-installer-readded", true]]);
+    // Once the link is removed, the node is an ordinary emergency revocation again: no error.
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY);
+    expect(errors((await run(f, state)).plan)).toEqual([]);
+  });
+
+  it("a re-added link that is not verifiably the installer policy alone keeps the blocking unprotected error", async () => {
+    const { f, state } = await readded();
+    // The account policy the link points at now also admits another token: not the installer policy alone.
+    f.reusablePolicies[POLICY] = { ...reusable(), include: [token(INSTALLER), token(OTHER)] };
+    const app = live(f);
+    app.policies = app.policies!.map((p) => (p.id === POLICY ? { ...p, include: [token(INSTALLER), token(OTHER)] } : p));
+    const r = await run(f, state);
+    expect(errors(r.plan).map((d) => [d.code, d.deferred])).toEqual([["cloudflare-installer-unprotected", undefined]]);
+  });
+
   /** The planned people write on A's SSH app, applied; then the same write turned into an attach, which is refused. */
   async function peopleWriteThenRefusedAttach(f: FakeCloudflare, state: MemState) {
     f.ssh[A] = ["dev@example.com"];

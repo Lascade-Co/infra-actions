@@ -42,8 +42,12 @@ export interface InstallerView {
   /** Recorded revocations and attachments affirmatively found gone. */
   revoked: Set<string>;
   /** For a revoked node whose one owned SSH app carries no link to the recorded policy: the keep row under which
-   * people and group writes proceed with the link kept absent (never re-added). */
+   * people and group writes proceed with the link kept absent (never re-added). For a re-added node (below): the keep
+   * row under which they proceed with the link left exactly as it is (never used, adopted, recorded or removed). */
   revokedKeep: Map<string, InstallerAuthority>;
+  /** Revoked nodes whose installer link a person put back by hand, verifiably the installer policy alone on the node's
+   * one owned SSH app: contained to the node (it stays revoked), a security finding (a deferred error). */
+  readded: Set<string>;
   /** Records whose attachment was found gone this read, as read: apply marks each revoked. */
   newlyRevoked: Map<string, InstallerRecord>;
   /** Nodes whose SSH app carries an installer link with no record. The row, when the link is verifiably the
@@ -106,7 +110,7 @@ export const RECORD_HOLDS = {
 } as const;
 
 export function installerView(i: InstallerInputs): InstallerView {
-  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map(), revokedKeep: new Map() };
+  const view: InstallerView = { inventory: new Map(), revoked: new Set(), newlyRevoked: new Map(), unrecorded: new Map(), unmapped: new Set(), heldRecords: new Map(), revokedKeep: new Map(), readded: new Set() };
   const principal = i.principalId ? lc(i.principalId) : undefined;
   const byName = new Map(i.droplets.map((d) => [d.name, d]));
   const candidates = principal ? i.policies.filter((p) => installerPolicyShape(p, principal)) : [];
@@ -124,10 +128,23 @@ export function installerView(i: InstallerInputs): InstallerView {
     view.revokedKeep.set(node, { node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal, attached: false,
       approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: accountPolicy(r.policyId, principal), held: true });
   };
+  /** A revoked record whose link is back on the node's one owned app, exactly the installer policy alone (re-added by hand):
+   * the keep row that leaves the link as it is. It never authorizes an attach, a detach, an adoption or any use. */
+  const readdedKeep = (node: string, r: InstallerRecord) => {
+    const host = sshHost(node, i.zoneNames);
+    const apps = host ? hostApps(i.apps, host) : [];
+    if (!host || !principal || apps.length !== 1) return;
+    const link = (apps[0]!.policies ?? []).filter((p) => p?.id === r.policyId);
+    if (link.length !== 1 || !installerPolicyShape(link[0]!, principal)) return;
+    view.readded.add(node);
+    view.revokedKeep.set(node, { node, host, appId: apps[0]!.id, policyId: r.policyId, principalId: principal, attached: true,
+      approved: true, revoked: false, frozen: !!byName.get(node)?.frozen, policy: core(link[0]!), held: true });
+  };
   for (const [node, r] of i.records) {
     if (r.revoked) {
       view.revoked.add(node);
       absentKeep(node, r);
+      if (!view.revokedKeep.has(node)) readdedKeep(node, r);
       continue;
     }
     const host = sshHost(node, i.zoneNames);

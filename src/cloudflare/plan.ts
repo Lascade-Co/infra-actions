@@ -312,6 +312,8 @@ export interface Diag {
   code: string;
   message: string;
   droplet?: string;
+  /** A deferred error (Diagnostic.deferred): fails the run, blocks no write. planCloudflare carries it. */
+  deferred?: true;
 }
 
 export interface Plan {
@@ -910,6 +912,9 @@ export function buildPlan(snap: Snapshot, cfg: Cfg, drops: Drop[]): Plan {
   // An unrecorded link that is verifiably the installer policy alone leaves a provable gate: held, not unprotected.
   for (const row of cfg.installerUnrecorded?.values() ?? []) if (row && !expectedGates.has(row.host)) expectedGates.set(row.host, row);
   for (const { gate } of cfg.installerHeldRecords?.values() ?? []) if (gate && !expectedGates.has(gate.host)) expectedGates.set(gate.host, gate);
+  // A revoked grant re-added by hand, verifiably the installer policy alone: a provable gate too. Contained to its node
+  // (a deferred security finding, installerDiagnostics), never this blocking error.
+  for (const row of cfg.installerRevokedKeep?.values() ?? []) if (row.attached && !expectedGates.has(row.host)) expectedGates.set(row.host, row);
   for (const host of installerHolds) {
     if (provenSshGate(host, snap.apps, expectedGates.get(host))) continue;
     const routed = Object.values(snap.tunnels).some((tc) => !isErr(tc) && sshIngressIn(tc).includes(host));
