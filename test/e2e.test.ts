@@ -1190,6 +1190,23 @@ describe("end to end: run results reach monitoring in the real registry order", 
     for (const level of ["critical", "major", "minor"]) expect(policies.has(routes![level]!.policyId)).toBe(true);
   });
 
+  it.each(["check", "apply", "drift"] as const)("%s with monitoring on and no Worker file makes no Workers or Pages request", async (mode) => {
+    const dir = await monitored();
+    await rm(join(dir, "workers"), { recursive: true });
+    const w = await world();
+    w.ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
+    const paths: string[] = [];
+    const fetch = (input: string, init?: RequestInit) => {
+      paths.push(new URL(input).pathname);
+      return w.fetch(input, init);
+    };
+    const report = await runEngine({ mode, infraDir: dir, ...(mode === "drift" ? {} : { baseDir: dir }), infraCommit: "a".repeat(40), env: ENV, fetch,
+      now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
+    expect(report.plans.find((p) => p.module === "workers")).toEqual({ module: "workers", ops: [], unchanged: 0, diagnostics: [] });
+    expect(paths.some((p) => p.endsWith("/access/apps"))).toBe(true);
+    expect(paths.filter((p) => /\/(workers|pages)\//.test(p))).toEqual([]);
+  });
+
   it("a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", async () => {
     const w = await world();
     const urls: string[] = [];

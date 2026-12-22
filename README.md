@@ -355,7 +355,7 @@ See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
 ## The Worker file
 
-There's one file per Cloudflare Worker whose hostnames and logins the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; the tool never uploads code.
+There's one file per Cloudflare Worker whose hostnames and logins the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code. The [monitoring](#monitoring) Worker needs no file: apply deploys its versions, the one-time bootstrap made its custom domain, and `drift` only names it under `worker-no-file`.
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/worker.schema.json

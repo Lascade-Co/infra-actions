@@ -63,3 +63,35 @@ describe("the registry's workers provider", () => {
     expect(f.apps.map((a) => a.name)).toContain("infra-sync: worker www.example.com");
   });
 });
+
+// The monitoring Worker is made by monitoring-bootstrap and deployed by the monitoring module.
+describe("the monitoring Worker, which has no Worker file", () => {
+  const HOST = "monitoring.example.com";
+  const account = () => {
+    const f = new FakeWorkers();
+    f.addWorker("site-web");
+    f.addWorker("monitoring-worker", { devOn: false });
+    f.attach("monitoring-worker", HOST);
+    return f;
+  };
+
+  it.each(MODES)("%s: plans nothing for it or its Custom Domain; only drift mentions it", async (mode) => {
+    const f = account();
+    const p = provider(f, mode);
+    const desired = desiredWith({ workers: [worker()], base: [worker()] });
+    const plan = p.diff(desired, await p.observe(desired));
+    expect(plan.ops.length).toBeGreaterThan(0); // site-web's own
+    expect(JSON.stringify(plan.ops)).not.toContain("monitoring");
+    const about = plan.diagnostics.filter((d) => d.message.includes("monitoring"));
+    expect(about.map((d) => `${d.level} ${d.code}`)).toEqual(mode === "drift" ? ["warning worker-no-file"] : []);
+  });
+
+  it("never gives its hostname to another Worker's file", async () => {
+    const f = account();
+    const p = provider(f, "check");
+    const desired = desiredWith({ workers: [site({ "/": ["everyone"] }, { hostnames: [HOST] })], base: [] });
+    const plan = p.diff(desired, await p.observe(desired));
+    expect(plan.ops).toEqual([]);
+    expect(plan.diagnostics.map((d) => `${d.level} ${d.code}`)).toContain("error worker-hostname-elsewhere");
+  });
+});
