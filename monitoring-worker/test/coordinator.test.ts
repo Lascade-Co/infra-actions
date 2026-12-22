@@ -204,7 +204,8 @@ it("never replays historical outages or buffered host failures at cohort activat
   });
 });
 
-it("freezes delivery on revoke during I/O; a late receipt cannot authorize another write", async () => {
+it("freezes delivery on an emergency revoke during I/O; a late receipt cannot authorize another write", async () => {
+  // Emergency: the serving writer's slot no longer matches an installed version, so the revoke suspends it at once.
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   await runtime({ bindings: fixture([target("live")]), provider: async () => {
     entered.resolve(); await release.promise; return confirmed;
@@ -213,6 +214,7 @@ it("freezes delivery on revoke during I/O; a late receipt cannot authorize anoth
     const send = control("alarm");
     try {
       await enteredInTime(entered.promise);
+      await control("mismatch", start, ["active"]);
       expect((await command("revoke", 9)).status).toBe(200);
     } finally { release.resolve(); await send; }
     await control("alarm", start + min);
@@ -668,8 +670,8 @@ async function minuteByMinute(c: Parameters<Parameters<typeof runtime>[1]>[0], c
 
 const reasons = (calls: { kind: string; reason?: string }[]) => calls.flatMap((e) => e.kind === "note" ? [e.reason] : []);
 
-it("retiring a live edge-only service freezes its open incident: the revoke suspends the live writer, which calls OneUptime no more", async () => {
-  // What apply's retirement of an edge-only service relies on (the deployer's tombstone and revoke): no close-out of its own.
+it("retiring a live edge-only service closes its open incident first: cancel, note, resolve, then the revoke lands unsuspended", async () => {
+  // What apply's retirement of an edge-only service relies on: the reviewed revoke closes out the still-serving writer.
   const clock = { now: start };
   const t = flappingWeb();
   delete t.nodes[0]!.version;
@@ -689,23 +691,40 @@ it("retiring a live edge-only service freezes its open incident: the revoke susp
     expect(c.calls.map((e) => e.kind)).toContain("open");
     expect(await c.status()).toMatchObject({ generation: 1, mode: "live", activeSeverity: expect.any(String) });
     const sent = c.calls.length;
-    expect((await c.command("revoke", 9)).status).toBe(200);
-    expect(await c.status()).toMatchObject({ generation: null, candidate: null, highWater: 9, suspended: true });
-    // The incident stays as it is in OneUptime: nothing resolves or pages it from here.
+    const revoke = async () => { const res = await c.command("revoke", 9); return { status: res.status, body: await res.json() }; };
+    expect(await revoke()).toEqual({ status: 409, body: { ok: false, reason: "closing-out" } });
+    // Still serving while it drains: the close-out is queued on the live writer, and a resent revoke waits too.
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", highWater: 1, closingOut: { generation: 9 } });
+    expect(await revoke()).toEqual({ status: 409, body: { ok: false, reason: "closing-out" } });
+    for (let i = 0; i < 4; i++) await c.control("alarm", clock.now);
+    expect(c.calls.slice(sent).map((e) => [e.kind, "reason" in e ? e.reason : null])).toEqual([
+      ["cancel", null], ["note", "monitoring_removed"], ["resolve", "monitoring_removed"]]);
+    expect(await revoke()).toEqual({ status: 200, body: { ok: true } });
+    expect(await c.status()).toMatchObject({ generation: null, candidate: null, highWater: 9, suspended: false, closingOut: null });
+    // Nothing calls OneUptime for it any more, although its hosts still fail.
     await minutes(9, 20);
-    expect(c.calls.length).toBe(sent);
-    // Nothing clears the suspended writer: the same service re-added live is refused its activation; in shadow it activates.
-    for (const [mode, code] of [["live", 409], ["shadow", 200]] as const) {
-      const again = { ...flappingWeb(), generation: mode === "live" ? 10 : 11, mode };
-      if (mode === "shadow") delete again.routing;
-      delete again.nodes[0]!.version;
-      await c.rebind(fixture([again]));
-      await c.prepare(again.generation, clock.now);
-      expect((await c.command("activate", again.generation, root, [])).status).toBe(code);
-      // The refused candidate is withdrawn before the next one is prepared.
-      if (code === 409) expect((await c.command("restore", again.generation)).status).toBe(200);
-    }
-    expect(await c.status()).toMatchObject({ generation: 11, mode: "shadow", suspended: true });
+    expect(c.calls).toHaveLength(sent + 3);
+    // Nothing was left suspended: the same service re-added live activates.
+    const again = { ...flappingWeb(), generation: 10 };
+    delete again.nodes[0]!.version;
+    await c.rebind(fixture([again]));
+    await c.prepare(10, clock.now);
+    expect((await c.command("activate", 10, root, [])).status).toBe(200);
+    expect(await c.status()).toMatchObject({ generation: 10, mode: "live", suspended: false });
+  });
+});
+
+it("withdraws a retirement still closing out when the same service is prepared again", async () => {
+  await runtime({ bindings: fixture([target("live")]) }, async (c) => {
+    await c.activate(); await c.event(host()); await c.control("alarm"); await c.control("alarm");
+    expect(c.calls.map((e) => e.kind)).toEqual(["open", "page"]);
+    const res = await c.command("revoke", 9);
+    expect([res.status, await res.json()]).toEqual([409, { ok: false, reason: "closing-out" }]);
+    expect(await c.status()).toMatchObject({ generation: 1, closingOut: { generation: 9 } });
+    // Re-added before the revoke landed: the live writer keeps the service and its incident.
+    await c.rebind(fixture([target("live"), target("live", 10)]));
+    await c.prepare(10, start + min);
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", highWater: 10, closingOut: null, candidate: { generation: 10 } });
   });
 });
 

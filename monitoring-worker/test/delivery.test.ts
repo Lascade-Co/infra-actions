@@ -5,6 +5,7 @@ import {
   CAPABILITIES, createOneUptimeProvider, deliveryReadiness, type CapabilityRecord, type DeliveryEvent, type DeliveryOptions,
   type OneUptimeEnv,
 } from "../src/delivery.js";
+import { noteText } from "../src/delivery-text.js";
 import { acknowledge, initialState, reduce, type Effect } from "../src/episodes.js";
 import type { Fetch } from "../src/oneuptime.js";
 import type { Links } from "../src/storage.js";
@@ -1156,4 +1157,13 @@ describe("failure contract", () => {
     await stuck.provider(o)!.reconcile(o.id);
     expect(Date.now() - t).toBeLessThan(2000);
   });
+});
+
+it("says why a close-out closed the incident: a switch to shadow, or monitoring removed by a reviewed retirement", () => {
+  const note = (reason: "switched_to_shadow" | "monitoring_removed") => noteText({ kind: "note", reason, severity: null, peak: "critical",
+    signals: [], at: Date.UTC(2026, 0, 1) } as unknown as Extract<Effect, { kind: "note" }>, "marker").split("\n")[0];
+  expect(note("monitoring_removed")).toBe("**Monitoring removed: this service is no longer monitored, so this incident is closed** " +
+    "at 2026-01-01T00:00:00.000Z: active severity none, peak critical.");
+  expect(note("switched_to_shadow")).toBe("**Switched to shadow: monitoring no longer pages for this service, so this incident is closed** " +
+    "at 2026-01-01T00:00:00.000Z: active severity none, peak critical.");
 });

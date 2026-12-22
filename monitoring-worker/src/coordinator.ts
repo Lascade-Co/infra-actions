@@ -48,7 +48,8 @@ const same = (a: Deployment, b: Deployment) => a.service === b.service && a.gene
  * and alarms, so a switch away would strand its queued cancel or resolve and every cancel or resolve it
  * has yet to produce, leaving OneUptime calling. A ready live-to-shadow activation therefore first closes
  * the incident out on the still-serving writer (cancel, note, resolve; 409 "closing-out" until drained).
- * Every other switch, and any restore, is refused (409) until the incident resolves. Revoke still suspends. */
+ * Every other switch, and any restore, is refused (409) until the incident resolves. A reviewed retirement (a revoke
+ * under a trusted tombstone) closes out the same way before it lands. Only a writer no longer installed is suspended. */
 const unresolved = (a?: Active) => a?.config.mode === "live" && (a.state.peak !== null || a.outbox.length > 0);
 /** Only the serving generation keeps a lookback. A restored one refills it; lastAt still fences replays. */
 function compact(a?: Active): Active | undefined {
@@ -211,7 +212,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     return this.own(d.service) && deployments.some((a) => same(a, d));
   }
 
-  /** "closing-out": a live-to-shadow switch is first closing the live writer's open incident (409, retry later). */
+  /** "closing-out": a live-to-shadow switch or a reviewed retirement is first closing the live writer's open incident (409, retry later). */
   async configure(command: ConfigCommand): Promise<number | "closing-out"> {
     if (!isCommand(command)) return 400;
     const { generation, service, action } = command;
@@ -226,6 +227,22 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       if (action === "revoke") {
         if (s.highWater > generation || (s.highWater === generation && (s.active || s.candidate))) return 409;
         if (s.highWater === generation) return 200;
+        const a = s.active;
+        if (a && (a.closingOut || unresolved(a)) && this.installed(a.config, trusted.deployments)) {
+          // A reviewed retirement first closes out the still-serving live writer, as a ready live-to-shadow switch
+          // does, so nothing is left suspended. The same request lands the revoke once that work has drained.
+          if (!a.closingOut) {
+            a.closingOut = { generation, since: now, incident: a.state.generation, retiring: true };
+            applyTransition(a, closeOut(a.state, now, root(a.config).settings, "monitoring_removed"));
+            return "closing-out";
+          }
+          const { incident } = a.closingOut;
+          if (a.outbox.some((i) => i.effect.generation <= incident)) return "closing-out";
+          // Announcements held for later generations are never sent.
+          a.outbox = a.outbox.filter((i) => i.effect.generation <= incident);
+          a.state = retire(a.state);
+          delete a.closingOut;
+        }
         suspend(s, s.active); suspend(s, s.previous);
         delete s.active; delete s.candidate; delete s.previous;
         s.highWater = generation; s.revision++;
@@ -238,6 +255,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         if (s.candidate && same(s.candidate.config, config)) return 200;
         if (generation <= s.highWater || s.candidate) return 409;
         s.candidate = { config, preparedAt: now, heartbeats: {}, ids: [] };
+        // The service is wanted again: a retirement still closing out is withdrawn and the live writer evaluates evidence again.
+        if (s.active?.closingOut?.retiring) delete s.active.closingOut;
         s.highWater = generation;
         return 200;
       }
