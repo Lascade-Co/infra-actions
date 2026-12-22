@@ -670,6 +670,34 @@ describe("an unchanged member's beat at activation", () => {
     expect(polls).toBe(2);
   });
 
+  // infra-agent beats as soon as it starts and collects host metrics once a minute, so a fresh install's first beat names
+  // no feature and its second one, 60 s later, does (measured on v0.1.1).
+  it("waits for a just-installed member whose first beat does not name its features yet, then activates", async () => {
+    const slept: number[] = [];
+    let late: (() => void) | undefined;
+    const { run, beat, switched } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; if (slept.length === 12) late!(); } });
+    beat(shop);
+    fake.slot(shop).candidate!.heartbeats[worker]!.features = [];
+    late = () => { beat(shop); beat(worker); };
+    await run.activate(worker, switched);
+    expect(run.services.get(shop)).toMatchObject({ state: "activated", generation: 3 });
+    expect(slept.reduce((a, b) => a + b, 0)).toBe(60_000);
+  });
+
+  it("fails within the bound when a just-installed member never reports its features", async () => {
+    const slept: number[] = [], cap = Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS);
+    const { run, beat, switched } = await reAdded({ sleep: async (ms) => {
+      if (slept.push(ms) > cap) throw new Error("unbounded wait");
+      fake.now += ms; beat(shop); beat(worker);
+      fake.slot(shop).candidate!.heartbeats[worker]!.features = [];
+    } });
+    beat(shop);
+    fake.slot(shop).candidate!.heartbeats[worker]!.features = [];
+    expect(await errorCode(run.activate(worker, switched))).toBe("heartbeat");
+    expect(slept.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(HEARTBEAT_DEADLINE_MS);
+    expect(fake.slot(shop)).toMatchObject({ active: { generation: 2 }, candidate: { entry: { generation: 3 } } });
+  });
+
   it("never waits for a cohort member: a stale one fails at once", async () => {
     const slept: number[] = [];
     const { run } = await reAdded({ sleep: async (ms) => { slept.push(ms); fake.now += ms; } });
@@ -1331,7 +1359,8 @@ describe("deployment recovery", () => {
     const beats = fake.slot(shop).candidate!.heartbeats;
     beats[shop]!.features = ["host_metrics"];
     await result.activate(shop, proof);
-    for (const invalid of [["host_metrics", "bogus"], ["host_metrics", "host_metrics"], []]) {
+    // No feature yet is a starting agent, which is waited for: "an unchanged member's beat at activation".
+    for (const invalid of [["host_metrics", "bogus"], ["host_metrics", "host_metrics"]]) {
       beats[worker]!.features = invalid;
       expect(await errorCode(result.activate(worker, proof))).toBe("heartbeat");
     }
@@ -1755,7 +1784,7 @@ describe("deployment recovery", () => {
   it("requires durable installer proof, exact boot, post-switch time, and features, even after resume", async () => {
     fake.seed(old()); const first = await deploy(next()); fresh();
     await first.activate(shop, proof);
-    const result = await deploy(next());
+    const result = await deploy(next(), { sleep: async (ms) => { fake.now += ms; } });
     expect(await errorCode(result.activate(worker))).toBe("proof");
     await result.activate(worker, proof);
     expect(puts().map((p) => p.action)).toEqual(["prepare"]);

@@ -4,7 +4,7 @@ import { BATCH_MAX, HEARTBEAT_DEADLINE_MS, type Remote, type RemoteOperation, ty
 import type { ApplyResult, Json, PlanOp, RunMode } from "../core/plan.js";
 import { RETAINED_DATA_NOTE, retainedOnly, type AgentAccess, type AgentIdentity, type AgentState, type CleanupStage, type Enrollment, type Heartbeat } from "./plan.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
-import type { DeployResult } from "./worker-deploy.js";
+import { WorkerDeployError, type DeployResult } from "./worker-deploy.js";
 // One allowance for a node clock ahead of the receiver's, shared with the Worker. Only the upper bound:
 // a time before dispatch or preparation is never accepted.
 import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
@@ -162,7 +162,9 @@ export class CleanupError extends Stop {
 const requireCondition: (ok: unknown, reason: string) => asserts ok = (ok, reason) => {
   if (!ok) throw new Stop(reason);
 };
-const reason = (error: unknown, fallback: string) => error instanceof Stop ? error.message : fallback;
+/** A Stop's own text, or the fallback with the Worker deployer's fixed code; any other error's text never leaves here. */
+const reason = (error: unknown, fallback: string) => error instanceof Stop ? error.message :
+  error instanceof WorkerDeployError ? `${fallback} (monitoring Worker: ${error.code})` : fallback;
 const identity = ({ version, configHash }: AgentIdentity) => ({ version, configHash });
 const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
   !!a && !!b && a.version === b.version && a.configHash === b.configHash;
