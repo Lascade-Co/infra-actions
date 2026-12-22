@@ -17,6 +17,7 @@ import type { Json, PlanOp } from "../core/plan.js";
 import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
 import { resolveWorkerWho } from "./desired.js";
+import { coversHost } from "./hosts.js";
 import type { LiveWorker, WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
 
@@ -64,10 +65,6 @@ const nameOf = (a: AccessApp) => a.name ?? a.id;
 
 /** The host of a destination or a route pattern, which may start with a scheme. */
 const hostOf = (s: string) => lc(s).replace(/^[a-z*]+:\/\//, "").split("/")[0]!;
-
-/** `pattern` is the host, or a wildcard that covers it (`*` stands for any characters, dots too). */
-const coversHost = (pattern: string, host: string): boolean =>
-  new RegExp(`^${pattern.split("*").map((s) => s.replace(/[^a-z0-9-]/g, "\\$&")).join(".*")}$`).test(host);
 
 const hasDestination = (a: AccessApp, type: string, workerId?: string): boolean =>
   // Cloudflare's worker destinations carry a worker_id, which AccessApp leaves out.

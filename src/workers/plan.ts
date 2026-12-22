@@ -11,6 +11,7 @@ import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
 import { desiredWorkers, type DesiredWorker } from "./desired.js";
+import { coversHost } from "./hosts.js";
 import { type LoginInput, type LoginPlan, planLogins } from "./logins.js";
 import type { WorkerDomain, WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
@@ -20,11 +21,9 @@ export const noLogins = (_: LoginInput): LoginPlan => ({ ops: [], unchanged: 0, 
 /** Record types that send a name's traffic somewhere; MX, TXT and the rest live beside a custom domain. */
 const ADDRESS_TYPES = new Set(["A", "AAAA", "CNAME"]);
 
-/** The host part of a route pattern (scheme and path ignored) covers the hostname; "*" matches any characters. */
+/** The host part of a route pattern (scheme and path ignored) covers the hostname. */
 function routeServes(pattern: string, hostname: string): boolean {
-  const host = lc(pattern).replace(/^[^/]*:\/\//, "").split("/")[0]!;
-  const parts = host.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
-  return new RegExp(`^${parts.join(".*")}$`).test(hostname);
+  return coversHost(lc(pattern).replace(/^[^/]*:\/\//, "").split("/")[0]!, hostname);
 }
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
