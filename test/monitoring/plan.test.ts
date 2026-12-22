@@ -29,9 +29,9 @@ describe("planAgents", () => {
       after: { service: shop, version: "1.2.3", configHash: expected.configHash, step: "install", grant: true },
     });
     expect(install!.reason).toMatch(/^held: .*transport.*would install agent 1\.2\.3/);
-    // The guard names both things that open it: the MONITORING_AGENTS_ENABLED switch and the agent transport.
+    // The guard names both things that open it: the agent transport and the MONITORING_AGENTS_ENABLED switch.
     expect(install!.reason.startsWith(AGENT_GUARD_REASON)).toBe(true);
-    expect(AGENT_GUARD_REASON).toMatch(/^held: .*MONITORING_AGENTS_ENABLED.*agent transport/);
+    expect(AGENT_GUARD_REASON).toMatch(/^held: .*agent transport.*MONITORING_AGENTS_ENABLED/);
     expect(worker).toMatchObject({ kind: "monitoring-worker", key: shop, action: "report", heldAction: "update", after: { nodes: [shop], steps: ["prepare", "activate"] } });
     expect(plan.ops.every((op) => op.action === "report" && !op.appliesWhenFrozen && !op.sshAccess && !op.ids && !op.pending)).toBe(true);
     const text = JSON.stringify(plan);

@@ -145,7 +145,9 @@ describe("apply.yml", () => {
       "npm --prefix monitoring-worker run bundle",
     ]);
     expect(i).toBe(all.indexOf(build) + 1);
-    expect(i).toBeLessThan(all.findIndex((s) => JSON.stringify(s.env ?? {}).includes("secrets.")));
+    // No step up to and including this one names a secret anywhere (env, with or run).
+    const firstSecret = all.findIndex((s) => JSON.stringify(s).includes("secrets."));
+    expect(firstSecret).toBeGreaterThan(i);
     expect(i).toBeLessThan(all.indexOf(apply));
     expect(bundle.env).toBeUndefined();
     expect(bundle.with).toBeUndefined();

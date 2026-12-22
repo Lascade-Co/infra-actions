@@ -244,7 +244,7 @@ Traces stay off during the pilot. A node with traces on is held.
 | A node held as a replacement | See "Removing a node and replacement nodes". |
 | Every agent change skipped with "held: the planned agent changes do not match the approved agent plan" | Something the plan read changed before apply acted: an installer grant attached earlier in the same run, a link removed in the dashboard, or a journal moved. Nothing was written. Run apply again; it plans from the new state. |
 | A node's row says "no installer grant on the node yet" | Expected on the apply that attaches its grant. The next apply installs the agent (dispatch it by hand if no push follows). |
-| Every agent change skipped with "held: the agent rollout switch is off" or "monitoring is not configured: ..." | The switch is not exactly `true`, or an apply input is missing (the reason names it). Nothing was written and no SSH connection was made. |
+| Every agent row held with "rollout guard closed" or "monitoring is not configured: ..." | The switch is not exactly `true`, or an apply input is missing (the reason names it). The plan has no agent change, so nothing is written and no SSH connection is made. |
 
 ## Heartbeat privacy and operator access
 

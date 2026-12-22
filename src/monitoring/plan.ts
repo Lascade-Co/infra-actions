@@ -119,7 +119,7 @@ export const HEARTBEAT_FRESH_MS = 5 * 60_000;
 /** Prefix of every held agent change while the rollout guard is closed: the MONITORING_AGENTS_ENABLED switch (read once
  * per run) is not "true", or (a build without it) there is no agent transport. The Cloudflare plan holds a new installer
  * grant with it too. */
-export const AGENT_GUARD_REASON = "held: rollout guard closed: MONITORING_AGENTS_ENABLED is not \"true\", or the agent transport is not available in this build";
+export const AGENT_GUARD_REASON = "held: rollout guard closed: the agent transport is not available in this build, or MONITORING_AGENTS_ENABLED is not \"true\"";
 
 const same = (a: AgentIdentity | undefined, b: AgentIdentity | undefined) =>
   !!a && !!b && a.version === b.version && a.configHash === b.configHash;

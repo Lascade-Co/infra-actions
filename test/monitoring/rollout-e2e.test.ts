@@ -1616,12 +1616,18 @@ describe("the production applier", () => {
         const names = [shop, W1];
         const infra = head(), base = head(names);
         const files = structuredClone([...h.state.files]);
-        const check = await h.planApply(sha, infra, base, { mode: "check" });
+        const apps = structuredClone(h.cfApps);
+        // Exactly the env check.yml's plan step gives: the state token and the switch, no monitoring secret.
+        const checkEnv = { INFRA_GH_TOKEN: "synthetic-infra-gh-token-value", MONITORING_AGENTS_ENABLED: "true" };
+        const check = await h.planApply(sha, infra, base, { mode: "check", env: checkEnv });
+        expect(check.deps.missing ?? []).toEqual([]);
         expect(check.deps.applier).toBeUndefined();
         expect(changeRows(check.plan.ops)).toEqual(names.map((n) => [n, "create"]));
         expect(check.result).toBeUndefined();
         expect([...h.state.files]).toEqual(files);
+        expect(h.cfApps).toEqual(apps);
         expect(h.events).toEqual([]);
+        expect(h.given()).toBeUndefined();
 
         const r = await h.planApply(sha, infra, base);
         expect(r.ready).toEqual(check.ready);
