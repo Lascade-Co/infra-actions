@@ -1,4 +1,4 @@
-// JSON Schema validation (ajv, draft-07) of the three file kinds, with error messages a
+// JSON Schema validation (ajv, draft-07) of the four file kinds, with error messages a
 // person can act on: dotted path, what was wrong, and the allowed values.
 //
 // Schemas are read from schema/ at run time, relative to this file, so the same code works
@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
 
-export type SchemaKind = "droplet" | "profile" | "account";
+export type SchemaKind = "droplet" | "profile" | "account" | "worker";
 
 const SCHEMA_DIR = new URL("../../schema/", import.meta.url);
 
@@ -28,6 +28,7 @@ function getValidators(): Record<SchemaKind, ValidateFunction> {
     droplet: ajv.compile(readSchema("droplet")),
     profile: ajv.compile(readSchema("profile")),
     account: ajv.compile(readSchema("account")),
+    worker: ajv.compile(readSchema("worker")),
   };
   return validators;
 }

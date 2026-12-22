@@ -1,4 +1,4 @@
-// Every property in the three schemas carries its own help text (the staff UI shows it as-is),
+// Every property in the four schemas carries its own help text (the staff UI shows it as-is),
 // and every multi-value enum explains each value (x-enum-descriptions).
 
 import { readFileSync } from "node:fs";
@@ -63,7 +63,7 @@ function helpTexts(node: unknown, out: string[] = []): string[] {
 }
 
 describe("schema help", () => {
-  it.each(["droplet", "profile", "account"] as const)("every %s property has help", (kind) => {
+  it.each(["droplet", "profile", "account", "worker"] as const)("every %s property has help", (kind) => {
     expect(missingHelp(readSchema(kind))).toEqual([]);
   });
 
@@ -86,7 +86,7 @@ describe("schema help", () => {
     // example.com/.org/.net, plus the placeholder team name in a Cloudflare Access URL.
     const allowed = /(^|\.)example\.(com|org|net)$|^example\.cloudflareaccess\.com$/i;
     const found: string[] = [];
-    for (const kind of ["droplet", "profile", "account"] as SchemaKind[]) {
+    for (const kind of ["droplet", "profile", "account", "worker"] as SchemaKind[]) {
       for (const text of helpTexts(readSchema(kind))) {
         for (const token of text.match(tokenRe) ?? []) {
           const tld = token.split(".").pop()!.toLowerCase();

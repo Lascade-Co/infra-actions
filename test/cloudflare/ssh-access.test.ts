@@ -373,7 +373,7 @@ describe("migration from the Worker's single app", () => {
 
   it("with deletions blocked, the Worker's app stays as a report op and the plan says root stays", async () => {
     const f = await workerState();
-    const acct = { ...account(), cloudflare: { ...account().cloudflare, guards: { max_deletes: 0, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false } } };
+    const acct = { ...account(), cloudflare: { ...account().cloudflare, guards: { max_deletes: 0, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false, max_worker_deletes: 5 } } };
     const gaps = watchCoverage(f);
     const r = await run(f, { account: acct });
     expect(gaps).toEqual([]);

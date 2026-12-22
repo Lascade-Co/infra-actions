@@ -47,7 +47,9 @@ export interface AccountConfig {
      * Delete guard rails: the Worker's MAX_DELETES / MAX_DELETE_FRACTION, and the per-tunnel route
      * limits of decision 37 (the managed tunnels are authoritative).
      */
-    guards: { max_deletes: number; max_delete_fraction: number; max_tunnel_deletes: number; allow_emptying_tunnels: boolean };
+    guards: { max_deletes: number; max_delete_fraction: number; max_tunnel_deletes: number; allow_emptying_tunnels: boolean; max_worker_deletes: number };
+    /** One staff-only Access app in front of every Worker preview in the account. Default false. */
+    protect_worker_previews: boolean;
   };
   digitalocean: {
     /** Region a new droplet of each environment is created in (decision 10: prod -> nyc1, else blr1). */
@@ -276,6 +278,28 @@ export interface DropletFile {
   tunnel?: string;
 }
 
+// ---------- workers/<name>.yaml ----------
+
+/** One block of a Worker file's access: a host pattern (a hostname, *.suffix or *) and its path rules. */
+export interface WorkerAccessBlock {
+  pattern: string;
+  rules: AccessRule[];
+}
+
+export interface WorkerFile {
+  /** The Worker's name in Cloudflare, equal to the file name without .yaml. */
+  name: string;
+  description?: string;
+  /** Groups and emails, as written. */
+  owners: string[];
+  /** Custom domains to attach; [] when the file has none. */
+  hostnames: string[];
+  /** In file order; [] when the file has no access (it must have one when it has hostnames). */
+  access: WorkerAccessBlock[];
+  /** The plan shows this Worker's changes, but apply skips them. */
+  frozen: boolean;
+}
+
 /** Where a value came from, for messages. `path` is a dotted path such as web.access["/admin"][0]. */
 export interface SourceRef {
   file: string; // relative to the infra checkout, e.g. droplets/app.example.com.yaml
@@ -288,9 +312,15 @@ export interface DropletEntry {
   source: string;
 }
 
-/** The whole checkout. Droplets are sorted by name. */
+export interface WorkerEntry {
+  file: WorkerFile;
+  source: string;
+}
+
+/** The whole checkout. Droplets and Workers are sorted by name. */
 export interface InfraConfig {
   account: AccountConfig;
   profiles: Record<string, Profile>;
   droplets: DropletEntry[];
+  workers: WorkerEntry[];
 }

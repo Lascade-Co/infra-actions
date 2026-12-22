@@ -32,7 +32,7 @@ export const Z_NET = "zone-net";
 export const Z_ORG = "zone-org";
 
 /** The account guard rails' defaults (src/core/loader.ts). */
-export const GUARDS: AccountConfig["cloudflare"]["guards"] = { max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false };
+export const GUARDS: AccountConfig["cloudflare"]["guards"] = { max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false, max_worker_deletes: 5 };
 
 /** testAccount with the per-tunnel guard's override on (decision 37): a run may delete every route of a tunnel. */
 export const emptyingAllowed = (): AccountConfig => testAccount({ guards: { ...GUARDS, allow_emptying_tunnels: true } });
@@ -47,6 +47,7 @@ export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): Ac
       staff_policy_id: STAFF_POLICY,
       service_tokens: { "ci-staging": STAGING_TOKEN, etl: ETL_TOKEN, uptime: UPTIME_TOKEN },
       guards: { ...GUARDS },
+      protect_worker_previews: false,
       ...over,
     },
     digitalocean: { regions: { prod: "nyc1", staging: "blr1", internal: "blr1" } },
@@ -438,7 +439,7 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
   for (const name of f.missing) files.push({ file: fileFor(f, name, ["env-prod"]), source: `droplets/${name}.yaml` });
   files.sort((a, b) => a.file.name.localeCompare(b.file.name));
   const profiles = { "ubuntu-6": { name: "ubuntu-6", size: "s-1vcpu-1gb", image: "ubuntu-26-04-x64", user_data: "x.yaml", userDataText: "", source: "profiles/ubuntu-6.yaml" } };
-  const config: InfraConfig = { account, profiles, droplets: files };
+  const config: InfraConfig = { account, profiles, droplets: files, workers: [] };
   const observed: ObservedDroplet[] = f.droplets.map((d) => ({
     id: d.id,
     name: d.name,

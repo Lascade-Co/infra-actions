@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { loadInfraDir, loadInfraFiles } from "../../src/core/loader.js";
+import { EXAMPLE_DIR, exampleWith } from "../helpers.js";
+
+async function load(changes: Record<string, string | null>) {
+  return loadInfraFiles(await exampleWith(changes));
+}
+
+const FILE = `name: site-web
+owners: [admins]
+hostnames: [www.example.com]
+access:
+  "*":
+    /: [everyone]
+    /ops: [staff]
+`;
+
+describe("workers/", () => {
+  it("loads a Worker with defaults", async () => {
+    const { config } = await load({ "workers/site-web.yaml": FILE });
+    expect(config!.workers).toEqual([{ source: "workers/site-web.yaml", file: {
+      name: "site-web", owners: ["admins"], hostnames: ["www.example.com"],
+      access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],
+      frozen: false } }]);
+    expect(config!.account.cloudflare).toMatchObject({ protect_worker_previews: false, guards: { max_worker_deletes: 5 } });
+  });
+  it("workers/ is optional", async () => {
+    expect((await load({ "workers/site-web.yaml": null })).config!.workers).toEqual([]);
+  });
+  it.each([
+    ["other-name.yaml", FILE, "file-name"],
+    ["site-web.yaml", FILE.replace("owners: [admins]\n", ""), "schema"],
+    ["site-web.yaml", FILE.split("access:")[0]!, "schema"],
+    ["site-web.yaml", FILE.replace("/: [everyone]\n    ", ""), "web-access-root"],
+    ["site-web.yaml", FILE.replace("/ops", "/a//b"), "web-access-path"],
+    ["site-web.yaml", FILE + "routes: []\n", "schema"],
+    ["site-web.yaml", FILE.split("access:")[0] + "access: manual\n", "schema"],
+    ["sub/site-web.yaml", FILE, "layout"],
+  ])("rejects %s (%#)", async (name, text, code) => {
+    const { diagnostics } = await load({ "workers/site-web.yaml": null, [`workers/${name}`]: text });
+    expect(diagnostics.filter((d) => d.level === "error").map((d) => d.code)).toContain(code);
+  });
+  it.each(["*", "*.example.com"])("explains an unquoted %s", async (p) => {
+    const { diagnostics } = await load({ "workers/site-web.yaml": FILE.replace('"*"', p) });
+    expect(diagnostics.some((d) => d.code === "yaml" && d.message.includes(`put quotes around it: "${p}"`))).toBe(true);
+  });
+  it("accepts a Worker with no hostname", async () => {
+    const { config } = await load({ "workers/site-web.yaml": "name: site-web\nowners: [admins]\n" });
+    expect(config!.workers[0]!.file).toMatchObject({ hostnames: [], access: [] });
+  });
+  it("keeps access written without hostnames, for a later check to report", async () => {
+    const { config } = await load({ "workers/site-web.yaml": FILE.replace("hostnames: [www.example.com]\n", "") });
+    expect(config!.workers[0]!.file.hostnames).toEqual([]);
+    expect(config!.workers[0]!.file.access.map((b) => b.pattern)).toEqual(["*"]);
+  });
+  it("names the block in a path error, and sorts Workers by name", async () => {
+    const noRoot = await load({ "workers/site-web.yaml": FILE.replace("/: [everyone]\n    ", "") });
+    expect(noRoot.diagnostics).toContainEqual(expect.objectContaining({ code: "web-access-root", path: 'access["*"]', message: expect.stringContaining('access["*"] needs "/"') }));
+    expect(noRoot.diagnostics.every((d) => d.droplet === undefined)).toBe(true);
+    const two = await load({ "workers/a-web.yaml": "name: a-web\nowners: [admins]\n", "workers/site-web.yaml": FILE });
+    expect(two.config!.workers.map((w) => w.file.name)).toEqual(["a-web", "site-web"]);
+  });
+  it("is read from disk too", async () => {
+    // EXAMPLE_DIR holds workers/site-web.yaml; loadInfraFiles alone would not notice a missing folder in readInfraDir
+    expect((await loadInfraDir(EXAMPLE_DIR)).config!.workers.map((w) => w.file.name)).toEqual(["site-web"]);
+  });
+});

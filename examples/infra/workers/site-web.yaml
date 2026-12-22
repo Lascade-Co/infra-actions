@@ -1,0 +1,7 @@
+name: site-web
+owners: [admins]
+hostnames: [www.example.com]
+access:
+  "*":
+    /: [everyone]
+    /ops: [staff]

@@ -8,12 +8,12 @@ describe("schemas", () => {
     const files = await exampleFiles();
     let n = 0;
     for (const [path, text] of Object.entries(files)) {
-      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : undefined;
+      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : path.startsWith("workers/") ? "worker" : undefined;
       if (!kind) continue;
       expect(validate(kind, parse(text)), path).toEqual([]);
       n++;
     }
-    expect(n).toBe(9); // account + 2 profiles + 6 droplets
+    expect(n).toBe(10); // account + 2 profiles + 6 droplets + 1 Worker
   });
 
   // The TypeScript model (src/core/model.ts) mirrors the schemas. When a key is added to one,
@@ -36,9 +36,14 @@ describe("schemas", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "oneuptime", "ssh_config", "telegram"]);
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
-      ["account_id", "guards", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
+      ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
     );
     expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "probes", "project_id", "team_id", "url"]);
+  });
+
+  it("Worker file keys match the TypeScript model", () => {
+    const s = readSchema("worker") as { properties: Record<string, unknown> };
+    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "name", "owners"]);
   });
 
   it("rejects unknown keys at every level", () => {

@@ -4,11 +4,13 @@
 import account from "../../../schema/account.schema.json";
 import droplet from "../../../schema/droplet.schema.json";
 import profile from "../../../schema/profile.schema.json";
+import worker from "../../../schema/worker.schema.json";
 
 const SCHEMAS: Record<string, unknown> = {
   "account.schema.json": account,
   "droplet.schema.json": droplet,
   "profile.schema.json": profile,
+  "worker.schema.json": worker,
 };
 
 export function readFileSync(url: URL | string, enc: "utf8"): string {

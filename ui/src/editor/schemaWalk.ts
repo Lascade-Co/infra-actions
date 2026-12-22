@@ -5,6 +5,7 @@
 import account from "../../../schema/account.schema.json";
 import droplet from "../../../schema/droplet.schema.json";
 import profile from "../../../schema/profile.schema.json";
+import worker from "../../../schema/worker.schema.json";
 import type { SchemaKind } from "../../../src/core/schema.js";
 
 export type Path = Array<string | number>;
@@ -23,6 +24,7 @@ const ROOTS: Record<SchemaKind, Schema> = {
   account: account as Schema,
   droplet: droplet as Schema,
   profile: profile as Schema,
+  worker: worker as Schema,
 };
 
 // A schema node with its $ref chain followed. The node's own keywords (e.g. a property's

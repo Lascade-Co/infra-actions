@@ -452,7 +452,7 @@ describe("oneuptime plan: site monitors", () => {
 
   it("holds monitor deletes behind the delete guard", async () => {
     const d = await desired();
-    const guarded = { ...d, account: { ...d.account, cloudflare: { ...d.account.cloudflare, guards: { max_deletes: 1, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false } } } };
+    const guarded = { ...d, account: { ...d.account, cloudflare: { ...d.account.cloudflare, guards: { max_deletes: 1, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false, max_worker_deletes: 5 } } } };
     fake.monitors.push(
       { _id: ids(20), name: "old1.example.com/", description: "managed-by:infra-sync old1.example.com/ (droplets/old1.example.com.yaml)" },
       { _id: ids(21), name: "old2.example.com/", description: "managed-by:infra-sync old2.example.com/ (droplets/old2.example.com.yaml)" },

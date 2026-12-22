@@ -71,6 +71,11 @@
             "$ref": "#/definitions/uuid"
           }
         },
+        "protect_worker_previews": {
+          "description": "One Access app with the staff policy in front of every Worker preview in the account. Default false. Setting it back to false does not delete the app.",
+          "type": "boolean",
+          "default": false
+        },
         "guards": {
           "description": "Delete guard rails. Defaults: 20 deletes, 30% of owned objects; at most 5 routes from one tunnel, and never every route of a tunnel.",
           "type": "object",
@@ -88,6 +93,12 @@
               "minimum": 0,
               "maximum": 1,
               "default": 0.3
+            },
+            "max_worker_deletes": {
+              "description": "Most Worker hostname detaches and Worker login deletions, counted together, that one run may make; more is an error. Default 5.",
+              "type": "integer",
+              "minimum": 0,
+              "default": 5
             },
             "max_tunnel_deletes": {
               "description": "Most routes (hostnames) one run may delete from one tunnel in cloudflare.tunnels; more is an error that blocks the whole apply. Every rule in those tunnels is the tool's, so this catches a bad desired state before it empties a tunnel. Default 5.",

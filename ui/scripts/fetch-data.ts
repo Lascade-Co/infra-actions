@@ -13,7 +13,7 @@ import type { UiData } from "../src/data.ts";
 
 const API = "https://api.github.com/repos";
 const JSON_ACCEPT = "application/vnd.github+json";
-const KEEP = /^(account\.yaml|droplets\/.+|profiles\/.+)$/;
+const KEEP = /^(account\.yaml|droplets\/.+|profiles\/.+|workers\/.+)$/;
 // As the tool's loader (src/core/loader.ts readInfraDir): no links, no file over 256 KiB.
 const MAX_FILE_BYTES = 256 * 1024;
 
@@ -27,11 +27,11 @@ async function readExamples(dir: string): Promise<Record<string, string>> {
       files[rel] = await readFile(join(dir, rel), "utf8");
     }
   };
-  for (const top of ["account.yaml", "droplets", "profiles"]) {
+  for (const top of ["account.yaml", "droplets", "profiles", "workers"]) {
     try {
       await walk(top);
     } catch {
-      // profiles/ is optional; a missing account.yaml or droplets/ shows up as a load error in the UI.
+      // profiles/ and workers/ are optional; a missing account.yaml or droplets/ shows up as a load error in the UI.
     }
   }
   return files;
