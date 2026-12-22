@@ -52,10 +52,11 @@ export interface Active extends Prepared {
   resolvedThrough: number;
   shadow: Record<Effect["kind"], number>;
   outboundPages: number;
-  /** A switch to shadow (candidate `generation`, requested at `since`) is closing out this live writer's
-   * incident. Effects up to incident generation `incident` drain; later ones are held, never sent, unless
-   * the switch is withdrawn. Evidence is still reduced so state stays current. */
-  closingOut?: { generation: number; since: number; incident: number };
+  /** A switch to shadow (candidate `generation`) or a reviewed retirement (`retiring`, tombstone `generation`),
+   * requested at `since`, is closing out this live writer's incident. Effects up to incident generation
+   * `incident` drain; later ones are held, never sent, unless the switch or retirement is withdrawn (a restore
+   * of the candidate; for a retirement, a new prepare or its tombstone no longer published). Evidence is still reduced so state stays current. */
+  closingOut?: { generation: number; since: number; incident: number; retiring?: true };
 }
 interface Pipeline { at: number; healthy: boolean; issues: EdgeIssue[] }
 export interface Snapshot {

@@ -53,9 +53,12 @@ export interface Enrollment {
 export const retainedOnly = (e: Pick<Enrollment, "cleanup" | "retained"> | undefined): boolean =>
   e?.cleanup === "retained" && e.retained === true;
 /** A recorded removal already under way (a cleanup stage is set) and not finished. When its node is opted in again,
- * apply finishes it first, as any removal; the apply after that installs the agent fresh. */
-export const removalUnderWay = (e: Pick<Enrollment, "tombstone" | "cleanup" | "retained"> | undefined): boolean =>
-  !!e?.tombstone && !!e.cleanup && !retainedOnly(e);
+ * apply finishes it first, as any removal; the apply after that installs the agent fresh. `root`: the entry of the
+ * node's service root. A root leaves the Worker only with its whole service, so once the root's removal has begun (or
+ * finished) every other recorded opt-out of the service is under way too: cancelling one would keep the service, and
+ * the root's removal could then never finish. */
+export const removalUnderWay = (e: Pick<Enrollment, "tombstone" | "cleanup" | "retained"> | undefined,
+  root: Pick<Enrollment, "cleanup"> | undefined): boolean => !!e?.tombstone && !retainedOnly(e) && (!!e.cleanup || !!root?.cleanup);
 /** The reason of such a node's change op, and the start of its row while it is held. */
 export const FINISH_REMOVAL = "finishing the removal before reinstalling";
 /** Shown wherever a retained-data removal is reported. */
@@ -120,6 +123,16 @@ export type AgentGate =
 /** The start of a Worker trigger op's reason when it resumes an earlier run's pending activation. */
 export const PENDING_DUE = "resume the Worker activation an earlier run left pending";
 export const SWITCHED_DUE = "resume the cohort switch an earlier run left unjournaled";
+/** The start of a Worker trigger op's reason when it retires a service head no longer publishes. */
+export const RETIRE_DUE = "retire the service from the Worker";
+/** The Worker pass's note for a retirement it read back from the Worker and recorded in the journal. */
+export const RETIRED_NOTE = "retired";
+/** A service head publishes again whose retirement stalled (the journal's write-ahead mark): its withdrawal row. */
+export const WITHDRAW_DUE = "withdraw the service's stalled retirement from the Worker";
+export const WITHDRAWN_NOTE = "withdrawn";
+/** Why a retirement's revoke did not land: the Worker was still closing out the live writer's open incident. */
+export const RETIRE_CLOSING_OUT = "the Worker's live writer is still closing out its open incident (cancel, note, resolve) " +
+  "and still serves it until that drains";
 
 /** Work only the applier's run performs that no agent change op triggers (production dueWork). */
 export interface AgentDue {
@@ -127,6 +140,8 @@ export interface AgentDue {
   worker: ReadonlyMap<string, string>;
   /** Node -> the journal-only change applyAgents makes for it with no op. */
   records: ReadonlyMap<string, { action: "update" | "delete"; record: AgentRecordWork; reason: string }>;
+  /** Service -> why a hold keeps back the Worker work it would have (a retirement): a report row, never a change. */
+  held?: ReadonlyMap<string, string>;
 }
 /** A journal-only change: forget a retained-data marker, cancel a tombstone, record a held removal's opt-out. */
 export type AgentRecordWork = "forget" | "cancel" | "opt-out";
@@ -134,10 +149,16 @@ export type AgentRecordWork = "forget" | "cancel" | "opt-out";
 /** The due work as change ops: a monitoring-worker update per service (replacing its report row), an agent-record op
  * per node. Applying one builds the applier, whose run does the work; apply reports each from that run's result. */
 function withDue(plan: ModulePlan, due: AgentDue | undefined): ModulePlan {
-  if (!due || (!due.worker.size && !due.records.size)) return plan;
+  if (!due || (!due.worker.size && !due.records.size && !due.held?.size)) return plan;
   const ops = plan.ops.filter((op) => !(op.kind === "monitoring-worker" && due.worker.has(op.key)));
   const base = { provider: "monitoring", module: "monitoring", before: null, after: null } as const;
   for (const [service, reason] of due.worker) ops.push({ ...base, kind: "monitoring-worker", key: service, action: "update", reason });
+  // A held retirement shows as a report row, unless the agent plan already has a row for the service.
+  for (const [service, reason] of due.held ?? []) {
+    if (!ops.some((op) => op.kind === "monitoring-worker" && op.key === service)) {
+      ops.push({ ...base, kind: "monitoring-worker", key: service, action: "report", heldAction: "update", reason });
+    }
+  }
   for (const [node, { action, record, reason }] of due.records) {
     ops.push({ ...base, kind: "agent-record", key: node, droplet: node, action, after: { record }, reason });
   }
@@ -306,7 +327,8 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
     : a?.block === "revoked" ? MANUAL_REMOVAL : a && !a.derived && !a.independent ? RESTORE_ROUTE : undefined;
   // Every opted-in node of a service, also when held: the Worker keeps expecting it (a held node's existing
   // entry is kept as is; see heldBy).
-  const members = new Set(desired.droplets.flatMap((d) => (wanted(d) && !removalUnderWay(inventory?.get(d.name)) ? [wanted(d)!.service] : [])));
+  const underWay = (name: string) => { const e = inventory?.get(name); return removalUnderWay(e, e && inventory?.get(e.service)); };
+  const members = new Set(desired.droplets.flatMap((d) => (wanted(d) && !underWay(d.name) ? [wanted(d)!.service] : [])));
   const retired = new Map<string, string[]>();
   const retire = (service: string, name: string) => retired.set(service, [...(retired.get(service) ?? []), name]);
 
@@ -326,7 +348,7 @@ function planRows(desired: DesiredState, observed: AgentObserved): ModulePlan {
         if (service) heldBy.set(service, [...(heldBy.get(service) ?? []), name]);
       }
     }
-    const finishing = !!node && !!e?.managed && removalUnderWay(e);
+    const finishing = !!node && !!e?.managed && underWay(name);
     if (node && !finishing) {
       const target = targetOf(node, e);
       if (e && !e.managed) {

@@ -5,9 +5,9 @@ import type { DesiredState } from "../../src/core/desired.js";
 import type { PlanOp, RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
-import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, RESTORED, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
+import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, RESTORED, RETIRE_FAILED, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "../../src/monitoring/index.js";
-import { AGENT_GUARD_REASON, PENDING_DUE, SWITCHED_DUE, TRANSPORT_CLOSED_HOLD, type AgentDue, type AgentGate, type AgentRecordWork } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, PENDING_DUE, RETIRE_CLOSING_OUT, SWITCHED_DUE, TRANSPORT_CLOSED_HOLD, type AgentDue, type AgentGate, type AgentRecordWork } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, expected, fixture, now, shop } from "./fake-transport.js";
 
@@ -121,6 +121,8 @@ describe("the applier-only work: trigger ops (U3)", () => {
     ["the earlier activation never landed and was cleared", pass("deployed", [[shop, { state: "restored" }]]), [], ["failed", RESTORED]],
     ["a resent activation was definitely refused", pass("deployed", [[shop, { state: "failed", failure: "activation-refused" }]]), [],
       ["failed", "the Worker refused this service's resent activation (activation-refused): the row is cleared and the next apply plans the change again or resumes its switch"]],
+    ["a retirement's live writer was still closing out", pass("deployed", [[shop, { state: "failed", failure: "closing-out" }]]), [],
+      ["failed", RETIRE_FAILED(RETIRE_CLOSING_OUT)]],
     ["settled, with nothing pending", pass("unchanged", [[shop, { state: "activated" }]]), [], ["applied"]],
     ["the pass did nothing for the service", pass("unchanged"), [], ["skipped", NO_OP]],
     ["the pass left the service unchanged", pass("deployed", [[shop, { state: "unchanged" }]]), [], ["skipped", NO_OP]],

@@ -204,7 +204,8 @@ it("never replays historical outages or buffered host failures at cohort activat
   });
 });
 
-it("freezes delivery on revoke during I/O; a late receipt cannot authorize another write", async () => {
+it("freezes delivery on an emergency revoke during I/O; a late receipt cannot authorize another write", async () => {
+  // Emergency: the serving writer's slot no longer matches an installed version, so the revoke suspends it at once.
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   await runtime({ bindings: fixture([target("live")]), provider: async () => {
     entered.resolve(); await release.promise; return confirmed;
@@ -213,6 +214,7 @@ it("freezes delivery on revoke during I/O; a late receipt cannot authorize anoth
     const send = control("alarm");
     try {
       await enteredInTime(entered.promise);
+      await control("mismatch", start, ["active"]);
       expect((await command("revoke", 9)).status).toBe(200);
     } finally { release.resolve(); await send; }
     await control("alarm", start + min);
@@ -667,6 +669,85 @@ async function minuteByMinute(c: Parameters<Parameters<typeof runtime>[1]>[0], c
 }
 
 const reasons = (calls: { kind: string; reason?: string }[]) => calls.flatMap((e) => e.kind === "note" ? [e.reason] : []);
+
+it("retiring a live edge-only service closes its open incident first: cancel, note, resolve, then the revoke lands unsuspended", async () => {
+  // What apply's retirement of an edge-only service relies on: the reviewed revoke closes out the still-serving writer.
+  const clock = { now: start };
+  const t = flappingWeb();
+  delete t.nodes[0]!.version;
+  const failing = (_m: number, host: string): Groups => host !== root ? [] : [[503, 20], [200, 1]];
+  await runtime({ bindings: fixture([t]), analytics: lagging(clock, failing, () => [], () => 0) }, async (c) => {
+    await c.prepare();
+    expect((await c.command("activate", 1, root, [])).status).toBe(200);
+    const minutes = async (from: number, to: number) => {
+      for (let i = from; i <= to; i++) {
+        clock.now = start + i * min;
+        await c.control("cron", clock.now);
+        let wake = await c.control("wake", clock.now);
+        for (let n = 0; wake !== null && wake <= clock.now && n < 12; n++) wake = await c.control("alarm", clock.now);
+      }
+    };
+    await minutes(1, 8);
+    expect(c.calls.map((e) => e.kind)).toContain("open");
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", activeSeverity: expect.any(String) });
+    const sent = c.calls.length;
+    const revoke = async () => { const res = await c.command("revoke", 9); return { status: res.status, body: await res.json() }; };
+    expect(await revoke()).toEqual({ status: 409, body: { ok: false, reason: "closing-out" } });
+    // Still serving while it drains: the close-out is queued on the live writer, and a resent revoke waits too.
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", highWater: 1, closingOut: { generation: 9 } });
+    expect(await revoke()).toEqual({ status: 409, body: { ok: false, reason: "closing-out" } });
+    for (let i = 0; i < 4; i++) await c.control("alarm", clock.now);
+    expect(c.calls.slice(sent).map((e) => [e.kind, "reason" in e ? e.reason : null])).toEqual([
+      ["cancel", null], ["note", "monitoring_removed"], ["resolve", "monitoring_removed"]]);
+    expect(await revoke()).toEqual({ status: 200, body: { ok: true } });
+    expect(await c.status()).toMatchObject({ generation: null, candidate: null, highWater: 9, suspended: false, closingOut: null });
+    // Nothing calls OneUptime for it any more, although its hosts still fail.
+    await minutes(9, 20);
+    expect(c.calls).toHaveLength(sent + 3);
+    // Nothing was left suspended: the same service re-added live activates.
+    const again = { ...flappingWeb(), generation: 10 };
+    delete again.nodes[0]!.version;
+    await c.rebind(fixture([again]));
+    await c.prepare(10, clock.now);
+    expect((await c.command("activate", 10, root, [])).status).toBe(200);
+    expect(await c.status()).toMatchObject({ generation: 10, mode: "live", suspended: false });
+  });
+});
+
+it("withdraws a retirement still closing out when the same service is prepared again", async () => {
+  await runtime({ bindings: fixture([target("live")]) }, async (c) => {
+    await c.activate(); await c.event(host()); await c.control("alarm"); await c.control("alarm");
+    expect(c.calls.map((e) => e.kind)).toEqual(["open", "page"]);
+    const res = await c.command("revoke", 9);
+    expect([res.status, await res.json()]).toEqual([409, { ok: false, reason: "closing-out" }]);
+    expect(await c.status()).toMatchObject({ generation: 1, closingOut: { generation: 9 } });
+    // Re-added before the revoke landed: the live writer keeps the service and its incident.
+    await c.rebind(fixture([target("live"), target("live", 10)]));
+    await c.prepare(10, start + min);
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", highWater: 10, closingOut: null, candidate: { generation: 10 } });
+  });
+});
+
+it("withdraws a retirement still closing out once its tombstone is no longer published (abandoned), not for a higher one (resumed)", async () => {
+  const withTombstone = (generation?: number) => {
+    const b = fixture([target("live")]);
+    const config = JSON.parse(b.MONITORING_CONFIG) as { tombstones: unknown[] };
+    config.tombstones = generation ? [{ service: root, generation }] : [];
+    return { ...b, MONITORING_CONFIG: JSON.stringify(config) };
+  };
+  await runtime({ bindings: fixture([target("live")]) }, async (c) => {
+    await c.activate(); await c.event(host()); await c.control("alarm"); await c.control("alarm");
+    expect((await c.command("revoke", 9)).status).toBe(409);
+    // The next apply resumes it under a higher tombstone: still closing out, and that revoke lands once drained.
+    await c.rebind(withTombstone(10));
+    await c.control("alarm", start + min);
+    expect(await c.status()).toMatchObject({ generation: 1, closingOut: { generation: 9 } });
+    // The service was re-added unchanged instead: apply stops publishing the tombstone and the writer evaluates again.
+    await c.rebind(withTombstone());
+    await c.control("alarm", start + min);
+    expect(await c.status()).toMatchObject({ generation: 1, mode: "live", closingOut: null });
+  });
+});
 
 it.each(["empty", "partial"] as const)("judges a lagging newest minute only once it settles (%s on its first read)", async (first) => {
   const clock = { now: start };

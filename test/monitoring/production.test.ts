@@ -15,11 +15,12 @@ import { SECRET_NAMES, Secrets } from "../../src/core/secrets.js";
 import { CleanupError, type ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { AGENT_TRANSPORT_AVAILABLE, AgentTransportDisabledError, BASE_UNKNOWN, createMonitoringProvider, NO_APPROVED_RUN, stateUnreadable } from "../../src/monitoring/index.js";
-import { planAgents } from "../../src/monitoring/plan.js";
+import { planAgents, RETIRE_DUE, RETIRED_NOTE, WITHDRAW_DUE } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
+import type { ServiceConfig } from "../../src/monitoring/worker-contract.js";
 import {
-  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
+  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, recordRetirement, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
   NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
@@ -645,6 +646,53 @@ describe("production monitoring deps: applier pieces", () => {
     expect(calls).toEqual(["serving", "fetch", "serving", "fetch", "serving", "fetch"]);
   });
 
+  it("removal cleanup cuts no node off a service whose published retirement has not landed (its live writer still closing out)", async () => {
+    const calls: string[] = [];
+    const W = workerName(1);
+    const node = (name: string) => ({ node: name, settings: {} }) as unknown as ServiceConfig["nodes"][number];
+    const slot = { service: shop, generation: 1, mode: "shadow", nodes: [node(shop), node(W)], hosts: [] } as unknown as ServiceConfig;
+    const activeHash = createHash("sha256").update(canonicalJson({ ...slot, verifiers: {} })).digest("hex");
+    const served = (tombstone: number) => ({ config: { v: 1, services: [slot], tombstones: [{ service: shop, generation: tombstone }] }, verifiers: [] }) as never;
+    const cleanup = (tombstone: number, withdrawing = new Set<string>()) => removalCleanup({ withdrawing, credentials: { revokeFirst: async () => { calls.push("bump"); } },
+      deploy: async () => { calls.push("deploy"); throw new Error("deploy"); }, committed: async () => new Map(), serving: async () => served(tombstone),
+      held: new Set(), operator: { origin: "https://operator.example.test", readToken: "r",
+        fetch: async () => Response.json({ installed: true, generation: 1, activeHash, candidate: null }) },
+      rolloutEnabled: true, installer: { state: {} as never, cf: {} as never, principalId: tokenId, zoneNames: ["example.com"] }, now: () => 0, sleep: async () => {} });
+    const entry = { managed: true, service: shop, credentialGeneration: 0 } as ApplyEnrollment;
+    await expect(cleanup(5).quiesce(W, entry)).rejects.toThrow("cleanup pending: the service's retirement has not landed: the Worker still serves it");
+    // Head publishes it again: the hold names the pending withdrawal instead.
+    await expect(cleanup(5, new Set([shop])).quiesce(W, entry)).rejects.toThrow("cleanup pending: the service's stalled retirement is being " +
+      "withdrawn (head publishes it again): its tombstone is still published above the serving slot");
+    expect(calls).toEqual([]);
+    // An earlier retirement's tombstone, below the active generation of a re-added service, holds nothing up.
+    await expect(cleanup(0).quiesce(W, entry)).rejects.toThrow("deploy");
+    expect(calls).toEqual(["bump", "deploy"]);
+  });
+
+  it("records a retirement on the Worker's readback; with no provable tombstone, once nothing of the service is served", async () => {
+    const slot = { service: shop, generation: 3, mode: "shadow", nodes: [], hosts: [] } as unknown as ServiceConfig;
+    const worker = (services: ServiceConfig[], tombstones: { service: string; generation: number }[]) =>
+      ({ config: { v: 1, services, tombstones }, verifiers: [] }) as never;
+    const status = (generation: number | null, highWater: number) => async () =>
+      ({ installed: true, generation, highWater, revision: 1, activeHash: generation === null ? null : "a".repeat(64), candidate: null });
+    const recorded: unknown[] = [];
+    const record = async (input: unknown) => { recorded.push(input); return "retired"; };
+    const run = (serving: never, st: ReturnType<typeof status>) => recordRetirement({ service: shop, serving, status: st, record });
+    // The tombstone's own readback.
+    expect(await run(worker([], [{ service: shop, generation: 5 }]), status(null, 5))).toBe(RETIRED_NOTE);
+    // No tombstone (a re-bootstrapped Worker, or a version made by hand), or a high-water mark past it: nothing serves it.
+    expect(await run(worker([], []), status(null, 0))).toBe(RETIRED_NOTE);
+    expect(await run(worker([], [{ service: shop, generation: 5 }]), status(null, 8))).toBe(RETIRED_NOTE);
+    expect(recorded).toEqual([
+      { service: shop, tombstone: 5, worker: { generation: null, highWater: 5, candidate: null } },
+      { service: shop, tombstone: null, worker: { generation: null, highWater: 0, candidate: null } },
+      { service: shop, tombstone: null, worker: { generation: null, highWater: 8, candidate: null } }]);
+    // Still served, or a status naming a slot no version serves: never recorded.
+    expect(await run(worker([slot], []), status(3, 3))).toBe("the Worker still serves it");
+    expect(await run(worker([], []), status(3, 3))).toBe("the Worker's status names a slot the serving version does not serve");
+    expect(recorded).toHaveLength(3);
+  });
+
   it("removal cleanup errors keep their class: the step's own cause, or the Monitoring state error's code", async () => {
     const failing = (e: Error) => removalCleanup({ credentials: { revokeFirst: async () => { throw e; } }, deploy: async () => { throw e; },
       committed: async () => new Map(), serving: async () => undefined, held: new Set([workerName(1)]),
@@ -956,6 +1004,23 @@ describe("production monitoring deps: the applier's trusted inputs", () => {
     expect(retiringServices({ ...base, approved: { changes: both }, enrolled: new Map([[W2, enrolled() as ApplyEnrollment]]) })).toEqual(new Map());
     expect(retiringServices({ ...base, approved: { changes: both }, highWater: new Map() })).toEqual(new Map());
   });
+
+  it("retires an edge-only service (no agent node in any slot or enrollment) with no node to bump, above every slot too", () => {
+    const edge = (n: string) => ({ node: n, configHash: "1".repeat(64), workloads: [], settings: {} as never });
+    // Its active slot, and a later slot an earlier run uploaded but never prepared (above the high-water mark).
+    const slots = [2, 9].map((generation) => ({ service: shop, generation, mode: "live" as const, hosts: [], nodes: [edge(shop)] }));
+    const serving = { versionId: "v", source: "b".repeat(40), config: { v: 1 as const, services: slots, tombstones: [{ service: shop, generation: 7 }] }, verifiers: [] };
+    const base = { serving, desired: { v: 1 as const, services: [], tombstones: [] }, highWater: new Map([[shop, 4]]), approved: { changes: new Map() } as never,
+      heldServices: new Set<string>(), holdOut: new Set<string>(), enrolled: new Map() };
+    expect(retiringServices(base)).toEqual(new Map([[shop, { nodes: [], generation: 10 }]]));
+    // Held, its root held out, its status unreadable, or still published: left as it is.
+    expect(retiringServices({ ...base, heldServices: new Set([shop]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, holdOut: new Set([shop]) })).toEqual(new Map());
+    expect(retiringServices({ ...base, highWater: new Map() })).toEqual(new Map());
+    expect(retiringServices({ ...base, desired: { v: 1, services: [slots[0]!], tombstones: [] } })).toEqual(new Map());
+    // An agent enrolled in it that is not an admitted removal keeps today's rule: not retired.
+    expect(retiringServices({ ...base, enrolled: new Map([[W1, enrolled() as ApplyEnrollment]]) })).toEqual(new Map());
+  });
 });
 
 describe("production monitoring deps: wiring", () => {
@@ -1039,8 +1104,8 @@ describe("production installer deps (the Cloudflare provider's grant inputs)", (
 describe("dueWork: the applier-only work no agent change op triggers (U3)", () => {
   type Intent = Parameters<typeof dueWork>[0]["intent"];
   const intent = (o: { ops?: PlanOp[]; held?: string[]; forget?: string[]; wanted?: string[]; inventory?: [string, ApplyEnrollment][];
-    changes?: [string, unknown][] } = {}) => ({
-    ops: o.ops ?? [], heldServices: new Set(o.held ?? []), holds: new Map(),
+    changes?: [string, unknown][]; holds?: [string, string][] } = {}) => ({
+    ops: o.ops ?? [], heldServices: new Set(o.held ?? []), holds: new Map(o.holds ?? []),
     approvedPlan: { sha, oneUptimeObserve: false, forget: new Set(o.forget ?? []), wanted: new Set(o.wanted ?? []), inventory: new Map(o.inventory ?? []),
       changes: new Map(o.changes ?? []) },
   }) as unknown as Intent;
@@ -1070,8 +1135,8 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     for (const i of [intent({ ops: [op] }), intent({ held: [shop] })]) {
       expect(dueWork({ intent: i, base: off, head, pending: [], committed: new Map() }).worker).toEqual(new Map());
     }
-    // An unchanged agent service with a committed receipt has nothing due. A service gone from head has no trigger: the
-    // Worker pass retires a service only with its agents' removals, which carry it (an edge-only one is not retired).
+    // An unchanged agent service with a committed receipt has nothing due. A service gone from head that the Worker
+    // never served (no committed receipt) has nothing to retire.
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]) }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), base: head, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
   });
@@ -1092,6 +1157,66 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     const content = new Map([[shop, "0".repeat(64)]]);
     expect(dueWork({ intent: intent(), base: head, head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), head, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker).toEqual(new Map());
+  });
+
+  it("retires a service the journal says the Worker serves once head no longer publishes it and no agent of it is enrolled", () => {
+    const edge = config(1);
+    const file = edge.droplets[0]!.file;
+    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+      checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
+    const committed = new Map([[shop, "a".repeat(64)]]);
+    // Gone from head (opted out, its droplet deleted, or monitoring off): the edge-only service retires, with or
+    // without a reviewed base (the journal and the checkout are all it reads).
+    for (const base of [edge, undefined]) {
+      expect(dueWork({ intent: intent(), ...(base ? { base } : {}), head: off, pending: [], committed }).worker).toEqual(new Map([[shop, DUE.retire]]));
+    }
+    // A finished retained-data marker carries no work: it does not keep the service.
+    const retained = { managed: true, service: shop, credentialGeneration: 0, tombstone: true, cleanup: "retained", retained: true } as const;
+    expect(dueWork({ intent: intent({ inventory: [[W, retained]] }), base: edge, head: off, pending: [], committed }).worker)
+      .toEqual(new Map([[shop, DUE.retire]]));
+    // Still published: nothing to retire. Never in the Worker (no receipt): nothing to retire either.
+    expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), base: edge, head: off, pending: [], committed: new Map() }).worker).toEqual(new Map());
+    // An agent still enrolled in it (its removal in progress): today's rule, its removal carries the retirement.
+    expect(dueWork({ intent: intent({ inventory: [[shop, { ...enrolled(), ...tomb }]] }), base: head, head: off, pending: [], committed }).worker)
+      .toEqual(new Map());
+    // One whose agent change carries its Worker step: no row.
+    expect(dueWork({ intent: intent({ ops: [op] }), base: edge, head: off, pending: [], committed }).worker).toEqual(new Map());
+    // A held service: no change row, but a held one naming the hold, so the plan never leaves the retirement out silently.
+    const frozen = dueWork({ intent: intent({ held: [shop], holds: [[shop, "monitoring cohort member is frozen or not provisioned"]] }),
+      base: edge, head: off, pending: [], committed });
+    expect(frozen.worker).toEqual(new Map());
+    expect(frozen.held).toEqual(new Map([[shop, DUE.retireHeld(`${shop} is held (monitoring cohort member is frozen or not provisioned)`)]]));
+    expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending: [], committed }).held)
+      .toEqual(new Map([[shop, DUE.retireHeld("its cohort is held")]]));
+    expect(DUE.retireHeld("x is held (why)")).toBe(`held: x is held (why): would ${RETIRE_DUE} (head no longer publishes it) once the hold clears`);
+    // A pending activation is resumed first; the retirement is planned once it is settled.
+    const pending = [{ service: shop, generation: 2, hash: "a".repeat(64), previous: 1, previousHash: "b".repeat(64), approvedSha: sha }];
+    expect(dueWork({ intent: intent({ held: [shop] }), base: edge, head: off, pending, committed }).worker).toEqual(new Map([[shop, DUE.pending(2)]]));
+  });
+
+  it("withdraws a stalled retirement of a service head publishes again, from the journal's mark; held, it says why", () => {
+    const edge = config(1);
+    const file = edge.droplets[0]!.file;
+    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+      checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
+    const committed = new Map([[shop, "a".repeat(64)]]), retiring = new Map([[shop, 7]]);
+    // Unchanged from base to head (the revert's own apply never ran): the mark alone plans it.
+    expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed, retiring }).worker).toEqual(new Map([[shop, DUE.withdraw]]));
+    // A config change in the same commit shows with it, never hidden behind the withdrawal.
+    expect(dueWork({ intent: intent(), base: off, head: edge, pending: [], committed, retiring }).worker)
+      .toEqual(new Map([[shop, DUE.withdrawWith(DUE.worker)]]));
+    expect(DUE.withdrawWith(DUE.worker)).toBe(`${DUE.withdraw}; with it, ${DUE.worker}`);
+    // No mark: nothing; gone from head: it retires (the mark is a resumed retirement's).
+    expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed }).worker).toEqual(new Map());
+    expect(dueWork({ intent: intent(), base: edge, head: off, pending: [], committed, retiring }).worker).toEqual(new Map([[shop, DUE.retire]]));
+    // Its agent change carries the main pass: no row of its own.
+    expect(dueWork({ intent: intent({ ops: [op] }), base: edge, head: edge, pending: [], committed, retiring }).worker).toEqual(new Map());
+    const held = dueWork({ intent: intent({ held: [shop], holds: [[shop, "monitoring cohort member is frozen or not provisioned"]] }),
+      base: edge, head: edge, pending: [], committed, retiring });
+    expect(held.worker).toEqual(new Map());
+    expect(held.held).toEqual(new Map([[shop, DUE.withdrawHeld(`${shop} is held (monitoring cohort member is frozen or not provisioned)`)]]));
+    expect(DUE.withdrawHeld("x is held (why)")).toBe(`held: x is held (why): would ${WITHDRAW_DUE} (head publishes it again) once the hold clears`);
   });
 
   it("names a switch an earlier run left unjournaled (transitions, no pending row), even for its held service", () => {
