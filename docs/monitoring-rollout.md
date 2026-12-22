@@ -252,10 +252,13 @@ Before deploying even in shadow, check these two destinations independently. Nei
 pull request.
 
 **Heartbeat.** Keep Worker tracing on. A URL path can appear in a trace even when the query string is redacted. Use a
-disposable heartbeat monitor and test values first. Require a separately generated, random `X-OneUptime-Secret` at
+disposable heartbeat monitor and test values first. Require a separately generated, random `X-Lascade-Heartbeat-Secret` at
 the receiver. Never reuse an analytics, operator, node, Access or notification credential for the header or URL token.
 The origin is the exact approved HTTPS origin of the receiver; never follow a redirect with this header. Keep the real
 values of `WORKER_HEARTBEAT_URL`, `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET` out of the checkout and logs.
+Do not use `X-OneUptime-Secret`: OneUptime takes that name for its own project secret and removes it before a
+monitor's criteria run, so a heartbeat carrying only that header can never mark the monitor up. OneUptime also writes
+the criteria's value, the secret, into the monitor's logs, so treat the secret as readable by the OneUptime project.
 
 In a separately approved test:
 

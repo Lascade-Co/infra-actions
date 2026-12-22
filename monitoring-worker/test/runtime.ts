@@ -159,7 +159,12 @@ export async function runtime(options: Options, test: (r: ReturnType<typeof clie
         env: { ...Object.fromEntries(Object.entries(bindings).map(([k, value]) => [k, { type: "text" as const, value }])),
           COORDINATORS: { type: "durable-object", worker: "monitor", exportName: "Coordinator" } },
       }, dev: { outboundService: { type: "fetcher", async handler(req: Request) {
-        if (req.url !== heartbeatUrl && req.headers.has("X-OneUptime-Secret")) {
+        // OneUptime strips X-OneUptime-Secret (its own project secret header) before monitor criteria see it.
+        if (req.headers.has("X-OneUptime-Secret")) {
+          unexpected.push("OneUptime's reserved secret header sent");
+          throw new Error("reserved heartbeat header");
+        }
+        if (req.url !== heartbeatUrl && req.headers.has("X-Lascade-Heartbeat-Secret")) {
           unexpected.push("heartbeat header sent to an unexpected URL");
           throw new Error("unexpected heartbeat header");
         }
@@ -173,7 +178,7 @@ export async function runtime(options: Options, test: (r: ReturnType<typeof clie
         if (req.url === "https://api.cloudflare.com/client/v4/graphql" && options.analytics && req.method === "POST" &&
             req.headers.get("Authorization") === `Bearer ${bindings.ANALYTICS_TOKEN}`) return options.analytics(req);
         if (req.url === heartbeatUrl) {
-          if (req.method !== "GET" || req.headers.get("X-OneUptime-Secret") !== heartbeatSecret) {
+          if (req.method !== "GET" || req.headers.get("X-Lascade-Heartbeat-Secret") !== heartbeatSecret) {
             heartbeatResponses.push(403);
             return new Response(null, { status: 403 });
           }
