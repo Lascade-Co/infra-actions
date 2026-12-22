@@ -36,7 +36,7 @@ import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured
   type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS } from "./installer.js";
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
-import { describeOp, PLAN_MISMATCH, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
+import { describeOp, PENDING_DUE, PLAN_MISMATCH, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
 import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
@@ -664,7 +664,7 @@ async function approvedIntent(o: {
 
 /** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
 export const DUE = {
-  pending: (generation: number) => `resume the Worker activation an earlier run left pending (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
+  pending: (generation: number) => `${PENDING_DUE} (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
   worker: "deploy the reviewed Worker change: no agent change in this service",
   first: "deploy the service's first Worker generation: it has no agent",
   retire: "retire the service's Worker generation: no agent change in this service",

@@ -7,7 +7,7 @@ import { Secrets } from "../../src/core/secrets.js";
 import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
 import { AgentTransportDisabledError, createMonitoringProvider, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "../../src/monitoring/index.js";
-import { AGENT_GUARD_REASON, TRANSPORT_CLOSED_HOLD, type AgentGate } from "../../src/monitoring/plan.js";
+import { AGENT_GUARD_REASON, PENDING_DUE, TRANSPORT_CLOSED_HOLD, type AgentGate } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, expected, fixture, now, shop } from "./fake-transport.js";
 
@@ -96,6 +96,17 @@ describe("the applier-only work: trigger ops (U3)", () => {
       : got.skipped.find((x) => x.op.kind === "monitoring-worker")?.reason;
     expect(row).toBe(why);
     expect(got.applied).toEqual([]);
+  });
+
+  it("a resumed host cohort's landed activation is never reported done: its commit is a separately authorized recovery", async () => {
+    const resume = { worker: new Map([[shop, `${PENDING_DUE} (generation 2): synthetic`]]), records: new Map() };
+    for (const [state, applied] of [["activated", false], ["unchanged", true]] as const) {
+      const r = provider({ gate: { ...open([]), due: resume }, built: { due: new Set([`monitoring-worker:${shop}`]), pass: pass("unchanged", [[shop, { state }]]) } });
+      const { observed, plan } = await r.plan();
+      const got = await r.p.apply(changes(plan.ops), observed);
+      expect(got.applied.length > 0).toBe(applied);
+      if (!applied) expect(got.failed.map((f) => f.error)).toEqual(["activation pending: the Worker activated the host cohort; its commit is a separately authorized recovery"]);
+    }
   });
 
   it("a trigger op no longer due over the applier's fresh reads is skipped as done, naming that", async () => {

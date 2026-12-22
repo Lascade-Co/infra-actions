@@ -111,6 +111,9 @@ export type AgentGate =
     due?: AgentDue;
   };
 
+/** The start of a Worker trigger op's reason when it resumes an earlier run's pending activation. */
+export const PENDING_DUE = "resume the Worker activation an earlier run left pending";
+
 /** Work only the applier's run performs that no agent change op triggers (production dueWork). */
 export interface AgentDue {
   /** Service -> why the Worker pass has work for it (a pending activation, a Worker-only change). */
