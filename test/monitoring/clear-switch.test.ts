@@ -2,7 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import type { ApplyEnrollment } from "../../src/monitoring/apply-agents.js";
 import { main } from "../../src/cli.js";
-import { CLEAR_REFUSED, resetMonitoredService } from "../../src/monitoring/clear-switch.js";
+import { APPLY_LIVE_STATUSES, applyWorkflowState, CLEAR_REFUSED, resetMonitoredService } from "../../src/monitoring/clear-switch.js";
 import type { RemoteStatus } from "../../src/monitoring/installer.js";
 
 const node = "worker-1.example.com", sibling = "worker-2.example.com", service = "shop.example.com", other = "blog.example.com";
@@ -14,10 +14,11 @@ const worker = { installed: true, generation: 4, highWater: 5, activeHash: "d".r
   candidate: { generation: 5, hash: "e".repeat(64), preparedAt: 500, heartbeats: {} } };
 
 async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: Record<string, RemoteStatus | "throws">; worker?: unknown;
-  journal?: "cleared" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean } = {}) {
+  journal?: "cleared" | "empty" | "unknown"; noLocal?: boolean; noStatus?: boolean; apply?: "idle" | "running" | "unreadable" | "throws" } = {}) {
   const asked: unknown[] = [], reads: string[] = [];
   const out = await resetMonitoredService({
     service,
+    applyState: async () => { if (o.apply === "throws") throw new Error("network"); return o.apply ?? "idle"; },
     session: {
       observed: new Map(Object.entries(o.entries ?? { [node]: entry({ transition }), [sibling]: entry(), [other]: entry({}, other) })),
       resetService: async (s, w) => {
@@ -36,6 +37,62 @@ async function run(o: { entries?: Record<string, ApplyEnrollment>; local?: Recor
   });
   return { out, asked, reads };
 }
+
+describe("the apply workflow gate: the reset refuses, changing nothing, unless no apply run is unfinished", () => {
+  const repo = "example-org/example-actions";
+  function github(answer: (status: string) => Response | "throws") {
+    const urls: string[] = [];
+    const fetch = async (url: string, init?: RequestInit) => {
+      urls.push(url);
+      expect((init?.headers as Record<string, string>).authorization).toBe("Bearer synthetic-token-value");
+      const status = new URL(url).searchParams.get("status")!;
+      const a = answer(status);
+      if (a === "throws") throw new Error("network");
+      return a;
+    };
+    return { urls, state: () => applyWorkflowState({ repo, token: "synthetic-token-value", fetch }) };
+  }
+  const count = (n: unknown) => new Response(JSON.stringify({ total_count: n, workflow_runs: [] }), { status: 200 });
+
+  it("reads every unfinished status of the actions repository's apply.yml and proceeds when all are empty", async () => {
+    const g = github(() => count(0));
+    expect(await g.state()).toBe("idle");
+    expect(g.urls).toEqual(APPLY_LIVE_STATUSES.map((s) => `https://api.github.com/repos/${repo}/actions/workflows/apply.yml/runs?status=${s}&per_page=1`));
+    expect(APPLY_LIVE_STATUSES).toEqual(expect.arrayContaining(["in_progress", "queued", "waiting", "requested"]));
+  });
+
+  it.each(APPLY_LIVE_STATUSES)("is running when a run is %s", async (live) => {
+    expect(await github((s) => count(s === live ? 1 : 0)).state()).toBe("running");
+  });
+
+  it.each<[string, () => Response | "throws"]>([
+    ["a non-200 answer", () => new Response("{}", { status: 404 })],
+    ["a rate limit", () => new Response("{}", { status: 403 })],
+    ["a body that is not JSON", () => new Response("<html>", { status: 200 })],
+    ["no count", () => new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 })],
+    ["a negative count", () => count(-1)],
+    ["a fractional count", () => count(0.5)],
+    ["a network failure", () => "throws"],
+  ])("fails closed on %s", async (_name, answer) => {
+    expect(await github(answer).state()).toBe("unreadable");
+  });
+
+  it("fails closed for a malformed repository, reading nothing", async () => {
+    let read = false;
+    expect(await applyWorkflowState({ repo: "../x", token: "t", fetch: async () => { read = true; return count(0); } })).toBe("unreadable");
+    expect(read).toBe(false);
+  });
+
+  it.each([
+    ["running", CLEAR_REFUSED.applyRunning],
+    ["unreadable", CLEAR_REFUSED.applyUnreadable],
+    ["throws", CLEAR_REFUSED.applyUnreadable],
+  ] as const)("refuses the reset when the gate is %s, never writing the journal", async (apply, reason) => {
+    const { out, asked } = await run({ apply });
+    expect(out).toMatchObject({ outcome: "refused", reason });
+    expect(asked).toEqual([]);
+  });
+});
 
 describe("resetMonitoredService: a person-run reset of one whole service; the reads are reported, never a gate", () => {
   it("resets the named service only, after reading each of its nodes and its Worker for the report", async () => {
@@ -87,6 +144,18 @@ describe("infra monitoring-clear-switch: only a person's explicit request runs i
     expect(await main(["monitoring-clear-switch", ...argv], x.io)).toBe(2);
     expect(x.err.join("\n")).toContain("usage: infra monitoring-clear-switch <infra-dir> --service <name>");
     expect(x.out).toEqual([]);
+  });
+
+  it("names a missing or malformed actions repository by its variable name only, before reading anything", async () => {
+    for (const repo of [undefined, "", "not a repo", "owner/../name", "https://example.com/owner/name"]) {
+      const x = io();
+      x.io.env = { INFRA_GH_TOKEN: "synthetic-token-value", ...(repo === undefined ? {} : { INFRA_ACTIONS_REPO: repo }) };
+      expect(await main(["monitoring-clear-switch", "/nonexistent-infra-dir", "--service", service], x.io)).toBe(2);
+      const text = [...x.out, ...x.err].join("\n");
+      expect(text).toContain("INFRA_ACTIONS_REPO");
+      expect(text).not.toContain("synthetic-token-value");
+      expect(text).not.toContain(service);
+    }
   });
 
   it("names a missing GitHub token by its variable name only, before reading anything, and never echoes the service", async () => {

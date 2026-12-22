@@ -1352,7 +1352,7 @@ describe("the production applier", () => {
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
     const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
-      onStatus: undefined as (() => void) | undefined };
+      onStatus: undefined as (() => void) | undefined, applyState: "idle" as "idle" | "running" | "unreadable" };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1525,7 +1525,9 @@ describe("the production applier", () => {
     const clear = async (service: string, infra = head(), vars: Record<string, string> = {}) => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
-      return runServiceReset({ service, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote });
+      // The apply workflow gate is the operator's GitHub read (clear-switch.test): here no apply is running.
+      return runServiceReset({ service, account, state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote,
+        applyState: async () => control.applyState });
     };
     return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear };
   }
@@ -2538,6 +2540,33 @@ describe("the production applier", () => {
         expect(h.events.filter((e) => e.endsWith(shop) && !e.startsWith("ssh status"))).toEqual([]);
         expect((await journalOf(h))!.agents[shop]).toMatchObject({ tombstone: true });
         expect(h.state.files.get(`rollout/${shop}.json`)).toBe(files);
+      });
+    });
+
+    it.each(["running", "unreadable"] as const)("refuses, changing nothing, while the apply workflow gate reads %s", async (gate) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        await cancelAt(h, shop, () => h.planApply(sha, head([W1]), head([shop, W1])));
+        const files = structuredClone([...h.state.files]);
+        h.control.applyState = gate;
+        expect(await h.clear(shop, head([W1]))).toMatchObject({ outcome: "refused",
+          reason: gate === "running" ? CLEAR_REFUSED.applyRunning : CLEAR_REFUSED.applyUnreadable });
+        expect([...h.state.files]).toEqual(files);
+      });
+    });
+
+    it.each([
+      ["not JSON", "{not json"],
+      ["an invalid journal", JSON.stringify({ v: 1, service: "x", revision: -1, agents: "none" })],
+    ])("resets one service even when another service's journal is %s, leaving that file as it is", async (_name, bad) => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const own = { own: [W1] };
+        const h = await harness(c, own);
+        expect((await h.planApply(sha, head([], own), head([shop, W1], own))).result!.failed).toEqual([]);
+        h.state.files.set(`rollout/${W1}.json`, bad);
+        expect(await h.clear(shop, head([], own))).toMatchObject({ outcome: "cleared", nodes: 1 });
+        expect(h.state.files.get(`rollout/${W1}.json`)).toBe(bad);
+        expect((await journalOf(h))!.agents[shop]).toMatchObject({ reinstall: true, credentialGeneration: 1 });
       });
     });
 

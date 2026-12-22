@@ -1034,13 +1034,21 @@ export const CLEAR_SETUP = {
  * Never the Worker, never another service, never a node.
  */
 export async function runServiceReset(o: { service: string; account: AccountConfig; state: StateBranch; fetch: FetchFn; secrets: Secrets;
-  remote?: (options: SshRemoteOptions) => SshRemote; cloudflaredPath?: string }): Promise<ClearOutcome> {
-  const roster = await journalRoster(o.state, { droplets: [] } as unknown as DesiredState).catch(() => undefined);
+  applyState: () => Promise<"idle" | "running" | "unreadable">; remote?: (options: SshRemoteOptions) => SshRemote; cloudflaredPath?: string }):
+  Promise<ClearOutcome> {
+  // Another service's journal never stops this one's reset: an unreadable one is read as empty for the roster (its
+  // nodes then only miss the one-service-per-node cross-check), and only this service's journal is opened and validated.
+  const own = rolloutFile(o.service);
+  const lenient = Object.assign(Object.create(o.state) as StateBranch, {
+    read: (path: string) => (path === own ? o.state.read(path) : o.state.read(path).catch(() => undefined)),
+  });
+  const roster = await journalRoster(lenient, { droplets: [] } as unknown as DesiredState).catch(() => undefined);
   if (roster && !roster.some((r) => r.service === o.service)) return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" };
   let session: Awaited<ReturnType<typeof openRolloutJournal>>;
   try {
     if (!roster) throw new Error("roster");
-    session = await openRolloutJournal(READ_ONLY_APPROVAL, roster.map((r) => ({ ...r, storage: rolloutStorage(o.state, r.service) })));
+    session = await openRolloutJournal(READ_ONLY_APPROVAL, roster.filter((r) => r.service === o.service)
+      .map((r) => ({ ...r, storage: rolloutStorage(o.state, r.service) })));
   } catch {
     return { outcome: "refused", reason: CLEAR_SETUP.roster, observed: "nothing read" };
   }
@@ -1067,7 +1075,7 @@ export async function runServiceReset(o: { service: string; account: AccountConf
     const bootstrap = await readBootstrap(o.state).catch(() => undefined);
     if (bootstrap && sha256(readToken) === bootstrap.operatorDigests.read) status = operatorStatus({ origin, readToken, fetch: o.fetch });
   }
-  return resetMonitoredService({ service: o.service, session, ...(local ? { local } : {}), ...(status ? { status } : {}) });
+  return resetMonitoredService({ service: o.service, session, applyState: o.applyState, ...(local ? { local } : {}), ...(status ? { status } : {}) });
 }
 
 /** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */

@@ -4,12 +4,14 @@
 // and drift never reach it. It resets that service in Monitoring state so the next apply reinstalls every agent node of
 // it from scratch with new credentials; see clear-switch.ts and docs/monitoring-rollout.md for the procedure.
 //
-// Inputs come only from the environment (Infisical /monitoring, plus the operator's GitHub token); none is ever an
-// argument, and none is printed. The service's name is given at run time and is never printed either: stdout gets one
+// Inputs come only from the environment (Infisical /monitoring, the operator's GitHub token, and INFRA_ACTIONS_REPO:
+// owner/name of the repository whose apply.yml runs apply); none is ever an argument, and none is printed. It refuses
+// while a run of that workflow is unfinished, or when that cannot be read. The service's name is given at run time and is never printed either: stdout gets one
 // line, "cleared ..." or "refused: <value-free reason>", with what the node and Worker reads showed, as counts.
 import { loadInfraDir } from "../core/loader.js";
 import type { FetchFn } from "../core/http.js";
 import { Secrets } from "../core/secrets.js";
+import { applyWorkflowState, validActionsRepo } from "./clear-switch.js";
 import { runServiceReset } from "./production.js";
 import { openStateBranch } from "./state-branch.js";
 
@@ -43,12 +45,18 @@ export async function runClearSwitchCli(argv: readonly string[], io: ClearSwitch
     io.stderr(`${NAME}: set INFRA_GH_TOKEN in the environment (the operator's own GitHub token)`);
     return 2;
   }
+  const actionsRepo = io.env["INFRA_ACTIONS_REPO"]?.trim();
+  if (!validActionsRepo(actionsRepo)) {
+    io.stderr(`${NAME}: set INFRA_ACTIONS_REPO in the environment (owner/name of the repository whose apply workflow runs apply)`);
+    return 2;
+  }
   try {
     const loaded = await loadInfraDir(positional[0]!);
     if (!loaded.config) { io.stdout(`${NAME}: refused: the infra checkout does not load; run infra validate on it`); return 1; }
     const account = loaded.config.account;
     const state = await openStateBranch({ repo: account.github.infra_repo, token, fetch: io.fetch, writable: true });
-    const out = await runServiceReset({ service, account, state, fetch: io.fetch, secrets: new Secrets(io.env),
+    const applyState = () => applyWorkflowState({ repo: actionsRepo, token, fetch: io.fetch });
+    const out = await runServiceReset({ service, account, state, fetch: io.fetch, secrets: new Secrets(io.env), applyState,
       ...(cloudflared ? { cloudflaredPath: cloudflared } : {}) });
     if (out.outcome === "cleared") {
       const row = { none: "", committed: "; its landed activation recorded as committed", cleared: "; its pending activation cleared",

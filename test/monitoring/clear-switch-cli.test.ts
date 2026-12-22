@@ -15,19 +15,25 @@ vi.mock("../../src/monitoring/state-branch.js", () => ({
 }));
 vi.mock("../../src/monitoring/production.js", async (orig) => ({
   ...(await orig<typeof import("../../src/monitoring/production.js")>()),
-  runServiceReset: async (o: { service: string; cloudflaredPath?: string }) => {
+  runServiceReset: async (o: { service: string; cloudflaredPath?: string; applyState: () => Promise<string> }) => {
     calls.push({ service: o.service, ...(o.cloudflaredPath ? { cloudflaredPath: o.cloudflaredPath } : {}) });
+    expect(await o.applyState()).toBe("idle");
     if (outcome instanceof Error) throw outcome;
     return outcome;
   },
 }));
 
+const fetched: string[] = [];
 const env = Object.fromEntries(["INFRA_GH_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID",
   "MONITORING_ACCESS_SECRET", "MONITORING_OPERATOR_READ_TOKEN"].map((n) => [n, `synthetic-${n.toLowerCase()}-value`]));
+env["INFRA_ACTIONS_REPO"] = "example-org/example-actions";
 
 async function run(argv: string[]) {
   const out: string[] = [], err: string[] = [];
-  const code = await runClearSwitchCli(argv, { stdout: (l) => out.push(l), stderr: (l) => err.push(l), env, fetch: async () => new Response() });
+  const code = await runClearSwitchCli(argv, { stdout: (l) => out.push(l), stderr: (l) => err.push(l), env, fetch: async (url: string) => {
+    fetched.push(url);
+    return new Response(JSON.stringify({ total_count: 0 }), { status: 200 });
+  } });
   const text = [...out, ...err].join("\n");
   expect(text).not.toContain(service);
   expect(text).not.toContain("example-org");
@@ -36,12 +42,15 @@ async function run(argv: string[]) {
 }
 
 describe("monitoring-clear-switch's output: one value-free line, the service never printed", () => {
-  beforeEach(() => { calls.length = 0; outcome = { outcome: "cleared", nodes: 1, observed, pending: "kept" }; });
+  beforeEach(() => { calls.length = 0; fetched.length = 0; outcome = { outcome: "cleared", nodes: 1, observed, pending: "kept" }; });
 
   it("prints one line for a reset, opens Monitoring state writable, and passes the service and cloudflared path through", async () => {
     const r = await run(["infra-dir", "--service", service, "--cloudflared", "/opt/example/cloudflared"]);
     expect(r).toEqual({ code: 0, out: [`monitoring-clear-switch: cleared 1 agent node(s) in one journal write; its pending activation KEPT (the Worker was not read): run it again once the Worker can be read (the Worker was not changed); before: ${observed}`], err: [] });
     expect(calls).toEqual([{ service: "", writable: true }, { service, cloudflaredPath: "/opt/example/cloudflared" }]);
+    // The gate reads the apply workflow of the repository INFRA_ACTIONS_REPO names, never a built-in one.
+    expect(fetched.length).toBeGreaterThan(0);
+    expect(fetched.every((u) => u.startsWith("https://api.github.com/repos/example-org/example-actions/actions/workflows/apply.yml/runs?"))).toBe(true);
   });
 
   it.each(Object.values(CLEAR_REFUSED))("prints one line for the refusal %j, exit 1", async (reason) => {

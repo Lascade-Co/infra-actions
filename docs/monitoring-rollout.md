@@ -472,23 +472,26 @@ not be read. The Worker read decides only this, and never refuses the reset. It 
 a node to change it, and never touches another service. It reads each node's status (over the installer's SSH
 transport, pinned host keys, through Access) and the Worker's status only to report them; a failed read never stops it.
 
-1. **Check.** No apply run of the infra repository is in progress or queued: look at its Actions page, or run
-   `gh run list -R <infra repo> --status in_progress` and `gh run list -R <infra repo> --status queued`. Do not
-   start one until step 3. (The command runs outside apply's concurrency group. The journal's revision check refuses
-   its write if an apply wrote first, but this check keeps an apply from starting on the old journal.) The service is
-   the one the failed row names (a service root's own node name).
+1. **Check.** Apply runs in **this** repository's `apply.yml` workflow (concurrency group `infra-apply`); the infra
+   repository only dispatches it. No run of it may be unfinished: `gh run list -R <this repo> --workflow apply.yml
+   --status in_progress`, and the same for `queued`, `waiting`, `requested` and `pending`. Do not push to the infra repo
+   or start apply until step 3. The command checks this itself, just before its write, and refuses while any run is
+   unfinished or when it cannot tell; this step only saves a wasted run. (The command runs outside apply's concurrency
+   group. The journal's revision check refuses its write if an apply wrote first; these two checks keep an apply from
+   starting on the old journal.) The service is the one the failed row names (a service root's own node name).
 2. **Run** it from a clean checkout of this repository at main (`npm ci && npm run build`), with the infra checkout
    at main's head:
 
    ```sh
-   INFRA_GH_TOKEN="$(gh auth token)" infisical run --env=prod --path=/monitoring --silent \
+   INFRA_GH_TOKEN="$(gh auth token)" INFRA_ACTIONS_REPO=<this repo> infisical run --env=prod --path=/monitoring --silent \
      ${INFISICAL_PROJECT_ID:+--projectId="$INFISICAL_PROJECT_ID"} -- \
      node dist/cli.js monitoring-clear-switch <infra-dir> --service <service> --cloudflared "$(command -v cloudflared)"
    ```
 
    As with bootstrap, `INFISICAL_PROJECT_ID` names the `infra` project; without it the Infisical CLI uses the
    `.infisical.json` of the working directory. `INFRA_GH_TOKEN` (your own GitHub token, with write access to the infra
-   repo) is required; without it the command names it and reads nothing else (exit 2). `MONITORING_SSH_KEY`,
+   repo) is required, and so is `INFRA_ACTIONS_REPO` (`owner/name` of this repository, whose `apply.yml` runs apply);
+   without either the command names it and reads nothing else (exit 2). `MONITORING_SSH_KEY`,
    `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` and `MONITORING_OPERATOR_READ_TOKEN` come
    from Infisical; without them the nodes or the Worker are reported "not read". None of them is ever an argument.
    `--cloudflared` is needed only when `cloudflared` is not at `/usr/local/bin/cloudflared`.
@@ -514,6 +517,8 @@ transport, pinned host keys, through Access) and the Worker's status only to rep
 | Reason | What it means and what to do |
 |---|---|
 | "Monitoring state has no agent node for that service: nothing to clear" | Wrong service name (give the service root's node name), or the service has no agent. |
+| "a run of the apply workflow is in progress or queued: run it again once none is" | An apply is running or waiting to run. Let it finish (it may settle the service, so read its rows), then repeat from step 1. |
+| "whether the apply workflow is running could not be read (...)" | The GitHub read failed: a wrong `INFRA_ACTIONS_REPO`, a token without read access to it, a rate limit or the network. Fix it and run it again. It never resets without that answer. |
 | "Monitoring state changed since it was read, or the write failed: run it again once no apply is running" | An apply (or another person) wrote the journal meanwhile, or the write's reply was lost. Repeat step 1, then run it again. |
 | "Monitoring state could not be opened ...", "the infra checkout does not load ..." or "Monitoring state or an input could not be read" | An input is wrong or missing. Fix it and run it again. |
 
