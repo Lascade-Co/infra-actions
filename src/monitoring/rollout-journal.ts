@@ -1,7 +1,6 @@
 // Internal storage only. Neither an enrollment nor a journal entry authorizes a rollout or SSH.
 import type { AgentApplyDeps, ApplyEnrollment } from "./apply-agents.js";
-import { retainedOnly, type AgentIdentity, type AgentState, type Heartbeat } from "./plan.js";
-import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
+import { retainedOnly, type AgentIdentity } from "./plan.js";
 import type { ActivationJournal, PendingActivation } from "./worker-deploy.js";
 
 export interface RolloutStorage {
@@ -23,22 +22,15 @@ type Inventory = AgentApplyDeps["inventory"];
 type Cohort = Parameters<Inventory["commitCohort"]>[0];
 type Transition = NonNullable<ApplyEnrollment["transition"]>;
 
-/** Independent observations from the trusted reconciler, never an agent or checkout. */
-export interface RecoveryProof {
+/** The evidence a person-run clearance is checked against: the node's own transport status and a fresh Worker read. */
+export interface SwitchClearance {
   node: string;
-  service: string;
-  /** Current recovery approval; never inferred from the interrupted operation. */
-  approvedSha: string;
-  /** Original approval recorded before dispatch of this exact transition. */
-  transitionSha: string;
+  /** The exact switch the evidence was read against. */
   expected: Transition;
-  previous: AgentIdentity;
-  worker: { service: string; installed: true; generation: number; activeHash: string; highWater: number; candidate: null };
-  ready: AgentState;
-  heartbeat: Heartbeat & { node: string; service: string };
-  /** Exclusive recovery probe boundary and completion time (UTC ms). */
-  after: number;
-  verifiedAt: number;
+  /** The node's own SSH status: the pair it runs, or "absent" (no agent at all). */
+  local: AgentIdentity | "absent";
+  /** The service's Worker status, read afresh. */
+  worker: { generation: number | null; activeHash: string | null; candidate: { generation: number; hash: string } | null };
 }
 
 const KEY = "rollout-v1";
@@ -494,46 +486,43 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     },
     commitCohort: c => commit(services.get(c.service)?.intent, c, false),
   };
-  // Trusted reconciler only: return durable comparison fields, never an approval or proof.
-  async function recoveryDescriptor(node: string) {
-    const owner = nodes.get(node);
-    check(owner);
-    const s = await read(owner);
-    check(s.revision === owner.revision);
-    const entry = s.agents[node], previous = entry?.deployed ?? s.prior?.[node];
-    if (s.pending || !s.committed || !s.transitionSha || !entry?.transition || !previous) return;
-    const expected = Object.freeze({ ...entry.transition, candidate: Object.freeze(entry.transition.candidate) });
-    return Object.freeze({ node, service: s.service, transitionSha: s.transitionSha, expected, previous: Object.freeze(previous) });
-  }
-
-  // Record a verified return to the prior pair, not a forward commit. No pending activation,
-  // unknown predecessor, or first-install absence can be resolved by this operation.
-  async function settleRecovery(input: RecoveryProof) {
-    const p = structuredClone(input), owner = nodes.get(p.node);
-    check(owner && owner.service === p.service && p.approvedSha === approvedSha);
-    transition(p.expected);
-    pair(p.previous);
-    const { node, service, ...heartbeat } = p.heartbeat;
-    check(node === p.node && service === p.service && p.ready?.active === true && heartbeat.authenticated === true);
-    check(number(p.after) && number(p.verifiedAt) && p.after >= p.expected.startedAt &&
-      heartbeat.at > p.after && heartbeat.at <= p.verifiedAt + MAX_CLOCK_SKEW_MS && p.verifiedAt - p.after <= 150_000);
-    await change(owner, s => {
-      const old = s.agents[node], worker = p.worker;
-      check(!s.pending && s.transitionSha === p.transitionSha && old?.transition && sameTransition(old.transition, p.expected));
-      const previous = old.deployed ?? s.prior?.[node];
-      check(previous && samePair(previous, p.previous) && heartbeat.at > (old.heartbeat?.at ?? 0));
-      check(s.committed && worker.installed === true && worker.service === s.service && worker.candidate === null &&
-        worker.highWater === old.transition.generation && worker.generation === s.committed.generation && worker.activeHash === s.committed.hash);
-      const { transition: _transition, unknown: _unknown, disabled: _disabled, ...preserved } = old;
-      // validate() also checks the exact ready and authenticated heartbeat pairs and boot.
-      s.agents[node] = { ...preserved, deployed: previous, ready: p.ready, heartbeat };
-      if (s.prior) {
-        delete s.prior[node];
-        if (!Object.keys(s.prior).length) delete s.prior;
-      }
-      if (!Object.values(s.agents).some(e => e.transition)) delete s.transitionSha;
-    });
-    owner.started.delete(node);
+  /**
+   * A person-run clearance (infra monitoring-clear-switch) of a switch the node never made: an earlier run was stopped
+   * during the node's install or upgrade, before the node switched. Never called by apply. In one CAS write (the
+   * session's revision), and only when all of it holds: the node's entry has exactly that unfinished switch and is not
+   * unknown; no other member of the service has one (a half-switched cohort is not cleared); its own status shows it on
+   * the pair the journal has (or no agent for a first install), never the candidate; the Worker has not activated that
+   * generation (none or an earlier one active). The entry returns to what it was before the switch began. A pending row
+   * of that generation is cleared with it only once the Worker withdrew the candidate and serves the row's predecessor
+   * (the deployer's own rule for a restored row), fenced like any cleared activation. The Worker is never touched.
+   */
+  async function clearSwitch(input: SwitchClearance) {
+    try {
+      const p = structuredClone(input), owner = nodes.get(p?.node);
+      check(owner);
+      transition(p.expected);
+      if (p.local !== "absent") pair(p.local);
+      const w = p.worker;
+      check(w && (w.generation === null || (Number.isSafeInteger(w.generation) && w.generation < p.expected.generation)));
+      const written = await change(owner, s => {
+        const old = s.agents[p.node];
+        if (!old?.transition || old.unknown || !sameTransition(old.transition, p.expected)) return false;
+        if (Object.entries(s.agents).some(([n, e]) => n !== p.node && e.transition)) return false;
+        if (p.local === "absent" ? !!old.deployed : !old.deployed || !samePair(old.deployed, p.local)) return false;
+        if (s.pending) {
+          const row = s.pending;
+          if (row.generation !== p.expected.generation || w.candidate !== null || w.generation !== row.previous || w.activeHash !== row.previousHash) return false;
+          s.cleared = { generation: row.generation, hash: row.hash };
+          delete s.pending;
+        }
+        const { transition: _transition, ...before } = old;
+        s.agents[p.node] = before;
+        delete s.transitionSha;
+      });
+      if (!written) return "not-cleared" as const;
+      owner.started.delete(p.node);
+      return "cleared" as const;
+    } catch { return "unknown" as const; }
   }
 
   /**
@@ -568,7 +557,7 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
 
   return {
     adoptSwitched,
-    journal, inventory, observed, committed, recoveryDescriptor, settleRecovery,
+    journal, inventory, observed, committed, clearSwitch,
     /** service -> serviceContent of its committed slot, where the journal recorded one (an opening snapshot). */
     committedContent: committedContent as ReadonlyMap<string, string>,
     /** Existing bound enrollments only. Never include roster-only nodes or send this over the wire. */
