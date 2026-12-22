@@ -567,7 +567,9 @@ class Deployment {
       });
       const wanted = { ...next, nodes };
       const deployed = active && sameContent(active, wanted);
-      const replay = slots.find((s) => (s.generation === status?.candidate?.generation || s.generation > high) && sameContent(s, wanted));
+      // Never a slot below a published tombstone (a stalled retirement): the re-add goes above it, so no slot serves under it.
+      const replay = slots.find((s) => (s.generation === status?.candidate?.generation || s.generation > high) && sameContent(s, wanted) &&
+        s.generation > (tombstone?.generation ?? 0));
       if (!deployed && rollback && !committed) { refuse("uncommitted"); continue; }
       if (deployed) {
         r.generation = active.generation;

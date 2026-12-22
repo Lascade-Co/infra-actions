@@ -840,6 +840,23 @@ describe("deployment recovery", () => {
     expect((await deploy(old())).outcome).toBe("unchanged");
   });
 
+  it("never replays an uploaded slot below a stalled retirement's tombstone: the re-add deploys above it", async () => {
+    fake.seed(old());
+    // An update uploads generation 2 and fails before its prepare.
+    fake.failure = "prepare";
+    expect((await deploy(next())).outcome).toBe("failed");
+    fake.failure = undefined;
+    expect(candidateOf(shop).map((s) => s.generation)).toEqual([1, 2]);
+    // Retired while its live writer closes out: tombstone 3 is published, the revoke never lands.
+    fake.revokeClosingOut = { [shop]: Number.POSITIVE_INFINITY };
+    expect((await deploy(retirement(3), { sleep: async (ms) => { fake.now += ms; } })).services.get(shop))
+      .toMatchObject({ state: "failed", failure: "closing-out" });
+    fake.revokeClosingOut = {};
+    // Re-added with exactly generation 2's content: a fresh generation above the tombstone, never 2 under it.
+    const readd = await deploy(next());
+    expect(readd.services.get(shop)).toMatchObject({ state: "prepared", generation: 4 });
+  });
+
   it("never prunes bindings if a revoke has not been verified", async () => {
     fake.seed(old()); fake.falseOK = "revoke";
     expect((await deploy(retirement())).outcome).toBe("failed");
