@@ -1809,7 +1809,7 @@ describe("the production applier", () => {
       });
     });
 
-    it("every node opts out while the Worker is still closing out: no node is removed until the retirement lands", async () => {
+    it("every node opts out while the Worker is still closing out: the root's removal waits and stops the run, so no node is removed until the retirement lands", async () => {
       await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
         const h = await harness(c);
         const names = [shop, W1];
@@ -1819,7 +1819,9 @@ describe("the production applier", () => {
         h.control.clock = true;
         h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
         const r = await h.planApply(sha2, head(names), head());
-        // Contained to the service: its slot still serves, so no node of it is cut off, prepared without or uninstalled.
+        // Contained to the service: its slot still serves. The root's removal (first in plan order) waits on the retirement
+        // and the run stops there, so no node is cut off, prepared without or uninstalled. (A node whose removal ran before
+        // the root's would wait on its own guard: see removal cleanup's unit test.)
         expect(r.result!.applied).toEqual([]);
         expect(r.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, "cleanup pending: the service root's removal retires the service"]]);
         expect(h.events.filter((e) => e === "worker prepare" || e.startsWith("ssh remove"))).toEqual([]);
