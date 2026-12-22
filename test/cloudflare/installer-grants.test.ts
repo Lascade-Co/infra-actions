@@ -411,23 +411,65 @@ describe("installer grants: emergency revocation", () => {
     expect(installerAccess(view, { apps: [], principalId: undefined, zoneNames: ["example.com"] }, A)).toEqual({ hold: INSTALLER_HOLDS.noPrincipal });
   });
 
-  it("marks only what a fresh, complete read right before the write still shows gone, and applies nothing when it cannot record the revocation", async () => {
+  it("marks only what a fresh, complete read right before the write still shows gone", async () => {
     const { f, state } = await attached();
     const app = live(f);
     const link = app.policies!.find((p) => p.id === POLICY)!;
     app.policies = app.policies!.filter((p) => p.id !== POLICY);
     const r = await run(f, state);
     app.policies.push(link); // back before the apply: not marked
-    expect((await r.apply()).failed).toEqual([]);
+    const res = await r.apply();
+    expect(res.failed).toEqual([]);
+    expect(res.diagnostics).toBeUndefined();
     expect(state.record(A)).toMatchObject({ revoked: false });
+  });
 
-    app.policies = app.policies.filter((p) => p.id !== POLICY);
-    const s = await run(f, state);
-    state.failPut = () => true;
+  it.each([
+    ["the state write fails", (s: MemState) => { s.failPut = () => true; }],
+    ["the state is read-only", (s: MemState) => { s.writable = false; }],
+  ] as const)("a revocation that cannot be recorded (%s) holds only that node: the rest applies, nothing attaches, a deferred error names it; the next run records it", async (_, breakState) => {
+    const { f, state } = await attached(B);
+    // A and B are attached and recorded; only A's link is removed in the dashboard (an emergency revocation).
+    live(f).policies = live(f).policies!.filter((p) => p.id !== POLICY).map((p, i) => ({ ...p, precedence: i + 1 }));
+    f.ssh[A] = ["dev@example.com"]; // a people revocation on A's own app
+    f.ssh[B] = ["dev@example.com"]; // and on another node's app
+    const r = await run(f, state);
+    expect([...r.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    expect(r.plan.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+    expect(ssh(r.ready)).toHaveLength(1);
+    expect(ssh(r.ready, SSH_B)).toHaveLength(1);
+    // The plan never attaches a revoked node; a forged attach for it is held, never sent.
+    const [people] = ssh(r.ready);
+    const forged = { ...structuredClone(people!), ids: { ...people!.ids, installerAttach: POLICY } };
+    r.ready.push(forged);
+    breakState(state);
     const writes = f.writes().length;
-    await expect(s.apply()).rejects.toThrow(REVOCATION_UNRECORDED);
-    expect(f.writes().length).toBe(writes);
-    expect(state.record(A)).toMatchObject({ revoked: false });
+    const res = await r.apply();
+    expect(res.failed).toEqual([]);
+    expect(res.applied).toEqual(expect.arrayContaining([people, ssh(r.ready, SSH_B)[0]]));
+    expect(res.skipped).toContainEqual({ op: forged, reason: `held: ${REVOCATION_UNRECORDED}` });
+    expect(res.diagnostics).toEqual([expect.objectContaining({ level: "error", deferred: true, code: "cloudflare-revocation-unrecorded", droplet: A,
+      message: `${A}: ${REVOCATION_UNRECORDED}` })]);
+    expect(f.writes().length).toBeGreaterThan(writes);
+    for (const host of [SSH_A, SSH_B]) {
+      const policies = JSON.stringify(live(f, host).policies);
+      expect(policies).toContain("dev@example.com");
+      expect(policies).not.toContain("admin@example.com");
+    }
+    expect(linked(f)).toBe(false);
+    expect(linked(f, SSH_B)).toBe(true);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+
+    // The next run, with writable state, re-detects the revocation before any attach and records it.
+    state.failPut = undefined;
+    state.writable = true;
+    const next = await run(f, state);
+    expect([...next.observed.installer!.view!.newlyRevoked.keys()]).toEqual([A]);
+    const done = await next.apply();
+    expect(done.failed).toEqual([]);
+    expect(done.diagnostics).toBeUndefined();
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: true });
+    expect(linked(f)).toBe(false);
   });
 
   it("apply's own detach (a detaching record) is never an emergency revocation; removal completes by deleting the record, and a re-opt-in attaches afresh", async () => {

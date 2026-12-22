@@ -189,22 +189,25 @@ export function createReadInstaller(
   };
 }
 
-/** Op-free apply failure: an emergency revocation found by the plan could not be recorded. Nothing is applied. */
-export const REVOCATION_UNRECORDED = "an emergency revocation of installer access could not be recorded in Monitoring state; nothing was applied";
+/** The deferred error of a node whose emergency revocation could not be recorded: only that node is held. */
+export const REVOCATION_UNRECORDED = "emergency revocation of installer access not yet recorded in Monitoring state; recorded on the next run";
+export const REVOCATION_UNRECORDED_CODE = "cloudflare-revocation-unrecorded";
 
 /**
  * Marks each attachment the plan found gone as revoked, in one transaction, before any other write. The apps are
  * read again, completely, right before: only a record that is unchanged and whose attachment is still gone is marked.
+ * Returns the nodes it could not record (every one of them when the read or the transaction fails); never throws.
  */
-async function recordRevocations(cf: CfClient, state: StateBranch | undefined, seen: ReadonlyMap<string, InstallerRecord>): Promise<void> {
+async function recordRevocations(cf: CfClient, state: StateBranch | undefined, seen: ReadonlyMap<string, InstallerRecord>): Promise<ReadonlySet<string>> {
   try {
     if (!state?.writable) throw new Error("no writable Monitoring state");
     const apps = await cf.listAccessApps();
     await state.transaction(async (tx) => {
       for (const r of seen.values()) if (attachmentGone(r, apps)) await putRevokedRecord(tx, r);
     });
+    return new Set();
   } catch {
-    throw new Error(REVOCATION_UNRECORDED);
+    return new Set(seen.keys());
   }
 }
 
@@ -313,7 +316,8 @@ export interface CloudflareProviderDeps {
  *
  * With installer deps, observe also reads the installer inventory (only when monitoring is on), and apply
  * first records the emergency revocations the plan found, then checks every protected write against a fresh
- * trusted row, and records each attachment it makes right after Cloudflare confirms it.
+ * trusted row, and records each attachment it makes right after Cloudflare confirms it. A revocation it cannot
+ * record holds only its node and is a deferred error (ApplyResult.diagnostics): the rest of the apply proceeds.
  */
 export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProviderDeps = {}): Provider<CloudflareObserved> {
   const { results, installer } = deps;
@@ -337,11 +341,21 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
       else {
         const cf = cloudflareClient(ctx);
         const state = await installer.state().catch(() => undefined);
-        if (view.newlyRevoked.size) await recordRevocations(cf, state, view.newlyRevoked);
+        // Q1: a revocation that cannot be recorded holds only its node. None of its installer link or record writes
+        // is made (the plan treats it as revoked already, so none attaches); every other op, people and group
+        // changes on its app included, applies. The next run finds the revocation again and records it.
+        const unrecorded = view.newlyRevoked.size ? await recordRevocations(cf, state, view.newlyRevoked) : new Set<string>();
+        const heldOp = (op: PlanOp) => !!op.droplet && unrecorded.has(op.droplet) && op.ids?.["installerAttach"] !== undefined;
         const read = createReadInstaller(state, cf, { principalId: principalOf(ctx), zoneNames: observed.zones.map((z) => z.name), droplets: planned.droplets });
         const record = state?.writable ? (auth: { node: string; appId: string; policyId: string; principalId: string }) =>
-          state.transaction((tx) => putAttachedRecord(tx, auth)) : undefined;
-        result = await applyOps(cf, ops, read, { ...(record ? { record } : {}) });
+          unrecorded.has(auth.node) ? Promise.reject(new Error(REVOCATION_UNRECORDED)) : state.transaction((tx) => putAttachedRecord(tx, auth)) : undefined;
+        result = await applyOps(cf, ops.filter((op) => !heldOp(op)), read, { ...(record ? { record } : {}) });
+        result.skipped.push(...ops.filter(heldOp).map((op) => ({ op, reason: `held: ${REVOCATION_UNRECORDED}` })));
+        if (unrecorded.size) {
+          const sourceOf = new Map(planned.droplets.map((d) => [d.name, d.source]));
+          result.diagnostics = [...unrecorded].sort().map((node): Diagnostic => ({ level: "error", deferred: true, code: REVOCATION_UNRECORDED_CODE,
+            droplet: node, ...(sourceOf.has(node) ? { file: sourceOf.get(node)! } : {}), message: `${node}: ${REVOCATION_UNRECORDED}` }));
+        }
       }
       if (!result.failed.length) results?.publishCloudflare(observed.zones);
       return result;
