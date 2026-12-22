@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AccessApp, AccessPolicy } from "../../src/cloudflare/types.js";
 import { SSH_LIST_POLICY } from "../../src/cloudflare/bodies.js";
-import { sshHost } from "../../src/cloudflare/installer-inventory.js";
+import { InstallerReadShare, sshHost } from "../../src/cloudflare/installer-inventory.js";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,7 @@ import type { InfraConfig } from "../../src/core/model.js";
 import type { Remote, RemoteStatus } from "../../src/monitoring/installer.js";
 import { canonicalJson, configHash } from "../../src/monitoring/canonical.js";
 import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from "../../src/monitoring/credentials.js";
-import { installerFile, type InstallerRecord } from "../../src/monitoring/installer-records.js";
+import { installerFile, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import {
   APPLIER_HELD, bumpBeforeRetire, committedReceipts, createProductionMonitoringDeps, freshInstallerAccess, MONITORING_ENV, removalCleanup, removalStorage,
   WORKER_BUNDLE_INPUT, type ApplierSeams,
@@ -1766,20 +1766,29 @@ describe("the production applier", () => {
     });
 
     it("the applier reads installer access afresh: a link removed between the plan and the apply holds every change, before any write", async () => {
-      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
-        const h = await harness(c);
-        const files = structuredClone([...h.state.files]);
-        const r = await h.planApply(sha, head(), head([shop, W1]), { between: () => {
-          // An emergency revocation in the dashboard after the plan: W1's link is gone.
-          const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
-          app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
-        } });
-        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "create"]]);
-        expect(r.result).toEqual({ module: "monitoring", applied: [], failed: [], skipped: r.ready.map((op) => ({ op, reason: APPLIER_HELD.ops })) });
-        expect(h.given()).toBeUndefined();
-        expect(h.events).toEqual([]);
-        expect([...h.state.files]).toEqual(files);
-      });
+      // With and without the plan round's shared installer read: the applier never uses the share (it reads anew).
+      for (const shared of [false, true]) {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const files = structuredClone([...h.state.files]);
+          const installerReads = new InstallerReadShare();
+          if (shared) {
+            // What the Cloudflare provider's observe publishes for this round: the read before the revocation.
+            const { records } = await readInstallerRecords(h.state);
+            installerReads.publish({ records, apps: structuredClone(h.cfApps), policies: [installerPolicy()] });
+          }
+          const r = await h.planApply(sha, head(), head([shop, W1]), { seams: shared ? { installerReads } : {}, between: () => {
+            // An emergency revocation in the dashboard after the plan: W1's link is gone.
+            const app = h.cfApps.find((a) => a.id === `app-${label(W1)}`)!;
+            app.policies = app.policies!.filter((p) => p.id !== POLICY_ID);
+          } });
+          expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "create"]]);
+          expect(r.result).toEqual({ module: "monitoring", applied: [], failed: [], skipped: r.ready.map((op) => ({ op, reason: APPLIER_HELD.ops })) });
+          expect(h.given()).toBeUndefined();
+          expect(h.events).toEqual([]);
+          expect([...h.state.files]).toEqual(files);
+        });
+      }
     });
 
     it("a first install with no grant yet: the apply that attaches it installs nothing, and the next apply installs", async () => {
