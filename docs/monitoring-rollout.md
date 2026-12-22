@@ -301,8 +301,11 @@ If the service is held, a report row names the hold instead. Apply's main Worker
 above the serving slot (an unchanged config), or deploys the service afresh above it (a changed one). The Worker then
 withdraws its close-out, and the still-serving writer goes on evaluating the service. Apply reads the Worker back (a
 served slot, no tombstone above it) and clears the mark; the row is applied only then. If the retirement had landed
-after all, apply records it first and deploys the service again in the same run. A failed row reads "not withdrawn:
-<why>; the next apply withdraws it again from the journal's mark".
+after all, apply records it first and deploys the service again in the same run. A Worker change to the service in the
+same commit shows in the same row ("...; with it, deploy the reviewed Worker change: ..."), and that row is applied only
+once both have landed. A row whose activation is left pending fails with "activation pending"; the next apply resumes
+the activation, and once the Worker serves the new slot with no tombstone above it, clears the mark. A failed row reads
+"not withdrawn: <why>; the next apply withdraws it again from the journal's mark".
 
 This holds for an edge-only service. A service with agent nodes cannot be withdrawn this way once its nodes' removals
 have begun (their counters are bumped and the root's cleanup has started). Opting those nodes in again then holds the

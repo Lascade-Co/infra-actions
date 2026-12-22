@@ -1203,7 +1203,10 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     const committed = new Map([[shop, "a".repeat(64)]]), retiring = new Map([[shop, 7]]);
     // Unchanged from base to head (the revert's own apply never ran): the mark alone plans it.
     expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed, retiring }).worker).toEqual(new Map([[shop, DUE.withdraw]]));
-    expect(dueWork({ intent: intent(), base: off, head: edge, pending: [], committed, retiring }).worker).toEqual(new Map([[shop, DUE.withdraw]]));
+    // A config change in the same commit shows with it, never hidden behind the withdrawal.
+    expect(dueWork({ intent: intent(), base: off, head: edge, pending: [], committed, retiring }).worker)
+      .toEqual(new Map([[shop, DUE.withdrawWith(DUE.worker)]]));
+    expect(DUE.withdrawWith(DUE.worker)).toBe(`${DUE.withdraw}; with it, ${DUE.worker}`);
     // No mark: nothing; gone from head: it retires (the mark is a resumed retirement's).
     expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed }).worker).toEqual(new Map());
     expect(dueWork({ intent: intent(), base: edge, head: off, pending: [], committed, retiring }).worker).toEqual(new Map([[shop, DUE.retire]]));

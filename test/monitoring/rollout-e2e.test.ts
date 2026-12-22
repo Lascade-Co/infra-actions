@@ -22,7 +22,7 @@ import {
   CLEAR_SETUP, runSwitchClearance, WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
-import { createMonitoringProvider, NOT_DUE, notConfigured, RESTORED, RETIRE_FAILED } from "../../src/monitoring/index.js";
+import { createMonitoringProvider, NOT_DUE, notConfigured, RESTORED, RETIRE_FAILED, WITHDRAW_FAILED } from "../../src/monitoring/index.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
@@ -2376,6 +2376,39 @@ describe("the production applier", () => {
           expect((await journalOf(h))!.retiring).toBeUndefined();
           expect(await journalOf(h)).toMatchObject({ committed: { generation: 1 } });
           expect(triggers((await h.planApply(sha4, edgeOnly(), edgeOnly(), { mode: "check" })).plan.ops)).toEqual([]);
+          expect(h.unexpected).toEqual([]);
+        });
+      });
+
+      it("a stalled retirement wanted again with a changed config: one row names both, and is applied only once both landed", async () => {
+        await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+          const h = await harness(c);
+          const high = await deployed(h, c);
+          h.control.clock = true;
+          h.control.revokeClosingOut = Number.POSITIVE_INFINITY;
+          expect((await h.planApply(sha2, gone(), edgeOnly())).result!.failed.map((f) => f.op.key)).toEqual([shop]);
+          h.control.revokeClosingOut = 0;
+          const sha4 = "4".repeat(40);
+          // Its activation is lost: the withdrawal is not reported done while that activation is pending.
+          h.control.dropActivate = true;
+          const lost = await h.planApply(sha4, edgeOnly(7), edgeOnly());
+          h.control.dropActivate = false;
+          expect(triggers(lost.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.withdrawWith(DUE.worker)]]);
+          expect(lost.result!.applied).toEqual([]);
+          expect(lost.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[shop, WITHDRAW_FAILED("activation pending: still " +
+            "unresolved after this run; see the runbook's \"If an agent rollout stops midway\"")]]);
+          expect(await journalOf(h)).toMatchObject({ pending: { generation: high + 2 }, retiring: { generation: high + 1 } });
+          // The next apply resumes the activation, and the withdrawal with it.
+          const r = await h.planApply(sha4, edgeOnly(7), edgeOnly());
+          expect(r.result!.failed).toEqual([]);
+          expect(r.result!.applied.map((op) => op.key)).toEqual([shop]);
+          expect(await c.status(shop)).toMatchObject({ generation: high + 2, candidate: null });
+          expect(h.serving().config.services.map((x) => x.generation)).toContain(high + 2);
+          expect(h.serving().config.tombstones.filter((t) => t.generation > high + 2)).toEqual([]);
+          const j = (await journalOf(h))!;
+          expect(j.retiring).toBeUndefined();
+          expect(j.pending).toBeUndefined();
+          expect(j.committed).toMatchObject({ generation: high + 2 });
           expect(h.unexpected).toEqual([]);
         });
       });

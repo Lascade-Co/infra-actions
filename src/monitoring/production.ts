@@ -502,9 +502,6 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // Worker alone). A held node of the service (its root, or a node in a slot of it) leaves it as it is, saying so.
     const retireRows = new Set(run.ops.flatMap((op) => (op.kind === "monitoring-worker" && op.reason === DUE.retire &&
       still.worker.get(op.key) === DUE.retire ? [op.key] : [])));
-    // The planned withdrawals still due: a service head publishes again over a stalled retirement (the journal's mark).
-    const withdrawRows = new Set(run.ops.flatMap((op) => (op.kind === "monitoring-worker" && op.reason === DUE.withdraw &&
-      still.worker.get(op.key) === DUE.withdraw ? [op.key] : [])));
     const absentOnly = (node: string) => inputs.holdOut.has(node) && !holds.has(node) && !intent.holds.has(node) &&
       desired.droplets.find((d) => d.name === node)?.frozen !== true;
     const retireHold = new Set([...holdOut].filter((node) => !absentOnly(node)));
@@ -615,14 +612,16 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     });
     const first = await resume(serving);
     const notes = first.notes;
+    // Per marked service head publishes again: WITHDRAWN_NOTE, or why its withdrawal was not verified.
+    const withdrawals = new Map<string, string>();
+    const wantedAgain = [...session.retiring.keys()].filter((svc) => config.services.some((x) => x.service === svc)).sort(byCodePoint);
     // A stalled retirement of a service head publishes again whose revoke did land after all: record it first (its
-    // receipt and mark dropped), so the main pass deploys the service afresh above its tombstone.
-    const wantedAgain = [...session.retiring.keys()].filter((svc) => config.services.some((x) => x.service === svc) &&
-      !intent.heldServices.has(svc)).sort(byCodePoint);
+    // receipt and mark dropped), so the main pass deploys the service afresh above its tombstone. Not while it is held:
+    // the main pass would not deploy it.
     for (const service of wantedAgain) {
-      if (!serving || serving.config.services.some((x) => x.service === service)) continue;
+      if (intent.heldServices.has(service) || !serving || serving.config.services.some((x) => x.service === service)) continue;
       const note = await recordRetirement({ service, serving, status: operatorStatus(operator), record: (input) => session.recordRetired(input) });
-      if (note !== RETIRED_NOTE && withdrawRows.has(service)) notes.set(service, `its retirement landed, but ${note}`);
+      if (note !== RETIRED_NOTE) withdrawals.set(service, `its retirement landed, but ${note}`);
     }
     // Receipts read afresh: a row settled above is committed now.
     const receipts = await committedReceipts(s).catch(() => session.committed);
@@ -676,13 +675,14 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
 
     // Each stalled retirement of a service head publishes again: read back from the Worker (the service serves a slot
     // with no tombstone above it: the main pass stopped publishing it, or deployed the service afresh above it), then
-    // the journal's mark is cleared. A planned withdrawal row is reported from this note.
+    // the journal's mark is cleared. A planned withdrawal row is reported from this note. Read-only on the Worker, so
+    // also for a held service (say one whose pending activation this run resumed, and with it the withdrawal).
     if (wantedAgain.length) {
       const current = await uploader.serving().catch(() => undefined);
       for (const service of wantedAgain) {
         const note = await recordWithdrawal({ service, generation: session.retiring.get(service)!, serving: current,
           status: operatorStatus(operator), clear: (input) => session.clearRetiring(input) });
-        if (withdrawRows.has(service) && !notes.has(service)) notes.set(service, note);
+        if (!withdrawals.has(service)) withdrawals.set(service, note);
       }
     }
     const withdrawing = new Set(wantedAgain);
@@ -712,7 +712,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         installer: { state: s, cf, principalId, zoneNames }, now, sleep: ctx.sleep }),
     };
     return { deps, remote, triggers: { due, held: heldTriggers, after },
-      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services, notes },
+      pass: { outcome: worker.outcome, ...(worker.reason ? { reason: worker.reason } : {}), services: worker.services, notes, withdrawals },
       ...(skip.size ? { skip } : {}) };
   }
 
@@ -832,6 +832,8 @@ export const DUE = {
   retireHeld: (cause: string) => `held: ${cause}: would ${RETIRE_DUE} (head no longer publishes it) once the hold clears`,
   withdraw: `${WITHDRAW_DUE}: head publishes it again, but the journal shows its retirement never landed (its tombstone may still ` +
     "be published above the serving slot, its live writer closing out); the Worker pass stops publishing it and reads it back",
+  /** A withdrawal and a reviewed Worker change of the same service in one commit: one row names both causes. */
+  withdrawWith: (change: string) => `${DUE.withdraw}; with it, ${change}`,
   withdrawHeld: (cause: string) => `held: ${cause}: would ${WITHDRAW_DUE} (head publishes it again) once the hold clears`,
   forget: "forget the retained-data marker: the instance it was kept on is gone",
   cancel: "cancel the pending removal: the node is opted in again",
@@ -891,10 +893,6 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
       else if (withdraws) held.set(service, DUE.withdrawHeld(cause));
       continue;
     }
-    if (withdraws) {
-      worker.set(service, DUE.withdraw);
-      continue;
-    }
     const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
     // A service gone from head whose journal still holds a committed receipt (the Worker serves it) and no live
     // enrollment: the Worker pass retires it (an edge-only service, or one whose agents' removals all finished). A
@@ -903,15 +901,19 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
       if (retires) worker.set(service, DUE.retire);
       continue;
     }
-    if (o.base && key(b) !== key(a)) worker.set(service, DUE.worker);
-    else if (a && !a.agents && !o.committed.has(service)) worker.set(service, DUE.first);
+    let change: string | undefined;
+    if (o.base && key(b) !== key(a)) change = DUE.worker;
+    else if (a && !a.agents && !o.committed.has(service)) change = DUE.first;
     // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
     // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
     else if (o.base && a && !a.agents && o.content?.has(service)) {
       const want = desiredEdgeContent(service, a.nodes as EffectiveNode[]);
       // Only a service head publishes: one it does not (say set to off) is not compared, so it never triggers forever.
-      if (want !== undefined && want !== o.content.get(service)) worker.set(service, DUE.differs);
+      if (want !== undefined && want !== o.content.get(service)) change = DUE.differs;
     }
+    // A withdrawal first, naming any Worker change of the same commit with it.
+    if (withdraws) worker.set(service, change ? DUE.withdrawWith(change) : DUE.withdraw);
+    else if (change) worker.set(service, change);
   }
   const records = new Map<string, AgentDue["records"] extends ReadonlyMap<string, infer V> ? V : never>();
   const plan = intent.approvedPlan, changed = new Set(intent.ops.map((op) => op.key));

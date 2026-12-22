@@ -81,7 +81,9 @@ export interface BuiltApplier {
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
   pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string }>;
     /** Per pending service: "settled" (its landed activation was recorded) or why it was not. */
-    notes?: ReadonlyMap<string, string> };
+    notes?: ReadonlyMap<string, string>;
+    /** Per service head publishes again over a stalled retirement: "withdrawn" (read back, its mark cleared) or why not. */
+    withdrawals?: ReadonlyMap<string, string> };
 }
 
 /** Observed agent state plus the reason this run holds every row. Per-node holds are AgentObserved.holds:
@@ -184,10 +186,18 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
       if (note === RETIRED_NOTE && after.committed && !after.committed.has(op.key) && !after.pending.has(op.key)) out.applied.push(op);
       else out.failed.push({ op, error: RETIRE_FAILED(note === RETIRED_NOTE ? "the journal does not show it recorded" : note ?? "the Worker pass did not retire it") });
     } else if (op.kind === "monitoring-worker" && op.reason.startsWith(WITHDRAW_DUE)) {
-      // Done only on the Worker's readback of the withdrawal (the pass's note) and the journal's mark, read back, gone.
-      const note = built.pass?.notes?.get(op.key);
-      if (note === WITHDRAWN_NOTE && after.retiring && !after.retiring.has(op.key)) out.applied.push(op);
-      else out.failed.push({ op, error: WITHDRAW_FAILED(note === WITHDRAWN_NOTE ? "the journal does not show it cleared" : note ?? "the Worker pass did not withdraw it") });
+      // Done only on the Worker's readback of the withdrawal, the journal's mark read back gone, no activation of the
+      // service left pending, and any Worker change of the same commit (named in the row) landed too.
+      const note = built.pass?.withdrawals?.get(op.key);
+      const change = op.reason.includes("; with it, ") ? workerOutcome(op.key, built.pass, after.pending, after.switched) : "done";
+      const why = after.pending.has(op.key) ? `activation pending: still unresolved after this run; see the runbook's "If an agent rollout stops midway"`
+        : note !== WITHDRAWN_NOTE ? note ?? "the Worker pass did not withdraw it"
+        : !after.retiring || after.retiring.has(op.key) ? "the journal does not show it cleared"
+        // Nothing to deploy (a revert: the serving slot is already head's) counts as landed.
+        : change !== "done" && !("held" in change && change.held === NO_OP)
+          ? `its Worker change did not land (${"error" in change ? change.error : change.held})` : undefined;
+      if (why === undefined) out.applied.push(op);
+      else out.failed.push({ op, error: WITHDRAW_FAILED(why) });
     } else if (op.kind === "monitoring-worker") {
       // A resume trigger is judged by the journal (its row settled, its switch adopted and settled); any other by what
       // the pass did for its service.
