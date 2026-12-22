@@ -8,6 +8,7 @@ import {
   encodeWorkerBindings, isWorkerBindingName, WORKER_FIXED_SECRETS, WORKER_PAGING_SECRETS, WORKER_RESERVED_BINDINGS,
 } from "./worker-bindings.js";
 import { trust, type WorkerConfigV1 } from "./worker-contract.js";
+import { createPropagation, type Propagation } from "./worker-propagation.js";
 import type { ServingWorker, WorkerUpload, WorkerUploader } from "./worker-deploy.js";
 
 const WORKER = "monitoring-worker";
@@ -44,6 +45,8 @@ export interface WorkerUploaderDeps {
   };
   /** The exact trusted bundle's own deployment validator. */
   preflight(bindings: Record<string, string>): boolean;
+  /** The run's window for answers from before a promotion, shared with the deployer. Default: its own, on real time. */
+  propagation?: Propagation;
 }
 
 type Failure = "configuration" | "version" | "upload" | "upload-uncertain" | "journal" | "promotion";
@@ -105,6 +108,7 @@ interface CheckedVersion { version: ServingWorker; inherited: string[]; commitme
 
 export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
   const { mode, accountId, namespaceId, apiToken, fetch, journal, preflight } = deps;
+  const propagation = deps.propagation ?? createPropagation();
   const bundle = { ...deps.bundle }, operators = { ...deps.operatorDigests };
   if (mode !== "apply" || !matches(accountId, ID) || !matches(namespaceId, ID) || !matches(apiToken, /^[A-Za-z0-9._~-]{16,512}$/) ||
       !matches(operators.read, DIGEST) || !matches(operators.write, DIGEST) || operators.read === operators.write ||
@@ -293,11 +297,21 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
       let confirmed = false;
       uncertain.add(id);
       try {
-        const body = JSON.stringify({ strategy: "percentage", versions: [{ percentage: 100, version_id: id }] });
+        // Immediate: by default an active Durable Object keeps its old code for up to 300 s, and refuses the commands of
+        // the version just promoted. The strategy belongs to this one deployment, so every one (a rollback too) sends it.
+        const body = JSON.stringify({ strategy: "percentage", versions: [{ percentage: 100, version_id: id }],
+          code_update_strategy: { mode: "immediate" } });
+        propagation.open();
         const result = await request(`${script}/deployments`, body);
         confirmed = result.strategy === "percentage" && allocation(result.versions) === id;
       } catch { /* Still perform the read-back below. */ }
-      const actual = await activeId();
+      // The list can lag the POST: the predecessor (or a failed read) is read again within the window, only when the
+      // POST itself was confirmed. Any third version is a real disagreement.
+      const actual = confirmed ? await propagation.settled(async () => {
+        const active = await activeId();
+        check(active !== expected);
+        return active;
+      }) : await activeId();
       check(confirmed && actual === id);
       uncertain.delete(id);
     } catch {

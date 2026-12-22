@@ -50,6 +50,7 @@ import {
   type WorkerUploader,
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
+import { createPropagation } from "./worker-propagation.js";
 import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
@@ -526,6 +527,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       otlpToken: value("MONITORING_OTLP_TOKEN"), coordinatorOrigin: origin, otlpOrigin: i.otlpOrigin,
       credentialGenerations: new Map([...credentialGenerations].filter(([node]) => !holdOut.has(node))) });
 
+    // One window for the whole run: opened by each promotion, so a run that promotes nothing never waits.
+    const propagation = createPropagation(now, ctx.sleep);
     let uploader = seams.uploader;
     if (!uploader) {
       // Read only here, on an approved apply with every other input: no other run reads it. apply.yml builds it (the
@@ -535,7 +538,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       try {
         uploader = bundle && createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
           apiToken: value("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
-          journal: versionJournal(s), preflight: workerPreflight });
+          journal: versionJournal(s), preflight: workerPreflight, propagation });
       } catch { /* held below */ }
       if (!uploader) return hold(APPLIER_HELD.uploader);
     }
@@ -596,7 +599,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const fence = activationFence(session.journal);
     const deployDeps: Omit<DeployDeps, "committed" | "holdOut"> = { mode: "apply", journal: session.journal, pinnedOrigin: origin,
       operator: { origin, readToken, writeToken, fetch: ctx.fetch }, uploader, credentials: store, preflight: workerPreflight,
-      approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep };
+      approval: { sha: approvedSha, head: mainHead }, declaredHostnames: inputs.declaredHostnames, now, sleep: ctx.sleep, propagation };
     const resumable = (why: string | undefined) => why === ACTIVATION_PENDING || why === SWITCH_UNJOURNALED;
     // The deployer's hold-out, minus a node held only because its service's activation is pending or its switch unjournaled (the intent gives that
     // reason only to a node in the full installer scope, and never over another): the pass may resend that activation
