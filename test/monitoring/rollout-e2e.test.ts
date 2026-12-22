@@ -1348,6 +1348,8 @@ describe("the production applier", () => {
     };
     const events: string[] = [], unexpected: string[] = [], github: string[] = [];
     const forbid = (what: string) => async (): Promise<never> => { unexpected.push(what); throw new Error(what); };
+    /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
+    const control = { closingOut: false, clock: false };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1422,7 +1424,15 @@ describe("the production applier", () => {
         return new Response(JSON.stringify({ object: { sha: main } }), { status: 200, headers: { "content-type": "application/json" } });
       }
       if (!url.startsWith("https://monitor.example.test/")) return forbid(`unexpected fetch ${new URL(url).host}`)();
-      if (init?.method && init.method !== "GET") events.push(`worker ${JSON.parse(String(init.body)).action}`);
+      if (init?.method && init.method !== "GET") {
+        const action = JSON.parse(String(init.body)).action;
+        // The Worker's live writer is closing out its incidents (the runbook's Rollback step 1): it holds the activation.
+        if (action === "activate" && control.closingOut) {
+          events.push("worker activate (closing out)");
+          return new Response(JSON.stringify({ ok: false, reason: "closing-out" }), { status: 409, headers: { "content-type": "application/json" } });
+        }
+        events.push(`worker ${action}`);
+      }
       return c.mf.dispatchFetch(url, init);
     };
     /** One apply run: the engine's context for the approved head and base, the deps, and applier(). */
@@ -1470,7 +1480,10 @@ describe("the production applier", () => {
       const results = new RunResults();
       results.publishOneUptime(new Map());
       results.publishCloudflare(zones);
-      const sleep = async () => { for (const node of running.keys()) expect((await beat(node)).status).toBe(200); };
+      const sleep = async (ms: number) => {
+        if (control.clock) now += ms;
+        for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
+      };
       const review = base ? previewMonitoring(base, infra) : undefined;
       const ctx: RunContext = { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep,
         ...(review ? { monitoringReview: () => review } : {}),
@@ -1486,7 +1499,7 @@ describe("the production applier", () => {
       const result = mode === "apply" && ready.length ? await provider.apply(ready, observed) : undefined;
       return { plan, ready, observed, result, deps, provider };
     }
-    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps };
+    return { state, events, unexpected, github, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control };
   }
 
   it("holds every install when the pinned release manifest lists two architectures: no change, no write", async () => {
@@ -1986,6 +1999,41 @@ describe("the production applier", () => {
         for (const n of names) expect(j.agents[n]).toMatchObject({ deployed: { version: "1.2.3" }, ready: { active: true }, heartbeat: { authenticated: true } });
         for (const n of names) expect(j.agents[n]!.transition).toBeUndefined();
         // Green from here: nothing held, nothing to do.
+        const after = await h.planApply(sha2, head(), head(), { mode: "check" });
+        expect(triggers(after.plan.ops)).toEqual([]);
+        expect(held(after.plan.ops)).toEqual([]);
+        expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("the Rollback step 1 path: a cohort activation the Worker held while closing out is resent and settled by a later commit's apply", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const names = [shop, W1];
+        h.control.closingOut = true;
+        h.control.clock = true;
+        // The cohort switched, then the Worker held its activation past the bounded wait: the proofs are journaled.
+        const stopped = await h.planApply(sha, head(), head(names));
+        expect(stopped.result!.failed.map((f) => [f.op.kind, f.op.key])).toEqual(names.map((n) => ["agent-installation", n]));
+        expect(h.events).toContain("worker activate (closing out)");
+        const row = (await journalOf(h))!;
+        expect(row.pending).toMatchObject({ generation: 1, approvedSha: sha, closeOutProofs: expect.any(Object) });
+        // main moves on; the live writer has closed out. The later commit's apply resends the very same activation
+        // (it desires that exact slot), then settles the cohort on the Worker's readback and its agents' heartbeats.
+        h.control.closingOut = false;
+        h.events.length = 0;
+        const later = await h.planApply(sha2, head(), head());
+        expect(triggers(later.plan.ops)).toEqual([["monitoring-worker", shop, "update", DUE.pending(1)]]);
+        expect(heldFor(later.plan.ops)).toEqual(names.map((n) => [n, expect.stringContaining(`held: ${ACTIVATION_PENDING}`)]));
+        expect(later.result!.failed).toEqual([]);
+        expect(later.result!.applied.map((op) => [op.kind, op.key])).toEqual([["monitoring-worker", shop]]);
+        expect(h.events.filter((e) => e.startsWith("worker activate"))).toEqual(["worker activate"]);
+        expect(h.events.filter((e) => e.startsWith("ssh") || e === "worker prepare" || e === "worker restore")).toEqual([]);
+        const j = (await journalOf(h))!;
+        expect(j.pending).toBeUndefined();
+        expect(j).toMatchObject({ committed: { generation: 1, approvedSha: sha } });
+        for (const n of names) expect(j.agents[n]).toMatchObject({ ready: { active: true }, heartbeat: { authenticated: true } });
+        for (const n of names) expect(j.agents[n]!.transition).toBeUndefined();
         const after = await h.planApply(sha2, head(), head(), { mode: "check" });
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
