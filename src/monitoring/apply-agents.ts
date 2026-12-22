@@ -548,7 +548,11 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       // Persist independent opt-outs before a denied re-enrollment can stop this reconciliation.
       for (const node of removals) {
         const e = inventory.get(node)!;
-        if (!e.tombstone) await save(node, { ...e, tombstone: true });
+        // An opt-out ends a person's reset for that node: the reinstall marker goes with it.
+        if (!e.tombstone) {
+          const { reinstall: _, ...kept } = e;
+          await save(node, { ...kept, tombstone: true });
+        }
       }
       for (const node of approved.wanted) {
         const e = inventory.get(node);

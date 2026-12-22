@@ -1352,7 +1352,7 @@ describe("the production applier", () => {
     /** closingOut: the Worker answers every activation 409 closing-out. clock: a wait lets its time pass. */
     /** dead: the runner was cancelled: every later Worker call, SSH call and state write of that run fails. */
     const control = { closingOut: false as boolean | string, clock: false, dropActivate: false, dead: false, failUpload: false, cancelInstallOf: "", failInstallOf: "",
-      onStatus: undefined as (() => void) | undefined };
+      onStatus: undefined as (() => void) | undefined, silent: "", beatOthers: false };
     const state = new MemState();
     await state.transaction(async (tx) => {
       await tx.put(BOOTSTRAP_FILE, { v: 1, scriptName: "monitoring-worker", namespaceId: "a".repeat(32),
@@ -1424,6 +1424,8 @@ describe("the production applier", () => {
         const reply = { ok: true, current } as const;
         switched.set(reply, { switchedAt: now });
         expect((await beat(node)).status).toBe(200);
+        // Every other running agent keeps beating meanwhile, as a real one does on its interval.
+        if (control.beatOthers) for (const other of running.keys()) if (other !== node) expect((await beat(other)).status).toBe(200);
         return reply;
       } } as unknown as SshRemote;
     };
@@ -1498,7 +1500,11 @@ describe("the production applier", () => {
       results.publishCloudflare(zones);
       const sleep = async (ms: number) => {
         if (control.clock) now += ms;
-        for (const node of running.keys()) expect((await beat(node)).status).toBe(200);
+        // A node being removed may still run an agent whose stale beats the Worker may no longer take: not asserted.
+        for (const node of running.keys()) {
+          const status = (await beat(node)).status;
+          if (node !== control.silent) expect(status).toBe(200);
+        }
       };
       const review = base ? previewMonitoring(base, infra) : undefined;
       const ctx: RunContext = { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep,
@@ -2461,6 +2467,49 @@ describe("the production applier", () => {
         expect(triggers(after.plan.ops)).toEqual([]);
         expect(held(after.plan.ops)).toEqual([]);
         expect(h.unexpected).toEqual([]);
+      });
+    });
+
+    it("a node opted out after a reset and before its reinstall is removed by the next apply, which reinstalls the rest", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
+        expect(await h.clear(shop)).toMatchObject({ outcome: "cleared", nodes: 2 });
+        h.events.length = 0;
+        h.control.beatOthers = true;
+        const r = await h.planApply(sha2, head([W1]), head());
+        expect(changeRows(r.plan.ops)).toEqual([[shop, "create"], [W1, "delete"]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${shop}`, `ssh remove ${W1}`]));
+        expect(h.running.has(W1)).toBe(false);
+        expect(h.unexpected).toEqual([]);
+        const j = (await journalOf(h))!;
+        expect(j.agents[W1]).not.toHaveProperty("reinstall");
+        expect(j.agents[shop]).toMatchObject({ credentialGeneration: 1, deployed: expect.anything() });
+        expect(j.agents[shop]).not.toHaveProperty("reinstall");
+      });
+    });
+
+    it("keeps a pending activation when the Worker was not read: apply holds it until the reset is run again with the Worker read", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await harness(c);
+        const infra = await stuck["an upgrade whose activation landed and was never journaled (the Worker serves it)"]!.make(h, c);
+        const row = (await journalOf(h))!.pending;
+        expect(await h.clear(shop, infra, { MONITORING_OPERATOR_READ_TOKEN: "not-the-read-token" }))
+          .toMatchObject({ outcome: "cleared", nodes: 1, pending: "kept", observed: expect.stringContaining("Worker status not read") });
+        expect((await journalOf(h))!.pending).toEqual(row);
+        // An apply meanwhile neither installs nor writes the Worker: the service stays held on the kept row.
+        h.events.length = 0;
+        const held = await h.planApply("f".repeat(40), infra, infra);
+        expect(held.result!.failed.map((f) => f.error)).toEqual([expect.stringContaining("activation pending")]);
+        expect(h.events.filter((e) => !e.startsWith("ssh status"))).toEqual([]);
+        // Run again with the Worker read: the landed row is recorded as committed, and the next apply reinstalls.
+        expect(await h.clear(shop, infra)).toMatchObject({ outcome: "cleared", pending: "committed" });
+        const done = await h.planApply("e".repeat(40), infra, infra);
+        expect(done.result!.failed).toEqual([]);
+        expect(h.events).toEqual(expect.arrayContaining([`ssh install ${shop}`, "worker activate"]));
+        // Each reset bumps the credential generation: two runs, two bumps.
+        expect((await journalOf(h))!.agents[shop]).toMatchObject({ credentialGeneration: 2, deployed: expect.anything() });
       });
     });
 

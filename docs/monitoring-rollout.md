@@ -491,17 +491,18 @@ transport, pinned host keys, through Access) and the Worker's status only to rep
 3. **Success** is one line, exit 0: `monitoring-clear-switch: cleared <n> agent node(s) in one journal write ...
    (the Worker was not changed); before: node status: ...; Worker: ...`. If it says the pending activation was
    **KEPT** (the Worker was not read), fix the Worker read (the operator read token, the network) and run it again
-   before going on. Then dispatch apply by hand (or let the next push run it). Its plan shows every agent node of the
+   before going on: until then every apply holds the service with "activation pending" and changes nothing. Then dispatch apply by hand (or let the next push run it). Its plan shows every agent node of the
    service as a fresh install (`create`) with nothing held. Its apply installs each node over whatever it runs, waits
    for each node's authenticated heartbeat as for any install, activates a new Worker generation, and ends green. The
    service is monitored again from then on. If that apply fails for a node, read its row: an install that fails over a
-   running agent leaves it "unknown after an unverified rollback", and the reset can be run again.
+   running agent leaves it "unknown after an unverified rollback", and the reset can be run again. A node opted out
+   between the reset and that apply is removed by it as any opt-out is.
 4. **Refused** prints `monitoring-clear-switch: refused: <reason>; nothing changed; ...`, exit 1. Nothing was written:
 
 | Reason | What it means and what to do |
 |---|---|
 | "Monitoring state has no agent node for that service: nothing to clear" | Wrong service name (give the service root's node name), or the service has no agent. |
-| "a removal is in progress in that service: let apply finish it first" | A node of the service is being removed. Let apply finish the removal (see "Removing a node and replacement nodes"), then run it again if the service is still stuck. |
+| "a removal is in progress in that service: let apply finish it first" | A node of the service is being removed. Let apply finish the removal (see "Removing a node and replacement nodes"), then run it again if the service is still stuck. If the opt-out was recorded while the service was already stuck, apply holds the removal behind the stuck switch and never finishes it (reverting the opt-out does not cancel it either): escalate to the owner. |
 | "Monitoring state changed since it was read, or the write failed: run it again once no apply is running" | An apply (or another person) wrote the journal meanwhile, or the write's reply was lost. Repeat step 1, then run it again. |
 | "Monitoring state could not be opened ...", "the infra checkout does not load ..." or "Monitoring state or an input could not be read" | An input is wrong or missing. Fix it and run it again. |
 

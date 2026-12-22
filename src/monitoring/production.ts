@@ -1023,11 +1023,6 @@ export async function resumeActivations(o: {
   return { notes, proofs };
 }
 
-/** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */
-/** What monitoring-clear-switch may read from the environment to report node and Worker status. Each is optional: without
- * the SSH values the nodes are not read, without the read token the Worker is not; the reset goes ahead either way. */
-export const CLEAR_SWITCH_ENV = ["MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET",
-  "MONITORING_OPERATOR_READ_TOKEN"] as const;
 export const CLEAR_SETUP = {
   roster: "Monitoring state could not be opened (malformed, or a node enrolled in more than one service)",
 } as const;
@@ -1035,7 +1030,8 @@ export const CLEAR_SETUP = {
 /**
  * infra monitoring-clear-switch, after its inputs are loaded: a person-run reset of one whole service (clear-switch.ts).
  * Opens the journals alone (no droplet read), reads the service's nodes over the installer's SSH transport and the
- * Worker's operator status where their values are given (report only), then writes that service's journal in one CAS.
+ * Worker's operator status where their values are given (reported; the Worker's read also decides what becomes of a
+ * pending activation, see rollout-journal.ts resetService), then writes that service's journal in one CAS.
  * Never the Worker, never another service, never a node.
  */
 export async function runServiceReset(o: { service: string; account: AccountConfig; state: StateBranch; fetch: FetchFn; secrets: Secrets;
@@ -1075,6 +1071,7 @@ export async function runServiceReset(o: { service: string; account: AccountConf
   return resetMonitoredService({ service: o.service, session, ...(local ? { local } : {}), ...(status ? { status } : {}) });
 }
 
+/** The SSH login of the deployment key on every node (Global Constraints: `ubuntu` with `sudo -n`). */
 export const SSH_USER = "ubuntu";
 
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");

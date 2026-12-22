@@ -722,6 +722,22 @@ describe("service rollout journal", () => {
       expect((await open(storage, otherSha)).observed.get(service)).toEqual(fresh);
     });
 
+    it("clears an upgrade left unknown and the recovery fence that holds its old pair", async () => {
+      const storage = local(), writer = await committed(storage);
+      void writer;
+      const raw = async () => JSON.parse(JSON.stringify(await storage.transaction(async (tx) => tx.get("rollout-v1"))));
+      // As a failed recovery of an upgrade leaves it (written raw: the fence's own writer is tested above).
+      const s = await raw();
+      s.agents[service] = { ...base, transition: upgrade, unknown: true };
+      s.transitionSha = approvedSha;
+      s.prior = { [service]: a.entry.deployed };
+      await storage.transaction(async (tx) => { await tx.put("rollout-v1", s); });
+      expect((await open(storage, otherSha)).observed.get(service)).toMatchObject({ unknown: true });
+      expect(await (await open(storage, otherSha)).resetService(service)).toEqual({ result: "cleared", pending: "none" });
+      expect((await raw()).prior).toBeUndefined();
+      expect((await open(storage, otherSha)).observed.get(service)).toEqual(fresh);
+    });
+
     it("keeps a finished retained-data marker as it is", async () => {
       const storage = local(), writer = await committed(storage);
       const marker = { ...base, cleanup: "retained" as const, retained: true };
