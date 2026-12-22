@@ -355,7 +355,7 @@ See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
 ## The Worker file
 
-There's one file per Cloudflare Worker whose hostnames and logins the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code. The [monitoring](#monitoring) Worker needs no file: apply deploys its versions, the one-time bootstrap made its custom domain, and `drift` only names it under `worker-no-file`.
+There's one file per Cloudflare Worker whose hostnames and logins the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code. The [monitoring](#monitoring) Worker may not have one (`worker-reserved`): the one-time bootstrap made its custom domain and apply deploys its versions. No droplet or Worker file may claim that domain, `monitoring.worker.hostname` in `account.yaml` (`hostname-claimed`).
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/worker.schema.json
@@ -403,7 +403,7 @@ After a failed detach `drift` reports the hostname (`worker-hostname-unlisted`) 
 
 **Previews.** With `cloudflare.protect_worker_previews: true` in `account.yaml`, one Access app, `infra-sync: worker previews`, puts the staff login on every Worker preview in the account. Setting it back to `false` doesn't delete the app. It is then reported only while the repo has a Worker file; with none, the tool no longer looks at it. A hand-made app for all previews is `worker-previews-taken`: an error on the pull request that turns the flag on, and otherwise a warning, with no change to the previews login.
 
-**Drift** also warns about Workers with no file (`worker-no-file`), a `workers.dev` name that is on, belongs to a Worker with no file and has no login that keeps people out (`worker-dev-open`; a bypass for everyone is no login), and Pages projects (`pages-project`; `pages-unread` when they can't be listed).
+**Drift** also warns about Workers with no file (`worker-no-file`; not the monitoring Worker), a `workers.dev` name that is on, belongs to a Worker with no file and has no login that keeps people out (`worker-dev-open`; a bypass for everyone is no login), and Pages projects (`pages-project`; `pages-unread` when they can't be listed).
 
 **Until the repo uses it.** While no Worker file exists (in the checkout or the base) and `protect_worker_previews` is off, the tool makes no Workers request, so the new permissions and `CF_WORKERS_TOKEN` aren't needed yet, and a previews app left from before isn't reported.
 

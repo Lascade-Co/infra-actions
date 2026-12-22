@@ -44,7 +44,8 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 
 **Worker files** (`workers/<name>.yaml`; `checkConfig`, offline):
 
-- **Hostnames.** Each is in an account zone (`not-in-zone`); the bare zone name and names at any depth are allowed. None starts with `ssh-` or `vpc-` (`reserved-name`). None is claimed twice: by a droplet's name, site hostname or tunnel route, or by another Worker file, where the later file by name is reported (`hostname-claimed`).
+- **The monitoring Worker** has no Worker file: monitoring manages it (`worker-reserved`).
+- **Hostnames.** Each is in an account zone (`not-in-zone`); the bare zone name and names at any depth are allowed. None starts with `ssh-` or `vpc-` (`reserved-name`). None is claimed twice: by a droplet's name, site hostname or tunnel route, or by another Worker file, where the later file by name is reported (`hostname-claimed`). No Worker file, and no droplet name, site hostname or tunnel route, claims the monitoring Worker's hostname (`monitoring.worker.hostname` in `account.yaml`; `hostname-claimed`).
 - **Access patterns** (`workers.ts`). Every hostname has a matching pattern (`worker-hostname-no-access`), and every pattern is the most specific match of at least one hostname (`worker-pattern-unused`).
 - **Who-lists.** `owners:` and every path of `access` are checked like a droplet's `owners:` and `web.access`, with the same codes (`external_people` and `droplet:` callers included). The loader checks `access` paths as it does `web.access` paths.
 
@@ -74,7 +75,8 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 |---|---|---|
 | `naming`, `name-collision` | error | `name` |
 | `not-in-zone`, `not-one-level` | error | `name` (with `web`), `web.hostnames[i]`, `allow.tunnel[i].route` |
-| `hostname-claimed` | error | each claimer except a droplet's own name; a Worker file's `hostnames[i]` |
+| `hostname-claimed` | error | each claimer except a droplet's own name; a Worker file's `hostnames[i]`; each of these, a droplet's own `name` too, that is `monitoring.worker.hostname` |
+| `worker-reserved` | error | `name` (a Worker file named like the monitoring Worker) |
 | `not-in-zone`, `reserved-name`, `worker-hostname-no-access` (Worker files) | error | `hostnames[i]` |
 | `worker-pattern-unused` | error | `access["<pattern>"]` |
 | `unknown-profile` | error | `profile` |

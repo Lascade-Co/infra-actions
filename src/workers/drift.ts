@@ -4,6 +4,7 @@ import { appDestinations } from "../cloudflare/bodies.js";
 import type { AccessApp } from "../cloudflare/types.js";
 import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
+import { MONITORING_WORKER } from "../monitoring/resolve.js";
 import { coversHost } from "./hosts.js";
 import { workersInUse, type LiveWorker, type WorkersObserved } from "./observe.js";
 
@@ -45,8 +46,10 @@ export function workerDriftNotes(desired: DesiredState, observed: WorkersObserve
 
   const inHead = new Set(desired.workers.map((w) => w.name));
   const noFile = observed.workers.filter((w) => !inHead.has(w.name));
-  if (noFile.length) {
-    warn("worker-no-file", `Workers with no file in workers/: ${list(noFile.map((w) => w.name))}; the tool decides no hostname or login of theirs`);
+  // Monitoring manages its own Worker, which may have no file.
+  const unexpected = noFile.filter((w) => w.name !== MONITORING_WORKER);
+  if (unexpected.length) {
+    warn("worker-no-file", `Workers with no file in workers/: ${list(unexpected.map((w) => w.name))}; the tool decides no hostname or login of theirs`);
   }
   const open = noFile.filter((w) => w.devOn && !guardsDevName(observed.apps, w));
   if (open.length) {

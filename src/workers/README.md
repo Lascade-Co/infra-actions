@@ -57,8 +57,8 @@ A detach and a move are planned only from the base, so one that failed is not tr
 
 Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each as one warning:
 
-- `worker-no-file`: live Workers with no file;
-- `worker-dev-open`: those of them whose `workers.dev` name is on, with no login that keeps people out. The most specific app that covers the whole name decides (the name itself, then the longest wildcard, then an app for that Worker), and a bypass for everyone is no login;
+- `worker-no-file`: live Workers with no file, except the monitoring Worker, which may not have one (`worker-reserved`);
+- `worker-dev-open`: live Workers with no file, the monitoring Worker included, whose `workers.dev` name is on, with no login that keeps people out. The most specific app that covers the whole name decides (the name itself, then the longest wildcard, then an app for that Worker), and a bypass for everyone is no login;
 - `pages-project`: Pages projects, which the tool doesn't manage; `pages-unread` when they couldn't be listed.
 
 ## Diagnostic codes
@@ -77,4 +77,4 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-delete-guard` | error | no |
 | `worker-no-file`, `worker-dev-open`, `pages-project`, `pages-unread` | warning, `drift` only | no |
 
-The offline codes (`worker-hostname-no-access`, `worker-pattern-unused` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).
+The offline codes (`worker-reserved`, `worker-hostname-no-access`, `worker-pattern-unused` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).

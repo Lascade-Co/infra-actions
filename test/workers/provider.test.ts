@@ -75,7 +75,7 @@ describe("the monitoring Worker, which has no Worker file", () => {
     return f;
   };
 
-  it.each(MODES)("%s: plans nothing for it or its Custom Domain; only drift mentions it", async (mode) => {
+  it.each(MODES)("%s: plans nothing for it or its Custom Domain, and mentions neither", async (mode) => {
     const f = account();
     const p = provider(f, mode);
     const desired = desiredWith({ workers: [worker()], base: [worker()] });
@@ -83,7 +83,16 @@ describe("the monitoring Worker, which has no Worker file", () => {
     expect(plan.ops.length).toBeGreaterThan(0); // site-web's own
     expect(JSON.stringify(plan.ops)).not.toContain("monitoring");
     const about = plan.diagnostics.filter((d) => d.message.includes("monitoring"));
-    expect(about.map((d) => `${d.level} ${d.code}`)).toEqual(mode === "drift" ? ["warning worker-no-file"] : []);
+    expect(about).toEqual([]);
+  });
+
+  it("drift still reports it when its workers.dev name is open", async () => {
+    const f = account();
+    f.workers.find((w) => w.name === "monitoring-worker")!.devOn = true;
+    const p = provider(f, "drift");
+    const desired = desiredWith({ workers: [worker()], base: [worker()] });
+    const about = p.diff(desired, await p.observe(desired)).diagnostics.filter((d) => d.message.includes("monitoring-worker"));
+    expect(about.map((d) => d.code)).toEqual(["worker-dev-open"]);
   });
 
   it("never gives its hostname to another Worker's file", async () => {

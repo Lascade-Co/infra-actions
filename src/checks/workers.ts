@@ -6,8 +6,9 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import type { DropletEntry, InfraConfig } from "../core/model.js";
 import { zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
+import { MONITORING_WORKER } from "../monitoring/resolve.js";
 import { bestPattern } from "../workers/desired.js";
-import { dropletClaims } from "./claims.js";
+import { dropletClaims, monitoringClaim } from "./claims.js";
 
 /** Claimed name -> where. A droplet's own name is set last, so it is the claim reported. */
 function claimedBy(droplets: readonly DropletEntry[]): Map<string, string> {
@@ -27,6 +28,9 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
     const err = (code: string, segs: Array<string | number>, message: string) =>
       out.push({ level: "error", code, file: e.source, path: dottedPath(segs), message });
 
+    if (e.file.name === MONITORING_WORKER) {
+      err("worker-reserved", ["name"], `${MONITORING_WORKER} is the monitoring Worker: monitoring manages it, its hostname and its versions, so it has no Worker file; remove this one`);
+    }
     e.file.hostnames.forEach((host, i) => {
       const at = ["hostnames", i];
       if (!zoneOf(host, zones)) {
@@ -35,6 +39,8 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
       if (RESERVED_PREFIXES.some((p) => host.startsWith(p))) {
         err("reserved-name", at, `${host}: names starting with ${RESERVED_PREFIXES.join(" or ")} are generated for droplets; use another name`);
       }
+      const reserved = monitoringClaim(config.account, host);
+      if (reserved) err("hostname-claimed", at, reserved);
       const other = claims.get(host);
       if (other) err("hostname-claimed", at, `${host} is already claimed by ${other}; a name can be served by one thing only, so remove it from one`);
       else claims.set(host, `${e.source} (${dottedPath(at)})`);

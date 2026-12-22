@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkConfig } from "../../src/checks/index.js";
 import type { Diagnostic } from "../../src/core/diagnostics.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
+import { MONITORING_WORKER } from "../../src/monitoring/resolve.js";
 import { zoneOf } from "../../src/core/naming.js";
 import { bestPattern, patternMatches } from "../../src/workers/desired.js";
 import { exampleWith } from "../helpers.js";
@@ -131,5 +132,43 @@ describe("checkConfig on Worker files", () => {
     const [email] = await check(worker({ access: { "*": ["a@example.net"] } }));
     expect(email!.message).toContain("in access must also be in account.yaml external_people");
     expect(email!.message).not.toContain("web.access");
+  });
+});
+
+describe("the monitoring Worker", () => {
+  const HOST = "monitoring.example.com";
+  const claims = (ds: Diagnostic[]) => ds.filter((d) => d.level === "error").map((d) => `${d.code} ${d.file} ${d.path}`);
+  /** The example with that endpoint in account.yaml, these files, and one droplet file edited. */
+  const withEndpoint = async (files: Record<string, string>, edit: (shop: string) => string = (s) => s) => {
+    const all = await exampleWith({});
+    return checkAll({ "account.yaml": `${all["account.yaml"]}\nmonitoring: { agent: { version: 1.2.3 }, worker: { hostname: ${HOST} } }\n`,
+      "droplets/shop.example.com.yaml": edit(all["droplets/shop.example.com.yaml"]!), ...files });
+  };
+
+  it("may have no Worker file: monitoring manages it", async () => {
+    const ds = onWorkers(await checkAll(worker({ name: MONITORING_WORKER })));
+    expect(ds).toEqual([expect.objectContaining({ level: "error", code: "worker-reserved", file: `workers/${MONITORING_WORKER}.yaml`, path: "name", message: expect.stringContaining("monitoring") })]);
+  });
+
+  it("nothing claims its hostname: no error", async () => {
+    expect(claims(await withEndpoint(worker()))).toEqual([]);
+  });
+
+  it("a Worker file that claims its hostname is an error", async () => {
+    expect(claims(await withEndpoint(worker({ hostnames: [HOST] })))).toEqual(["hostname-claimed workers/api.yaml hostnames[0]"]);
+  });
+
+  it.each<[string, Record<string, string>, (s: string) => string, string]>([
+    ["name", { [`droplets/${HOST}.yaml`]: `name: ${HOST}\nenv: prod\nssh: [admins]\n` }, (s) => s, `hostname-claimed droplets/${HOST}.yaml name`],
+    ["site hostname", {}, (s) => s.replace("hostnames: [shop.example.net]", `hostnames: [shop.example.net, ${HOST}]`), "hostname-claimed droplets/shop.example.com.yaml web.hostnames[1]"],
+  ])("a droplet's %s that claims it is one error", async (_what, files, edit, want) => {
+    expect(claims(await withEndpoint(files, edit))).toEqual([want]);
+  });
+
+  it("a droplet's tunnel route that claims it is one error", async () => {
+    const all = await exampleWith({});
+    const token = /service_tokens:\n\s+(?:#.*\n\s+)*([a-z0-9-]+):/.exec(all["account.yaml"]!)![1]!;
+    const file = JSON.stringify({ name: "routes.example.com", env: "prod", ssh: ["admins"], allow: { tunnel: [{ route: HOST, port: "8080/tcp", who: [`service-token:${token}`] }] } });
+    expect(claims(await withEndpoint({ "droplets/routes.example.com.yaml": file }))).toEqual(["hostname-claimed droplets/routes.example.com.yaml allow.tunnel[0].route"]);
   });
 });

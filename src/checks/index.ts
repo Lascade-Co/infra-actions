@@ -12,7 +12,7 @@ import type { DropletEntry, DropletFile, InfraConfig, WhoEntry, WorkerEntry } fr
 import { flattenName, isOneLevel } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
-import { dropletClaims, type Claim } from "./claims.js";
+import { dropletClaims, monitoringClaim, type Claim } from "./claims.js";
 import { checkWorkers } from "./workers.js";
 import { checkMonitoringChange } from "../monitoring/checks.js";
 import { resolveMonitoring } from "../monitoring/resolve.js";
@@ -110,6 +110,8 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
       if (entry.file.web && flattenName(host, zones).ok) oneLevel(entry, host, path, "site hostname");
     } else oneLevel(entry, host, path, what === "a site hostname" ? "site hostname" : "tunnel route");
     claims.set(host, [...(claims.get(host) ?? []), c]);
+    const reserved = monitoringClaim(account, host);
+    if (reserved) out.push(diag("error", "hostname-claimed", entry, path, reserved));
   }
 
   const where = (c: Claim) => `${c.entry.source} (${c.path})`;
