@@ -8,20 +8,23 @@ import { CI_TOKEN_PREFIX, HEALTH_BYPASS_PATH, RESERVED_GROUP_NAMES } from "../co
 import { desiredMonitors, desiredWeb, hasMonitor, monitorPathProblem, pathUnder, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import type { Diagnostic, Level } from "../core/diagnostics.js";
 import { ACCOUNT_FILE, DROPLETS_DIR } from "../core/loader.js";
-import type { DropletEntry, DropletFile, InfraConfig, WhoEntry } from "../core/model.js";
+import type { DropletEntry, DropletFile, InfraConfig, WhoEntry, WorkerEntry } from "../core/model.js";
 import { flattenName, isOneLevel } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
+import { checkWorkers } from "./workers.js";
 
 const fileOf = (name: string): string => `${DROPLETS_DIR}/${name}.yaml`;
 
 
-/** A droplet file entry, a desired droplet, or a removed file: anything with a source file and a droplet name. */
-type At = DropletEntry | DesiredDroplet | { source: string; name: string };
+/** A Worker file entry, or a droplet file entry, a desired droplet or a removed file (those three have a droplet name). */
+type At = DropletEntry | DesiredDroplet | WorkerEntry | { source: string; name: string };
+
+const isWorker = (at: At): at is WorkerEntry => "file" in at && "hostnames" in at.file;
 
 function diag(level: Level, code: string, at: At, path: string | undefined, message: string): Diagnostic {
-  const droplet = "file" in at ? at.file.name : at.name;
-  return { level, code, file: at.source, ...(path ? { path } : {}), droplet, message };
+  const droplet = isWorker(at) ? undefined : "file" in at ? at.file.name : at.name;
+  return { level, code, file: at.source, ...(path ? { path } : {}), ...(droplet !== undefined ? { droplet } : {}), message };
 }
 
 const listNames = (names: readonly string[]): string => names.join(", ");
@@ -53,7 +56,8 @@ const listNames = (names: readonly string[]): string => names.join(", ");
  *    checked like the other who-lists;
  *  - monitors (decisions 26 and 29): a droplet with a monitor and no owners, and a site monitor whose
  *    path needs a login (or is open only to tokens or IP ranges, or is the tunnel's 404): errors
- *    when account.yaml has a oneuptime section, warnings until then.
+ *    when account.yaml has a oneuptime section, warnings until then;
+ *  - Worker files: hostnames and access patterns (workers.ts); owners and access who-lists as above.
  */
 export function checkConfig(config: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
@@ -187,7 +191,10 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
     });
   }
 
-  // ---------- who-lists (ssh:, web.access, owners:) ----------
+  // ---------- Worker hostnames and access patterns ----------
+  out.push(...checkWorkers(config));
+
+  // ---------- who-lists (ssh:, web.access, owners:, a Worker's access) ----------
   out.push(...checkWho(config));
 
   // ---------- monitors: owners and monitored paths ----------
@@ -263,7 +270,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   }
 
   /** Checks one who-list; `where` is "ssh" or "web" (everyone, ip: and droplet: are web only) or "owners" (groups and emails only). */
-  const checkList = (e: DropletEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web" | "owners") => {
+  const checkList = (e: DropletEntry | WorkerEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web" | "owners") => {
     const path = dottedPath(segs);
     if (!list.length) {
       out.push(
@@ -298,7 +305,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             e,
             p,
             where === "web"
-              ? `${outside(w.email)}; an outside address in web.access must also be in account.yaml external_people`
+              ? `${outside(w.email)}; an outside address in ${isWorker(e) ? "access" : "web.access"} must also be in account.yaml external_people`
               : outside(w.email),
           ),
         );
@@ -309,7 +316,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             "owners-not-person",
             e,
             p,
-            `${list[i]} can't own a droplet: owners are the people paged when its monitors fail, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token:, ip: or droplet:)`,
+            `${list[i]} can't own ${isWorker(e) ? "a Worker: owners are the people responsible for it" : "a droplet: owners are the people paged when its monitors fail"}, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token:, ip: or droplet:)`,
           ),
         );
       } else if (w.kind === "token" && !(w.name in tokens)) {
@@ -411,6 +418,12 @@ function checkWho(config: InfraConfig): Diagnostic[] {
           ),
         );
       }
+    }
+  }
+  for (const e of config.workers) {
+    checkList(e, e.file.owners, ["owners"], "owners");
+    for (const b of e.file.access) {
+      for (const r of b.rules) checkList(e, r.who, ["access", b.pattern, r.path], "web");
     }
   }
   return out;

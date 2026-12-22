@@ -50,6 +50,11 @@ export function flattenName(name: string, zoneNames: readonly string[]): Flatten
   return { ok: true, zone, label, sshHostname: `${sshLabel}.${zone}`, vpcHostname: `${VPC_PREFIX}${label}.${zone}` };
 }
 
+/** The longest zone the hostname is in, the bare zone name included (flattenName refuses that one). */
+export function zoneOf(hostname: string, zones: readonly string[]): string | undefined {
+  return zones.filter((z) => hostname === z || hostname.endsWith("." + z)).sort((a, b) => b.length - a.length)[0];
+}
+
 /** A One-level name: directly under its zone (the only kind the free certificate covers). */
 export function isOneLevel(hostname: string, zoneNames: readonly string[]): boolean {
   const f = flattenName(hostname, zoneNames);
