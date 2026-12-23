@@ -271,7 +271,7 @@ export interface WorkerFile {
   /** The Worker's name in Cloudflare, equal to the file name without .yaml. */
   name: string;
   description?: string;
-  /** Groups and emails, as written. */
+  /** Groups and emails, as written. Paged once the Worker opts in to monitoring. */
   owners: string[];
   /** Custom domains to attach; [] when the file has none. */
   hostnames: string[];
@@ -279,6 +279,8 @@ export interface WorkerFile {
   access: WorkerAccessBlock[];
   /** The plan shows this Worker's changes, but apply skips them. */
   frozen: boolean;
+  /** Raw opt-in monitoring settings. The schema refuses what describes a server: workloads, service, agent, diagnostics. */
+  monitoring?: MonitoringInput;
 }
 
 /** Where a value came from, for messages. `path` is a dotted path such as web.access["/admin"][0]. */

@@ -774,12 +774,13 @@ describe("freezeOps: the SSH access exception (option b)", () => {
 });
 
 describe("engine: Workers", () => {
-  /** Runs with the example checkout as base and, as head, a copy whose site-web file is `head` (null: removed). */
+  /** Runs with two copies of the example checkout whose only Worker file is site-web, as given (null: removed). */
   async function runWorkers(baseFile: string | null, headFile: string | null, withBase = true) {
     const t = await tempDir();
     try {
       const write = async (dir: string, text: string | null) => {
         await cp(EXAMPLE_DIR, dir, { recursive: true });
+        await rm(join(dir, "workers", "mail-engine.yaml"));
         const file = join(dir, "workers", "site-web.yaml");
         if (text === null) await rm(file);
         else await writeFile(file, text);

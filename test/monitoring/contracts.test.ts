@@ -3,7 +3,7 @@
 // digests). test/fixtures/monitoring/v1.json is shared with the agent and the Worker tests.
 
 import { createHash } from "node:crypto";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse as parseYaml, stringify } from "yaml";
@@ -13,7 +13,7 @@ import { displayName, workerOf, workerService } from "../../src/monitoring/worke
 import { validate, validateAgentObservation, validateMonitoringSettings } from "../../src/core/schema.js";
 import type { Settings } from "../../src/monitoring/types.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
-import { EXAMPLE_DIR, exampleWith, tempDir } from "../helpers.js";
+import { exampleWith, tempDir } from "../helpers.js";
 
 const PROFILE = "monitoring/django.yaml";
 const RELEASE = "agent-releases/1.2.3.yaml";
@@ -251,7 +251,7 @@ describe("monitoring contracts", () => {
       // The directory reader's filesystem protections, in the new folders.
       onDiskBad("symlink in monitoring/", { [PROFILE]: text }, (dir) => symlink(join(dir, PROFILE), join(dir, "monitoring/linked.yaml")), "layout", "monitoring/linked.yaml"),
       onDiskBad("symlink in agent-releases/", { [RELEASE]: stringify(MANIFEST) }, (dir) => symlink(join(dir, RELEASE), join(dir, "agent-releases/1.2.4.yaml")), "layout", "agent-releases/1.2.4.yaml"),
-      onDiskBad("symlinked monitoring folder", {}, (dir) => symlink(join(dir, "profiles"), join(dir, "monitoring")), "layout", "monitoring"),
+      onDiskBad("symlinked monitoring folder", {}, async (dir) => { await rm(join(dir, "monitoring"), { recursive: true }); await symlink(join(dir, "profiles"), join(dir, "monitoring")); }, "layout", "monitoring"),
       onDiskBad(
         "nested directory",
         {},
@@ -285,7 +285,7 @@ describe("monitoring contracts", () => {
   });
 
   it("leaves legacy checkouts exactly as they were", async () => {
-    const result = await loadInfraDir(EXAMPLE_DIR);
+    const result = loadInfraFiles(await exampleWith({ "monitoring/worker.yaml": null, "workers/mail-engine.yaml": null }));
     expect(result.diagnostics).toEqual([]);
     expect(result.config!.monitoringProfiles).toEqual({});
     expect(result.config!.agentReleases).toEqual({});
@@ -320,6 +320,8 @@ it("requires plain JSON in monitoring data supplied directly", () => {
   });
   expect(result.file).toBeUndefined();
   expect(result.diagnostics).toEqual([expect.objectContaining({ code: "schema", path: "monitoring.diagnostics" })]);
+  const asWorker = (monitoring: unknown) => validate("worker", { name: "mail-engine", owners: ["admins"], monitoring }).map((i) => i.path);
+  expect(asWorker({ checks: new Map([["exporter", "synthetic"]]) })).toEqual(["monitoring.checks"]);
 });
 
 it("takes a profile name as shorthand, and no other scalar", () => {

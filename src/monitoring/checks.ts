@@ -3,7 +3,8 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import { AGENT_RELEASES_DIR } from "../core/loader.js";
 import type { InfraConfig } from "../core/model.js";
 import { canonicalJson } from "./canonical.js";
-import { resolveMonitoring } from "./resolve.js";
+import { resolveMonitoring, type EffectiveNode } from "./resolve.js";
+import { displayName, workerService } from "./worker-contract.js";
 
 export function checkMonitoringChange(base: InfraConfig, head: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
@@ -19,17 +20,20 @@ export function checkMonitoringChange(base: InfraConfig, head: InfraConfig): Dia
     });
   }
 
-  const before = resolveMonitoring(base).nodes;
-  const after = resolveMonitoring(head).nodes;
-  for (const { file, source } of head.droplets) {
-    const previous = before.get(file.name);
-    const next = after.get(file.name);
-    if (!previous || !next || (previous.ownerSetId === next.ownerSetId && previous.service === next.service)) continue;
+  const before = resolveMonitoring(base);
+  const after = resolveMonitoring(head);
+  const audience = (previous: EffectiveNode | undefined, next: EffectiveNode | undefined, at: Pick<Diagnostic, "file" | "droplet">) => {
+    if (!previous || !next || (previous.ownerSetId === next.ownerSetId && previous.service === next.service)) return;
     out.push({
-      level: "warning", code: "monitoring-audience", file: source, droplet: file.name,
+      level: "warning", code: "monitoring-audience", ...at,
       path: next.service === next.node ? "owners" : "monitoring.service",
-      message: `Review monitoring audience: ${previous.service} (owner set ${previous.ownerSetId}) → ${next.service} (owner set ${next.ownerSetId})`,
+      message: `Review monitoring audience: ${displayName(previous.service)} (owner set ${previous.ownerSetId}) → ${displayName(next.service)} (owner set ${next.ownerSetId})`,
     });
+  };
+  for (const { file, source } of head.droplets) audience(before.nodes.get(file.name), after.nodes.get(file.name), { file: source, droplet: file.name });
+  for (const { file, source } of head.workers) {
+    const service = workerService(file.name);
+    audience(before.workers.get(service), after.workers.get(service), { file: source });
   }
   return out;
 }

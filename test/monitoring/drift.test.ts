@@ -375,7 +375,7 @@ it("reports retained recordings as information, not as a service to read or pend
 
 it("sends the Drift credential to no hostname that a Worker file claims", async () => {
   const desired = desiredOf(config());
-  const claim = (name: string) => { desired.workers = [{ name, source: `workers/${name}.yaml`, frozen: false, hosts: [{ hostname: new URL(origin).hostname, zone: "example.test", access: [] }] }]; };
+  const claim = (name: string) => { desired.workers = [{ name, source: `workers/${name}.yaml`, frozen: false, ownerEmails: [], hosts: [{ hostname: new URL(origin).hostname, zone: "example.test", access: [] }] }]; };
   const fetch = vi.fn<FetchFn>(async (url, init) => endpoint(url, init).pathname === "/v1/status" ? json(status) : json(page));
   claim("site-web");
   expect((await run(fetch, { desired })).drift).toMatchObject({ services: 1, statusAvailable: 0 });

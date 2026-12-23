@@ -8,12 +8,12 @@ describe("schemas", () => {
     const files = await exampleFiles();
     let n = 0;
     for (const [path, text] of Object.entries(files)) {
-      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : path.startsWith("workers/") ? "worker" : undefined;
+      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : path.startsWith("workers/") ? "worker" : path.startsWith("monitoring/") ? "monitoring" : undefined;
       if (!kind) continue;
       expect(validate(kind, parse(text)), path).toEqual([]);
       n++;
     }
-    expect(n).toBe(10); // account + 2 profiles + 6 droplets + 1 Worker
+    expect(n).toBe(12); // account + 2 profiles + 6 droplets + 2 Workers + 1 monitoring profile
   });
 
   // The TypeScript model (src/core/model.ts) mirrors the schemas. When a key is added to one,

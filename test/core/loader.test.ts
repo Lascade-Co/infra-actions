@@ -32,7 +32,8 @@ describe("loader: the example checkout", () => {
     ]);
     expect(Object.keys(c.profiles).sort()).toEqual(["ubuntu-4", "ubuntu-6"]);
     expect(c.profiles["ubuntu-6"]!.userDataText.startsWith("#cloud-config")).toBe(true);
-    expect(c.monitoringProfiles).toEqual({});
+    expect(Object.keys(c.monitoringProfiles)).toEqual(["worker"]);
+    expect(c.workers.map((w) => [w.file.name, w.file.monitoring])).toEqual([["mail-engine", "worker"], ["site-web", undefined]]);
     expect(c.agentReleases).toEqual({});
     expect(Object.hasOwn(c.account, "monitoring")).toBe(false);
     expect(c.droplets.every(({ file }) => !Object.hasOwn(file, "monitoring"))).toBe(true);

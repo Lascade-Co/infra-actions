@@ -1,0 +1,6 @@
+# A Worker with no hostnames, only scheduled jobs. Its owners are paged when a job fails or doesn't run, or when
+# it crashes. Add `mode: shadow` (the long form of monitoring:) to record problems without paging.
+name: mail-engine
+description: Sends the daily mail (example)
+owners: [admins]
+monitoring: worker

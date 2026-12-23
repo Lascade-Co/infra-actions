@@ -1,0 +1,16 @@
+# A monitoring profile for Cloudflare Workers: a Worker's file opts in with `monitoring: worker`.
+# A Worker without hostnames gets only the crash, scheduled job and flapping checks.
+name: worker
+description: Traffic, crashes and scheduled jobs of a Cloudflare Worker
+checks:
+  http_unavailable: {enabled: true, severity: critical, duration_minutes: 2}
+  http_5xx: {enabled: true, severity: major, window_minutes: 15, min_ratio: 0.05, min_errors: 3}
+  brand_unreachable: {enabled: true, severity: major}
+  http_4xx_spike: {enabled: true, severity: minor}
+  worker_crash: {enabled: true, severity: major, window_minutes: 15, min_ratio: 0.05, min_errors: 3}
+  scheduled_job: {enabled: true, severity: major}
+  schedule_removed: {enabled: true, severity: minor}
+  flapping: {enabled: true, severity: critical, failures: 3, window_minutes: 30}
+incident:
+  recovery_minutes: 30
+diagnostics: {}

@@ -135,10 +135,11 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
   for (const t of Object.values(account.cloudflare.tunnels)) cf.tunnels[t] = { tunnel_id: t, source: "cloudflare", version: 1, config: { ingress: [{ service: "http_status:404" }] } };
   // The hand-made Gateway default deny the WARP rules go above (decision 38).
   cf.gateway = [defaultDeny(5000, "ip.dst in {10.0.0.0/8}")];
-  // The example's Worker is deployed; its hostname and logins are the tool's to make.
+  // The example's Workers are deployed; site-web's hostname and logins are the tool's to make.
   const workers = new FakeWorkers();
   workers.joinAccount(cf);
   workers.addWorker("site-web");
+  workers.addWorker("mail-engine");
   /** Every Cloudflare write in order, whichever fake answers it: "<method> <what>", with names in place of ids. */
   const cfWrites: string[] = [];
   const noteWrite = (input: string, init?: RequestInit) => {
@@ -239,9 +240,10 @@ describe("end to end: the example checkout against fakes of every API", () => {
       ["worker-2.example.com", "nyc1"],
     ]);
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
-    // The example's Worker file: its hostname, the login on /ops and the one on its workers.dev name.
+    // The example's Worker files: site-web's hostname, the login on its /ops, and one on each workers.dev name.
     expect(w.workers.domains.map((d) => [d.hostname, d.service])).toEqual([["www.example.com", "site-web"]]);
     expect(w.cf.apps.map((a) => a.name).filter((n) => n?.startsWith("infra-sync: worker ")).sort()).toEqual([
+      "infra-sync: worker mail-engine.team.workers.dev",
       "infra-sync: worker site-web.team.workers.dev",
       "infra-sync: worker www.example.com/ops",
     ]);
@@ -709,13 +711,14 @@ access:
 
   type Changes = Record<string, string | null>;
 
-  /** The example checkout twice, as main and as the pull request, each with its files replaced (text) or removed (null). */
+  /** The example checkout twice, as main and as the pull request, with site-web as its only Worker file, each with its files replaced (text) or removed (null). */
   async function checkouts(changes: { base?: Changes; head?: Changes }): Promise<{ base: string; head: string }> {
     tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
     const make = async (name: "base" | "head") => {
       const dir = join(tmp!, name);
       await cp(EXAMPLE_DIR, dir, { recursive: true });
       await mkdir(join(dir, "workers"), { recursive: true });
+      await rm(join(dir, "workers", "mail-engine.yaml"));
       for (const [file, text] of Object.entries(changes[name] ?? {})) {
         if (text === null) await rm(join(dir, file));
         else await writeFile(join(dir, file), text);
@@ -1127,7 +1130,7 @@ describe("end to end: run results reach monitoring in the real registry order", 
     tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
     const dir = join(tmp, "infra");
     await cp(EXAMPLE_DIR, dir, { recursive: true });
-    await mkdir(join(dir, "monitoring"));
+    await mkdir(join(dir, "monitoring"), { recursive: true });
     await writeFile(join(dir, "monitoring", "web.yaml"), EDGE_PROFILE);
     const shop = join(dir, "droplets", "shop.example.com.yaml");
     await writeFile(shop, `${(await readFile(shop, "utf8")).trimEnd()}\nmonitoring: { profile: web, mode: shadow }\n`);

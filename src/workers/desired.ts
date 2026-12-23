@@ -5,9 +5,11 @@
 import type { ResolvedWho } from "../cloudflare/bodies.js";
 import type { DesiredAccess, DesiredState } from "../core/desired.js";
 import type { InfraConfig } from "../core/model.js";
-import { zoneOf } from "../core/naming.js";
-import { desiredAccess } from "../core/values.js";
+import { peopleSetId, zoneOf } from "../core/naming.js";
+import { desiredAccess, parseWhoList, resolvePeople } from "../core/values.js";
 import { dropletCallerAddresses, resolvedWho, unknownTokenProblem } from "../core/who.js";
+import type { EffectiveNode } from "../monitoring/resolve.js";
+import { workerService } from "../monitoring/worker-contract.js";
 
 /** A pattern is "*" (every name), *.<suffix> (names under the suffix, not the suffix itself) or a hostname. */
 export function patternMatches(pattern: string, hostname: string): boolean {
@@ -36,9 +38,16 @@ export interface DesiredWorker {
   frozen: boolean;
   /** In file order. A hostname outside every zone or without a pattern is left out (src/checks reports it). */
   hosts: DesiredWorkerHost[];
+  /** Opt-in service settings: the Worker is its service's only node. */
+  monitoring?: EffectiveNode;
+  /** The people owners: names, as for a droplet (DesiredDroplet.ownerEmails). */
+  ownerEmails: string[];
+  /** The owner set's id; undefined when it is empty. */
+  ownerSetId?: string;
 }
 
-export function desiredWorkers(config: InfraConfig): DesiredWorker[] {
+/** `monitored`: the resolved services of the Workers that opt in (resolveMonitoring), by service name. */
+export function desiredWorkers(config: InfraConfig, monitored?: ReadonlyMap<string, EffectiveNode>): DesiredWorker[] {
   return config.workers.map(({ file, source }) => {
     const patterns = file.access.map((b) => b.pattern);
     const hosts = file.hostnames.flatMap((hostname) => {
@@ -47,7 +56,12 @@ export function desiredWorkers(config: InfraConfig): DesiredWorker[] {
       const block = file.access.find((b) => b.pattern === best);
       return zone && block ? [{ hostname, zone, access: desiredAccess(block.rules) }] : [];
     });
-    return { name: file.name, source, frozen: file.frozen, hosts };
+    const monitoring = monitored?.get(workerService(file.name));
+    const ownerEmails = resolvePeople(config.account, parseWhoList(file.owners));
+    return {
+      name: file.name, source, frozen: file.frozen, hosts, ...(monitoring ? { monitoring } : {}),
+      ownerEmails, ...(ownerEmails.length ? { ownerSetId: peopleSetId(ownerEmails) } : {}),
+    };
   });
 }
 
