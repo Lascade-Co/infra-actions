@@ -82,23 +82,23 @@ type Merged = { checks: Partial<Record<string, { enabled?: boolean }>>; diagnost
  */
 function fitToKind(kind: "droplet" | "worker", { checks, diagnostics }: Merged, input: MonitoringOverrides, report: Report): boolean {
   let fits = true;
-  const agent: string[] = [];
+  const inherited: string[] = [];
   for (const name of kind === "worker" ? hostChecks : workerChecks) {
     const check = checks[name];
     delete checks[name];
     if (!check || check.enabled === false) continue;
     if (overridden(input, name)) {
-      report("monitoring-worker-check", `monitoring.checks.${name}`, kind === "worker" ? `${name} needs an agent on a droplet; a Worker has none` : `${name} is for Cloudflare Workers only`);
+      report("monitoring-worker-check", `monitoring.checks.${name}`, `${name} ${kind === "worker" ? "needs an agent on a droplet, and a Worker has none" : "is for Cloudflare Workers only"}: remove it from this file`);
       fits = false;
-    } else agent.push(name);
+    } else inherited.push(name);
   }
   if (kind === "droplet") return fits;
   for (const [name, source] of Object.entries(diagnostics)) {
-    if (typeof source === "object" ? source.enabled : source) agent.push(name);
+    if (typeof source === "object" ? source.enabled : source) inherited.push(name);
     delete diagnostics[name];
   }
-  if (!agent.length) return fits;
-  report("monitoring-worker-profile", "monitoring.profile", `This profile needs an agent (${agent.join(", ")}), which a Worker can't run; use a profile made for Workers`);
+  if (!inherited.length) return fits;
+  report("monitoring-worker-profile", "monitoring.profile", `This profile needs an agent (${inherited.join(", ")}), which a Worker can't run. Use a profile made for Workers, or switch an agent check off in this file with { enabled: false }`);
   return false;
 }
 
@@ -266,6 +266,8 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     // Explicit monitoring.service already uses the v1 domain schema. Legacy
     // droplet names (also the implicit service) and web targets do not.
     if (!monitoringDomain.test(name)) report("monitoring-domain", "name", "Monitoring requires a canonical node domain with a final label starting with a letter");
+    // Such a name is a Worker's service: the journal and the monitoring Worker would take one for the other.
+    else if (name.endsWith(workerService(""))) report("monitoring-domain", "name", "Names ending in .worker.internal are kept for monitored Cloudflare Workers");
     if (spec.web) {
       if (1 + spec.web.hostnames.length > maxHosts) {
         report("monitoring-host-limit", "web.hostnames", `Monitoring permits at most ${maxHosts} hosts including the service root`);

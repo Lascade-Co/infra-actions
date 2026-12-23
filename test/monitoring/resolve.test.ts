@@ -460,6 +460,7 @@ describe("Worker files", () => {
   it("a profile that needs an agent is an error on a Worker: monitoring-worker-profile", () => {
     // docker brings checks and diagnostics; the other two bring only one of them.
     expect(refused(withWorker({ monitoring: "docker" }))).toEqual([["monitoring-worker-profile", "monitoring.profile"]]);
+    expect(resolveMonitoring(withWorker({ monitoring: "docker" })).diagnostics[0]!.message).toContain("{ enabled: false }");
     const checks = withWorker();
     checks.monitoringProfiles.jobs!.checks.agent_silent = { enabled: true, severity: "minor", minutes: 5 };
     expect(refused(checks)).toEqual([["monitoring-worker-profile", "monitoring.profile"]]);
@@ -477,6 +478,12 @@ describe("Worker files", () => {
     for (const over of [{ severity: "minor" }, { enabled: true }] as const) {
       expect(refused(withWorker({ monitoring: { profile: "jobs", checks: { [check]: over } } }))).toEqual([["monitoring-worker-check", `monitoring.checks.${check}`]]);
     }
+    const { diagnostics } = resolveMonitoring(withWorker({ monitoring: { profile: "jobs", checks: { [check]: { severity: "minor" } } } }));
+    expect(diagnostics[0]!.message).toContain("remove it from this file");
+    // Tuning a check the profile has switched off asks for nothing.
+    const off = withWorker({ monitoring: { profile: "jobs", checks: { [check]: { severity: "major" } } } });
+    Object.assign(off.monitoringProfiles.jobs!.checks, { [check]: { ...v1.settings.checks[check], enabled: false } });
+    expect(valid(off).workers.get(service)!.settings.checks).toEqual(profile.checks);
     // Switching it off is how a file uses a shared profile that has it.
     const shared = withWorker({ monitoring: { profile: "jobs", checks: { [check]: { enabled: false } } } });
     Object.assign(shared.monitoringProfiles.jobs!.checks, { [check]: v1.settings.checks[check] });
@@ -492,10 +499,28 @@ describe("Worker files", () => {
     for (const [check, over] of [["scheduled_job", { failures: 3 }], ["worker_crash", { enabled: true }], ["schedule_removed", { severity: "major" }]] as const) {
       root(c).monitoring = { profile: "jobs", checks: { [check]: over } };
       rejected(c, shop, `monitoring.checks.${check}`);
-      expect(errorsIn(resolveMonitoring(c).diagnostics).map((d) => d.code)).toEqual(["monitoring-worker-check"]);
+      const errors = errorsIn(resolveMonitoring(c).diagnostics);
+      expect(errors.map((d) => d.code)).toEqual(["monitoring-worker-check"]);
+      expect(errors[0]!.message).toContain("remove it from this file");
       root(c).monitoring = { profile: "jobs", checks: { [check]: { enabled: false } } };
       expect(valid(c).nodes).toEqual(nodes);
     }
+    // Tuning a check the profile has switched off asks for nothing.
+    c.monitoringProfiles.jobs!.checks.scheduled_job = { enabled: false, severity: "major" };
+    root(c).monitoring = { profile: "jobs", checks: { scheduled_job: { severity: "critical" } } };
+    expect(valid(c).nodes).toEqual(nodes);
+  });
+
+  it("a monitored droplet can't take a name kept for Workers' services", () => {
+    const c = config("web"), taken = "mail-engine.worker.internal";
+    root(c).name = taken;
+    member(c).monitoring = undefined;
+    const errors = errorsIn(resolveMonitoring(c).diagnostics);
+    expect(errors).toMatchObject([{ code: "monitoring-domain", path: "name", droplet: taken }]);
+    expect(resolveMonitoring(c).nodes.has(taken)).toBe(false);
+    // Unmonitored, its name is nobody's service.
+    delete root(c).monitoring;
+    expect(errorsIn(resolveMonitoring(c).diagnostics)).toEqual([]);
   });
 
   it("owners must resolve, as for a droplet", () => {
