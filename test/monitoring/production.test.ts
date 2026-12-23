@@ -1156,7 +1156,7 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
   it("compares an edge-only service's committed content with what head publishes", () => {
     const edge = config(1);
     const file = edge.droplets[0]!.file;
-    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+    file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
       checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
     const content = new Map([[shop, "0".repeat(64)]]);
     // Published, its content differs: due.
@@ -1174,7 +1174,7 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
   it("retires a service the journal says the Worker serves once head no longer publishes it and no agent of it is enrolled", () => {
     const edge = config(1);
     const file = edge.droplets[0]!.file;
-    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+    file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
       checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
     const committed = new Map([[shop, "a".repeat(64)]]);
     // Gone from head (opted out, its droplet deleted, or monitoring off): the edge-only service retires, with or
@@ -1210,7 +1210,7 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
   it("withdraws a stalled retirement of a service head publishes again, from the journal's mark; held, it says why", () => {
     const edge = config(1);
     const file = edge.droplets[0]!.file;
-    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+    file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
       checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
     const committed = new Map([[shop, "a".repeat(64)]]), retiring = new Map([[shop, 7]]);
     // Unchanged from base to head (the revert's own apply never ran): the mark alone plans it.

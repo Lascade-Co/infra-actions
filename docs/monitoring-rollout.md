@@ -8,8 +8,8 @@ running the rollout and for the reviewers of each per-service pull request.
 effect in this build. Once the one-time bootstrap has run (see "Worker bootstrap") and the switch is exactly `true`,
 apply attaches the installer SSH grant to opted-in nodes, installs, upgrades and removes their agents, and deploys new
 monitoring Worker versions. With the switch unset or anything else, every agent change and every new installer grant is
-held, and the plan says so on each row. Live paging is still a separate, per-service decision (see "Cutover"). Changing
-a service's YAML alone never enables paging.
+held, and the plan says so on each row. Live paging is still a separate, per-service decision (see "Cutover"). A
+service with a `monitoring:` section is live unless it says `mode: shadow`, so adding one without a mode is that decision.
 
 **What the plan shows.** With the switch on, the PR check and apply plan the same agent changes: each change row is the
 exact change apply will make, and every other node's row says why it is held. Apply works out those changes again from
@@ -483,18 +483,12 @@ per-service evidence and the pilot-wide measurements, then run the gate.
 
 ## Cutover
 
-Cutover happens for one healthy service at a time. Get explicit go-live approval for that service even if readiness,
-publication, privacy, rollback and the live paging tests all passed. An approval for a different service does not carry over.
+A service with no `mode` is live from its first install: its problems page its owners. Before you add one, check that its
+owners' OneUptime rules call them the way they expect, because Minor problems reach them too. To try a service out first,
+or if it is new and untuned, add it with `mode: shadow`, and later go live like this. One healthy service at a time.
 
-1. Open a pull request for that service in the private data repo. Add `mode: live` to the service's existing
-   `monitoring` block and leave everything else in it (profile, overrides) as it is. Do not replace the block.
-
-   ```yaml
-   # droplets/staging-app.example.com.yaml
-   monitoring:
-     profile: django
-     mode: live   # the only added line
-   ```
+1. Open a pull request for that service in the private data repo. Remove `mode: shadow` from the service's existing
+   `monitoring` block and leave everything else in it (profile, overrides) as it is.
 
    If the service spans more than one node, the node that is the service root and every node linked to it must change
    together in the same pull request, because the resolver rejects a linked node whose mode differs from its root:
@@ -503,13 +497,11 @@ publication, privacy, rollback and the live paging tests all passed. An approval
    # droplets/service-a.example.net.yaml (service root)
    monitoring:
      profile: web
-     mode: live
 
    # droplets/service-a-worker.example.net.yaml (linked node)
    monitoring:
      profile: web
      service: service-a.example.net
-     mode: live
    ```
 
    The description links the sign-off and the gate result, and lists every access grant the change adds, including
@@ -660,7 +652,7 @@ transport, pinned host keys, through Access) and the Worker's status only to rep
 
 For a **completed** cutover, undo the change in this order:
 
-1. Return the service to shadow first, by reverting its pull request (so root and linked nodes go back together), and
+1. Return the service to shadow first, by adding `mode: shadow` to its root and every linked node together, and
    wait for the apply to finish. This stops the new system from paging. If a live incident is open, the switch first
    closes it out: the Worker sends the cancel, a "switched to shadow" note and the resolve to OneUptime, and only then
    completes the switch. Apply waits up to two minutes for that, and the drift report shows a service still closing out.
