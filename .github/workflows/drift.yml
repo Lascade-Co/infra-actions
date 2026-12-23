@@ -47,10 +47,22 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
+      # A short-lived token of the infra GitHub App, for the infra repo alone. The App has its own API limit and
+      # belongs to nobody, so a person's usage or departure can't stop a run. Drift writes the snapshot branch.
+      - name: Mint the infra token
+        id: infra
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.INFRA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.INFRA_APP_PRIVATE_KEY }}
+          owner: Lascade-Co
+          repositories: infra
+          permission-contents: write
+
       - name: Fetch infra's main
         id: head
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
         run: |
           .github/scripts/fetch-infra.sh "$RUNNER_TEMP/infra-head" refs/heads/main
           echo "sha=$(git -C "$RUNNER_TEMP/infra-head" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -85,7 +97,7 @@ jobs:
           SHA: ${{ steps.head.outputs.sha }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           ONEUPTIME_API_KEY: ${{ secrets.ONEUPTIME_API_KEY }}
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}

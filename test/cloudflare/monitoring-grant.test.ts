@@ -25,7 +25,7 @@ const withInstaller = (mode: "observe" | "apply" = "apply"): AccountConfig => {
   const base = testAccount();
   return { ...base, groups: { ...base.groups, devs: [DEV] },
     cloudflare: { ...base.cloudflare, service_tokens: { ...base.cloudflare.service_tokens, [INSTALLER_TOKEN]: INSTALLER } },
-    oneuptime: { url: "https://status.example.com", project_id: "p", team_id: "t", probes: {}, mode } };
+    oneuptime: { url: "https://status.example.com", project_id: "p", team_id: "t", mode } };
 };
 function fake() {
   const f = new FakeCloudflare();

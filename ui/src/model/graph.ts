@@ -2,12 +2,12 @@
 // to which callers. Everything here is from the files (plus the snapshot's droplet list), not live
 // traffic. Ported from the approved map prototype.
 
-import type { AccessRule, AccountConfig, DropletFile, InfraConfig } from "../../../src/core/model.js";
-import { desiredMonitors, desiredWeb } from "../../../src/core/desired.js";
+import type { AccessRule, DropletFile, InfraConfig } from "../../../src/core/model.js";
+import { desiredWeb } from "../../../src/core/desired.js";
 import { formatPort, formatWho, parseWhoList } from "../../../src/core/values.js";
 import type { Snapshot, SnapshotDroplet } from "../../../src/snapshot/index.js";
 
-export type CallerKind = "droplet" | "ip" | "tunnel" | "site" | "ssh" | "swarm" | "health";
+export type CallerKind = "droplet" | "ip" | "tunnel" | "site" | "ssh" | "swarm";
 export interface Caller {
   kind: CallerKind;
   name: string;
@@ -159,8 +159,6 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     });
   }
   add("22/tcp", { kind: "ssh", name: "Cloudflare SSH", note: file.ssh.join(", ") });
-  // health: is checked by the region's OneUptime probe on the private IP, over tcp either way.
-  if (file.health) add(`${file.health.port}/tcp`, { kind: "health", name: "OneUptime health probe", note: `${file.health.type} ${file.health.raw}` });
   if (file.swarm) {
     const peers = (m.clusters.get(file.swarm.cluster) ?? []).filter((n) => n !== name);
     if (file.swarm.role === "manager") add("2377/tcp", { kind: "swarm", name: `swarm ${file.swarm.cluster} members`, peers });
@@ -196,7 +194,7 @@ export function webInbound(m: MapModel, name: string): WebEdge[] {
 }
 
 /**
- * Nothing the files declare reaches this droplet but SSH: no site, no health probe, no swarm, no allow
+ * Nothing the files declare reaches this droplet but SSH: no site, no swarm, no allow
  * entry, and no other droplet or site it calls (allow.droplet or a droplet caller in web.access). From
  * the files, not live traffic. A droplet with no file has nothing declared either way, so it is never reported.
  */
@@ -205,7 +203,6 @@ export function nothingReachesIt(m: MapModel, name: string): boolean {
   if (!f) return false;
   return (
     !f.web &&
-    !f.health &&
     !f.swarm &&
     !f.allow.droplet.length &&
     !f.allow.ip.length &&
@@ -215,7 +212,7 @@ export function nothingReachesIt(m: MapModel, name: string): boolean {
   );
 }
 
-const SYSTEM: readonly CallerKind[] = ["site", "ssh", "swarm", "health"];
+const SYSTEM: readonly CallerKind[] = ["site", "ssh", "swarm"];
 
 /** What to do about one port, from its callers. */
 export function portVerdict(callers: Caller[]): { keep: boolean; text: string } {
@@ -230,12 +227,4 @@ export function portVerdict(callers: Caller[]): { keep: boolean; text: string } 
     keep: false,
     text: `${n} declared caller${n === 1 ? "" : "s"} on this port. Remove ${n === 1 ? "that entry" : "those entries"} from the allow: list first; then nothing in the files needs the port. Check live traffic before closing it.`,
   };
-}
-
-/** Monitored paths (or the health: entry) and who is alerted; owners expanded through groups, null when not set. */
-export function alerts(file: DropletFile, account: AccountConfig): { checks: string[]; owners: string[] | null } {
-  const checks = desiredMonitors(file, desiredWeb(file)).map((mon) => `${mon.hostname}${mon.path}`);
-  if (file.health) checks.push(file.health.raw);
-  const owners = file.owners ? [...new Set(file.owners.flatMap((w) => account.groups[w] ?? [w]))] : null;
-  return { checks, owners };
 }

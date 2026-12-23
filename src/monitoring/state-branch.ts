@@ -129,14 +129,29 @@ interface Head {
 /** Opens the branch; throws missing when it does not exist. Read-only unless writable. */
 export async function openStateBranch(o: { repo: string; token: string; fetch: FetchFn; writable: boolean }): Promise<StateBranch> {
   if (!REPO_RE.test(o.repo)) throw new StateBranchError("malformed", "the state repo must be owner/name");
+  // Every read asks where the branch is, and one apply makes thousands. GitHub's hourly limit does not count a
+  // conditional request answered 304, so ask for the ref with the ETag it last gave.
+  const branch = encodePath(MONITORING_STATE_BRANCH);
+  let seen: { etag: string; body: string } | undefined;
+  async function send(url: string, init: Parameters<FetchFn>[1]): Promise<Response> {
+    const timed = { ...init, signal: AbortSignal.timeout(REQUEST_MS) };
+    if (init?.method !== "GET" || !url.endsWith(`/git/ref/heads/${branch}`)) return o.fetch(url, timed);
+    const response = await o.fetch(url, seen ? { ...timed, headers: { ...(init.headers as Record<string, string>), "If-None-Match": seen.etag } } : timed);
+    if (response.status === 304 && seen) return new Response(seen.body, { status: 200, headers: { "content-type": "application/json" } });
+    seen = undefined;
+    const etag = response.headers.get("etag");
+    if (response.status !== 200 || !etag) return response;
+    const body = await response.text();
+    seen = { etag, body };
+    return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+  }
   const gh = new ApiClient({
     baseUrl: `${GITHUB_API}/repos/${o.repo}`,
     headers: githubHeaders(o.token),
-    fetch: (url, init) => o.fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_MS) }),
+    fetch: send,
     allowWrites: o.writable,
     name: "github",
   });
-  const branch = encodePath(MONITORING_STATE_BRANCH);
   const blobs = new Map<string, string>(); // blob sha -> text; blobs never change
 
   async function refSha(): Promise<string> {
@@ -150,8 +165,11 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
     }
   }
 
+  let known: Head | undefined; // the last head read; a commit's tree never changes
+
   async function readHead(): Promise<Head> {
     const commit = await refSha();
+    if (known?.commit === commit) return known;
     try {
       const c = await gh.get<{ tree?: { sha?: unknown } }>(`/git/commits/${commit}`);
       if (typeof c.tree?.sha !== "string") throw new StateBranchError("unknown", "the head commit has no tree");
@@ -161,7 +179,7 @@ export async function openStateBranch(o: { repo: string; token: string; fetch: F
       for (const e of t.tree as Array<{ path?: unknown; type?: unknown; sha?: unknown }>) {
         if (e.type === "blob" && typeof e.path === "string" && typeof e.sha === "string") files.set(e.path, e.sha);
       }
-      return { commit, tree: c.tree.sha, files };
+      return (known = { commit, tree: c.tree.sha, files });
     } catch (e) {
       throw unknownError(e, "reading the branch head");
     }

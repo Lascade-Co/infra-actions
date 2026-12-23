@@ -57,7 +57,7 @@ function infra(mode: "shadow" | "live", frozen = false): InfraConfig {
       github: { infra_repo: "", ssh_config_branch: "", ssh_config_file: "", snapshot_branch: "" },
       email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ssh_config: { title: "", user: "" },
       monitoring: { agent: { version: "1.2.3" } },
-      oneuptime: { mode: "apply", probes: {}, url: "https://status.example.com", project_id: "", team_id: "" },
+      oneuptime: { mode: "apply", url: "https://status.example.com", project_id: "", team_id: "" },
     },
     profiles: { small: { size: "s-1vcpu-1gb", image: "ubuntu-24-04-x64" } } as unknown as InfraConfig["profiles"],
     monitoringProfiles: { web: { name: "web", ...structuredClone(settings) }, edge: { name: "edge", ...structuredClone(edgeSettings) } },

@@ -164,7 +164,8 @@ export function optionalKeys(kind: SchemaKind, path: Path, present: string[]): A
   const props = step?.schema.properties;
   if (!step || !isSchema(props)) return [];
   return Object.entries(props)
-    .filter(([key]) => !present.includes(key))
+    // A deprecated key can still be edited where a file has it, but is never offered.
+    .filter(([key, node]) => !present.includes(key) && !(isSchema(node) && node.deprecated === true))
     .map(([key, node]) => {
       const description = isSchema(node) ? resolve(step.root, node).schema.description : undefined;
       return typeof description === "string" ? { key, description } : { key };

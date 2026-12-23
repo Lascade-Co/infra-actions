@@ -1,23 +1,20 @@
 # Reading the shadow comparison
 
 In `monitoring.mode: shadow`, the coordinator records incidents it *would* have opened without sending
-incident updates or pages. Existing monitors still page. The separate OneUptime policy reconciler can
-still write policies in `oneuptime.mode: apply`.
+incident updates or pages. Nothing else pages for the service: the old OneUptime health-check monitors are
+gone. The separate OneUptime policy reconciler can still write policies in `oneuptime.mode: apply`.
 
-Compare those records with incidents from the service's existing monitors over the same period:
+Review those records against what the service's owners know happened over the same period:
 
 - `monitoring-worker/src/shadow.ts` keeps the bounded would-be record store inside the coordinator.
-- `src/monitoring/drift-observation.ts` maps managed monitor IDs to reviewed service and environment
-  pairs, including brand hostnames and linked health checks. It does not infer identity from a title.
-  The caller must supply a complete inventory and incident history, including incidents open at the
-  start. Today's owner cannot vouch for an older incident: the history must also confirm which service
-  and environment each monitor belonged to throughout the interval, back to the opening of any
-  ongoing incident. Missing monitors, ambiguous ownership, pages from different snapshots or an
-  incomplete read mean **unavailable**, not zero incidents. This build has no live history source
-  or verified operator route connected.
 - `src/monitoring/shadow-report.ts` holds `compare(records, legacy, { window, coverage })`, which builds
   the report, and `driftSummary(report, measurements)`, which turns it into summary lines. Take
   `records` from `shadowRecords(store)` and `coverage` from `shadowCoverage(store)`.
+
+`legacy` is a list of incidents from another source, such as an earlier monitor's history or outages the
+owners wrote down. This build connects no such source, so the drift report shows the comparison as
+**unavailable**, never as zero incidents. With `legacy` empty, every shadow incident counts as `extra`:
+review each one. "Legacy" below means that other source.
 
 ## What shadow keeps
 
@@ -111,7 +108,7 @@ as `unavailable`, never `0`. A measured zero prints as `0`.
   accurate either one is. Do not turn it into precision or recall. Review each shadow-only and
   legacy-only item instead.
 - **Passive monitoring versus probes:** shadow judges real traffic. When a service gets no traffic
-  (idle), shadow cannot see an outage that a legacy probe would catch. Idle time is not unknown data,
+  (idle), shadow cannot see an outage that a probe would catch. Idle time is not unknown data,
   so such an outage shows as legacy-only. That is expected.
 - **Matching uses time, not cause.** A grouped incident can hold unrelated symptoms that happen at the
   same time. A legacy incident matching it does not confirm the cause.
@@ -123,7 +120,7 @@ as `unavailable`, never `0`. A measured zero prints as `0`.
   for exact figures.
 - **Window edges:** an incident that overlaps the window is included even if its legacy partner falls
   outside it.
-- **Mapping:** the caller assigns each legacy monitor to a service and environment. A wrong mapping
+- **Mapping:** the caller assigns each legacy incident to a service and environment. A wrong mapping
   shows up as a shadow-only incident paired with a legacy-only outage.
 
 ## Handling the data

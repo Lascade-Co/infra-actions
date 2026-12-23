@@ -5,7 +5,7 @@
 
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/core/http.js";
 import { InviteOnlyClient } from "../src/oneuptime/api-people.js";
@@ -19,7 +19,7 @@ import { runEngine } from "../src/engine.js";
 import { createModules } from "../src/registry.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
-import { EXAMPLE_DIR, exampleFiles } from "./helpers.js";
+import { EDGE_PROFILE, EXAMPLE_DIR, exampleFiles, monitoredExample } from "./helpers.js";
 import { fakeOneUptimeAll } from "./oneuptime/fake-all.js";
 import { SECRETS_ENV as OU_SECRETS } from "./oneuptime/fake-oneuptime.js";
 import { FakeWorkers, WORKERS_TOKEN } from "./workers/fake.js";
@@ -121,7 +121,7 @@ function fakeFirewalls() {
   return { fetch, firewalls, writes };
 }
 
-/** Everyone the example's monitors need in the OneUptime project: owners and admins. */
+/** Everyone the example's services, once opted in to monitoring, need in the OneUptime project: owners and admins. */
 const NEEDED = ["admin@example.com", "dev@example.com", "ops@example.com", "tools-owner@example.com"];
 
 /** members: who is already in the OneUptime project (accepted). Default: everyone needed. */
@@ -239,7 +239,6 @@ describe("end to end: the example checkout against fakes of every API", () => {
       ["worker-2.example.com", "nyc1"],
     ]);
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
-    expect(w.ou.monitors.monitors.length).toBeGreaterThan(0);
     // The example's Worker file: its hostname, the login on /ops and the one on its workers.dev name.
     expect(w.workers.domains.map((d) => [d.hostname, d.service])).toEqual([["www.example.com", "site-web"]]);
     expect(w.cf.apps.map((a) => a.name).filter((n) => n?.startsWith("infra-sync: worker ")).sort()).toEqual([
@@ -252,7 +251,9 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(snap.droplets.every((d: { managed: boolean }) => d.managed)).toBe(true);
     expect(w.gh.snapshotPuts()).toBe(1);
     const firstWrites = w.writes();
-    expect(Object.values(firstWrites).every((n) => n > 0)).toBe(true);
+    // No example droplet opts in to monitoring, so OneUptime needs nothing.
+    expect(firstWrites.oneuptime).toBe(0);
+    for (const n of [firstWrites.digitalocean, firstWrites.cloudflare, firstWrites.github]) expect(n).toBeGreaterThan(0);
 
     const second = await run(w, "apply");
     expect(reportPassed(second)).toBe(true);
@@ -364,52 +365,44 @@ describe("end to end: the example checkout against fakes of every API", () => {
   });
 });
 
-/** The example checkout copied to `tmp`, with account.yaml's oneuptime.mode set. */
-async function exampleWithMode(mode: "observe" | "apply"): Promise<string> {
+/** The example checkout with its services opted in to shadow monitoring, written to `tmp`, with account.yaml's oneuptime.mode set. */
+async function monitoredWithMode(mode: "observe" | "apply"): Promise<string> {
   tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
   const dir = join(tmp, "infra");
-  await cp(EXAMPLE_DIR, dir, { recursive: true });
-  const file = join(dir, "account.yaml");
-  await writeFile(file, (await readFile(file, "utf8")).replace("  mode: apply\n", `  mode: ${mode}\n`));
+  for (const [path, text] of Object.entries(await monitoredExample())) {
+    await mkdir(dirname(join(dir, path)), { recursive: true });
+    await writeFile(join(dir, path), path === "account.yaml" ? text.replace("  mode: apply\n", `  mode: ${mode}\n`) : text);
+  }
   return dir;
 }
 
 const ouChanges = (r: Awaited<ReturnType<typeof run>>) => r.plans.flatMap((p) => p.ops).filter((o) => o.provider === "oneuptime" && isChange(o));
-const id = (v: unknown): unknown => (v && typeof v === "object" && "value" in v ? (v as { value: unknown }).value : v);
 
 describe("end to end: OneUptime (F1.3)", () => {
-  it("apply creates each policy before the monitors that page it, with the created ids; the next check shows no OneUptime change", async () => {
+  it("apply creates the three policies of each owner set and touches no monitor; the next check shows no OneUptime change", async () => {
+    const dir = await monitoredWithMode("apply");
     const w = await world();
-    const first = await run(w, "apply");
+    const first = await run(w, "apply", dir);
     expect(reportPassed(first)).toBe(true);
     const writes = w.ou.writes().map((c) => `${c.method} ${c.path}`);
-    const lastPolicyWrite = Math.max(...writes.flatMap((x, i) => (x.includes("on-call-duty-policy") ? [i] : [])));
-    const firstMonitorWrite = writes.findIndex((x) => x.startsWith("POST /monitor"));
-    expect(lastPolicyWrite).toBeGreaterThan(-1);
-    expect(firstMonitorWrite).toBeGreaterThan(lastPolicyWrite);
-    // No invite from the apply (everyone is a member), and nothing deleted.
-    expect(writes.filter((x) => x.startsWith("POST /team-member") || x.startsWith("DELETE"))).toEqual([]);
-    // Every monitor pages a policy that exists, the one of its droplet's owner set.
-    const policies = new Map(w.ou.people.policies.map((p) => [String(p["description"]).split(" ")[1], p["_id"]]));
-    expect(policies.size).toBeGreaterThan(1);
-    const ouPlan = first.plans.find((p) => p.module === "oneuptime")!;
-    for (const m of w.ou.monitors.monitors) {
-      const incidents = (m["monitorSteps"] as any).value.monitorStepsInstanceArray[0].value.monitorCriteria.value.monitorCriteriaInstanceArray.flatMap(
-        (c: any) => c.value.incidents,
-      );
-      const paged = [...new Set(incidents.flatMap((i: any) => i.onCallPolicyIds.map(id)))];
-      const op = ouPlan.ops.find((o) => o.kind === "monitor" && o.key === String(m["description"]).split(" ")[1])!;
-      expect(paged).toEqual([policies.get(op.ids!["ownerSetId"]!)]);
+    expect(writes.length).toBeGreaterThan(0);
+    // Policies only: no invite from the apply (everyone is a member), no monitor, and nothing deleted.
+    expect(writes.filter((x) => !x.startsWith("POST /on-call-duty-policy"))).toEqual([]);
+    expect(w.ou.calls.filter((c) => c.path.startsWith("/monitor"))).toEqual([]);
+    const bySet = new Map<string, number>();
+    for (const p of w.ou.people.policies) {
+      const set = String(p["description"]).split(" ")[1]!;
+      bySet.set(set, (bySet.get(set) ?? 0) + 1);
     }
-    // A policy's admins rule pages the admins; the monitor owners are the droplet's owners.
-    expect(w.ou.monitors.ownerUsers.length).toBeGreaterThan(0);
+    // shop-team, shop-team + admins, the tools owner, and admins.
+    expect([...bySet.values()]).toEqual([3, 3, 3, 3]);
 
-    const check = await run(w, "check");
+    const check = await run(w, "check", dir);
     expect(reportPassed(check)).toBe(true);
     expect(ouChanges(check)).toEqual([]);
     expect(check.oneuptime?.invites).toBeUndefined();
     const before = w.ou.writes().length;
-    const again = await run(w, "apply");
+    const again = await run(w, "apply", dir);
     expect(ouChanges(again)).toEqual([]);
     expect(w.ou.writes().length).toBe(before);
   });
@@ -422,12 +415,12 @@ describe("end to end: OneUptime (F1.3)", () => {
       seen.push({ writable: this.allowWrites, invite: this instanceof InviteOnlyClient, method, read: opts?.read === true });
       return orig.call(this, method, path, opts);
     } as typeof orig);
-    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
-    const out = join(tmp, "comment.md");
+    const dir = await monitoredWithMode("apply");
+    const out = join(tmp!, "comment.md");
     const stdout: string[] = [];
     let code: number;
     try {
-      code = await main(["check", EXAMPLE_DIR, "--base", EXAMPLE_DIR, "--out", out], {
+      code = await main(["check", dir, "--base", dir, "--out", out], {
         stdout: (l) => stdout.push(l),
         stderr: () => {},
         env: ENV,
@@ -453,21 +446,21 @@ describe("end to end: OneUptime (F1.3)", () => {
     expect(md).toContain("#### Invites to the OneUptime project");
     expect(md).toContain("- **Invited by this check (2):** `dev@example.com`, `tools-owner@example.com`. The apply after the merge puts them");
     expect(md).toContain("#### On-call policies (");
-    expect(md).toContain("#### Monitors (");
+    expect(md).not.toContain("#### Monitors");
     expect(md).not.toContain(OBSERVE_MODE_LABEL);
 
     // After the merge: the apply invites nobody and puts the (pending) invitees on the policies.
-    const apply = await run(w, "apply");
+    const apply = await run(w, "apply", dir);
     expect(reportPassed(apply)).toBe(true);
     expect(w.ou.writes().filter((c) => c.path === "/team-member")).toHaveLength(2);
     expect(apply.plans.flatMap((p) => p.diagnostics).map((d) => d.code)).not.toContain("oneuptime-policy-user-missing");
-    const next = await run(w, "check");
+    const next = await run(w, "check", dir);
     expect(ouChanges(next)).toEqual([]);
     expect(next.plans.flatMap((p) => p.diagnostics).filter((d) => d.code === "oneuptime-invite-pending")).toHaveLength(2);
   });
 
   it("mode observe: check, apply and drift plan everything, label it, and never write to OneUptime or invite anyone", async () => {
-    const dir = await exampleWithMode("observe");
+    const dir = await monitoredWithMode("observe");
     const w = await world({ members: ["admin@example.com"] });
     const out = join(tmp!, "comment.md");
     const code = await main(["check", dir, "--base", dir, "--out", out], { stdout: () => {}, stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
@@ -476,7 +469,6 @@ describe("end to end: OneUptime (F1.3)", () => {
     expect(md).toContain(`### OneUptime (${OBSERVE_MODE_LABEL})`);
     expect(md).toContain("- **Would be invited (3):** `dev@example.com`, `ops@example.com`, `tools-owner@example.com`.");
     expect(md).toMatch(/- \*\*would create\*\* on-call-policy `[0-9a-f]{12}`: owner set of /);
-    expect(md).toMatch(/- \*\*would create\*\* monitor `shop\.example\.com\/healthcheck\/`/);
 
     const apply = await run(w, "apply", dir);
     const drift = await run(w, "drift", dir);
@@ -885,7 +877,6 @@ access:
     expect([hostnames(w), workerLogins(w)]).toEqual([[], [login(DEV), login("www.example.com/ops")]]);
     expect(first.applied.map((a) => a.module)).toEqual(["droplets", "firewall", "cloudflare", "oneuptime", "sshconfig", "workers"]);
     const after = w.writes();
-    expect(after.oneuptime).toBeGreaterThan(0);
     expect(after.github).toBeGreaterThan(0);
 
     // The next merge: main already has the file.
@@ -1137,8 +1128,7 @@ describe("end to end: run results reach monitoring in the real registry order", 
     const dir = join(tmp, "infra");
     await cp(EXAMPLE_DIR, dir, { recursive: true });
     await mkdir(join(dir, "monitoring"));
-    await writeFile(join(dir, "monitoring", "web.yaml"),
-      "name: web\nchecks: { http_unavailable: { enabled: true, severity: critical, duration_minutes: 3 } }\ndiagnostics: {}\nincident: { recovery_minutes: 30 }\n");
+    await writeFile(join(dir, "monitoring", "web.yaml"), EDGE_PROFILE);
     const shop = join(dir, "droplets", "shop.example.com.yaml");
     await writeFile(shop, `${(await readFile(shop, "utf8")).trimEnd()}\nmonitoring: { profile: web, mode: shadow }\n`);
     return dir;

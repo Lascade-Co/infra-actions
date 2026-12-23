@@ -12,10 +12,9 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - name = file name;
 - ports, CIDRs, `who` syntax (allow.tunnel: `everyone`, `ip:` and `token:` refused with what to write instead) and who-list entries (`ssh`, `web.access`, `owners`);
 - `allow.tunnel[].route` only with a service token in `who` (`route-unused`; decision 38: people use WARP); the schema requires it with one;
-- `health:`: exactly one of `http: <port><path>` or `tcp: <port>`, a port of 1-65535, and never together with `web:` (`health-with-web`: a site is monitored on its hostnames);
 - `web.access` paths: `"/"` is required (`web-access-root`); no two spellings of one path once lowercased and stripped of a trailing slash, as Access compares them (`web-access-duplicate`); no `*`, `%` or `//` (`web-access-path`: a wildcard changes what an Access path covers, and Access doesn't decode `%`);
 - reserved `ssh-`/`vpc-` prefixes;
-- monitor hostnames, a profile's `user_data` file, and account-internal references (a tunnel for every env region);
+- a profile's `user_data` file, and account-internal references (a tunnel for every env region);
 - through the schema: a missing or empty `ssh` list or who-list, an entry that is none of the who-list forms, and an empty or badly named group in `groups` (`staff` and `everyone` are not group names).
 
 ## What B2 must do
@@ -36,9 +35,7 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **Swarm.** At least one `role: manager` per cluster. All members agree on `encrypted_overlay`.
 - **Who-lists** (`ssh`, decision 18, and `web.access`, decision 19). Each group must be a key of `account.yaml` `groups`. Each email, in a list or in a group, must be in `account.yaml` `email_domain`: the part after `@` must equal it exactly (case-insensitive), so a subdomain or a look-alike suffix fails. **Exception, `web.access` only:** an outside address listed in `account.yaml` `external_people` (each added on purpose, so an outside person is a reviewed change to `account.yaml`); never in `ssh:` or `owners:`, and `external_people` may not hold an `email_domain` address (`external-in-domain`). Outside people sign in to Access with the emailed one-time PIN. Group emails are reported at their place in `account.yaml` (`groups.<name>[i]`). `everyone` stands alone in a list. `everyone`, `ip:` and `droplet:` are web only: an error in `ssh`. No group is named `staff` or `everyone`. An empty list or group is rejected again here, for configs built in code.
 - **Owners** (decision 26). `owners:` is checked like the other who-lists (unknown group, email outside `email_domain`), and takes groups and emails only: `staff`, `everyone`, `token:`, `ip:` and `droplet:` are errors (`owners-not-person`). These are errors whether or not `account.yaml` has a `oneuptime` section.
-- **Monitors, gated on the `oneuptime` section.** Two rules are **errors when `account.yaml` has a `oneuptime` section and warnings until then**, so a repo from before owners (no `owners:` anywhere, no section) keeps passing until the owners pull request has merged and the section is added:
-  - `owners-missing`: a droplet that gets a monitor (a site without `monitors: []`, or `health:`) has no `owners:`.
-  - `monitor-health-weak` (decision 29): a site monitor can't tell the app is down. Its path needs a login (Cloudflare answers the login's 302, so the monitor stays up with the droplet off), or is open only to tokens or IP ranges (refused), or is a login path on an extra hostname of a site open to everyone (the tunnel's 404). `"/healthcheck/": [everyone]` counts on the droplet's own name only. The rule is `monitorPathProblem` in `src/core/desired.ts` (the Worker's `healthWeak`); the fix is an open health path (`"/healthz": [everyone]` and `health_path: /healthz`), or `monitors: []` until there is one. It is reported at `monitors[i]` for an explicit list, else at `web.health_path`.
+- **Monitoring.** The rules for `monitoring:` live in `src/monitoring/resolve.ts`, and `checkConfig` reports what it finds. A service's root with no `owners:`, or with owners that don't resolve, is the error `monitoring-owners`. A droplet that doesn't opt in needs no owners.
 - **CI and `/healthcheck/`.** A droplet with `web:` whose `ssh` has a `token:ci-*` entry and whose `web.access` has no `/healthcheck/` gets a warning: CI's post-deploy check would get the login.
 - **404 on extra hostnames.** On a site whose `"/"` is `[everyone]` and that has extra hostnames, a path open without a login under a path that needs one gets a warning: the tunnel's 404 rule covers it too there.
 
@@ -57,14 +54,13 @@ Problems that need the live account (a hostname attached elsewhere, a route, a t
 - **`allow.droplet` across regions** gets a warning saying the caller's PUBLIC IP will be allowed (there is no VPC peering), and which IP that is.
 - **A file with a `profile` for a droplet that already exists** gets an info diagnostic: the profile is ignored, because droplets are create-only.
 - **A droplet in a region with no tunnel** gets a warning: it has no Cloudflare side.
-- **`health:` in a region with no OneUptime probe** (`account.yaml` `oneuptime.probes`) is an error (`health-no-probe`, decision 28), checked only when the `oneuptime` section exists. A droplet's region is known only once it is observed (or, for one to be created, from its env).
 
 **`checkChange(base, head, desired?)`** runs only with `check --base <dir>`, the PR's base checkout. The engine calls it after the droplets are observed and passes the head's desired state (its `unmanaged` list holds every droplet that has no file in the head):
 
 - **A removed droplet file whose droplet still exists in DigitalOcean is an error** (`removed-droplet-exists`, decision 15). Retiring a droplet means deleting it by hand first (the tool is create-only), then merging the PR that removes its file. A renamed file counts as a removal, so the droplet must be renamed in DigitalOcean first.
 - **If the droplets couldn't be read, a removed file is an error** (`removed-droplet-unverified`): the check fails safe.
 - **A removed droplet file that other files still list in `allow.droplet`, or as a `droplet:` caller in `web.access` (decision 39), is an error** (`removed-droplet-referenced`). It is one diagnostic on the removed file, naming each referrer and its field. `checkConfig` also reports `unknown-droplet` on each referrer.
-- **A removed file whose droplet is gone gets a warning** (`droplet-file-removed`). Its Cloudflare side is deleted on merge (SSH route, private name, site, tunnel routes, Access apps), along with its ssh config entry. The OneUptime monitors the tool owns for it are deleted too (decision 33, behind the same delete guard as Cloudflare); hand-made monitors are never touched.
+- **A removed file whose droplet is gone gets a warning** (`droplet-file-removed`). Its Cloudflare side is deleted on merge (SSH route, private name, site, tunnel routes, Access apps), along with its ssh config entry. The tool touches no OneUptime monitor.
 - **A changed `profile` on an existing droplet gets an info diagnostic** (`profile-changed`): nothing happens.
 
 Swarm peers need no reference check. Membership is by cluster name, so every peer is a droplet file by construction. Removing one is covered by the rules above and by the manager rule in `checkConfig`.
@@ -88,9 +84,7 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `unknown-group` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]` |
 | `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
 | `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`, `droplet:`) |
-| `owners-missing` | error with the `oneuptime` section, else warning | `owners` |
-| `monitor-health-weak` | error with the `oneuptime` section, else warning | `monitors[i]` or `web.health_path` |
-| `health-no-probe` | error (only with the `oneuptime` section) | `health` |
+| `monitoring-owners` (`src/monitoring/resolve.ts`) | error | `owners` |
 | `ssh-missing` | error | `ssh` (empty list; the schema catches it first in a file) |
 | `who-list-empty` | error | `web.access["<path>"]`, `allow.tunnel[i].who` (the schema catches it first in a file) |
 | `everyone-mixed` | error | the list |

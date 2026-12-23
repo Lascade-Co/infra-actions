@@ -24,7 +24,7 @@ import { optedOut, type DesiredDroplet, type DesiredState } from "../core/desire
 import { ApiClient, type FetchFn } from "../core/http.js";
 import type { AccountConfig, InfraConfig } from "../core/model.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
-import { Secrets } from "../core/secrets.js";
+import { Secrets, type SecretName } from "../core/secrets.js";
 import { encodePath, GITHUB_API, githubHeaders } from "../sshconfig/index.js";
 import { ACTIVATION_PENDING, SWITCH_UNJOURNALED, buildAgentAllowlist, reconstructAgentIntent, type TrustedAgentTarget } from "./agent-intent.js";
 import { CleanupError, type AgentApplyDeps, type ApplyEnrollment, type ApprovedAgentPlan, type FreshAgentAccess } from "./apply-agents.js";
@@ -51,6 +51,7 @@ import {
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
 import { createPropagation } from "./worker-propagation.js";
+import type { WORKER_PAGING_SECRETS } from "./worker-bindings.js";
 import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
@@ -60,6 +61,20 @@ export const MONITORING_ENV = [
   "MONITORING_OPERATOR_READ_TOKEN",
 ] as const;
 export type MonitoringEnvName = (typeof MONITORING_ENV)[number];
+
+/** The Worker's own OneUptime login, by the Worker secret each one becomes. Optional: all or none. Needed only once a
+ * service is live. Not named ONEUPTIME_* here: that is the tool's own, wider key. */
+export const PAGING_ENV = {
+  ONEUPTIME_ORIGIN: "MONITORING_PAGING_ORIGIN", ONEUPTIME_PROJECT_ID: "MONITORING_PAGING_PROJECT_ID",
+  ONEUPTIME_VERSION: "MONITORING_PAGING_VERSION", ONEUPTIME_API_KEY: "MONITORING_PAGING_API_KEY",
+  ONEUPTIME_ACCESS_CLIENT_ID: "MONITORING_PAGING_ACCESS_ID", ONEUPTIME_ACCESS_CLIENT_SECRET: "MONITORING_PAGING_ACCESS_SECRET",
+} as const satisfies Record<(typeof WORKER_PAGING_SECRETS)[number], SecretName>;
+/** The values once all six are set. `missing` names the rest when only some are. */
+export function pagingInputs(secrets: Secrets): { missing: string[]; paging?: NonNullable<WorkerUploaderDeps["paging"]> } {
+  const entries = Object.entries(PAGING_ENV), missing = entries.flatMap(([, name]) => secrets.has(name) ? [] : [name]);
+  if (missing.length) return { missing: missing.length === entries.length ? [] : missing };
+  return { missing, paging: Object.fromEntries(entries.map(([key, name]) => [key, secrets.require(name)])) as NonNullable<WorkerUploaderDeps["paging"]> };
+}
 
 /** The account file entry naming the Worker's Custom Domain. */
 export const WORKER_ACCOUNT_ENTRY = "account.monitoring.worker";
@@ -436,6 +451,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // The agent appends /otlp itself: its OTLP origin is the OneUptime instance's origin.
     const otlpOrigin = httpsOrigin(ctx.account.oneuptime?.url);
     if (!otlpOrigin) absent.push("account.oneuptime.url");
+    absent.push(...pagingInputs(secrets).missing);
     const source = env["GITHUB_SHA"];
     if (typeof source !== "string" || !SHA.test(source)) absent.push("GITHUB_SHA");
     const cf = cfAccount();
@@ -542,12 +558,13 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (!uploader) {
       // Read only here, on an approved apply with every other input: no other run reads it. apply.yml builds it (the
       // "Bundle the monitoring Worker" step). Absent, it is a named missing input that holds every agent change, never a failure.
-      const bundle = await workerBundle(env, seams.bundlePath);
+      const bundle = await workerBundle(env, seams.bundlePath), { paging } = pagingInputs(secrets);
       if (!bundle) return hold(notConfigured([WORKER_BUNDLE_INPUT]));
       try {
         uploader = bundle && createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
           apiToken: value("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
-          journal: versionJournal(s), preflight: workerPreflight, propagation });
+          journal: versionJournal(s), preflight: workerPreflight, propagation,
+          ...(paging ? { paging } : {}) });
       } catch { /* held below */ }
       if (!uploader) return hold(APPLIER_HELD.uploader);
     }

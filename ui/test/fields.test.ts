@@ -62,7 +62,7 @@ describe("seed", () => {
     expect(seed("droplet", ["frozen"])).toBe(false);
     expect(seed("droplet", ["swarm"])).toEqual({ cluster: "" });
     expect(seed("droplet", ["allow", "droplet", 0])).toEqual({ from: "", ports: [] });
-    expect(seed("droplet", ["health", "tcp"])).toBeNull();
+    expect(seed("droplet", ["monitoring", "diagnostics", "traces", "slow_request_seconds"])).toBeNull();
   });
 });
 

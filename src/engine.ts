@@ -558,7 +558,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   await planAndApply();
 
   // 4b. The check's one write (decision 23): invite the owners the plan says are missing, through
-  //     the invite-only client, before the merge makes their monitors live. Only in
+  //     the invite-only client, before the merge puts them on call. Only in
   //     oneuptime.mode apply (in observe the invites are report ops), and only when nothing but
   //     deferred errors failed the check: an invitation email can't be taken back.
   //     Where and whom it invites is never up to the pull request: the mode, team, OneUptime

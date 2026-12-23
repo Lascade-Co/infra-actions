@@ -1,15 +1,15 @@
 # Monitoring rollout runbook
 
-This runbook describes how one service moves from shadow monitoring to live paging, how to undo that, and how the old
-uptime monitors are finally retired. It is for the person running the rollout and for the reviewers of each per-service
-pull request.
+This runbook describes how one service moves from shadow monitoring to live paging, and how to undo that. The old
+OneUptime health-check monitors are gone: a service that is not live here has no paging at all. It is for the person
+running the rollout and for the reviewers of each per-service pull request.
 
 **Agent changes wait for a switch.** The repository variable `MONITORING_AGENTS_ENABLED` is the switch, and it takes
 effect in this build. Once the one-time bootstrap has run (see "Worker bootstrap") and the switch is exactly `true`,
 apply attaches the installer SSH grant to opted-in nodes, installs, upgrades and removes their agents, and deploys new
 monitoring Worker versions. With the switch unset or anything else, every agent change and every new installer grant is
-held, and the plan says so on each row. Live paging is still a separate, per-service decision (see "Cutover"). Changing
-a service's YAML alone never enables paging.
+held, and the plan says so on each row. Live paging is still a separate, per-service decision (see "Cutover"). A
+service with a `monitoring:` section is live unless it says `mode: shadow`, so adding one without a mode is that decision.
 
 **What the plan shows.** With the switch on, the PR check and apply plan the same agent changes: each change row is the
 exact change apply will make, and every other node's row says why it is held. Apply works out those changes again from
@@ -90,8 +90,8 @@ service-level evidence and blocker details private.
 - Telemetry drops and uncertain data were within their reviewed limits. Record the measurements and limits as fractions
   from 0 to 1. The uncertainty limit also applies to each service independently.
 - Real paging and acknowledgement worked in an approved isolated test, as described under "External actions".
-- An actual rollback worked: the previous agent and its matching config were restored, legacy paging was back, and the
-  service was in shadow again. Neither an install test nor a paging test substitutes for this exercise.
+- An actual rollback worked: the previous agent and its matching config were restored, and the service was in shadow
+  again. Neither an install test nor a paging test substitutes for this exercise.
 - The node checks listed under "Pilot" were all done.
 - Keep publication and privacy evidence separate: record the approved, published and verifiable agent release, and
   independently verify the Worker trace privacy controls on the candidate build. The installer must have an exercised
@@ -167,8 +167,10 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
 The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
 secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,
 `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET`. Later versions inherit these secrets by name; the uploader
-cannot set or read secret values, so it refuses a serving version that lacks any of them. Live paging also needs the six
-`ONEUPTIME_*` secrets on the serving version. An upload keeps 13 of the Worker's 64 binding slots for these twelve
+cannot read secret values, so it refuses a serving version that lacks any of them. Live paging also needs the Worker's own
+OneUptime login: the six `MONITORING_PAGING_*` secrets of the `production` environment, all or none. Apply sets them on
+every version it uploads, as the Worker's `ONEUPTIME_*` secrets, so a changed value takes effect with the next upload. Never
+add or change a Worker secret in the Cloudflare dashboard: that makes a version apply doesn't know, and every later upload is refused. An upload keeps 13 of the Worker's 64 binding slots for these twelve
 secrets and the namespace, so payload chunks may use at most 51. The Worker serves only on the hostname recorded in
 `account.yaml` `monitoring.worker.hostname`.
 
@@ -185,7 +187,8 @@ the Infisical `/monitoring` folder. A value never appears in a pull request, a l
 | `MONITORING_OPERATOR_READ_TOKEN` | Bootstrap generates it. Read access. The deployer needs both operator tokens. |
 | `MONITORING_WORKER_TOKEN` | A person creates it in the Cloudflare dashboard (Workers Scripts edit only). |
 | `MONITORING_SSH_KEY` | The existing `ci-deploy-permanent` Deployment key. Its private half is stored in Infisical `prod` under `/monitoring`, next to the other monitoring values, and is synced to this repository's secrets. |
-| `INFRA_GH_TOKEN` | Already exists. Apply also uses it to read and write the `monitoring-state` branch. |
+| `MONITORING_PAGING_ORIGIN`, `_PROJECT_ID`, `_VERSION`, `_API_KEY`, `_ACCESS_ID`, `_ACCESS_SECRET` | The Worker's own OneUptime login, needed once a service is live. A restricted key, not CI's `ONEUPTIME_API_KEY`. After a OneUptime upgrade, change `_VERSION` too. |
+| `INFRA_APP_CLIENT_ID`, `INFRA_APP_PRIVATE_KEY` | The infra GitHub App. Apply mints a short-lived `INFRA_GH_TOKEN` from them, and also uses it to read and write the `monitoring-state` branch. |
 | `MONITORING_KNOWN_HOSTS` | A person records each node's host key from a channel already trusted, such as the DigitalOcean web console, and stores it in Infisical `prod` under `/monitoring`. Never take it from the connection itself. |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | A person copies them from the `infra-monitoring` Cloudflare service token. |
 
@@ -475,24 +478,18 @@ Before counting the installer as proven, exercise two recovery cases on separate
   cloud-init completes or is repaired. Check the expected release and config on a fresh heartbeat after the retry. Do not
   skip cloud-init or host identity checks to make the test pass.
 
-Review each service for at least 7 days, with its own owners looking at its own differences. During all of shadow, leave the
-existing uptime monitors and whoever owns them exactly as they are. They remain the only thing that pages. Gather the
+Review each service for at least 7 days, with its own owners looking at the incidents shadow recorded and at any outage
+it missed. Nothing pages for a service in shadow, so its owners watch it themselves until it goes live. Gather the
 per-service evidence and the pilot-wide measurements, then run the gate.
 
 ## Cutover
 
-Cutover happens for one healthy service at a time. Get explicit go-live approval for that service even if readiness,
-publication, privacy, rollback and the live paging tests all passed. An approval for a different service does not carry over.
+A service with no `mode` is live from its first install: its problems page its owners. Before you add one, check that its
+owners' OneUptime rules call them the way they expect, because Minor problems reach them too. To try a service out first,
+or if it is new and untuned, add it with `mode: shadow`, and later go live like this. One healthy service at a time.
 
-1. Open a pull request for that service in the private data repo. Add `mode: live` to the service's existing
-   `monitoring` block and leave everything else in it (profile, overrides) as it is. Do not replace the block.
-
-   ```yaml
-   # droplets/staging-app.example.com.yaml
-   monitoring:
-     profile: django
-     mode: live   # the only added line
-   ```
+1. Open a pull request for that service in the private data repo. Remove `mode: shadow` from the service's existing
+   `monitoring` block and leave everything else in it (profile, overrides) as it is.
 
    If the service spans more than one node, the node that is the service root and every node linked to it must change
    together in the same pull request, because the resolver rejects a linked node whose mode differs from its root:
@@ -501,33 +498,28 @@ publication, privacy, rollback and the live paging tests all passed. An approval
    # droplets/service-a.example.net.yaml (service root)
    monitoring:
      profile: web
-     mode: live
 
    # droplets/service-a-worker.example.net.yaml (linked node)
    monitoring:
      profile: web
      service: service-a.example.net
-     mode: live
    ```
 
    The description links the sign-off and the gate result, and lists every access grant the change adds, including
    indirect ones. A shared profile edit changes every node that uses the profile, so keep profile edits out of this
    pull request.
-2. Before merging, agree who owns paging during the changeover. For each symptom exactly one system pages, so the old
-   monitors and the new coordinator never both notify about the same problem. Write down in the pull request which
-   system owns each symptom and how the other is kept from paging for it. Live routing starts when the merge is applied.
-3. Keep the old checks running through a full healthy observation window, as a reference and as the way back.
-4. Only after that window, retire the matching old monitors. The tool never deletes a OneUptime monitor: at retirement
-   its legacy monitor operations must be report-only and must not recreate anything, which you should check before
-   relying on it. Write down each monitor's ID so someone can disable or remove it by hand.
-5. Start the next service only once this one is healthy, with its own pull request.
+2. Before merging, check that no hand-made OneUptime monitor pages for the same service, so one problem never notifies
+   twice. Live routing starts when the merge is applied.
+3. Watch the service through a full healthy observation window. There is no older monitor to compare with or fall back
+   on: to stop paging, put the service back in shadow (see "Rollback").
+4. Start the next service only once this one is healthy, with its own pull request.
 
 ## If an agent rollout stops midway
 
 **Do not retry or roll back an uncertain switch.** Keep both generations of configuration and their corresponding
 credentials until you have reconciled both the serving Worker slot and the service's cohort journal. A serving-slot
-readback alone is not enough. Never undo an emergency access revocation. Keep legacy monitoring available while the
-rollout is on hold.
+readback alone is not enough. Never undo an emergency access revocation. If the
+service is not live yet, nothing pages for it while the rollout is on hold.
 
 | Apply message | What happens next |
 |---|---|
@@ -662,7 +654,7 @@ transport, pinned host keys, through Access) and the Worker's status only to rep
 
 For a **completed** cutover, undo the change in this order:
 
-1. Return the service to shadow first, by reverting its pull request (so root and linked nodes go back together), and
+1. Return the service to shadow first, by adding `mode: shadow` to its root and every linked node together, and
    wait for the apply to finish. This stops the new system from paging. If a live incident is open, the switch first
    closes it out: the Worker sends the cancel, a "switched to shadow" note and the resolve to OneUptime, and only then
    completes the switch. Apply waits up to two minutes for that, and the drift report shows a service still closing out.
@@ -671,9 +663,8 @@ For a **completed** cutover, undo the change in this order:
    the Worker reads it back and each agent sends a fresh heartbeat (see "If an agent rollout stops midway"). Until then,
    push no other change to that service's monitoring: a commit that wants a different config holds the resend, and its
    row says so. Acknowledge the incident in OneUptime meanwhile so the calls stop.
-2. Then restore or re-enable the service's old monitor and confirm it pages again. Do these two steps back to back, with
-   someone watching the service by hand in between, because for a short time nothing is paging. Setting shadow first is
-   deliberate: it guarantees the two systems never page for the same symptom.
+2. The service now has no paging: shadow pages nobody, and there is no older monitor to restore. Tell its owners, and
+   have them watch it by hand until it is live again.
 
 **The action itself: roll forward, never back.** Once any activation has been journaled by this version of the action,
 do not move the infra repo's pin of the action back to an older one. Journal rows now record each slot's content (and,
@@ -687,10 +678,16 @@ Hosts and the Worker should keep their clocks in sync (NTP). Times up to 60 seco
 the receiving clock; anything further ahead is refused, as is a stale proof.
 
 Silence from the agent or the Worker is not evidence that a service is healthy. If reports stop, treat the service as
-unknown and keep or restore the old paging until reports come back.
+unknown and watch it by hand until reports come back.
 
-## Retiring the old schema
+## The old schema
 
-Drop support for the old `monitors` and `health` settings in a change of its own, reviewed on its own, once every
-site has migrated and its old monitors are disabled. Keep the `/healthcheck/` endpoint when you do: CI's post-deploy
-check and Docker health checks still call it.
+The tool no longer lists, creates, changes, deletes or reports any OneUptime monitor, so a person deletes the ones it
+made before by hand and nothing recreates them. The one monitor it can still create is the Worker's heartbeat monitor,
+once, in `monitoring-bootstrap`: never delete that one.
+
+- **`monitors:`** in a droplet file is still accepted and ignored. Remove it from the files, then drop it from the
+  schema in a change of its own.
+- **`health:`** and `account.yaml` `oneuptime.probes` are gone; a file that has them fails to load.
+
+Keep the `/healthcheck/` endpoint: CI's post-deploy check and Docker health checks still call it.

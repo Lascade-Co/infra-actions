@@ -142,8 +142,8 @@ export function planManagedFirewalls(desired: DesiredState, firewalls: readonly 
       continue;
     }
     const encrypted = d.spec.swarm && desired.droplets.some((peer) => peer.spec.swarm?.cluster === d.spec.swarm?.cluster && peer.spec.swarm?.encrypted_overlay);
-    if (d.spec.health || encrypted || (d.web && !originPort(d))) {
-      fail("firewall-unsupported", "enforcement does not yet support a private health probe, encrypted Swarm overlay, or non-local HTTP(S) origin");
+    if (encrypted || (d.web && !originPort(d))) {
+      fail("firewall-unsupported", "enforcement does not yet support an encrypted Swarm overlay or a non-local HTTP(S) origin");
       continue;
     }
     const willCreate = (caller: string) => { const c = byName.get(caller); return c?.status === "create" && !c.frozen; };

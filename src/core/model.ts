@@ -58,9 +58,8 @@ export interface AccountConfig {
     regions: Record<EnvName, string>;
   };
   /**
-   * The OneUptime project the monitors live in (decision 22). Its presence also turns two checks
-   * from warnings into errors: a droplet with a monitor and no owners, and a monitored path that
-   * needs a login (src/checks).
+   * The OneUptime project that holds the people and on-call policies monitoring pages through
+   * (decision 22).
    */
   oneuptime?: {
     /** Base URL of the OneUptime instance (behind Access; reached with the ONEUP_ACCESS_* service token). */
@@ -70,8 +69,6 @@ export interface AccountConfig {
     mode: OneUptimeMode;
     /** The hand-made team new owners are invited to (Viewers, decision 23). */
     team_id: string;
-    /** Installed probes: DigitalOcean region slug -> probe id ({} when the file lists none). */
-    probes: Record<string, string>;
   };
   github: {
     /** The private data repo, "owner/name". */
@@ -168,24 +165,6 @@ export interface WebSpec {
   health_accept_app_404: boolean;
 }
 
-export interface MonitorSpec {
-  type: "http";
-  /** One of the site hostnames (droplet name or web.hostnames). */
-  hostname: string;
-  /** Default web.health_path (after defaults). */
-  path?: string;
-  /** Default web.health_accept_app_404. */
-  accept_app_404?: boolean;
-}
-
-/**
- * `health:` (decision 25): a check of a droplet without web, on its private IP through the probe of
- * its region. http: an HTTP GET of <port><path>; tcp: a TCP connect to <port>.
- */
-export type HealthSpec =
-  | { type: "http"; port: number; path: string; /** As written, e.g. 8080/healthz. */ raw: string }
-  | { type: "tcp"; port: number; raw: string };
-
 export interface AllowDroplet {
   /** Name of another droplet file (the caller). */
   from: string;
@@ -258,17 +237,13 @@ export interface DropletFile {
    */
   ssh: string[];
   /**
-   * Who is alerted when the droplet's monitors fail (decision 26), as written: groups and emails
-   * (desired.ts expands them). Required whenever the droplet gets a monitor (src/checks).
+   * Who is paged for the droplet's opted-in monitoring service (decision 26), as written: groups
+   * and emails (desired.ts expands them). Required on a service's root (monitoring/resolve.ts).
    */
   owners?: string[];
   web?: WebSpec;
-  /** undefined: default site monitors (the droplet's own name and each web.hostnames entry, when web is set). [] : none. */
-  monitors?: MonitorSpec[];
-  /** Raw opt-in monitoring settings. Independent of `profile`, `monitors` and `health`. */
+  /** Raw opt-in monitoring settings. Independent of `profile`. */
   monitoring?: MonitoringInput;
-  /** A droplet without web gets a monitor only from this. Not allowed together with web (the loader). */
-  health?: HealthSpec;
   allow: AllowSpec;
   swarm?: SwarmSpec;
   /**

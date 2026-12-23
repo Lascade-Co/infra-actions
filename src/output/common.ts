@@ -35,7 +35,6 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "gateway-rule": "Gateway WARP rules",
   "team-member": "OneUptime invites",
   "on-call-policy": "On-call policies",
-  monitor: "Monitors",
   "ssh-config": "ssh config",
   firewall: "Firewalls",
   "firewall-rule": "Firewall rules",
@@ -138,7 +137,7 @@ export const isInvite = (op: PlanOp): boolean => op.provider === "oneuptime" && 
 export const isObserveHeld = (op: PlanOp): boolean => op.provider === "oneuptime" && op.action === "report" && !!op.heldAction && op.reason.startsWith("observe mode:");
 
 /**
- * Diagnostic codes about OneUptime people (members, invites, policy users, monitor owners). The PR
+ * Diagnostic codes about OneUptime people (members, invites, policy users). The PR
  * comment shows them in its OneUptime section instead of the general warnings and notes.
  */
 export const ONEUPTIME_PEOPLE_CODES: ReadonlySet<string> = new Set([
@@ -147,8 +146,6 @@ export const ONEUPTIME_PEOPLE_CODES: ReadonlySet<string> = new Set([
   "oneuptime-members-unreadable",
   "oneuptime-policies-blocked",
   "oneuptime-policy-user-missing",
-  "oneuptime-monitors-held",
-  "monitor-owners-not-users",
 ]);
 
 /** Report-only ops split the way people read them. */

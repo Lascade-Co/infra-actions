@@ -17,17 +17,17 @@ import {
   teamEmails,
   userIdsByEmail,
 } from "../../src/oneuptime/members.js";
-import { exampleWith, observedDroplet } from "../helpers.js";
+import { monitoredExample, observedDroplet } from "../helpers.js";
 import { desiredService } from "./fake-all.js";
 import { SECRETS_ENV } from "./fake-oneuptime.js";
 import { BASE, fakePeople, type FakePeople, TEAM_OWNERS, TEAM_VIEWERS } from "./fake-policies-members.js";
 
-// The example checkout: admins = admin@, ops@; shop.example.com owned by shop-team (dev@);
+// The example checkout, opted in to monitoring: admins = admin@, ops@; shop.example.com owned by shop-team (dev@);
 // staging-shop by shop-team + admins; tools.example.net by tools-owner@; worker by admins.
 const ALL_NEEDED = ["admin@example.com", "dev@example.com", "ops@example.com", "tools-owner@example.com"];
 
 async function desired(changes: Record<string, string | null> = {}): Promise<DesiredState> {
-  const loaded = loadInfraFiles(await exampleWith(changes));
+  const loaded = loadInfraFiles(await monitoredExample(changes));
   if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));
   const live = ["db.example.com", "shop.example.com", "tools.example.net", "worker.example.com"].map((n, i) => observedDroplet(n, { id: 100 + i }));
   return buildDesired(loaded.config, live);
@@ -72,7 +72,7 @@ describe("members: observe and derived views", () => {
     expect(projectPeople(m).size).toBe(0);
   });
 
-  it("needs the service audience and admins without a legacy monitor; never invites for the linked worker separately", async () => {
+  it("needs the service audience and admins; never invites for the linked worker separately", async () => {
     const d = await desiredService();
     expect(neededPeople(d)).toEqual([
       { email: "admin@example.com", droplets: [], admin: true },
@@ -87,7 +87,7 @@ describe("members: observe and derived views", () => {
     expect(fake.writes()).toEqual([]);
   });
 
-  it("needs every owner of a monitored droplet plus admins", async () => {
+  it("needs every owner of a monitored service plus admins", async () => {
     const d = await desired();
     expect(neededPeople(d).map((p) => p.email)).toEqual(ALL_NEEDED);
     expect(neededPeople(d).find((p) => p.email === "dev@example.com")).toMatchObject({ admin: false, droplets: ["shop.example.com", "staging-shop.example.com"] });
@@ -139,7 +139,7 @@ describe("members: plan", () => {
     const d = await desired();
     const { oneuptime: _o, ...rest } = d.account;
     expect(planMembers({ ...d, account: rest }, { rows: [], unreadable: 0 }).ops).toEqual([]);
-    const none = { ...d, droplets: d.droplets.map((x) => ({ ...x, monitors: [], healthMonitor: undefined })) } as DesiredState;
+    const none = { ...d, droplets: d.droplets.map(({ monitoring: _m, ...x }) => x) };
     expect(neededPeople(none)).toEqual([]);
   });
 

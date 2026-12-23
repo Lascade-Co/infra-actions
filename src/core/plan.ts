@@ -34,9 +34,8 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
  *  cloudflare   worker-domain     hostname (a Worker's custom domain)
- *  oneuptime    monitor           "<hostname><path>" (a site monitor) or "health:<droplet>" (a health: monitor)
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
- *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId)
+ *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId), plus :major or :minor
  *  github       ssh-config        "<repo>@<branch>:<file>"
  *  monitoring   agent-installation node name (droplet name); the approved agent plan's own change op, or a held report
  *  monitoring   monitoring-worker  service name (its Worker cohort generation); a report, or an update when only the
@@ -57,7 +56,6 @@ export type ResourceKind =
   | "waf-rule"
   | "gateway-rule"
   | "worker-domain"
-  | "monitor"
   | "team-member"
   | "on-call-policy"
   | "ssh-config"

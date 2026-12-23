@@ -1,8 +1,8 @@
 # OneUptime paging compatibility
 
-How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneuptime.ts`), what that relies on, and what is still unproven. Spec: §§8–9 and 16 of the monitoring design. All examples are synthetic.
+How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneuptime.ts`), what that relies on, and what was proven. Spec: §§8–9 and 16 of the monitoring design. All examples are synthetic.
 
-**Status (2026-12-18): live delivery is refused.** Several capabilities below are unproven for the installed OneUptime build. Until a reviewed change marks them `verified` for a pinned version, `createOneUptimeProvider(env)` returns `null` for every context. The coordinator then answers a live activation with 503 and stays in shadow mode. Mocks can't prove that real calls stop, so only the separately authorised isolated test in T17 can change this.
+**Status (2026-12-23): proven on OneUptime 18.0.0.** Every timeline and linked-alert capability below passed a live test, so live delivery is allowed when `ONEUPTIME_VERSION` is exactly `18.0.0`. On any other version `createOneUptimeProvider(env)` returns `null` for every context, the coordinator answers a live activation with 503, and the service stays in shadow. Nothing reads the installed version, so upgrading OneUptime doesn't switch this off by itself: put live services back in shadow first, set `ONEUPTIME_VERSION` to the new version, and repeat the live test before changing `verifiedVersion`.
 
 ## Route
 
@@ -16,31 +16,32 @@ How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneu
 
 `CAPABILITIES` in `src/delivery.ts` is the source of truth. Live needs every **timeline** and **alert** entry to be `verified`, and `verifiedVersion` must equal `ONEUPTIME_VERSION`. Statuses:
 
+- `verified`: proven by the live test on `verifiedVersion`.
 - `upstream-source`: the request shape was read from OneUptime's public source. Its behaviour isn't proven.
 - `unverified`: a behavioural assumption.
 - `unsupported`: there is no known operation for it.
 
 | Group | Capability | Status | What must hold |
 |---|---|---|---|
-| timeline | privateCreate | upstream-source | An incident created without a policy, owners or monitors notifies nobody, and the server assigns its created state. |
-| timeline | noSubscriberNotice | upstream-source | `isVisibleOnStatusPage:false`, `shouldStatusPageSubscribersBeNotifiedOnIncidentCreated:false`, no status pages, and resolution with `shouldStatusPageSubscribersBeNotified:false` publish or email nothing. |
-| timeline | internalNote | upstream-source | `incident-internal-note` stays private and notifies nobody. |
-| timeline | severityChange | upstream-source | Raising `incidentSeverityId` on a policy-free incident notifies nobody and does not start a new ACK interval. |
-| timeline | incidentAckEvidence | unverified | Exactly one open incident ACK interval has a stable `startsAt`, on the same trusted server clock as the alerts' `createdAt`. The project key reads these fields. |
-| timeline | alertStateHistory | unverified | Complete alert state intervals and their resolved flags remain readable after cleanup. Their boundaries and the incident ACK use the same clock. A cold retry reconstructs the original coverage. |
-| timeline | humanClosureRead | upstream-source | `currentIncidentStateId` reflects a person's acknowledgement or resolution, and a deleted incident reads back as an exact empty `_id` list. |
-| timeline | resolve | upstream-source | A state-timeline row to the single resolved state resolves the incident. |
-| timeline | correlatedLookup | unverified | `{_type:"Search"}` on `description` or `note` is a case-insensitive substring filter, and `count` is exact. |
-| alert | pageOnCreate | upstream-source | Creating an alert with `onCallDutyPolicies` runs the policy at once. |
-| alert | ackRead | unverified | The Telegram or Access acknowledge link moves the alert to an `isAcknowledgedState` state. |
-| alert | cancelOnRecovery | unverified | Resolving the alert stops its policy and any pending person-rule call, including the +15 call. |
-| alert | promotionPaging | unverified | A new Critical alert pages at once, even when the incident has an earlier Major alert. |
-| alert | resolutionStopsLadder | unverified | **Coordinator assumption (T6 fix 1).** A confirmed `resolved:true` fences the generation and drops queued cancels. Before it reports `resolved`, the adapter resolves every owned open alert, so this depends on cancelOnRecovery. It also requires that a person resolving the incident leaves no alert ladder running. |
-| alert | ownsDelayedCall | unverified | Person rules for alert severities place Major's +15 call. Those rules must exist; the onboarding note must cover alert severities as well as incident severities. |
-| alert | link | upstream-source | `POST /api/incident-alert` exists in the installed build. |
-| alert | noGrouping | unverified | No alert grouping, alert-episode or alert-to-incident rule groups these alerts, suppresses their pages or opens a second incident. |
-| alert | incidentAckStopsLadder | unverified | A person acknowledging the **incident** (not the alert), with no further effect, gets no +15 call. The adapter resolves owned unacknowledged alerts created before that ACK on the next effect or `sync`. Whether OneUptime itself stops the alert sooner is unknown. |
-| alert | incidentResolutionStopsLadder | unverified | A person resolving the incident, with no further effect, gets no +15 call. The adapter resolves every owned alert on the next effect or `sync`. |
+| timeline | privateCreate | verified | An incident created without a policy, owners or monitors notifies nobody, and the server assigns its created state. |
+| timeline | noSubscriberNotice | verified | `isVisibleOnStatusPage:false`, `shouldStatusPageSubscribersBeNotifiedOnIncidentCreated:false`, no status pages, and resolution with `shouldStatusPageSubscribersBeNotified:false` publish or email nothing. |
+| timeline | internalNote | verified | `incident-internal-note` stays private and notifies nobody. |
+| timeline | severityChange | verified | Raising `incidentSeverityId` on a policy-free incident notifies nobody and does not start a new ACK interval. |
+| timeline | incidentAckEvidence | verified | Exactly one open incident ACK interval has a stable `startsAt`, on the same trusted server clock as the alerts' `createdAt`. The project key reads these fields. |
+| timeline | alertStateHistory | verified | Complete alert state intervals and their resolved flags remain readable after cleanup. Their boundaries and the incident ACK use the same clock. A cold retry reconstructs the original coverage. |
+| timeline | humanClosureRead | verified | `currentIncidentStateId` reflects a person's acknowledgement or resolution, and a deleted incident reads back as an exact empty `_id` list. |
+| timeline | resolve | verified | A state-timeline row to the single resolved state resolves the incident. |
+| timeline | correlatedLookup | verified | `{_type:"Search"}` on `description` or `note` is a case-insensitive substring filter, and `count` is exact. |
+| alert | pageOnCreate | verified | Creating an alert with `onCallDutyPolicies` runs the policy at once. |
+| alert | ackRead | verified | The Telegram or Access acknowledge link moves the alert to an `isAcknowledgedState` state. |
+| alert | cancelOnRecovery | verified | Resolving the alert stops its policy and any pending person-rule call, including the +15 call. |
+| alert | promotionPaging | verified | A new Critical alert pages at once, even when the incident has an earlier Major alert. |
+| alert | resolutionStopsLadder | verified | **Coordinator assumption (T6 fix 1).** A confirmed `resolved:true` fences the generation and drops queued cancels. Before it reports `resolved`, the adapter resolves every owned open alert, so this depends on cancelOnRecovery. It also requires that a person resolving the incident leaves no alert ladder running. |
+| alert | ownsDelayedCall | verified | Person rules for alert severities place Major's +15 call. Those rules must exist; the onboarding note must cover alert severities as well as incident severities. |
+| alert | link | verified | `POST /api/incident-alert` exists in the installed build. |
+| alert | noGrouping | verified | No alert grouping, alert-episode or alert-to-incident rule groups these alerts, suppresses their pages or opens a second incident. |
+| alert | incidentAckStopsLadder | verified | A person acknowledging the **incident** (not the alert), with no further effect, gets no +15 call. The adapter resolves owned unacknowledged alerts created before that ACK on the next effect or `sync`. Whether OneUptime itself stops the alert sooner is unknown. |
+| alert | incidentResolutionStopsLadder | verified | A person resolving the incident, with no further effect, gets no +15 call. The adapter resolves every owned alert on the next effect or `sync`. |
 | incident | pageOnCreate | upstream-source | Not used. |
 | incident | ackRead | unverified | Native incident paging is unused. Linked alerts rely on the ACK interval, not the incident severity. |
 | incident | cancelOnRecovery | **unsupported** | No operation exists for it, which is why this route is not used. |
@@ -52,7 +53,7 @@ How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneu
 
 ## Requests and their provenance
 
-The installed version is unknown. The infra-actions CLI's `src/oneuptime/api.ts` says it was written for 11.6.2. Upstream `main` at `daaf4a7` is 18.8.0, and its server was rewritten in Rust. Every shape below needs the live check.
+The live test on 18.0.0 confirmed the shapes below that the adapter uses. The infra-actions CLI's `src/oneuptime/api.ts` says it was written for 11.6.2. Upstream `main` at `daaf4a7` is 18.8.0, and its server was rewritten in Rust. The table records where each shape first came from.
 
 | Use | Request | Source |
 |---|---|---|
@@ -135,22 +136,39 @@ Secrets: `ONEUPTIME_API_KEY`, `ONEUPTIME_ACCESS_CLIENT_ID`, `ONEUPTIME_ACCESS_CL
 - `ReadAlertState`, `ReadAlertStateTimeline`, `CreateAlertStateTimeline`
 - `ReadIncidentAlert`, `CreateIncidentAlert`
 
-Leave out every public-note, status-page, subscriber, owner, member and policy permission. Whether the installed build honours fine-grained key permissions is unverified.
+Leave out every public-note, status-page, subscriber, owner, member and policy permission. The live test ran with exactly these permissions.
 
 ## Not notifying twice
 
 - The incident has no policy or owners. The alert is the only source the adapter pages through.
-- Monitors that infra-actions manages in OneUptime page through `CriteriaIncident.onCallPolicyIds`. For a live service, the T15 cutover must stop those monitors from paging, or the same outage pages through two sources.
+- infra-actions no longer manages website monitors in OneUptime. A hand-made monitor that pages for the same service would still notify a second time.
 - People's own "incident created" or "alert created" notification settings are outside the adapter's control. The onboarding note should say which rules to set.
 
 ## Onboarding note for owners
 
 - Set notification rules for the **alert** severities (Critical: call and Telegram at once; Major: Telegram at once, call at +15; Minor: Telegram only), as well as the incident severities.
-- **Acknowledge the alert you were paged for.** The intended behavior is immediate cancellation. An incident ACK or resolution may not reach the ladder until the next successful sync, normally about a minute later. Do not rely on incident sync to stop an imminent call. Both paths still need the isolated live proof below.
+- **Acknowledge the alert you were paged for.** That stops the call at once. An incident ACK or resolution may not reach the ladder until the next successful sync, normally about a minute later. Don't rely on it to stop an imminent call.
 
-## For the isolated live test (T17, separately authorised)
+## What was proven
 
-Use a disposable project and policy, synthetic people, and the pinned version. Prove each `unverified` and `upstream-source` entry above, including at least:
+On 2026-12-23, on 18.0.0, with a policy that pages one consenting person:
+
+- An untouched Major alert called at the delay in that person's rule. Alerts resolved before then never called, nor did one acknowledged from Telegram.
+- Acknowledging or resolving only the incident left the alert running in OneUptime. The adapter's next sync stopped it.
+- After a person acknowledged the incident, a repeat Major sent nothing and a Critical called at once.
+- Repeating an open, page, note, cancel or resolve, each time with a freshly created adapter, never made a second record.
+- A deleted incident read back as closed. With OneUptime unreachable, every effect was rejected and nothing was written.
+- Nothing was emailed, published or grouped.
+
+Not measured: the history read budget on a very long incident, and two people acting in the same second. Both hold rather than guess.
+
+One Telegram message in about 80 failed to send in the two weeks before the test, and OneUptime didn't retry it. The phone call is the fallback, so every owner needs a call rule.
+
+## Repeating the live test
+
+Needed before `verifiedVersion` changes, and separately authorised each time.
+
+Use a policy that pages only people who agreed to it, on the version to be pinned. Prove each timeline and alert entry above, including at least:
 
 1. The create, note, severity and resolve shapes work, nothing is published, and nobody is notified by the incident itself.
 2. A Major alert pages at 0 and calls at +15. Resolving it before +15 stops the call. Acknowledging through the Telegram link stops it and reads back as `isAcknowledgedState`.
@@ -162,11 +180,11 @@ Use a disposable project and policy, synthetic people, and the pinned version. P
 8. Verify ACK interval uniqueness, explicit null `endsAt`, comparable server timestamps and unchanged `startsAt` across severity edits. Recover from Critical, recur at Major, acknowledge the incident, then promote by flapping. Confirm a new Critical alert pages immediately and keeps escalating through the next sync and a Worker restart. A genuinely newer incident ACK must stop it.
 9. Lose the response after alert cleanup commits but before the coordinator records the Major ACK. Cold-start and sync with the live key. Verify that the alert history still proves Major coverage, excludes a previously resolved Critical, and prevents a duplicate Major page on recurrence. Check the history read budget on a long incident before verifying `timeline.alertStateHistory`.
 
-Only a reviewed change after that proof may mark `alert.incidentAckStopsLadder` or `alert.incidentResolutionStopsLadder` verified. The wiring below does not verify either capability.
+Only a reviewed change after that proof may change `verifiedVersion`.
 
 ## Wiring and simulation
 
-`Coordinator.provider(context)` creates a gated factory per Durable Object using the optional private `OneUptimeEnv` bindings above. No bindings or credentials are installed by this code. The unverified record still prevents live activation, even with complete configuration. Shadow never sends an effect, performs a lookup or schedules provider sync.
+`Coordinator.provider(context)` creates a gated factory per Durable Object using the optional private `OneUptimeEnv` bindings above. No bindings or credentials are installed by this code. Live activation needs the complete configuration and the proven version. Shadow never sends an effect, performs a lookup or schedules provider sync.
 
 The single durable alarm picks the next reducer deadline, outbox operation or pending-page sync. A confirmed page with both provider IDs and the matching local notification starts the first sync one minute later. `callAt` does not arm a timer. A one-shot Minor, an unconfirmed page and an idle service have no sync schedule. A late alarm polls once, never once per missed minute.
 

@@ -30,7 +30,7 @@ const loaded = loadInfraFiles({
   [`droplets/${shop}.yaml`]: stringify({
     name: shop, env: "prod", owners: ["shop-team"], ssh: ["admins", "token:etl"],
     swarm: { cluster: "jobs", role: "manager" }, web: { hostnames: ["brand.example.com"], access: { "/": ["everyone"] } },
-    monitors: [], monitoring: "web",
+    monitoring: "web",
   }),
   [`droplets/${worker}.yaml`]: stringify({
     name: worker, env: "prod", ssh: ["staff"], swarm: { cluster: "jobs", role: "worker" },
@@ -84,7 +84,7 @@ describe("effective monitoring settings", () => {
     expect(node.settings.checks.memory_high?.enabled).toBe(true);
     expect(node.settings.checks.agent_silent?.enabled).toBe(true);
     expect(diagnostics).toContainEqual(expect.objectContaining({ path: "monitoring.diagnostics.host_metrics", message: expect.stringMatching(/host memory/i) }));
-    expect(node).toMatchObject({ mode: "shadow", needsAgent: true, version: "1.2.3", workloads: ["shop/web", "shop/tasks"] });
+    expect(node).toMatchObject({ mode: "live", needsAgent: true, version: "1.2.3", workloads: ["shop/web", "shop/tasks"] });
     node.settings.checks.agent_silent!.minutes++;
     node.settings.diagnostics.traces!.slow_request_seconds++;
     node.workloads.pop();
@@ -95,7 +95,7 @@ describe("effective monitoring settings", () => {
     expect(replaced.settings).toEqual(v1.settings);
   });
 
-  it("uses web targets, not legacy monitor selections; no pin, token or enrollment needed for web", () => {
+  it("uses web targets; no pin, token or enrollment needed for web", () => {
     const c = config();
     delete c.account.monitoring;
     delete c.account.cloudflare.service_tokens["infra-monitoring"];
@@ -106,7 +106,6 @@ describe("effective monitoring settings", () => {
     expect(web.hosts).toEqual([shop, "brand.example.com"]);
     expect(web.settings.checks).toEqual({ http_unavailable, http_5xx, brand_unreachable, http_4xx_spike, flapping });
     root(c).monitoring = { profile: "web" };
-    root(c).monitors = [{ type: "http", hostname: "brand.example.com" }];
     expect(valid(c).nodes.get(shop)).toEqual(web);
     expect(valid(c).nodes.has(worker)).toBe(false);
   });
@@ -222,7 +221,7 @@ describe("monitoring target limits", () => {
     rejected(c, worker, "monitoring.service");
   });
 
-  it("rejects an extra hostname with a numeric final label even if legacy monitors omit it", () => {
+  it("rejects an extra hostname with a numeric final label", () => {
     const c = config({ profile: "docker", workloads: ["shop/web"] });
     c.account.cloudflare.zones.push("example.123");
     root(c).web!.hostnames.push(numeric);
@@ -255,7 +254,7 @@ describe("monitoring target limits", () => {
 });
 
 describe("service membership", () => {
-  it("links a selected worker to the web root without inheriting edge evaluation, host settings or legacy owners", () => {
+  it("links a selected worker to the web root without inheriting edge evaluation, host settings or its own owners", () => {
     const c = cohort();
     c.droplets.reverse(); // not dependent on traversal order
     const { nodes } = valid(c);
@@ -297,7 +296,7 @@ describe("service membership", () => {
     rejected(cohort({ service: "brand.example.com" }), worker, "monitoring.service");
     rejected(cohort({ service: worker }), worker, "monitoring.service");
     rejected(cohort({ workloads: [] }), worker, "monitoring.workloads");
-    rejected(cohort({ mode: "live" }), worker, "monitoring.mode");
+    rejected(cohort({ mode: "shadow" }), worker, "monitoring.mode"); // The root has no mode: live.
     rejected(cohort({ incident: { recovery_minutes: 15 } }), worker, "monitoring.incident.recovery_minutes");
     const invalid: Array<(c: InfraConfig) => void> = [
       (c) => { delete root(c).monitoring; }, (c) => { delete root(c).web; },
@@ -318,7 +317,7 @@ describe("service membership", () => {
     expect(valid(conflict).nodes.get(worker)!.ownerSetId).toBe(peopleSetId(["dev@example.com"]));
   });
 
-  it("requires valid owner mappings without legacy monitoring or OneUptime and surfaces changes to the expanded audience", () => {
+  it("requires valid owner mappings even without OneUptime and surfaces changes to the expanded audience", () => {
     const c = config();
     delete c.account.oneuptime;
     delete root(c).owners;
@@ -335,12 +334,12 @@ describe("service membership", () => {
     expect(checkChange(base, head)).toEqual([]);
   });
 
-  it("exposes installer intent separately, even when frozen, without affecting explicit grants or legacy monitoring", () => {
+  it("exposes installer intent separately, even when frozen, without affecting explicit grants", () => {
     const c = cohort();
     member(c).frozen = true;
     const observed = [observedDroplet(shop), observedDroplet(worker)];
     const [site, host] = buildDesired(c, observed).droplets;
-    expect(site).toMatchObject({ derivedInstaller: false, monitoring: { needsAgent: false }, sshTokens: ["etl"], monitors: [] });
+    expect(site).toMatchObject({ derivedInstaller: false, monitoring: { needsAgent: false }, sshTokens: ["etl"] });
     expect(host).toMatchObject({ derivedInstaller: true, monitoring: { needsAgent: true }, frozen: true, sshTokens: [], sshEmails: [], sshStaff: true });
     expect(member(c).ssh).toEqual(["staff"]);
     member(c).ssh.push("token:infra-monitoring");

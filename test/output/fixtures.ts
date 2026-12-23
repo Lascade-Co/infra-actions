@@ -24,7 +24,7 @@ export const OPS = {
   ssh: op({ provider: "github", module: "sshconfig", kind: "ssh-config", key: "example-org/infra@ssh-config:ssh_config", action: "update", before: { hosts: 3 }, after: { hosts: 4, added: ["new.example.com"], removed: [] }, reason: "the ssh config is out of date (1 added)", ids: { content: "Host SECRET-CONFIG-TEXT\n", readme: "README-TEXT" } }),
   fw: op({ provider: "digitalocean", module: "firewall", kind: "firewall-rule", key: "fw-db inbound tcp/5432 10.0.0.11/32", action: "report", after: { from: "shop.example.com" }, reason: "allow.droplet from shop.example.com", droplet: "db.example.com" }),
   frozen: op({ provider: "digitalocean", module: "droplets", kind: "droplet-tags", key: "data.example.com", action: "report", before: { tags: [] }, after: { tags: ["env-prod"] }, reason: "frozen droplet, would update: tags differ", droplet: "data.example.com" }),
-  monitorKept: op({ provider: "oneuptime", module: "oneuptime", kind: "monitor", key: "old.example.com/", action: "report", reason: "owned monitor with no droplet file; never deleted" }),
+  policyKept: op({ provider: "oneuptime", module: "oneuptime", kind: "on-call-policy", key: "aaaaaaaaaaaa", action: "report", reason: "no monitored service has this owner set any more; never deleted" }),
 };
 
 const plan = (module: ModulePlan["module"], ops: PlanOp[], unchanged = 0, diagnostics: ModulePlan["diagnostics"] = []): ModulePlan => ({ module, ops, unchanged, diagnostics });
@@ -42,7 +42,7 @@ export function checkReport(over: Partial<RunReport> = {}): RunReport {
     plan("droplets", [OPS.newDroplet, OPS.frozen], 4),
     plan("cloudflare", [OPS.vpc, OPS.route, OPS.newDns, OPS.oldApp, OPS.infraApp], 30, [{ level: "info", code: "note", message: "2 targets already exist" }]),
     plan("firewall", [OPS.fw]),
-    plan("oneuptime", [OPS.monitorKept], 5),
+    plan("oneuptime", [OPS.policyKept], 5),
     plan("sshconfig", [OPS.ssh]),
   ];
   r.unmanaged = [{ id: 77, name: "build-box", region: "nyc1" }];

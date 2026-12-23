@@ -57,7 +57,7 @@ function infra(): InfraConfig {
       github: { infra_repo: "", ssh_config_branch: "", ssh_config_file: "", snapshot_branch: "" },
       email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ssh_config: { title: "", user: "" },
       monitoring: { agent: { version: "1.2.3" } },
-      oneuptime: { mode: "apply", probes: {}, url: "https://status.example.com", project_id: "synthetic-project", team_id: "" },
+      oneuptime: { mode: "apply", url: "https://status.example.com", project_id: "synthetic-project", team_id: "" },
     },
     profiles: {},
     monitoringProfiles: {
@@ -67,9 +67,9 @@ function infra(): InfraConfig {
     agentReleases: { "1.2.3": { version: "1.2.3", sha256: { "linux-amd64": "c".repeat(64) } } },
     droplets: [
       { source: `droplets/${shop}.yaml`, file: { ...base, name: shop, swarm: { cluster: "shop", role: "manager", encrypted_overlay: false },
-        web: web(["shop.eu.example.com", "example.org"]), monitoring: { profile: "web", workloads: ["shop/web", "shop/tasks"] } } },
+        web: web(["shop.eu.example.com", "example.org"]), monitoring: { profile: "web", mode: "shadow", workloads: ["shop/web", "shop/tasks"] } } },
       { source: `droplets/${worker}.yaml`, file: { ...base, name: worker, swarm: { cluster: "shop", role: "worker", encrypted_overlay: false },
-        monitoring: { profile: "web", service: shop, workloads: ["shop/tasks"] } } },
+        monitoring: { profile: "web", mode: "shadow", service: shop, workloads: ["shop/tasks"] } } },
       { source: `droplets/${blog}.yaml`, file: { ...base, name: blog, web: web([]), monitoring: { profile: "edge", mode: "live" } } },
       { source: "droplets/plain.example.com.yaml", file: { ...base, name: "plain.example.com", web: web([]) } },
     ],

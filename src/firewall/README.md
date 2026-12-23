@@ -27,7 +27,7 @@ The connector marker is separate from `allow.tunnel`, which declares routes on a
 - Inbound: the region's connector droplet IDs can reach SSH on 22/tcp, the HTTP(S) origin port, and explicit `allow.tunnel` ports. Callers in `allow.droplet` and `swarm` use private IPs in-region and public IPv4 across regions (warned). `allow.ip` admits the listed networks. ICMP is allowed.
 - Outbound: TCP, UDP and ICMP to all IPv4 and IPv6 addresses.
 - A legacy firewall attached by ID or tag is a **warning**, not a blocker. The apply adds the managed firewall without editing or detaching the legacy one. DigitalOcean combines allow rules, so a broader legacy rule continues to grant access until its attachment is removed. Verify the managed firewall and required paths first, then remove the legacy attachment separately. A second reserved `infra-` firewall attached to the same droplet is a conflict, not a legacy handoff.
-- The pilot rejects enforcement on connector droplets, encrypted Swarm overlays, private `health:` probes, and web origins that are not local HTTP(S) URLs. It refuses missing callers and policies beyond the provider's documented limits instead of silently dropping rules.
+- The pilot rejects enforcement on connector droplets, encrypted Swarm overlays, and web origins that are not local HTTP(S) URLs. It refuses missing callers and policies beyond the provider's documented limits instead of silently dropping rules.
 
 ## Apply and migration
 

@@ -21,14 +21,14 @@ describe("schemas", () => {
   it("droplet file keys match the TypeScript model", () => {
     const s = readSchema("droplet") as { properties: Record<string, unknown>; definitions: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(
-      ["allow", "description", "env", "firewall", "frozen", "health", "monitoring", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
+      ["allow", "description", "env", "firewall", "frozen", "monitoring", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
     );
     expect(s.definitions.firewall).toMatchObject({ enum: ["enforce"] });
     expect(s.definitions.firewall!.properties).toBeUndefined();
-    expect(Object.keys(s.definitions.health!.properties!).sort()).toEqual(["http", "tcp"]);
     expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "origin"].sort());
     expect(Object.keys(s.definitions.allow!.properties!).sort()).toEqual(["droplet", "ip", "tunnel"]);
     expect(Object.keys(s.definitions.swarm!.properties!).sort()).toEqual(["cluster", "encrypted_overlay", "role"]);
+    // Deprecated: accepted and ignored, so it is in the schema only (test/core/deprecated-monitors.test.ts).
     expect(Object.keys(s.definitions.monitor!.properties!).sort()).toEqual(["accept_app_404", "hostname", "path", "type"]);
   });
 
@@ -55,7 +55,7 @@ describe("schemas", () => {
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
       ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
     );
-    expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "probes", "project_id", "team_id", "url"]);
+    expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "project_id", "team_id", "url"]);
   });
 
   it("Worker file keys match the TypeScript model", () => {

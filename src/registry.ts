@@ -33,8 +33,8 @@ export interface Modules {
   /**
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
-   * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (sites exist;
-   * inside it policies before the monitors that page them), sshconfig, monitoring (agent changes, held
+   * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (on-call
+   * policies, before monitoring pages them), sshconfig, monitoring (agent changes, held
    * unless MONITORING_AGENTS_ENABLED is "true"; its apply builds the agent applier for the planned changes only),
    * workers (last: nothing waits for it, so a Worker change that fails stops none of the others).
    */

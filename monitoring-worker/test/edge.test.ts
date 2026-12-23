@@ -248,6 +248,25 @@ describe("edge_classifier", () => {
       .toContainEqual(expect.objectContaining({ key: "http_4xx_spike", active: false }));
   });
 
+  it("ignores a 4xx rise that is a small share of a busy site's traffic", () => {
+    const at4xx = (app4xx: number, spread?: boolean) => {
+      const window = (m: number, ok: number, bad: number) => {
+        const w = traffic(m, ok, 0, bad);
+        if (spread) w.payload.hosts[0]!.spread = { ok: 100, app4xx: 4, failed: 0, interval: 2 };
+        return w;
+      };
+      const recent = Array.from({ length: 5 }, (_, i) => window(minute - i * min, i ? 0 : 1000 - app4xx, i ? 0 : app4xx));
+      const before = Array.from({ length: 5 }, (_, i) => traffic(minute - week - i * min, i ? 0 : 995, 0, i ? 0 : 5));
+      return evaluateEdge(recent[0]!, rememberEdge(new Map(), [...recent.slice(1), ...before]), settings).find((s) => s.key === "http_4xx_spike")?.active;
+    };
+    expect(at4xx(20)).toBe(false); // Four times last week's rate, and still 2% of the traffic.
+    expect(at4xx(49)).toBe(false);
+    expect(at4xx(50)).toBe(true); // 5%
+    expect(at4xx(20, true)).toBe(false);
+    expect(at4xx(50, true)).toBeUndefined(); // An estimate this close to the limit decides nothing.
+    expect(at4xx(70, true)).toBe(true);
+  });
+
   it.each([
     {
       key: "http_5xx",

@@ -454,3 +454,46 @@ describe("binding budget shared with the deployer's preflight", () => {
     expect(h.writes()).toEqual([]);
   });
 });
+
+describe("paging inputs", () => {
+  const values = Object.fromEntries(WORKER_PAGING_SECRETS.map((name) => [name, `synthetic-${name.toLowerCase()}`])) as NonNullable<WorkerUploaderDeps["paging"]>;
+  const given = (h: ReturnType<typeof harness>, paging: unknown = values) => ({ ...h.deps, paging }) as WorkerUploaderDeps;
+  const routing = Object.fromEntries((["critical", "major", "minor"] as const).map((level, i) => [level, {
+    severityId: `00000000-0000-4000-8000-00000000030${i}`, alertSeverityId: `alert-${level}`, policyId: `00000000-0000-4000-8000-00000000020${i}` }]));
+  function live() {
+    const payload = candidate(), config = JSON.parse(payload.config);
+    Object.assign(config.services[0], { mode: "live", routing });
+    return { ...payload, config: JSON.stringify(config) };
+  }
+
+  it.each([["none", false], ["older ones", true]] as const)("sets every given value on the new version when the serving one has %s, and promotes it", async (_, had) => {
+    const h = harness();
+    if (had) h.versions.get(old)!.resources.bindings.push(...WORKER_PAGING_SECRETS.map((name) => ({ name, type: "secret_text" })));
+    const uploader = createWorkerUploader(given(h));
+    expect(await uploader.compatible(source, old)).toBe(true);
+    expect(await uploader.upload(live())).toBe(next);
+    const sent = h.state.upload!.bindings;
+    expect(sent.filter((b) => b.name.startsWith("ONEUPTIME_"))).toEqual(WORKER_PAGING_SECRETS.map((name) => ({ name, type: "secret_text", text: values[name] })));
+    expect(sent.filter((b) => b.type === "inherit").map((b) => b.name)).toEqual(fixedSecrets);
+    expect((await uploader.staged(next)).versionId).toBe(next);
+    await uploader.promote(next, old);
+    expect((await uploader.serving())?.versionId).toBe(next);
+    // The way back is to a version that may carry fewer secrets.
+    await uploader.promote(old, next);
+    expect((await uploader.serving())?.versionId).toBe(old);
+  });
+
+  it("refuses a live service, before any write, when neither the serving version nor the run has them", async () => {
+    const h = harness();
+    const uploader = await ready(h);
+    await expect(uploader.upload(live())).rejects.toThrow(/^Monitoring Worker uploader: upload$/);
+    expect(h.writes()).toEqual([]);
+  });
+
+  it.each([
+    ["one missing", { ...values, ONEUPTIME_API_KEY: undefined }], ["one empty", { ...values, ONEUPTIME_API_KEY: "" }],
+    ["an unknown name", { ...values, OTHER: "x" }], ["a line break", { ...values, ONEUPTIME_API_KEY: "a\nb" }],
+  ])("refuses %s as a configuration error, naming no value", (_, paging) => {
+    expect(() => createWorkerUploader(given(harness(), paging))).toThrow(/^Monitoring Worker uploader: configuration$/);
+  });
+});

@@ -47,7 +47,7 @@ async function state(opts: { siteId?: number; create?: boolean; duplicate?: bool
     source: "droplets/connector.example.com.yaml",
     file: {
       ...callerSpec, name: connector, allow: { droplet: [], ip: [], tunnel: [] }, swarm: undefined, tunnel: opts.connectorTunnel ?? "nyc1",
-      ...(opts.connectorEnforce ? { firewall: "enforce" as const, health: undefined, web: undefined } : {}),
+      ...(opts.connectorEnforce ? { firewall: "enforce" as const, web: undefined } : {}),
     },
   });
   if (opts.peer) cfg.droplets.push({

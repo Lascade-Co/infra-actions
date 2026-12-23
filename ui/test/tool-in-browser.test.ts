@@ -60,7 +60,7 @@ describe("tool in the browser", () => {
     const edited = files[profile].replace("minutes: 5", "minutes: 8");
     const preview = checkEdit(files, profile, edited).monitoring;
     expect(preview).toHaveLength(1);
-    expect(preview[0]).toMatchObject({ node: "shop.example.com", profile: "web", effective: { mode: "shadow", needsAgent: false } });
+    expect(preview[0]).toMatchObject({ node: "shop.example.com", profile: "web", effective: { mode: "live", needsAgent: false } });
     expect(preview[0]!.rows).toEqual(expect.arrayContaining([
       { path: "checks.http_unavailable.enabled", value: false, source: "override" },
       { path: "checks.http_unavailable.severity", value: "critical", source: "override" },

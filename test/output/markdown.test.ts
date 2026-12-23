@@ -105,7 +105,7 @@ describe("renderPrComment", () => {
     // OneUptime's report-only items are in its own section, not under "Other report-only items".
     expect(md).not.toContain("<details><summary>Other report-only items");
     const ou = md.indexOf("### OneUptime");
-    expect(md.indexOf("- **report** monitor `old.example.com/`: owned monitor with no droplet file")).toBeGreaterThan(ou);
+    expect(md.indexOf("- **report** on-call-policy `aaaaaaaaaaaa`: no monitored service has this owner set")).toBeGreaterThan(ou);
     // The firewall report is last, so truncation only ever cuts firewall detail.
     const frozen = md.indexOf("<details><summary>Frozen droplets and Workers");
     expect(frozen).toBeGreaterThan(md.indexOf("### Changes the apply will make (7)"));
@@ -117,7 +117,7 @@ describe("renderPrComment", () => {
     if (noFile > -1) expect(fw).toBeGreaterThan(noFile);
     const changes = md.slice(md.indexOf("### Changes the apply will make"), frozen);
     expect(changes).not.toContain("data.example.com");
-    expect(changes).not.toContain("old.example.com");
+    expect(changes).not.toContain("aaaaaaaaaaaa");
   });
 
   it("groups the firewall report per droplet, each collapsed with its counts", () => {

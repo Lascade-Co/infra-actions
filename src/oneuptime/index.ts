@@ -1,17 +1,16 @@
-// OneUptime: members and invites, on-call policies and monitors from droplet files (B5, F1).
-// See README.md in this folder.
+// OneUptime: members and invites, and on-call policies, from droplet files (B5, F1). The tool
+// manages no monitors: they were retired in favour of opt-in monitoring (`monitoring:`), whose
+// incidents page these policies. See README.md in this folder.
 //
-// Endpoints, headers and the wire format live in ./api.ts (monitors) and ./api-people.ts (members,
-// invites, policies); ./members.ts, ./policies.ts and ./monitors.ts decide what to do; ./refs.ts is
-// how the monitors find the policy and user ids they point at. This file wires them into the one
-// `oneuptime` provider the engine runs:
+// Endpoints, headers and the wire format live in ./api.ts and ./api-people.ts (members, invites,
+// policies); ./members.ts and ./policies.ts decide what to do; ./refs.ts holds the verified ids
+// monitoring pages through. This file wires them into the one `oneuptime` provider the engine runs:
 //
-//   observe: members -> policies -> monitors (all reads)
-//   diff:    invites (team-member), policies (on-call-policy), monitors (monitor), in that order;
-//            the monitors are planned with refs built from the observed members and policies
-//   apply:   ops routed by kind. Policies first (a created one is recorded in the refs), then the
-//            monitors with those refreshed refs. Invites are never sent here: the PR check sends
-//            them (decision 23, the engine's invite step). The first failure stops the rest.
+//   observe: members -> policies -> incident and alert severities, the severities only when a
+//            droplet opts in to monitoring (all reads)
+//   diff:    invites (team-member), then policies (on-call-policy)
+//   apply:   policies only. Invites are never sent here: the PR check sends them (decision 23,
+//            the engine's invite step). The first failure stops the rest.
 //
 // `account.oneuptime.mode: observe` is enforced by the engine, not here: it turns every OneUptime
 // change into a report op, never calls apply, and refuses OneUptime writes at the fetch level.
@@ -20,58 +19,38 @@ import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
 import { readOnlyPeopleClient } from "./api-people.js";
-import { listAlertSeverities, type NamedSeverity } from "./api.js";
+import { listAlertSeverities, listIncidentSeverities, type NamedSeverity } from "./api.js";
 import { acceptedMembers, adminEmails, observeMembers, planMembers, type MembersObserved, TEAM_MEMBER_KIND } from "./members.js";
-import { applyMonitors, observeMonitors, type OneUptimeObserved, planMonitors } from "./monitors.js";
 import { applyPolicies, buildRefs, monitoringPolicySet, observePolicies, planPolicies, POLICY_KIND, type PoliciesObserved } from "./policies.js";
 import { distinctRoutingIds, type OneUptimeRefs, type RoutingIds, severityIds } from "./refs.js";
 
-export * from "./monitors.js";
 export { NO_REFS, type OneUptimeRefs, refsFrom, type RoutingIds } from "./refs.js";
 export { sendInvites, TEAM_MEMBER_KIND } from "./members.js";
 export { monitoringPolicySet, POLICY_KIND } from "./policies.js";
 
 const MODULE = "oneuptime" as const;
 
-/**
- * The current refs (owner set → policy id, email → user id). The monitors call it once at plan time
- * and once again at apply time, after the policies were applied, so it must return refs refreshed
- * by then.
- */
-export type RefsSource = () => OneUptimeRefs;
-
 /** Everything the module reads, in the order it reads it. */
 export interface OneUptimeAllObserved {
   members: MembersObserved;
   policies: PoliciesObserved;
-  monitors: OneUptimeObserved;
-  /** Absent on legacy runs. An empty or unreadable catalog cannot authorize paging. */
+  /** Both absent when no droplet opts in to monitoring. An empty or unreadable catalog cannot authorize paging. */
+  incidentSeverities?: NamedSeverity[];
   alertSeverities?: NamedSeverity[];
 }
 
-/** The monitors alone, paging and owned through `refs` (the composite provider below supplies them). */
-export function createMonitorsProvider(ctx: RunContext, refs: RefsSource): Provider<OneUptimeObserved> {
-  return {
-    module: MODULE,
-    observe: () => observeMonitors(ctx),
-    diff: (desired, observed) => planMonitors(desired, observed, refs()),
-    apply: (ops) => applyMonitors(ctx, ops, refs()),
-  };
-}
-
-/** Read-only: members, policies, monitors and, for opted-in services, alert severities. */
+/** Read-only: members, policies and, for opted-in services, incident and alert severities. */
 export async function observeOneUptime(ctx: RunContext, desired?: DesiredState): Promise<OneUptimeAllObserved> {
-  if (!ctx.account.oneuptime) return { members: { rows: [], unreadable: 0 }, policies: { owned: [], foreignCount: 0 }, monitors: await observeMonitors(ctx) };
+  if (!ctx.account.oneuptime) return { members: { rows: [], unreadable: 0 }, policies: { owned: [], foreignCount: 0 } };
   const client = readOnlyPeopleClient(ctx);
   const members = await observeMembers(ctx, client);
   const policies = await observePolicies(ctx, client);
-  const routing = desired?.droplets.some((d) => d.monitoring) ? desired : undefined;
-  const monitors = await observeMonitors(ctx, routing);
-  if (!routing) return { members, policies, monitors };
-  // Denied/unavailable alert reads block live through diagnostics, not shadow or
-  // legacy monitor reconciliation. Never use the incident list as a fallback.
+  if (!desired?.droplets.some((d) => d.monitoring)) return { members, policies };
+  // A denied or unavailable severity read blocks live through diagnostics, never shadow. Neither
+  // list stands in for the other.
+  const incidentSeverities = await listIncidentSeverities(client).catch(() => []);
   const alertSeverities = await listAlertSeverities(client).catch(() => []);
-  return { members, policies, monitors, alertSeverities };
+  return { members, policies, incidentSeverities, alertSeverities };
 }
 
 /** Route ids are safe to hand off only for a fully observed, converged audience.
@@ -81,7 +60,7 @@ function monitoringRouting(desired: DesiredState, observed: OneUptimeAllObserved
   const diagnostics: Diagnostic[] = [];
   const accepted = acceptedMembers(observed.members);
   const admins = adminEmails(desired);
-  const severities = severityIds(observed.monitors.routingSeverities ?? [], observed.alertSeverities);
+  const severities = severityIds(observed.incidentSeverities ?? [], observed.alertSeverities);
   for (const d of desired.droplets) {
     const node = d.monitoring;
     if (!node || node.service !== d.name) continue;
@@ -112,14 +91,9 @@ function monitoringRouting(desired: DesiredState, observed: OneUptimeAllObserved
   return { routes, diagnostics };
 }
 
-/** Reason prefix of a monitor change held because some member can't be read. */
-export const MEMBERS_UNREADABLE_HOLD = "held while some OneUptime members can't be read";
-
 /**
- * Pure: invites, then policies, then monitors (one plan). While some member's email can't be read,
- * nothing is invited and no policy changes (members.ts, policies.ts), so the monitor changes are
- * held too (report ops): a monitor would otherwise page a policy that this apply doesn't create, or
- * lose an owner whose email couldn't be matched.
+ * Pure: invites, then policies (one plan). While some member's email can't be read, nothing is
+ * invited and no policy changes (members.ts, policies.ts).
  */
 export function planOneUptime(desired: DesiredState, observed: OneUptimeAllObserved, refs: OneUptimeRefs): ModulePlan {
   return planWithRoutes(desired, observed, refs).plan;
@@ -128,28 +102,12 @@ export function planOneUptime(desired: DesiredState, observed: OneUptimeAllObser
 function planWithRoutes(desired: DesiredState, observed: OneUptimeAllObserved, refs: OneUptimeRefs) {
   const members = planMembers(desired, observed.members);
   const policies = planPolicies(desired, observed.policies, observed.members);
-  const monitors = planMonitors(desired, observed.monitors, refs);
   const routing = monitoringRouting(desired, observed, policies, refs);
-  const diagnostics: Diagnostic[] = [...members.diagnostics, ...policies.diagnostics, ...monitors.diagnostics, ...routing.diagnostics];
-  let monitorOps = monitors.ops;
-  if (observed.members.unreadable > 0) {
-    const held = monitorOps.filter((op) => op.action !== "report").length;
-    monitorOps = monitorOps.map((op) =>
-      op.action === "report" ? op : { ...op, action: "report" as const, heldAction: op.action, reason: `${MEMBERS_UNREADABLE_HOLD}, would ${op.action}: ${op.reason}` },
-    );
-    if (held) {
-      diagnostics.push({
-        level: "warning",
-        code: "oneuptime-monitors-held",
-        message: `${held} monitor change(s) are held (shown, not applied) until every OneUptime team member's email can be read`,
-      });
-    }
-  }
   const plan: ModulePlan = {
     module: MODULE,
-    ops: [...members.ops, ...policies.ops, ...monitorOps],
-    unchanged: members.unchanged + policies.unchanged + monitors.unchanged,
-    diagnostics,
+    ops: [...members.ops, ...policies.ops],
+    unchanged: members.unchanged + policies.unchanged,
+    diagnostics: [...members.diagnostics, ...policies.diagnostics, ...routing.diagnostics],
   };
   return { plan, routing };
 }
@@ -169,9 +127,8 @@ export interface OneUptimeProvider extends Provider<OneUptimeAllObserved> {
 }
 
 /**
- * The `oneuptime` provider: members, policies and monitors as one module. Ops are routed by kind:
- * applyPolicies sees only on-call-policy ops and applyMonitors only monitor ops; invites are skipped
- * (the check sends them).
+ * The `oneuptime` provider: members and policies as one module. applyPolicies sees only
+ * on-call-policy ops; invites are skipped (the check sends them), and so is any other kind.
  */
 export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResultsWriter, "publishOneUptime">): OneUptimeProvider {
   // A successful diff authorizes one apply of that snapshot. The verified ids
@@ -191,7 +148,7 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
       pending = undefined;
       routes.clear();
       results?.publishOneUptime(undefined);
-      const refs = buildRefs(observed.members, observed.policies, observed.monitors.routingSeverities ?? [], observed.alertSeverities);
+      const refs = buildRefs(observed.members, observed.policies, observed.incidentSeverities ?? [], observed.alertSeverities);
       const { plan, routing } = planWithRoutes(desired, observed, refs);
       if (!plan.diagnostics.some((d) => d.level === "error")) {
         pending = { desired, observed, changes: new Set(plan.ops.filter((op) => op.action !== "report" && !op.pending)) };
@@ -217,64 +174,32 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
         throw new Error("OneUptime writes require a fresh matching plan with valid routing");
       }
       const policyOps: PlanOp[] = [];
-      const monitorOps: PlanOp[] = [];
       for (const op of ops) {
         // The engine filters out held/frozen ops; it never replaces a writable op.
-        if ((op.kind === POLICY_KIND || op.kind === "monitor") && op.action !== "report" && !planned.changes.delete(op)) {
+        if (op.kind === POLICY_KIND && op.action !== "report" && !planned.changes.delete(op)) {
           throw new Error("OneUptime change is missing from the current plan or repeated");
         }
         if (op.kind === POLICY_KIND) policyOps.push(op);
-        else if (op.kind === "monitor") monitorOps.push(op);
         else if (op.kind === TEAM_MEMBER_KIND) result.skipped.push({ op, reason: INVITE_IN_CHECK_ONLY });
         else result.skipped.push({ op, reason: `not a OneUptime object kind (${op.kind})` });
       }
-      // Fresh refs from what this plan observed; applyPolicies records each policy it creates.
-      let refs = buildRefs(observed.members, observed.policies, observed.monitors.routingSeverities ?? [], observed.alertSeverities);
-      merge(result, await applyPolicies(ctx, policyOps, { refs }));
-      if (result.failed.length) {
-        for (const op of monitorOps) result.skipped.push({ op, reason: "an on-call policy change failed; no monitor was changed" });
-        return result;
-      }
+      merge(result, await applyPolicies(ctx, policyOps));
+      if (result.failed.length) return result;
       // A successful create response alone cannot prove who will be paged. Read
       // back policy rules and membership after writes, reusing observed severities.
-      let ready = monitorOps;
       if (result.applied.length && planned.desired.droplets.some((d) => d.monitoring)) {
         const client = readOnlyPeopleClient(ctx);
         const members = await observeMembers(ctx, client);
         const policies = await observePolicies(ctx, client);
-        refs = buildRefs(members, policies, observed.monitors.routingSeverities ?? [], observed.alertSeverities);
+        const refs = buildRefs(members, policies, observed.incidentSeverities ?? [], observed.alertSeverities);
         const remaining = planPolicies(planned.desired, policies, members);
         verified = monitoringRouting(planned.desired, { ...observed, members, policies }, remaining, refs).routes;
-
-        // The plan's membership hold also applies to read-back. A changed id is
-        // usable only when its legacy owner policy still matches the audience.
-        const unresolved = new Set(remaining.ops.map((op) => op.key));
-        // Recompute update masks without authorizing any new writes. A replacement
-        // policy can turn an owner/probe-only repair into a criteria rewrite.
-        const masks = new Map<string, string>();
-        if (!members.unreadable && monitorOps.some((op) => op.action === "update")) {
-          for (const op of planMonitors(planned.desired, observed.monitors, refs).ops) {
-            if (op.action === "update" && !op.pending && op.ids?.changes) masks.set(op.key, op.ids.changes);
-          }
-        }
-        ready = monitorOps.filter((op) => {
-          const setId = op.ids?.["ownerSetId"];
-          if (members.unreadable) result.skipped.push({ op, reason: MEMBERS_UNREADABLE_HOLD });
-          else if (setId && unresolved.has(setId)) result.skipped.push({ op, reason: "owner policy not verified on read-back; re-plan before changing this monitor" });
-          else if (op.action === "update" && (!op.ids?.changes || masks.get(op.key) !== op.ids.changes)) {
-            result.skipped.push({ op, reason: "monitor update scope changed on read-back; re-plan before changing this monitor" });
-          } else return true;
-          return false;
-        });
       }
       if (planned.desired.droplets.some((d) => d.monitoring?.mode === "live" && !verified.has(d.monitoring.ownerSetId))) {
         throw new Error("Live monitoring routing could not be verified after OneUptime policy reconciliation");
       }
-      merge(result, await applyMonitors(ctx, ready, refs));
-      if (!result.failed.length) {
-        routes = verified;
-        results?.publishOneUptime(verified);
-      }
+      routes = verified;
+      results?.publishOneUptime(verified);
       return result;
     },
   };

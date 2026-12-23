@@ -31,6 +31,8 @@ export interface ServiceState extends Sources {
   episodeOnset: number | null;
   episodeOpen: boolean;
   episodePeak: Severity | null;
+  /** This episode's start is in `starts`. Only one that reached Major counts. Absent in old state, which counted every start. */
+  episodeCounted?: boolean;
   flapping: Severity | null;
   recoveredAt: number | null;
   /** Unlike the running recovery clock this fence survives a gap or recurrence. */
@@ -42,6 +44,8 @@ export interface ServiceState extends Sources {
    * that closes after it: earlier minutes covering that outage may still be pending. Absent in old state. */
   settleAfter?: number | null;
   gap: "idle" | "unknown" | null;
+  /** Gap kinds already noted in this episode, so a quiet site's flips don't fill the timeline. Absent in old state. */
+  gapsNoted?: ("idle" | "unknown")[];
   idleSince: number | null;
   ack: Severity | null;
   notifications: { id: string; severity: Severity }[];
@@ -56,7 +60,7 @@ export interface Transition { state: ServiceState; effects: Effect[]; wakeAt: nu
 
 function incident() {
   return { peak: null, active: {}, activeSeverity: null, starts: [], episodeOnset: null, episodeOpen: false, episodePeak: null, flapping: null,
-    recoveredAt: null, lastRecoveryAt: null, recoverAfter: 0, edgeChecks: [], availabilityAfter: null, settleAfter: null, gap: null, idleSince: null, ack: null, notifications: [],
+    recoveredAt: null, lastRecoveryAt: null, recoverAfter: 0, edgeChecks: [], availabilityAfter: null, settleAfter: null, gap: null, gapsNoted: [], idleSince: null, ack: null, notifications: [],
     pending: null, lastLateMinute: null };
 }
 
@@ -306,17 +310,20 @@ function hasFailingMute(s: ServiceState, settings: Settings, at: number): boolea
   });
 }
 
-function refreshFlapping(s: ServiceState, settings: Settings, at: number, beginning: boolean): void {
+function refreshFlapping(s: ServiceState, settings: Settings, at: number, counts: boolean): void {
   const rule = settings.checks.flapping;
   const cutoff = at - (rule?.window_minutes ?? 30) * MINUTE;
   s.starts = s.starts.filter((t) => t > cutoff);
-  if (beginning && !hasFailingMute(s, settings, at)) s.starts.push(at);
+  if (counts && !hasFailingMute(s, settings, at)) s.starts.push(at);
   // The schema caps every configurable count at 120. Older starts cannot affect the decision.
   s.starts = s.starts.slice(-120);
   s.flapping = rule?.enabled && s.starts.length >= rule.failures ? rule.severity : null;
 }
 
 function higher(a: Severity | null, b: Severity | null) { return rank(a) > rank(b) ? a : b; }
+const serious = (severity: Severity) => rank(severity) >= rank("major");
+/** Flapping raises Major problems. A Minor one that keeps coming back stays Minor: it messages and never calls. */
+const raised = (s: ServiceState, severity: Severity): Severity => serious(severity) ? higher(severity, s.flapping)! : severity;
 
 /** Stamp new or worsened symptoms with the open/note just emitted for them. */
 function announce(s: ServiceState, changes: Symptom[]): void {
@@ -334,12 +341,17 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   const beginning = !s.episodeOpen && s.episodeOnset !== onset;
   if (beginning) {
     s.episodePeak = null;
+    s.episodeCounted = false;
+    s.gapsNoted = [];
     s.episodeOnset = onset;
   }
   // Reopening a deferred episode ages its window without counting a new failure.
-  if (beginning || opening) refreshFlapping(s, settings, onset, beginning);
+  // An episode counts once, when it first reaches Major.
+  const counts = s.episodeCounted === false && serious(severity);
+  if (beginning || opening || counts) refreshFlapping(s, settings, onset, counts);
+  if (counts) s.episodeCounted = true;
   s.episodeOpen = true;
-  if (s.flapping && rank(s.flapping) > rank(severity)) severity = s.flapping;
+  severity = raised(s, severity);
   s.recoveredAt = null;
   s.idleSince = null;
   s.activeSeverity = severity;
@@ -403,14 +415,14 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
   // cancel or conceal a surviving Major policy, regardless of alarm ordering.
   if (pulseKey && s.episodeOpen && s.episodePeak === "critical" && severity === "critical") {
     const survivor = confirmed.reduce<Severity | null>((a, b) => b.key === pulseKey ? a : higher(a, b.severity), null);
-    if (survivor && higher(survivor, s.flapping) === "major") severity = survivor;
+    if (survivor && raised(s, survivor) === "major") severity = survivor;
   }
   if (severity) {
     // A pulse may page on first detection, but only a signal that survives its
     // immediate clear can rearm an already-canceled policy at the same start.
     // Flapping can keep a lower-severity survivor at the same effective level as the pulse.
-    const effective = higher(severity, s.flapping);
-    const sustained = confirmed.some((c) => c.key !== pulseKey && higher(c.severity, s.flapping) === effective);
+    const effective = raised(s, severity);
+    const sustained = confirmed.some((c) => c.key !== pulseKey && raised(s, c.severity) === effective);
     return failing(s, out, settings, severity, changes, sustained);
   }
   if (!s.peak) {
@@ -421,8 +433,9 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
   s.activeSeverity = null;
   cancel(s, out);
   const pendingEdge = s.hasWeb && s.settleAfter != null && (s.edge.lastAt ?? -Infinity) <= s.settleAfter;
+  // A gap after the recovery only pauses its clock (see `coverage`).
+  if (remaining.length || pendingEdge) s.recoveredAt = null;
   if (s.gap || remaining.length || pendingEdge) {
-    s.recoveredAt = null;
     if (changes.length) note(s, out, "symptoms", changes);
     return;
   }
@@ -433,6 +446,12 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
     s.recoverAfter = settings.incident.recovery_minutes * MINUTE;
     note(s, out, "recovered", changes);
   }
+}
+
+/** At least one response reached a user, and none of them failed. */
+function answering(input: Extract<ObservationV1, { kind: "edge" }>): boolean {
+  const { quality, hosts } = input.payload;
+  return quality === "complete" && hosts.every((h) => !h.failed) && hosts.some((h) => h.ok + h.app4xx > 0);
 }
 
 function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], previousAt: number | null): void {
@@ -459,8 +478,12 @@ function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], pre
     if (s.availabilityAfter !== null && input.at > s.availabilityAfter && supplied.has("http_unavailable")) s.availabilityAfter = null;
     const missing = input.payload.quality === "unknown" || s.availabilityAfter !== null || s.edgeChecks.some((key) => !supplied.has(key));
     const idle = input.payload.quality === "idle";
-    s.gap = idle ? "idle" : missing ? "unknown" : null;
-    if (previousAt !== input.payload.minute || s.gap) s.recoveredAt = null;
+    // Every symptom already cleared on its own verdict. A minute with too few requests to judge one again
+    // still shows the site answering, so on a quiet site it counts as healthy.
+    const quiet = s.recoveredAt !== null && s.availabilityAfter === null && answering(input);
+    s.gap = idle ? "idle" : missing && !quiet ? "unknown" : null;
+    // Minutes without evidence, skipped ones included, pause the recovery clock: they are neither healthy nor failing.
+    if (s.recoveredAt !== null && previousAt !== null) s.recoveredAt += input.at - previousAt - (s.gap ? 0 : MINUTE);
     if (idle) {
       if (previousAt !== input.payload.minute || s.idleSince === null) s.idleSince = input.payload.minute;
     } else s.idleSince = null;
@@ -469,7 +492,6 @@ function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], pre
     // If a host signal opened a web incident, wait for the first closed minute.
     if (s.peak && (expiry === null || input.at < expiry)) return;
     s.gap = "unknown";
-    s.recoveredAt = null;
     s.idleSince = null;
   }
   if (s.gap) {
@@ -557,7 +579,11 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   const evidenceAt = input.kind === "edge" ? input.at : s.now;
   update(s, out, settings, signals, pulse?.key, evidenceAt);
   if (pulse) update(s, out, settings, [pulse]);
-  if (s.peak && s.gap && s.gap !== state.gap) note(s, out, s.gap);
+  // Once per episode, also after the recovery: the note is what marks the incident's evidence as partial.
+  if (s.peak && s.gap && !s.gapsNoted?.includes(s.gap)) {
+    s.gapsNoted = [...s.gapsNoted ?? [], s.gap];
+    note(s, out, s.gap);
+  }
   if (s.peak && !s.activeSeverity && input.kind === "edge") {
     // No requests can end an uncertain edge incident, but cannot clear a host failure
     // whose announcement was deferred under pressure. Its task watermark survives resolution.

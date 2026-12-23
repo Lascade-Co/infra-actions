@@ -75,12 +75,27 @@ jobs:
         with:
           persist-credentials: false
 
+      # A short-lived token of the infra GitHub App, for the infra repo alone. The App has its own API limit and
+      # belongs to nobody, so a person's usage or departure can't stop a run. It writes only
+      # the plan comment and the commit status.
+      - name: Mint the infra token
+        id: infra
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.INFRA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.INFRA_APP_PRIVATE_KEY }}
+          owner: Lascade-Co
+          repositories: infra
+          permission-contents: read
+          permission-pull-requests: write
+          permission-statuses: write
+
       # infra has no branch protection: a pull request into a branch only apply writes
       # (ssh-config, snapshot, monitoring-state) fails here. The dispatch carries only the base commit, so the branch is read from the API;
       # if that read fails the check warns and is skipped.
       - name: The base branch must not be apply-owned
         env:
-          GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          GH_TOKEN: ${{ steps.infra.outputs.token }}
           PR: ${{ steps.in.outputs.pr }}
         run: .github/scripts/apply-owned-branch.sh "$PR"
 
@@ -97,7 +112,7 @@ jobs:
       - name: Fetch the pull request's head
         id: head
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           PR: ${{ steps.in.outputs.pr }}
           HEAD_SHA: ${{ steps.in.outputs.head_sha }}
         run: |
@@ -111,13 +126,13 @@ jobs:
 
       - name: Commit status (pending; only once the head is verified)
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           HEAD_SHA: ${{ steps.in.outputs.head_sha }}
         run: .github/scripts/commit-status.sh "$HEAD_SHA" pending "Planning"
 
       - name: Fetch the pull request's base
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           BASE_SHA: ${{ steps.in.outputs.base_sha }}
         run: .github/scripts/fetch-infra.sh "$RUNNER_TEMP/infra-base" "$BASE_SHA" "$BASE_SHA"
 
@@ -127,7 +142,7 @@ jobs:
           HEAD_SHA: ${{ steps.in.outputs.head_sha }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           ONEUPTIME_API_KEY: ${{ secrets.ONEUPTIME_API_KEY }}
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
@@ -143,7 +158,8 @@ jobs:
         id: comment
         if: ${{ !cancelled() && steps.in.outcome == 'success' && steps.head.outputs.moved != 'true' }}
         env:
-          GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          GH_TOKEN: ${{ steps.infra.outputs.token }}
+          COMMENT_AUTHOR: ${{ steps.infra.outputs.app-slug }}[bot]
           PR: ${{ steps.in.outputs.pr }}
           HEAD_SHA: ${{ steps.in.outputs.head_sha }}
         run: .github/scripts/pr-comment.sh "$PR" "$RUNNER_TEMP/infra-report.md" "$HEAD_SHA"
@@ -151,7 +167,7 @@ jobs:
       - name: Commit status (result)
         if: ${{ !cancelled() && steps.in.outcome == 'success' && steps.head.outputs.moved != 'true' }}
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           HEAD_SHA: ${{ steps.in.outputs.head_sha }}
           EXIT: ${{ steps.check.outputs.exit }}
         run: |

@@ -73,7 +73,7 @@ class MemState implements StateBranch {
 function account(fleet = true): AccountConfig {
   const base = testAccount();
   return { ...base, cloudflare: { ...base.cloudflare, service_tokens: { ...base.cloudflare.service_tokens, [INSTALLER_TOKEN]: INSTALLER } },
-    oneuptime: { url: "https://status.example.com", project_id: "p", team_id: "t", probes: {}, mode: "apply" },
+    oneuptime: { url: "https://status.example.com", project_id: "p", team_id: "t", mode: "apply" },
     ...(fleet ? { monitoring: { agent: { version: "1.2.3" } } } : {}) };
 }
 function fake(...extra: string[]) {

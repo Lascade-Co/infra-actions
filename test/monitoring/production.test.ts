@@ -21,7 +21,7 @@ import type { ActivationJournal, DeployResult, PendingActivation } from "../../s
 import type { ServiceConfig } from "../../src/monitoring/worker-contract.js";
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, recordRetirement, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
-  MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
+  MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, PAGING_ENV, operatorHeartbeat, pagingInputs, productionRecheck, retiringServices, rolloutServices, sameChanges,
   NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
@@ -1039,6 +1039,18 @@ describe("production monitoring deps: wiring", () => {
     for (const name of MONITORING_ENV) expect(apply.env?.[name]).toBe(`\${{ secrets.${name} }}`);
   });
 
+  it("passes the Worker's paging login only when all six values are set, and names the rest when some are", async () => {
+    const names = Object.values(PAGING_ENV), full = Object.fromEntries(names.map((n) => [n, `synthetic-${n}`]));
+    expect(pagingInputs(new Secrets({}))).toEqual({ missing: [] });
+    expect(pagingInputs(new Secrets(Object.fromEntries(names.map((n) => [n, ""]))))).toEqual({ missing: [] }); // An unset GitHub secret is an empty string.
+    expect(pagingInputs(new Secrets(full))).toEqual({ missing: [], paging: Object.fromEntries(Object.entries(PAGING_ENV).map(([k, n]) => [k, full[n]])) });
+    expect(pagingInputs(new Secrets({ ...full, MONITORING_PAGING_API_KEY: "" }))).toEqual({ missing: ["MONITORING_PAGING_API_KEY"] });
+    // CI's own OneUptime key is never taken for the Worker's.
+    expect(pagingInputs(new Secrets({ ONEUPTIME_API_KEY: "synthetic-ci-key" }))).toEqual({ missing: [] });
+    const secrets = new Secrets(full);
+    for (const n of names) expect(secrets.redact(`near ${full[n]}!`)).toBe("near ***!");
+  });
+
   it("the state branch name has one home", () => {
     expect(MONITORING_STATE_BRANCH).toBe(CORE_BRANCH);
   });
@@ -1144,7 +1156,7 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
   it("compares an edge-only service's committed content with what head publishes", () => {
     const edge = config(1);
     const file = edge.droplets[0]!.file;
-    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+    file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
       checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
     const content = new Map([[shop, "0".repeat(64)]]);
     // Published, its content differs: due.
@@ -1162,7 +1174,7 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
   it("retires a service the journal says the Worker serves once head no longer publishes it and no agent of it is enrolled", () => {
     const edge = config(1);
     const file = edge.droplets[0]!.file;
-    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+    file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
       checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
     const committed = new Map([[shop, "a".repeat(64)]]);
     // Gone from head (opted out, its droplet deleted, or monitoring off): the edge-only service retires, with or
@@ -1198,7 +1210,7 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
   it("withdraws a stalled retirement of a service head publishes again, from the journal's mark; held, it says why", () => {
     const edge = config(1);
     const file = edge.droplets[0]!.file;
-    file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+    file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
       checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
     const committed = new Map([[shop, "a".repeat(64)]]), retiring = new Map([[shop, 7]]);
     // Unchanged from base to head (the revert's own apply never ran): the mark alone plans it.
