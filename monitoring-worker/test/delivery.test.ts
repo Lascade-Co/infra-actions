@@ -241,26 +241,28 @@ const leaks = (value: unknown) => SECRETS.filter((s) => JSON.stringify(value).in
 const forbidden = (fake: FakeOneUptime) => fake.requests.filter((r) => /public|status-page|subscriber|owner/i.test(r.path));
 
 describe("capability gating", () => {
-  it("refuses live delivery while any paging capability is unverified, including resolution stopping the ladder", async () => {
-    const h = harness({ capabilities: CAPABILITIES });
+  it("allows live delivery only on the OneUptime version the paging was proven on", () => {
+    const env = { ...fixture.env, ONEUPTIME_VERSION: "18.0.0" };
+    expect(CAPABILITIES.verifiedVersion).toBe("18.0.0");
+    expect(deliveryReadiness(env)).toEqual({ live: true, route: "linked-alert" });
+    expect(harness({ capabilities: CAPABILITIES }, env).factory({ routing: ROUTING, effect: null })).not.toBeNull();
+    for (const version of ["18.0.1", "18.8.0", "17.0.0", undefined]) {
+      const other = { ...env, ONEUPTIME_VERSION: version };
+      expect(harness({ capabilities: CAPABILITIES }, other).factory({ routing: ROUTING, effect: null })).toBeNull();
+      expect(deliveryReadiness(other)).toMatchObject({ live: false, missing: expect.arrayContaining(["version"]) });
+    }
+    // Native incident paging can't stop an open incident's ladder without closing the timeline, so it stays unused.
+    expect(CAPABILITIES.incident.cancelOnRecovery.status).toBe("unsupported");
+  });
+
+  it.each([["timeline", "correlatedLookup"], ["timeline", "alertStateHistory"], ["alert", "cancelOnRecovery"], ["alert", "resolutionStopsLadder"],
+    ["alert", "incidentAckStopsLadder"]] as const)("refuses live delivery while %s.%s is not verified", (group, name) => {
+    const record = structuredClone(VERIFIED);
+    (record[group] as Record<string, { status: string }>)[name]!.status = "unverified";
+    const h = harness({ capabilities: record });
     expect(h.factory({ routing: ROUTING, effect: null })).toBeNull();
     expect(h.factory({ routing: ROUTING, effect: h.open() })).toBeNull();
-    const readiness = deliveryReadiness(fixture.env);
-    expect(readiness.live).toBe(false);
-    expect(readiness.live ? [] : readiness.missing).toEqual(expect.arrayContaining([
-      "version", "alert.cancelOnRecovery", "alert.promotionPaging", "alert.ackRead", "alert.resolutionStopsLadder",
-      "alert.ownsDelayedCall", "alert.incidentAckStopsLadder", "alert.incidentResolutionStopsLadder", "timeline.correlatedLookup",
-      "timeline.incidentAckEvidence", "timeline.alertStateHistory",
-    ]));
-    expect(CAPABILITIES.alert.incidentAckStopsLadder.status).toBe("unverified");
-    expect(CAPABILITIES.alert.incidentResolutionStopsLadder.status).toBe("unverified");
-    // Native incident paging can't stop an open incident's ladder without closing the timeline.
-    expect(CAPABILITIES.incident.cancelOnRecovery.status).toBe("unsupported");
-    expect(CAPABILITIES.incident.resolutionStopsLadder.status).toBe("unverified");
-    expect(CAPABILITIES.alert.resolutionStopsLadder.status).toBe("unverified");
-    for (const group of [CAPABILITIES.timeline, CAPABILITIES.alert]) {
-      for (const c of Object.values(group)) expect(c.status).not.toBe("verified");
-    }
+    expect(deliveryReadiness(fixture.env, record)).toEqual({ live: false, missing: [`${group}.${name}`] });
     expect(h.fake.requests).toHaveLength(0);
   });
 
