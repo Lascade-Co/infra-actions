@@ -196,13 +196,13 @@ it("keeps a muted symptom fenced when its stream clock was evicted", () => {
   expect(Object.keys(r.state.dismissed)).toEqual([`memory_high:${service}:host`]);
 });
 
-it("expires the 10:08 flapping Critical before a Minor at 14:00, even with a freshly failing mute", () => {
-  const using = { ...flapping, checks: { ...flapping.checks, memory_high: { enabled: true, severity: "minor" as const } } };
+it("expires the 10:08 flapping Critical before a Major at 14:00, even with a freshly failing mute", () => {
+  const using = flapping;
   const first = replay([memory(0, true), memory(1, false), memory(4, true), memory(5, false), memory(8, true), web(9, true)], undefined, using);
   expect(first.criticalPages()).toEqual(["10:08"]);
   const closed = dismiss(first.state, { generation: 1, at: at(12), confirmed: first.state.sequence }, using).state;
   const r = replay([memory(13, false), web(239, true), memory(240, true, "third.example.test")], closed, using);
-  expect(r.effects.filter((e) => e.kind === "page")).toMatchObject([{ severity: "minor", callAt: null }]);
+  expect(r.effects.filter((e) => e.kind === "page")).toMatchObject([{ severity: "major", callAt: at(255) }]);
   expect(r.state.starts).toEqual([]);
 });
 
@@ -457,4 +457,39 @@ it("notes missing data once per episode, not on every flip", () => {
   const flips = Array.from({ length: 20 }, (_, i) => edge(i + 4, i % 2 ? 1 : 0));
   const r = onSite([...outage.slice(0, -1), ...flips]);
   expect(notes(r.effects).filter((n) => n === "idle" || n === "unknown").sort()).toEqual(["idle", "unknown"]);
+});
+
+// Minor problems message once; they never call. Repeating one must not turn it into a phone call.
+const blip = (m: number, active: boolean): ObservationV1 => ({ ...memory(m, active), kind: "host", id: `blip:${m}:${Number(active)}`,
+  payload: { signal: "memory_high", workload: "shop/web", active } });
+const quietMemory: Settings = { ...flapping, checks: { ...flapping.checks, memory_high: { enabled: true, severity: "minor" } } };
+const pagesOf = (effects: Effect[]) => effects.flatMap((e) => e.kind === "page" ? [[time(e.at), e.severity, e.callAt === null ? "message" : "call"]] : []);
+
+it("keeps a repeated Minor problem Minor, however often it comes back", () => {
+  const r = replay([0, 5, 10, 15, 20].flatMap((m) => [blip(m, true), blip(m + 1, false)]), undefined, quietMemory);
+  expect(pagesOf(r.effects)).toEqual(["10:00", "10:05", "10:10", "10:15", "10:20"].map((t) => [t, "minor", "message"]));
+  expect(r.state).toMatchObject({ peak: "minor", starts: [], flapping: null });
+});
+
+it("still escalates repeated Major problems, and counts only those", () => {
+  // Without the crash-loop check, which would make the third restart a Major of its own.
+  const using: Settings = { ...flapping, checks: { ...flapping.checks, container_restart: { enabled: true, severity: "minor" },
+    restart_loop: { enabled: false, severity: "major", restarts: 3, window_minutes: 60 } } };
+  const lost = (m: number, active: boolean): ObservationV1 => ({ ...memory(m, active), kind: "host", id: `lost:${m}:${Number(active)}`,
+    payload: { signal: "container_restart", workload: "shop/web", taskId: `task-${m - (active ? 0 : 1)}`, exitCode: 137, active } });
+  const r = replay([lost(0, true), lost(1, false), memory(5, true), memory(6, false), lost(10, true), lost(11, false),
+    memory(12, true), memory(13, false), lost(15, true), lost(16, false), memory(20, true)], undefined, using);
+  expect(pagesOf(r.effects).filter(([, severity]) => severity === "critical")).toEqual([["10:20", "critical", "call"]]);
+  expect(r.state.starts).toEqual([at(5), at(12), at(20)]);
+  // Once it is flapping, another Minor blip on its own still does not call.
+  const later = replay([memory(21, false), lost(22, true)], r.state, using);
+  expect(pagesOf(later.effects)).toEqual([["10:22", "minor", "message"]]);
+});
+
+it("counts an episode that starts Minor and turns Major", () => {
+  const using: Settings = { ...flapping, checks: { ...flapping.checks, container_restart: { enabled: true, severity: "minor" } } };
+  const lost: ObservationV1 = { ...memory(0, true), kind: "host", id: "lost", payload: { signal: "container_restart", workload: "shop/web", taskId: "a", exitCode: 137, active: true } };
+  expect(replay([lost], undefined, using).state.starts).toEqual([]);
+  const r = replay([lost, memory(2, true), memory(3, true)], undefined, using);
+  expect(r.state.starts).toEqual([at(2)]);
 });

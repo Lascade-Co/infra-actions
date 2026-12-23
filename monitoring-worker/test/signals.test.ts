@@ -84,7 +84,7 @@ it("uses last-week evidence only as a baseline and refuses recovery on an incomp
   const baseline = seq(-week, 4 - week, healthy);
   const recent = [...seq(0, 3, healthy), edge(4, [host(service, 0, 0, 10)])];
   const spike = reduceEdgeBatch(initialState(service), { baseline, recent }, using);
-  expect(spike.state.starts).toEqual([at(4)]);
+  expect(spike.state.starts).toEqual([]); // Minor: no start for the flapping count.
   expect(spike.state.activeSeverity).toBe("minor");
   const incomplete = run([...seq(5, 36, healthy), tick(36)], using, spike.state);
   expect(incomplete.state.recoveredAt).toBeNull();
@@ -143,7 +143,8 @@ it("keeps task pressure separate from the replacement, host and lost-task restar
     pressure(3, "old", false), memory(4, false), loss(5, "old", false)]);
   expect(r.state.activeSeverity).toBe("minor");
   expect(Object.values(r.state.active)).toMatchObject([{ evidence: { taskId: "next" } }]);
-  expect(r.state.starts).toEqual([at(0)]);
+  expect(r.pages).toHaveLength(1);
+  expect(r.state.starts).toEqual([]);
   expect(reduce(r.state, pressure(6, "next", false), settings).state.recoveredAt).toBe(at(6));
 });
 
@@ -160,7 +161,7 @@ it("deduplicates lost tasks across OOM/die reports and counts abnormal restarts 
   const planned = agent(0, { signal: "container_restart", active: true, taskId: "planned", workload: "shop/web", exitCode: 0 });
   const r = run([planned, loss(1, "one"), loss(2, "one"), loss(3, "two", true, other), loss(4, "three")]);
   expect(r.pages.map((e) => [e.at, e.severity])).toEqual([[at(1), "minor"], [at(4), "major"]]);
-  expect(r.state.starts).toEqual([at(1)]);
+  expect(r.state.starts).toEqual([at(4)]); // Counted once it turned Major.
   const done = run([loss(5, "one", false), loss(6, "two", false, other), loss(7, "three", false)], settings, r.state);
   expect(done.state).toMatchObject({ recoveredAt: at(7), activeSeverity: null, pending: null, peak: "major" });
   expect(run([loss(8, "three")], settings, done.state).pages).toEqual([]);
@@ -176,7 +177,7 @@ it("a recovered restart pages once without a stuck signal or a second notificati
 it("accepts an unpaired recovered task with unknown exit reason and never counts a paired clear as a second start", () => {
   const recovered = (m: number, taskId: string) => agent(m, { signal: "container_restart", workload: "shop/web", taskId, active: false });
   const r = run([loss(0, "one"), recovered(1, "one"), recovered(2, "one"), recovered(4, "two"), recovered(5, "two")]);
-  expect(r.state).toMatchObject({ starts: [at(0), at(4)], recoveredAt: at(4), active: {} });
+  expect(r.state).toMatchObject({ starts: [], recoveredAt: at(4), active: {} });
   expect(r.pages.map((e) => e.severity)).toEqual(["minor", "minor"]);
 });
 
@@ -225,7 +226,7 @@ it.each(["recovered first", "active first"])("equal-time restart_loop Major keep
   const active = loss(10, "four", true, "fourth.example.test");
   const pair = order === "recovered first" ? [recovered, active] : [active, recovered];
   const r = run([...first, ...pair, { ...active, id: "repeat", at: at(11) }]);
-  expect(r.state.starts).toEqual([at(0), at(10)]);
+  expect(r.state.starts).toEqual([at(10)]);
   expect(r.state.activeSeverity).toBe("major");
   expect(r.state.pending).toMatchObject({ severity: "major", callAt: at(25) });
   const canceled = r.effects.filter((e) => e.kind === "cancel").map((e) => e.notificationId);
@@ -238,11 +239,11 @@ it.each([
   { flapping: true, ack: false, alarmFirst: false }, { flapping: true, ack: false, alarmFirst: true },
   { flapping: false, ack: false, alarmFirst: false }, { flapping: false, ack: false, alarmFirst: true },
   { flapping: true, ack: true, alarmFirst: false }, { flapping: true, ack: true, alarmFirst: true },
-])("rearms only for effective surviving Major: flapping=$flapping ack=$ack alarmFirst=$alarmFirst", ({ flapping, ack, alarmFirst }) => {
+])("rearms only for a surviving Major, never for a Minor: major=$flapping ack=$ack alarmFirst=$alarmFirst", ({ flapping, ack, alarmFirst }) => {
   const using = check({
     http_unavailable: { enabled: true, duration_minutes: 1, severity: "major" },
     flapping: { enabled: flapping, failures: 3, window_minutes: 30, severity: "major" },
-    agent_silent: { enabled: true, minutes: 5, severity: "minor" },
+    agent_silent: { enabled: true, minutes: 5, severity: flapping ? "major" : "minor" },
     container_restart: { enabled: true, severity: "major" },
   });
   const prior = run([bad(0), healthy(1), bad(5), healthy(6), bad(10), unknown(11)], using);
@@ -272,11 +273,11 @@ it("two equal-time recovered restart_loop Major pulses never rearm a canceled la
   expect(r.state.pending).toBeNull();
 });
 
-it("two independent recovered restart pulses at the third start page Critical just once", () => {
+it("two independent recovered restart pulses at the third start page the crash loop just once, and never Critical", () => {
   const fourth = { ...loss(20, "four", false, other), id: "independent" };
   const r = run([loss(0, "one", false), loss(10, "two", false), loss(20, "three", false), fourth]);
-  expect(r.pages.filter((page) => page.severity === "critical")).toMatchObject([{ at: at(20) }]);
-  expect(r.state.starts).toEqual([at(0), at(10), at(20)]);
+  expect(r.pages.map((page) => [page.at, page.severity])).toEqual([[at(0), "minor"], [at(10), "minor"], [at(20), "major"]]);
+  expect(r.state.starts).toEqual([at(20)]);
   expect(r.state.activeSeverity).toBeNull();
 });
 

@@ -11,6 +11,9 @@ const ZONES_PER_REQUEST = 10;
 const MAX_ROUTES = 5;
 const MAX_BODY = 2 * 1024 * 1024;
 const MIN_RESPONSES = 3;
+/** The least share of the responses that a 4xx spike must make up. Below it a busy site's ordinary "not found" answers
+ * can triple without anyone noticing. */
+const MIN_4XX_SHARE = 0.05;
 /** Cloudflare estimates busy hosts from sampled requests. Asked for this confidence level, it returns the range the true
  * count lies in, Z standard deviations to each side. A check then acts only on what the whole range agrees on. */
 const CONFIDENCE = 0.95;
@@ -259,7 +262,7 @@ function clean(window: EdgeObservation, ratio: number): boolean {
   return !failed && (!unseen || unseen / (rest + unseen) < ratio);
 }
 
-/** At least ten app 4xx responses, at three times the baseline's rate or more. */
+/** At least ten app 4xx responses, making up at least MIN_4XX_SHARE of the traffic, at three times the baseline's rate or more. */
 function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[]): Verdict {
   const now = tally(recent), then = tally(baseline);
   const n = now.failed + now.rest, m = then.failed + then.rest;
@@ -267,8 +270,11 @@ function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObse
   // First-order variance of the difference of the two products.
   const wide = margin(m ** 2 * now.spread.app4xx + 9 * n ** 2 * then.spread.app4xx +
     now.app4xx ** 2 * (then.spread.failed + then.spread.rest) + 9 * then.app4xx ** 2 * (now.spread.failed + now.spread.rest));
-  if (now.app4xx - off >= 10 && excess - wide >= 0) return "yes";
-  return now.app4xx + off < 10 || excess + wide < 0 ? "no" : "unsure";
+  // As in failingShare: the share as one sum whose variance is known.
+  const share = (1 - MIN_4XX_SHARE) * now.app4xx - MIN_4XX_SHARE * (n - now.app4xx);
+  const shareOff = margin((1 - MIN_4XX_SHARE) ** 2 * now.spread.app4xx + MIN_4XX_SHARE ** 2 * (now.spread.failed + now.spread.rest - now.spread.app4xx));
+  if (now.app4xx - off >= 10 && excess - wide >= 0 && share - shareOff >= -1e-9) return "yes";
+  return now.app4xx + off < 10 || excess + wide < 0 || share + shareOff < -1e-9 ? "no" : "unsure";
 }
 
 /**

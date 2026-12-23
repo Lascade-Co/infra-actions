@@ -31,6 +31,8 @@ export interface ServiceState extends Sources {
   episodeOnset: number | null;
   episodeOpen: boolean;
   episodePeak: Severity | null;
+  /** This episode's start is in `starts`. Only one that reached Major counts. Absent in old state, which counted every start. */
+  episodeCounted?: boolean;
   flapping: Severity | null;
   recoveredAt: number | null;
   /** Unlike the running recovery clock this fence survives a gap or recurrence. */
@@ -308,17 +310,20 @@ function hasFailingMute(s: ServiceState, settings: Settings, at: number): boolea
   });
 }
 
-function refreshFlapping(s: ServiceState, settings: Settings, at: number, beginning: boolean): void {
+function refreshFlapping(s: ServiceState, settings: Settings, at: number, counts: boolean): void {
   const rule = settings.checks.flapping;
   const cutoff = at - (rule?.window_minutes ?? 30) * MINUTE;
   s.starts = s.starts.filter((t) => t > cutoff);
-  if (beginning && !hasFailingMute(s, settings, at)) s.starts.push(at);
+  if (counts && !hasFailingMute(s, settings, at)) s.starts.push(at);
   // The schema caps every configurable count at 120. Older starts cannot affect the decision.
   s.starts = s.starts.slice(-120);
   s.flapping = rule?.enabled && s.starts.length >= rule.failures ? rule.severity : null;
 }
 
 function higher(a: Severity | null, b: Severity | null) { return rank(a) > rank(b) ? a : b; }
+const serious = (severity: Severity) => rank(severity) >= rank("major");
+/** Flapping raises Major problems. A Minor one that keeps coming back stays Minor: it messages and never calls. */
+const raised = (s: ServiceState, severity: Severity): Severity => serious(severity) ? higher(severity, s.flapping)! : severity;
 
 /** Stamp new or worsened symptoms with the open/note just emitted for them. */
 function announce(s: ServiceState, changes: Symptom[]): void {
@@ -336,13 +341,17 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   const beginning = !s.episodeOpen && s.episodeOnset !== onset;
   if (beginning) {
     s.episodePeak = null;
+    s.episodeCounted = false;
     s.gapsNoted = [];
     s.episodeOnset = onset;
   }
   // Reopening a deferred episode ages its window without counting a new failure.
-  if (beginning || opening) refreshFlapping(s, settings, onset, beginning);
+  // An episode counts once, when it first reaches Major.
+  const counts = s.episodeCounted === false && serious(severity);
+  if (beginning || opening || counts) refreshFlapping(s, settings, onset, counts);
+  if (counts) s.episodeCounted = true;
   s.episodeOpen = true;
-  if (s.flapping && rank(s.flapping) > rank(severity)) severity = s.flapping;
+  severity = raised(s, severity);
   s.recoveredAt = null;
   s.idleSince = null;
   s.activeSeverity = severity;
@@ -406,14 +415,14 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
   // cancel or conceal a surviving Major policy, regardless of alarm ordering.
   if (pulseKey && s.episodeOpen && s.episodePeak === "critical" && severity === "critical") {
     const survivor = confirmed.reduce<Severity | null>((a, b) => b.key === pulseKey ? a : higher(a, b.severity), null);
-    if (survivor && higher(survivor, s.flapping) === "major") severity = survivor;
+    if (survivor && raised(s, survivor) === "major") severity = survivor;
   }
   if (severity) {
     // A pulse may page on first detection, but only a signal that survives its
     // immediate clear can rearm an already-canceled policy at the same start.
     // Flapping can keep a lower-severity survivor at the same effective level as the pulse.
-    const effective = higher(severity, s.flapping);
-    const sustained = confirmed.some((c) => c.key !== pulseKey && higher(c.severity, s.flapping) === effective);
+    const effective = raised(s, severity);
+    const sustained = confirmed.some((c) => c.key !== pulseKey && raised(s, c.severity) === effective);
     return failing(s, out, settings, severity, changes, sustained);
   }
   if (!s.peak) {
