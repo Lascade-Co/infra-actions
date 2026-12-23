@@ -400,3 +400,61 @@ it("fences a deferred edge episode's quiet close at the edge minute, not the wal
   const r = replay([memory(3.5, false), edge(2, 10, 0), edge(3, 0, 10)], deferred, using);
   expect(r.opened().map((e) => e.generation)).toEqual([2]);
 });
+
+// One settled minute of a web service. `ok` and `failed` are responses; "unknown" is a minute without usable data.
+function edge(m: number, ok: number | "unknown", failed = 0): ObservationV1 {
+  const n = ok === "unknown" ? 0 : ok;
+  return { v: 1, kind: "edge", node: service, service, id: `edge:${m}`, at: at(m), payload: { minute: at(m - 1),
+    quality: ok === "unknown" ? "unknown" : n + failed ? "complete" : "idle",
+    hosts: n + failed ? [{ name: service, ok: n, app4xx: 0, failed, blocked: 0, rateLimited: 0, aborted: 0, topRoutes: [] }] : [] } };
+}
+const site: Settings = { ...defaults, checks: {
+  http_unavailable: { enabled: true, severity: "critical", duration_minutes: 2 },
+  http_5xx: { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } } };
+const onSite = (inputs: ObservationV1[]) => replay(inputs, initialState(service, "live", true), site);
+// Healthy before, down for minutes 1 to 3, healthy again from minute 4.
+const outage = [...Array.from({ length: 15 }, (_, i) => edge(i - 14, 10)), edge(1, 0, 9), edge(2, 0, 9), edge(3, 0, 9), edge(4, 10)];
+const notes = (effects: Effect[]) => effects.flatMap((e) => e.kind === "note" ? [e.reason] : []);
+
+it("closes a quiet site's incident after 30 healthy minutes, counting minutes with only a request or two", () => {
+  // One minute in four has a single good response: too few to judge an outage, but no sign of one either.
+  const r = onSite([...outage, ...Array.from({ length: 30 }, (_, i) => edge(i + 5, i % 4 ? 8 : 1))]);
+  expect(r.opened()).toHaveLength(1);
+  expect(r.resolvedAt()).toBe("10:34");
+  expect(notes(r.effects).filter((n) => n === "recovered")).toHaveLength(1);
+  // The outage's own first minute cannot be judged yet; nothing after the recovery adds a note.
+  expect(notes(r.effects)).toEqual(["promotion", "unknown", "recovered"]);
+});
+
+it.each([["no requests", 0], ["no usable data", "unknown"]] as const)("pauses the recovery clock for minutes with %s", (_, ok) => {
+  // Ten healthy minutes, five without evidence, then healthy again: the five are not counted, the ten still are.
+  const r = onSite([...outage, ...Array.from({ length: 40 }, (_, i) => edge(i + 5, i >= 10 && i < 15 ? ok : 8))]);
+  expect(r.resolvedAt()).toBe("10:39");
+  expect(notes(r.effects).filter((n) => n === "recovered")).toHaveLength(1);
+});
+
+it("does not count minutes the collector skipped", () => {
+  const r = onSite([...outage, ...Array.from({ length: 40 }, (_, i) => edge(i + 5, 8)).filter((_, i) => i < 10 || i >= 15)]);
+  expect(r.resolvedAt()).toBe("10:39");
+});
+
+it("restarts the recovery clock when the failure returns", () => {
+  const r = onSite([...outage, ...Array.from({ length: 10 }, (_, i) => edge(i + 5, 8)), edge(15, 0, 9), edge(16, 0, 9),
+    ...Array.from({ length: 30 }, (_, i) => edge(i + 17, 8))]);
+  expect(r.opened()).toHaveLength(1);
+  expect(r.states.find((s) => s.now === at(34))!.peak).toBe("critical");
+  expect(r.resolvedAt()).toBeUndefined();
+  expect(onSite([...outage, edge(5, 8), edge(6, 0, 9), edge(7, 0, 9), ...Array.from({ length: 31 }, (_, i) => edge(i + 8, 8))]).resolvedAt()).toBe("10:38");
+});
+
+it("does not clear an ongoing outage on a single good response", () => {
+  const r = onSite([...outage.slice(0, -1), edge(4, 1), edge(5, 1)]);
+  expect(r.state).toMatchObject({ peak: "critical", recoveredAt: null });
+  expect(r.effects.some((e) => e.kind === "note" && e.reason === "recovered")).toBe(false);
+});
+
+it("notes missing data once per episode, not on every flip", () => {
+  const flips = Array.from({ length: 20 }, (_, i) => edge(i + 4, i % 2 ? 1 : 0));
+  const r = onSite([...outage.slice(0, -1), ...flips]);
+  expect(notes(r.effects).filter((n) => n === "idle" || n === "unknown").sort()).toEqual(["idle", "unknown"]);
+});

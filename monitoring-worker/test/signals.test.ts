@@ -116,12 +116,13 @@ it("only 30 consecutive explicit idle minutes can close as unconfirmed; another 
   expect(run([...seq(0, 30, idle), ...seq(31, 70, unknown)]).effects).toEqual([]);
 });
 
-it("requires continuous positive edge evidence, not a recovery timer or unknown minutes", () => {
+it("requires 30 minutes of positive edge evidence, not a recovery timer, missing or unknown minutes", () => {
   const recovered = run([bad(-1), bad(0), healthy(1), tick(31)], unavailable);
   expect(recovered.effects.some((e) => e.kind === "resolve")).toBe(false);
-  const r = run([unknown(32), ...seq(33, 62, healthy)], unavailable, recovered.state);
-  expect(r.state.recoveredAt).toBe(at(33));
-  expect(reduce(r.state, healthy(63), unavailable).effects).toContainEqual(expect.objectContaining({ kind: "resolve", reason: "healthy" }));
+  // Minutes 2 to 32 have no evidence, so the clock stands still until minute 33.
+  const r = run([unknown(32), ...seq(33, 61, healthy)], unavailable, recovered.state);
+  expect(r.effects.some((e) => e.kind === "resolve")).toBe(false);
+  expect(reduce(r.state, healthy(62), unavailable).effects).toContainEqual(expect.objectContaining({ kind: "resolve", reason: "healthy" }));
 });
 
 it("keeps independent node/workload watermarks and never lets late clears rewind a failure", () => {
