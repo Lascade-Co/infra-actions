@@ -1,22 +1,22 @@
-// The oneuptime provider (F1.3): observe members -> policies -> monitors, one plan in that order,
-// and apply routed by kind: policies first, then monitors with refs that know the new policies;
-// invites never sent here. Against the in-memory OneUptime (fake data only).
+// The oneuptime provider (F1.3): observe members -> policies -> severities, one plan of invites then
+// policies, and apply writing policies only; invites never sent here. That it never touches a
+// monitor: no-monitors.test.ts. Against the in-memory OneUptime (fake data only).
 
 import { describe, expect, it } from "vitest";
 import { buildDesired, type DesiredState } from "../../src/core/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
 import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
-import { createOneUptimeProvider, INVITE_IN_CHECK_ONLY, MEMBERS_UNREADABLE_HOLD, monitoringPolicySet } from "../../src/oneuptime/index.js";
+import { createOneUptimeProvider, INVITE_IN_CHECK_ONLY, monitoringPolicySet } from "../../src/oneuptime/index.js";
 import { policyName } from "../../src/oneuptime/policies.js";
-import { exampleWith, observedDroplet } from "../helpers.js";
+import { exampleWith, monitoredExample, observedDroplet } from "../helpers.js";
 import { desiredService, fakeOneUptimeAll } from "./fake-all.js";
 import { SECRETS_ENV, SEVERITY_CRITICAL, SEVERITY_MINOR } from "./fake-oneuptime.js";
 
 const EVERYONE = ["admin@example.com", "ops@example.com", "dev@example.com", "tools-owner@example.com"];
 
-async function desired(): Promise<DesiredState> {
-  const loaded = loadInfraFiles(await exampleWith({}));
+async function desired(optedIn = true): Promise<DesiredState> {
+  const loaded = loadInfraFiles(await (optedIn ? monitoredExample() : exampleWith({})));
   if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));
   const live = ["db.example.com", "shop.example.com", "tools.example.net", "worker.example.com"].map((n, i) => observedDroplet(n, { id: 100 + i }));
   return buildDesired(loaded.config, live);
@@ -138,29 +138,28 @@ describe("coordinator routing", () => {
     expect(p.monitoringIds(node.ownerSetId)).toBeUndefined();
   });
 
-  it.each(["missing", "duplicate name", "duplicate id", "reused id"])("blocks live on %s severity but does not block shadow or change its legacy monitor", async (why) => {
+  it.each(["missing", "duplicate name", "duplicate id", "reused id"])("blocks live on %s severity but does not block shadow or its policies", async (why) => {
     const ou = setup(EVERYONE.slice(0, 3));
     if (why === "duplicate name") ou.monitors.severities.push(major, { _id: "other", name: "Major Incident", order: 4 });
     if (why === "duplicate id") ou.monitors.severities.push({ ...major, _id: SEVERITY_MINOR });
     if (why === "reused id") ou.monitors.severities.push(major, { ...major, name: "Unknown" });
-    const d = await desiredService("live", true);
+    const d = await desiredService("live");
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch, "check"));
     const observed = await p.observe(d);
     const live = p.diff(d, observed);
     expect(live.diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "oneuptime-monitoring-severities" }));
-    const shadow = await desiredService("shadow", true);
+    const shadow = await desiredService("shadow");
     const before = p.diff(shadow, observed);
     expect(before.diagnostics.filter((x) => x.level === "error")).toEqual([]);
-    for (const droplet of shadow.droplets) delete droplet.monitoring;
-    const legacy = p.diff(shadow, observed);
-    expect(before.ops.filter((op) => op.kind === "monitor")).toEqual(legacy.ops.filter((op) => op.kind === "monitor"));
+    expect(before.diagnostics).toContainEqual(expect.objectContaining({ level: "warning", code: "oneuptime-monitoring-severities" }));
+    expect(before.ops.map((op) => [op.kind, op.action])).toEqual(Array(3).fill(["on-call-policy", "create"]));
     expect(ou.writes()).toEqual([]);
   });
 
   it.each([
     "extra Major without id", "id used as name", "missing name", "numeric id", "missing count", "partial page", "unreadable row", "incomplete second page",
-  ])("checks the raw incident catalog before legacy normalization: %s", async (why) => {
-    const d = await desiredService("live", true);
+  ])("authorizes no routing from an unverifiable incident catalog: %s", async (why) => {
+    const d = await desiredService("live");
     const ou = serviceSetup();
     const rows = ou.monitors.severities;
     if (why === "extra Major without id") rows.push({ name: "Major Incident" });
@@ -185,14 +184,13 @@ describe("coordinator routing", () => {
     expect(plan.diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "oneuptime-monitoring-severities" }));
     await expect(p.apply(changes(plan.ops), observed)).rejects.toThrow(/routing/i);
     expect(ou.writes()).toEqual([]);
-    const shadow = p.diff(await desiredService("shadow", true), observed);
+    const shadow = p.diff(await desiredService("shadow"), observed);
     expect(shadow.diagnostics).toContainEqual(expect.objectContaining({ level: "warning", code: "oneuptime-monitoring-severities" }));
     expect(shadow.diagnostics.filter((x) => x.level === "error")).toEqual([]);
-    expect(shadow.ops.find((op) => op.kind === "monitor")?.ids?.incidentSeverityId).toBe(SEVERITY_CRITICAL);
     expect(ou.calls.filter((c) => c.path === "/incident-severity/get-list")).toHaveLength(why === "incomplete second page" ? 2 : 1);
   });
 
-  it.each(["denied", "not JSON"])("an unreadable incident page (%s) holds live and warns shadow when no legacy monitor depends on it", async (why) => {
+  it.each(["denied", "not JSON"])("an unreadable incident page (%s) holds live and only warns in shadow", async (why) => {
     const ou = serviceSetup();
     const d = await desiredService("live");
     const p = createOneUptimeProvider(ctxFor(d, async (input, init) => {
@@ -206,24 +204,26 @@ describe("coordinator routing", () => {
     expect(shadow.diagnostics.map((x) => [x.level, x.code])).toEqual([["warning", "oneuptime-monitoring-severities"]]);
     expect(ou.calls.filter((c) => c.path === "/incident-severity/get-list")).toHaveLength(1);
     expect(ou.writes()).toEqual([]);
-    // A transport failure must still stop a legacy observation, not look like an empty project.
-    await expect(p.observe(await desired())).rejects.toThrow(/incident-severity/);
+    // Without an opted-in droplet nothing needs the list, so it is not read at all.
+    const plain = await desired(false);
+    expect(p.diff(plain, await p.observe(plain)).diagnostics.filter((x) => x.level !== "info")).toEqual([]);
+    expect(ou.calls.filter((c) => c.path === "/incident-severity/get-list")).toHaveLength(1);
   });
 
   it("does not restore invalid incident routes on shadow policy read-back or a converged re-plan", async () => {
-    const d = await desiredService("shadow", true);
+    const d = await desiredService("shadow");
     const ou = serviceSetup();
     ou.monitors.severities.push({ name: "Major Incident" });
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch));
     const setId = d.droplets[0]!.ownerSetId!;
     const observed = await p.observe(d);
-    expect(observed.monitors.severities).toHaveLength(3); // legacy view still drops the unreadable row
+    expect(observed.incidentSeverities).toEqual([]);
     const result = await p.apply(changes(p.diff(d, observed).ops), observed);
     expect(result.failed).toEqual([]);
-    expect(result.applied.some((op) => op.kind === "monitor")).toBe(true);
+    expect(result.applied).toHaveLength(3);
     expect(p.monitoringIds(setId)).toBeUndefined();
     expect(ou.calls.filter((c) => c.path === "/incident-severity/get-list")).toHaveLength(1);
-    const live = await desiredService("live", true);
+    const live = await desiredService("live");
     const next = p.diff(live, await p.observe(live));
     expect(changes(next.ops)).toEqual([]);
     expect(next.diagnostics).toContainEqual(expect.objectContaining({ level: "error", code: "oneuptime-monitoring-severities" }));
@@ -312,7 +312,7 @@ describe("coordinator routing", () => {
     expect(ou.writes()).toEqual([]);
   });
 
-  it("finishes valid alert pages and preserves legacy incident pagination even without counts", async () => {
+  it("reads every page of both severity lists", async () => {
     const ou = serviceSetup();
     for (let i = 0; i < 98; i++) {
       ou.monitors.alertSeverities.unshift({ _id: `alert-${i}`, name: "Other" });
@@ -322,26 +322,18 @@ describe("coordinator routing", () => {
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch, "check"));
     const observed = await p.observe(d);
     expect(p.diff(d, observed).diagnostics).toEqual([]);
+    expect(observed.incidentSeverities).toHaveLength(101);
     expect(ou.calls.filter((c) => c.path === "/alert-severity/get-list")).toHaveLength(2);
-    const legacy = await desired();
-    ou.calls.length = 0;
-    const old = createOneUptimeProvider(ctxFor(legacy, async (input, init) => {
-      const res = await ou.fetch(input, init);
-      if (!new URL(input).pathname.endsWith("/incident-severity/get-list")) return res;
-      return Response.json({ data: ((await res.json()) as { data: unknown[] }).data });
-    }, "check"));
-    expect((await old.observe(legacy)).monitors.severities).toHaveLength(101);
     expect(ou.calls.filter((c) => c.path === "/incident-severity/get-list")).toHaveLength(2);
-    expect(ou.calls.some((c) => c.path === "/alert-severity/get-list")).toBe(false);
     expect(ou.writes()).toEqual([]);
   });
 
-  it("never reads alert severities for legacy runs, and a monitored check reads all pages without writing", async () => {
+  it("never reads severities without an opted-in droplet, and a monitored check reads all pages without writing", async () => {
     const ou = serviceSetup();
-    const legacy = await desired();
-    const p = createOneUptimeProvider(ctxFor(legacy, ou.fetch, "check"));
-    p.diff(legacy, await p.observe(legacy));
-    expect(ou.calls.some((c) => c.path.includes("alert-severity"))).toBe(false);
+    const plain = await desired(false);
+    const p = createOneUptimeProvider(ctxFor(plain, ou.fetch, "check"));
+    p.diff(plain, await p.observe(plain));
+    expect(ou.calls.some((c) => c.path.includes("severity"))).toBe(false);
     const d = await desiredService("live");
     for (let i = 0; i < 97; i++) ou.monitors.alertSeverities.push({ _id: `extra-${i}`, name: `Other ${i}` });
     ou.monitors.alertSeverities.push({ _id: "ambiguous", name: "Minor" });
@@ -401,8 +393,8 @@ describe("coordinator routing", () => {
     expect(ou.writes()).toHaveLength(writes);
   });
 
-  it("holds pending legacy monitors if the shadow policy read-back loses a member email", async () => {
-    const d = await desiredService("shadow", true);
+  it("publishes no routes if the shadow policy read-back loses a member email", async () => {
+    const d = await desiredService("shadow");
     const ou = serviceSetup();
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch));
     const observed = await p.observe(d);
@@ -412,13 +404,12 @@ describe("coordinator routing", () => {
     const res = await p.apply(ops, observed);
     expect(ou.calls.filter((c) => c.path === "/team-member/get-list")).toHaveLength(2);
     expect(res.applied.map((op) => op.kind)).toEqual(["on-call-policy", "on-call-policy", "on-call-policy"]);
-    expect(res.skipped).toEqual([{ op: expect.objectContaining({ kind: "monitor" }), reason: MEMBERS_UNREADABLE_HOLD }]);
-    expect(ou.writes().filter((c) => c.path.startsWith("/monitor"))).toEqual([]);
+    expect(res.skipped).toEqual([]);
     expect(p.monitoringIds(d.droplets[0]!.ownerSetId!)).toBeUndefined();
   });
 
-  it("does not wire a legacy monitor to a policy still targeting the old owner id", async () => {
-    const d = await desiredService("shadow", true);
+  it("publishes no routes for a policy still targeting the old owner id", async () => {
+    const d = await desiredService("shadow");
     const ou = serviceSetup();
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch));
     const observed = await p.observe(d);
@@ -426,51 +417,12 @@ describe("coordinator routing", () => {
     const owner = ou.people.teamMembers.find((r) => ou.people.users.get(r.userId) === "dev@example.com")!;
     owner.userId = "replacement";
     ou.people.users.set(owner.userId, "dev@example.com");
-    const result = await p.apply(ops, observed);
-    expect(result.skipped.map((s) => s.op.kind)).toEqual(["monitor"]);
-    expect(ou.writes().filter((c) => c.path.startsWith("/monitor"))).toEqual([]);
+    expect((await p.apply(ops, observed)).failed).toEqual([]);
+    expect(p.monitoringIds(d.droplets[0]!.ownerSetId!)).toBeUndefined();
   });
 
-  it.each(["unchanged", "replaced"])("applies the approved owner-only repair only if the Critical policy scope still matches (%s)", async (policy) => {
-    const d = await desiredService("shadow", true);
-    const legacy = structuredClone(d);
-    for (const droplet of legacy.droplets) delete droplet.monitoring;
-    const ou = serviceSetup();
-    const p = createOneUptimeProvider(ctxFor(d, ou.fetch));
-    const first = await p.observe(legacy);
-    expect((await p.apply(changes(p.diff(legacy, first).ops), first)).failed).toEqual([]);
-
-    ou.monitors.ownerUsers.length = 0;
-    ou.calls.length = 0;
-    const observed = await p.observe(d);
-    const ops = changes(p.diff(d, observed).ops);
-    const update = ops.find((op) => op.kind === "monitor")!;
-    expect(update).toMatchObject({ action: "update", ids: { changes: "owners" } });
-    if (policy === "unchanged") {
-      const result = await p.apply(ops, observed);
-      expect(result.applied).toContain(update);
-      expect(ou.writes().filter((c) => c.path.startsWith("/monitor")).map((c) => c.path)).toEqual(["/monitor-owner-user"]);
-      return;
-    }
-    // A valid replacement is discovered only after creating Major and Minor.
-    const critical = ou.people.policies[0]!;
-    for (const row of [...ou.people.rules, ...ou.people.ruleUsers]) {
-      if (row.onCallDutyPolicyId === critical._id) row.onCallDutyPolicyId = "new-critical";
-    }
-    critical._id = "new-critical";
-    const result = await p.apply(ops, observed);
-    expect(result.applied.map((op) => op.kind)).toEqual(["on-call-policy", "on-call-policy"]);
-    expect(result.skipped).toEqual([{ op: update, reason: expect.stringMatching(/re-plan/) }]);
-    expect(ou.writes().filter((c) => c.path.startsWith("/monitor"))).toEqual([]);
-    const next = await p.observe(d);
-    const authorized = changes(p.diff(d, next).ops);
-    expect(authorized.map((op) => op.ids?.changes)).toEqual(["monitor,owners"]);
-    expect((await p.apply(authorized, next)).failed).toEqual([]);
-    expect(changes(p.diff(d, await p.observe(d)).ops)).toEqual([]);
-  });
-
-  it("uses verified read-back user and policy ids for legacy monitors rather than stale create responses", async () => {
-    const d = await desiredService("shadow", true);
+  it("publishes the read-back policy ids rather than stale create responses", async () => {
+    const d = await desiredService("shadow");
     const ou = serviceSetup();
     const setId = d.droplets[0]!.ownerSetId!;
     const p = createOneUptimeProvider(ctxFor(d, async (input, init) => {
@@ -491,7 +443,6 @@ describe("coordinator routing", () => {
     const res = await p.apply(changes(p.diff(d, observed).ops), observed);
     expect(res.failed).toEqual([]);
     expect(p.monitoringIds(setId)?.critical.policyId).toBe("verified-policy");
-    expect(ou.writes().find((c) => c.path === "/monitor")?.body.miscDataProps.ownerUsers).toEqual(["verified-owner"]);
     expect(changes(p.diff(d, await p.observe(d)).ops)).toEqual([]);
   });
 
@@ -527,31 +478,53 @@ describe("coordinator routing", () => {
 });
 
 describe("oneuptime provider", () => {
-  it("observes members, then policies, then monitors, read-only", async () => {
+  it("observes members, then policies, then severities, read-only", async () => {
     const d = await desired();
     const ou = setup(EVERYONE);
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch, "check"));
     await p.observe(d);
     const lists = ou.calls.map((c) => c.path);
     expect(lists.indexOf("/team-member/get-list")).toBeLessThan(lists.indexOf("/on-call-duty-policy/get-list"));
-    expect(lists.indexOf("/on-call-duty-policy-escalation-rule-user/get-list")).toBeLessThan(lists.indexOf("/monitor/get-list"));
+    expect(lists.indexOf("/on-call-duty-policy-escalation-rule-user/get-list")).toBeLessThan(lists.indexOf("/incident-severity/get-list"));
     expect(ou.writes()).toEqual([]);
   });
 
-  it("plans invites, then policies, then monitors; monitors page the policy created in this apply", async () => {
+  it("reads through Access with the API key, with an explicit select", async () => {
+    const d = await desired();
+    const ou = setup(EVERYONE);
+    const p = createOneUptimeProvider(ctxFor(d, ou.fetch, "check"));
+    await p.observe(d);
+    const call = ou.monitors.calls.find((c) => c.path === "/api/incident-severity/get-list")!;
+    expect(call.headers).toMatchObject({
+      "cf-access-client-id": SECRETS_ENV.ONEUP_ACCESS_CLIENT_ID,
+      "cf-access-client-secret": SECRETS_ENV.ONEUP_ACCESS_CLIENT_SECRET,
+      apikey: SECRETS_ENV.ONEUPTIME_API_KEY,
+    });
+    expect(call.query).toEqual({ skip: "0", limit: "100" });
+    expect(call.body).toEqual({ query: {}, select: { _id: true, name: true, createdAt: true }, sort: { createdAt: "ASC" } });
+  });
+
+  it("fails naming the missing variable, never a value", async () => {
+    const d = await desired();
+    const { ONEUPTIME_API_KEY: _k, ...env } = SECRETS_ENV;
+    const p = createOneUptimeProvider({ ...ctxFor(d, setup([]).fetch, "check"), secrets: new Secrets(env) });
+    const error = await p.observe(d).then(() => "", String);
+    expect(error).toContain("ONEUPTIME_API_KEY");
+    for (const value of Object.values(env)) expect(error).not.toContain(value);
+  });
+
+  it("plans invites, then policies", async () => {
     const d = await desired();
     const ou = setup(EVERYONE.slice(0, 2));
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch, "check"));
     const plan = p.diff(d, await p.observe(d));
     const kinds = plan.ops.map((o) => o.kind);
     expect(kinds.lastIndexOf("team-member")).toBeLessThan(kinds.indexOf("on-call-policy"));
-    expect(kinds.lastIndexOf("on-call-policy")).toBeLessThan(kinds.indexOf("monitor"));
     expect(plan.ops.filter((o) => o.kind === "team-member").map((o) => o.key)).toEqual(["dev@example.com", "tools-owner@example.com"]);
-    expect(plan.ops.find((o) => o.key === "shop.example.com/healthcheck/")!.reason).toContain("(policy created in this apply)");
-    expect(plan.diagnostics.map((x) => x.code)).not.toContain("oneuptime-owners-not-wired");
+    expect(new Set(kinds)).toEqual(new Set(["team-member", "on-call-policy"]));
   });
 
-  it("apply routes by kind: every policy write before the first monitor write, invites skipped, monitors page the new ids", async () => {
+  it("apply writes the policies and skips invites; a second plan finds nothing to do", async () => {
     const d = await desired();
     const ou = setup(EVERYONE);
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch));
@@ -562,53 +535,47 @@ describe("oneuptime provider", () => {
     expect(res.failed).toEqual([]);
     expect(res.skipped).toEqual([{ op: invite, reason: INVITE_IN_CHECK_ONLY }]);
     const writes = ou.writes().map((c) => `${c.method} ${c.path}`);
-    expect(writes.some((x) => x.startsWith("POST /team-member"))).toBe(false);
-    const lastPolicy = Math.max(...writes.flatMap((x, i) => (x.includes("on-call-duty-policy") ? [i] : [])));
-    expect(writes.findIndex((x) => x.startsWith("POST /monitor"))).toBeGreaterThan(lastPolicy);
-    expect(res.applied.map((o) => o.kind).filter((k, i, a) => a.indexOf(k) === i)).toEqual(["on-call-policy", "monitor"]);
-    // A second plan finds nothing to do.
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.every((x) => x.includes("/on-call-duty-policy"))).toBe(true);
+    expect(new Set(res.applied.map((o) => o.kind))).toEqual(new Set(["on-call-policy"]));
     const again = p.diff(d, await p.observe(d));
     expect(changes(again.ops)).toEqual([]);
   });
 
-  it("a failed policy write skips every monitor (none would page a missing policy)", async () => {
+  it("a failed policy write stops the policies after it and publishes nothing", async () => {
     const d = await desired();
     const ou = setup(EVERYONE);
     ou.people.failures.set("POST /on-call-duty-policy", 500);
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch));
     const observed = await p.observe(d);
-    const plan = p.diff(d, observed);
-    const res = await p.apply(changes(plan.ops), observed);
+    const ops = changes(p.diff(d, observed).ops);
+    const res = await p.apply(ops, observed);
     expect(res.failed).toHaveLength(1);
-    const monitorSkips = res.skipped.filter((s) => s.op.kind === "monitor");
-    expect(monitorSkips.length).toBe(changes(plan.ops).filter((o) => o.kind === "monitor").length);
-    expect(monitorSkips[0]!.reason).toBe("an on-call policy change failed; no monitor was changed");
-    expect(ou.writes().filter((c) => c.path.startsWith("/monitor"))).toEqual([]);
+    expect(res.applied).toEqual([]);
+    expect(res.skipped).toHaveLength(ops.length - 1);
+    expect(p.monitoringIds(d.droplets.find((x) => x.monitoring)!.ownerSetId!)).toBeUndefined();
   });
 
-  it("while a member's email can't be read: no invite, no policy change, monitor changes held (warnings, no error)", async () => {
+  it("while a member's email can't be read: no invite and no policy change (warnings, no error)", async () => {
     const d = await desired();
     const ou = setup(EVERYONE.slice(0, 3));
     ou.people.teamMembers.push({ _id: "row-unreadable", teamId: "t", userId: "u-unknown", hasAcceptedInvitation: true }); // no user email in the fake
     const p = createOneUptimeProvider(ctxFor(d, ou.fetch, "check"));
     const plan = p.diff(d, await p.observe(d));
     expect(changes(plan.ops)).toEqual([]);
-    const held = plan.ops.filter((o) => o.kind === "monitor" && o.heldAction);
-    expect(held.length).toBeGreaterThan(0);
-    expect(held[0]!.reason.startsWith(`${MEMBERS_UNREADABLE_HOLD}, would create: `)).toBe(true);
     expect(plan.diagnostics.filter((x) => x.level === "error")).toEqual([]);
-    expect(plan.diagnostics.map((x) => x.code)).toEqual(expect.arrayContaining(["oneuptime-members-unreadable", "oneuptime-policies-blocked", "oneuptime-monitors-held"]));
+    expect(plan.diagnostics.map((x) => x.code)).toEqual(expect.arrayContaining(["oneuptime-members-unreadable", "oneuptime-policies-blocked"]));
   });
 
   it("without the oneuptime section plans nothing and reads nothing", async () => {
-    const d = await desired();
+    const d = await desired(false);
     const { oneuptime: _o, ...account } = d.account;
     const bare = { ...d, account };
     const ou = setup([]);
     const p = createOneUptimeProvider(ctxFor(bare, ou.fetch, "check"));
     const plan = p.diff(bare, await p.observe(bare));
     expect(plan.ops).toEqual([]);
-    expect(plan.diagnostics.map((x) => x.code)).toEqual(["oneuptime-not-configured"]);
+    expect(plan.diagnostics).toEqual([]);
     expect(ou.calls).toEqual([]);
   });
 });

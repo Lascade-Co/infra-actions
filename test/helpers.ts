@@ -27,6 +27,29 @@ export async function exampleWith(changes: Record<string, string | null>): Promi
   return files;
 }
 
+/** A monitoring profile that needs no agent: passive edge checks only. */
+export const EDGE_PROFILE = `name: web
+checks: { http_unavailable: { enabled: true, severity: critical, duration_minutes: 3 } }
+diagnostics: {}
+incident: { recovery_minutes: 30 }
+`;
+
+/**
+ * The example checkout with shop, staging-shop, tools and worker each opted in to shadow monitoring
+ * as a service of its own, so OneUptime has owners to invite and page. `changes` as in exampleWith.
+ */
+export async function monitoredExample(changes: Record<string, string | null> = {}): Promise<InfraFiles> {
+  const files = await exampleWith({ "monitoring/web.yaml": EDGE_PROFILE });
+  for (const name of ["shop.example.com", "staging-shop.example.com", "tools.example.net", "worker.example.com"]) {
+    files[`droplets/${name}.yaml`] = `${files[`droplets/${name}.yaml`]!.trimEnd()}\nmonitoring: { profile: web, mode: shadow }\n`;
+  }
+  for (const [k, v] of Object.entries(changes)) {
+    if (v === null) delete files[k];
+    else files[k] = v;
+  }
+  return files;
+}
+
 export function observedDroplet(name: string, over: Partial<ObservedDroplet> = {}): ObservedDroplet {
   return {
     id: over.id ?? 1000 + name.length,

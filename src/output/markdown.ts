@@ -426,8 +426,8 @@ const emails = (ops: readonly PlanOp[]): string => ops.map((op) => code(op.key))
 const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
 /**
- * A OneUptime create in one short line instead of the whole object (a first run creates a monitor
- * per site name and a policy per owner set, and the full views would not fit in a comment).
+ * A OneUptime create in one short line instead of the whole object (a first run creates three
+ * policies per owner set, and the full views would not fit in a comment).
  * Updates keep the usual field-by-field change.
  */
 function oneUptimeChange(op: PlanOp): string | undefined {
@@ -435,12 +435,6 @@ function oneUptimeChange(op: PlanOp): string | undefined {
   const a = op.after as Record<string, unknown> | null;
   if (!created || !a || typeof a !== "object") return undefined;
   const list = (xs: string[]) => (xs.length ? xs.join(", ") : "nobody yet");
-  if (op.kind === "monitor") {
-    const parts = [String(a["url"] ?? ""), `pages ${list(strs(a["onCall"]))}`];
-    if (Array.isArray(a["owners"])) parts.push(`owners ${list(strs(a["owners"]))}`);
-    if (Array.isArray(a["probes"])) parts.push(`probe ${list(strs(a["probes"]))}`);
-    return `→ ${parts.join("; ")}`;
-  }
   if (op.kind === "on-call-policy" && Array.isArray(a["rules"])) {
     const levels = a["rules"] as Array<Record<string, unknown>>;
     const rules = levels.map((r) => `${String(r["order"])}. ${String(r["name"])}: ${list(strs(r["users"]))}`).join("; ");
@@ -460,7 +454,7 @@ const ouItem = (op: PlanOp): string => {
 
 /**
  * The PR comment's OneUptime section: invites (sent by this check, not sent, would be sent),
- * on-call policies, monitors grouped by droplet, and the people warnings and notes. All OneUptime
+ * on-call policies, and the people warnings and notes. All OneUptime
  * ops appear here and nowhere else in the comment (except errors, which are never cut).
  */
 function oneUptimeSection(doc: Doc, r: RunReport) {
@@ -488,7 +482,7 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
   const waiting = invites.filter((op) => !tried.has(op.key));
   const pending = people.filter((d) => d.code === "oneuptime-invite-pending");
   const inviteLines = [
-    ...(sent.length ? [`- **Invited by this check (${sent.length}):** ${emails(sent)}. The apply after the merge puts them on their on-call policies and monitors; they are paged once they accept.`] : []),
+    ...(sent.length ? [`- **Invited by this check (${sent.length}):** ${emails(sent)}. The apply after the merge puts them on their on-call policies; they are paged once they accept.`] : []),
     ...(waiting.length
       ? [
           observe
@@ -496,25 +490,17 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
             : `- **To invite (${waiting.length}):** ${emails(waiting)}. Only a passing check in \`mode: apply\` sends invites; the apply never does.`,
         ]
       : []),
-    ...(pending.length ? [`- **Invited, not accepted yet (${pending.length}):** their monitors run, but they aren't paged until they accept (see People below).`] : []),
+    ...(pending.length ? [`- **Invited, not accepted yet (${pending.length}):** they aren't paged until they accept (see People below).`] : []),
   ];
   if (inviteLines.length || notSent.length) {
     doc.always("", `#### Invites to the OneUptime project`, "", ...inviteLines);
     doc.section(`\nNot sent (${notSent.length}):\n`, notSent);
   }
 
-  // On-call policies and monitors (changes first, then report-only items).
+  // On-call policies (changes first, then report-only items).
   const order = (a: PlanOp, b: PlanOp) => Number(a.action === "report" && !a.heldAction) - Number(b.action === "report" && !b.heldAction);
   const policies = ops.filter((op) => op.kind === "on-call-policy").sort(order);
   if (policies.length) doc.section(`\n#### On-call policies (${policies.length})\n`, policies.map(ouItem));
-  const monitors = ops.filter((op) => op.kind === "monitor");
-  if (monitors.length) {
-    doc.always("", `#### Monitors (${monitors.length})`);
-    for (const [droplet, group] of byDroplet(monitors)) {
-      const heading = droplet ? `##### ${code(droplet)} (${group.length})` : `##### Not tied to one droplet (${group.length})`;
-      doc.section(`\n${heading}\n`, [...group].sort(order).map(ouItem));
-    }
-  }
   if (!ops.length && info) {
     // "oneuptime-not-checked" is engine.ts's ONEUPTIME_NOT_CHECKED (a literal here, so output doesn't import the engine).
     const notChecked = allDiagnostics(r).some((d) => d.code === "oneuptime-not-checked");
@@ -525,7 +511,7 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
         ? "OneUptime wasn't checked in this run (see the warning above), so no OneUptime plan is shown."
         : failed
           ? "No OneUptime plan: reading OneUptime failed (see the errors above)."
-          : "No OneUptime changes: the invites, on-call policies and monitors already match the droplet files.",
+          : "No OneUptime changes: the invites and on-call policies already match the droplet files.",
     );
   }
 

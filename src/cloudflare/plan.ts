@@ -1597,15 +1597,15 @@ export function planWeb(
       dns = { op: "create", body: dBody };
     }
 
-    // Health path: a warning when it sits under a path that needs a login on a public site (the watch
-    // would only see the login).
+    // Health path: a warning when it sits under a path that needs a login on a public site (a
+    // health check would only see the login).
     const healthPath = site.healthPath;
     const hp = normPath(healthPath);
     const loginOver = site.access.filter((a) => a.norm !== "" && a.needsLogin && pathUnder(hp, a.norm));
     const openOver = site.access.filter((a) => !a.needsLogin && pathUnder(hp, a.norm));
     const mostSpecific = (xs: DesiredAccess[]) => Math.max(-1, ...xs.map((a) => a.norm.length));
     if (site.rootOpen && isBase && loginOver.length && mostSpecific(loginOver) > mostSpecific(openOver)) {
-      out.warn(`${c.name}: health_path ${healthPath} is under a path that needs a login; a monitor only sees the staff login (302) or the 404 rule on extra hostnames`, c.name);
+      out.warn(`${c.name}: health_path ${healthPath} is under a path that needs a login; a health check only sees the staff login (302) or the 404 rule on extra hostnames`, c.name);
     }
 
     sites.push({

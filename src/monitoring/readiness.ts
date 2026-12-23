@@ -89,7 +89,7 @@ export interface ServiceEvidence {
   service: string;
   /** Whole days of shadow this service completed. */
   days: number | null;
-  /** The service's owners reviewed every difference between shadow and the legacy monitors. */
+  /** The service's owners reviewed every incident shadow recorded, and every outage it missed. */
   ownerReviewedDifferences: boolean | null;
   /** Raw T16 coverage and scoped gaps, never inferred from the absence of incidents. */
   coverage: ServiceCoverage | null;
@@ -135,7 +135,7 @@ export interface PilotEvidence {
   flapPromotion: boolean | null;
   idempotentNotes: boolean | null;
   singleTimeline: boolean | null;
-  /** Previous agent and its matching config restored, legacy paging restored, service back in shadow. */
+  /** Previous agent and its matching config restored, service back in shadow (which pages nobody). */
   rollbackWorks: boolean | null;
 
   hostChecks: HostChecks;
@@ -226,7 +226,7 @@ const CHECKS: readonly Check[] = [
   flag("flapPromotion", "flapping promotes the existing incident to Critical"),
   flag("idempotentNotes", "retried notes are idempotent"),
   flag("singleTimeline", "one service outage produces a single incident timeline"),
-  flag("rollbackWorks", "rollback restores the previous agent, its config and legacy paging"),
+  flag("rollbackWorks", "rollback restores the previous agent and its config, and puts the service back in shadow"),
 
   flag("hostChecks.bareUbuntuWithoutSwarm", "the agent works on a bare Ubuntu node without Swarm"),
   flag("hostChecks.dockerStartStop", "Docker start and stop are reported correctly"),
@@ -361,7 +361,7 @@ function serviceFindings(read: Reader): Finding[] {
       const at = (field: string) => read(`services.${hits[0]}.${field}`);
       const days = judgeDays(at("days"));
       if (days !== null) findings.push([`${label}.days`, days]);
-      const review = judgeFlag(at("ownerReviewedDifferences"), "the service's owners reviewed the differences from the legacy monitors");
+      const review = judgeFlag(at("ownerReviewedDifferences"), "the service's owners reviewed the shadow incidents and any missed outage");
       if (review !== null) findings.push([`${label}.ownerReviewedDifferences`, review]);
       const coverage = judgeCoverage(at, identity, window, uncertainLimit);
       if (coverage !== null) findings.push([`${label}.coverage`, coverage]);

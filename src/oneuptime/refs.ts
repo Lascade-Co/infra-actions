@@ -1,4 +1,4 @@
-// Monitors use the legacy policy and user ids. The coordinator needs a complete
+// How monitoring finds the OneUptime ids it pages through. The coordinator needs a complete
 // set of incident severity, alert severity and policy ids, never a fallback.
 import type { Severity } from "../monitoring/types.js";
 

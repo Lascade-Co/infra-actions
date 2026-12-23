@@ -1,5 +1,5 @@
 # An internal tool on the second zone: staff site, a health path that answers the app's own
-# 404, an API path for a monitor's service token, a page for one team, and an explicit monitor list.
+# 404, an API path for a service token with one open path under it, and a page for one team.
 name: tools.example.net
 env: internal
 ssh:
@@ -12,8 +12,5 @@ web:
   access:
     /: [staff]
     /api: [token:uptime]
-    /api/health: [everyone]   # the monitored path must not need a login (decision 29)
+    /api/health: [everyone]   # open without a login
     /reports: [shop-team, tools-owner@example.com]
-monitors:
-  - hostname: tools.example.net
-    path: /api/health

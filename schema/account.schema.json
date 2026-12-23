@@ -77,13 +77,13 @@
           "additionalProperties": false,
           "properties": {
             "max_deletes": {
-              "description": "Most Cloudflare objects or OneUptime monitors one run may delete; more refuses all deletions that run. Default 20.",
+              "description": "Most Cloudflare objects one run may delete; more refuses all deletions that run. Default 20.",
               "type": "integer",
               "minimum": 0,
               "default": 20
             },
             "max_delete_fraction": {
-              "description": "Largest share (0 to 1) of the tool's Cloudflare objects or OneUptime monitors one run may delete once it deletes more than 6 (for Cloudflare, only when the deletions span several droplets). Default 0.3.",
+              "description": "Largest share (0 to 1) of the tool's Cloudflare objects one run may delete once it deletes more than 6 (only when the deletions span several droplets). Default 0.3.",
               "type": "number",
               "minimum": 0,
               "maximum": 1,
@@ -139,7 +139,7 @@
       }
     },
     "oneuptime": {
-      "description": "The OneUptime project the monitors live in (decision 22). While this section is absent no monitors are planned, and a monitor without owners or on a path that needs a login is a warning; with it, both are errors.",
+      "description": "The OneUptime project monitoring pages through (decision 22): the tool keeps its on-call policies and invites owners. The tool manages no OneUptime monitors. While this section is absent, nothing is planned there and no service can go live.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -155,7 +155,7 @@
           "pattern": "^https://[a-z0-9.-]+(:[0-9]{1,5})?$"
         },
         "project_id": {
-          "description": "The OneUptime project the monitors live in (a lowercase UUID).",
+          "description": "The OneUptime project (a lowercase UUID).",
           "$ref": "#/definitions/uuid"
         },
         "mode": {
@@ -166,22 +166,12 @@
           ],
           "x-enum-descriptions": {
             "observe": "Read OneUptime and show the plan; write nothing, invite no one.",
-            "apply": "The apply writes monitors; a passing check invites missing owners."
+            "apply": "The apply writes on-call policies; a passing check invites missing owners."
           }
         },
         "team_id": {
           "description": "The hand-made team new owners are invited to (Viewers: Viewer + Incident Member).",
           "$ref": "#/definitions/uuid"
-        },
-        "probes": {
-          "description": "Installed OneUptime probes: DigitalOcean region slug -> probe id. A droplet with health: in a region without a probe is an error.",
-          "type": "object",
-          "propertyNames": {
-            "$ref": "#/definitions/region"
-          },
-          "additionalProperties": {
-            "$ref": "#/definitions/uuid"
-          }
         }
       }
     },

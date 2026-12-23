@@ -1,8 +1,8 @@
 // F1.2b/c: the people of the OneUptime project. See "Members, invites and on-call policies" in
 // README.md. Endpoints and wire shapes live in ./api-people.ts; this file decides what to do.
 //
-// Rules (decision 23): every owner of a monitored droplet and every `admins` member must be in
-// the project. Someone in no team of the project at all is invited to the configured team
+// Rules (decision 23): every owner of a monitored service (its root opts in to `monitoring:`) and
+// every `admins` member must be in the project. Someone in no team of the project at all is invited to the configured team
 // (account.yaml oneuptime.team_id, the hand-made Viewers team), through the invite-only client.
 // Add only: nobody is ever removed; people who own nothing any more are reported (info).
 
@@ -116,14 +116,13 @@ export interface NeededPerson {
 
 /** A service contributes its audience once, at the resolved root. Linked nodes
  * never grant their own owners access to a service's paging policy. */
-export const isMonitored = (d: DesiredState["droplets"][number]): boolean =>
-  d.monitors.length > 0 || d.healthMonitor !== undefined || d.monitoring?.service === d.name;
+export const isMonitored = (d: DesiredState["droplets"][number]): boolean => d.monitoring?.service === d.name;
 
 /** The `admins` group, lowercase, deduplicated, sorted. */
 export const adminEmails = (desired: DesiredState): string[] =>
   [...new Set((Object.hasOwn(desired.account.groups, ADMINS_GROUP) ? desired.account.groups[ADMINS_GROUP]! : []).map((e) => e.trim().toLowerCase()))].sort();
 
-/** Everyone who must be in the project: owners of monitored droplets, plus admins. Sorted by email. */
+/** Everyone who must be in the project: owners of monitored services, plus admins. Sorted by email. */
 export function neededPeople(desired: DesiredState): NeededPerson[] {
   const out = new Map<string, NeededPerson>();
   const get = (email: string) => {
@@ -159,7 +158,7 @@ export function planMembers(desired: DesiredState, observed: MembersObserved): M
 
   if (observed.unreadable > 0) {
     // A warning, not an error (F1.3): it must not block the rest of the apply. Nobody is invited
-    // this run, and the policies and monitors hold their changes (see planOneUptime).
+    // this run, and no policy changes (see planPolicies).
     diagnostics.push({
       level: "warning",
       code: "oneuptime-members-unreadable",
@@ -175,7 +174,7 @@ export function planMembers(desired: DesiredState, observed: MembersObserved): M
         diagnostics.push({
           level: "warning",
           code: "oneuptime-invite-pending",
-          message: `${p.email} (${whyNeeded(p)}) has not accepted the invitation to the OneUptime project: their monitors run, but they are not paged until they accept`,
+          message: `${p.email} (${whyNeeded(p)}) has not accepted the invitation to the OneUptime project: they are not paged until they accept`,
         });
       }
       continue;
@@ -208,7 +207,7 @@ export function planMembers(desired: DesiredState, observed: MembersObserved): M
     diagnostics.push({
       level: "info",
       code: "oneuptime-member-unneeded",
-      message: `${email} is in the OneUptime owners' team but owns no monitored droplet and is not in ${ADMINS_GROUP}; remove them by hand if they should go (the tool never removes anyone)`,
+      message: `${email} is in the OneUptime owners' team but owns no monitored service and is not in ${ADMINS_GROUP}; remove them by hand if they should go (the tool never removes anyone)`,
     });
   }
 

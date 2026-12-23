@@ -20,7 +20,7 @@ import {
   wantedSets,
 } from "../../src/oneuptime/policies.js";
 import { NO_REFS, refsFrom } from "../../src/oneuptime/refs.js";
-import { exampleWith, observedDroplet } from "../helpers.js";
+import { monitoredExample, observedDroplet } from "../helpers.js";
 import { desiredService } from "./fake-all.js";
 import { SECRETS_ENV } from "./fake-oneuptime.js";
 import { fakeId, fakePeople, type FakePeople, TEAM_OWNERS } from "./fake-policies-members.js";
@@ -29,7 +29,7 @@ const ADMINS = ["admin@example.com", "ops@example.com"];
 const EVERYONE = [...ADMINS, "dev@example.com", "tools-owner@example.com"];
 
 async function desired(changes: Record<string, string | null> = {}): Promise<DesiredState> {
-  const loaded = loadInfraFiles(await exampleWith(changes));
+  const loaded = loadInfraFiles(await monitoredExample(changes));
   if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));
   const live = ["db.example.com", "shop.example.com", "tools.example.net", "worker.example.com"].map((n, i) => observedDroplet(n, { id: 100 + i }));
   return buildDesired(loaded.config, live);
@@ -91,11 +91,12 @@ describe("on-call policies: ownership", () => {
     expect(ownedSetId(undefined, policyName(id))).toBeUndefined();
   });
 
-  it("one set per distinct owner set of a monitored droplet", async () => {
+  it("three keys (Critical, Major, Minor) per distinct owner set of a monitored service", async () => {
     const d = await desired();
     const sets = wantedSets(d);
-    const monitored = d.droplets.filter((x) => x.monitors.length || x.healthMonitor);
-    expect(sets.size).toBe(new Set(monitored.map((x) => x.ownerSetId)).size);
+    const monitored = d.droplets.filter((x) => x.monitoring);
+    expect(monitored).toHaveLength(4);
+    expect(sets.size).toBe(3 * new Set(monitored.map((x) => x.ownerSetId)).size);
     expect(sets.get(setOf(d, "shop.example.com"))?.owners).toEqual(["dev@example.com"]);
   });
 });
@@ -179,17 +180,17 @@ describe("monitoring policies", () => {
     expect(stored(fake, keys.critical).rules[1]!.users).toEqual(["dev@example.com", "ops@example.com"]);
   });
 
-  it("shares the legacy Critical policy without modifying it, reports only the variants on opt-out", async () => {
-    const d = await desiredService("shadow", true);
-    const legacy = structuredClone(d);
-    for (const droplet of legacy.droplets) delete droplet.monitoring;
+  it("keeps a Critical policy that already exists unmodified, adds the missing levels, and only reports all three on opt-out", async () => {
+    const d = await desiredService();
     const fake = fakeWith(EVERYONE);
-    await converge(legacy, fake);
+    await converge(d, fake);
     const setId = setOf(d, "shop.example.com");
-    const critical = structuredClone(stored(fake, setId));
     const keys = monitoringPolicySet(d.droplets[0]!.monitoring!);
     expect(keys.critical).toBe(setId);
     expect(monitoringPolicySet(d.droplets[1]!.monitoring!)).toEqual(keys);
+    // What an owner set of the retired monitors has: Critical alone.
+    fake.policies.splice(0, fake.policies.length, ...fake.policies.filter((p) => p.name === policyName(setId)));
+    const critical = structuredClone(stored(fake, setId));
     fake.calls.length = 0;
     const added = await converge(d, fake);
     expect(added.plan.ops.map((op) => [op.action, op.key])).toEqual([["create", keys.major], ["create", keys.minor]]);
@@ -197,15 +198,17 @@ describe("monitoring policies", () => {
     expect(stored(fake, setId)).toEqual(critical);
     expect(fake.writes().every((c) => c.method === "POST")).toBe(true);
     expect((await plan(d, fake)).plan.ops).toEqual([]);
+    const optedOut = structuredClone(d);
+    for (const droplet of optedOut.droplets) delete droplet.monitoring;
     fake.calls.length = 0;
-    const removed = await converge(legacy, fake);
-    expect(removed.plan.ops.map((op) => [op.action, op.key])).toEqual([["report", keys.major], ["report", keys.minor]]);
+    const removed = await converge(optedOut, fake);
+    expect(removed.plan.ops.map((op) => [op.action, op.key])).toEqual([["report", keys.critical], ["report", keys.major], ["report", keys.minor]]);
     expect(fake.writes()).toEqual([]);
   });
 });
 
 describe("on-call policies: plan and apply", () => {
-  it("creates one policy per owner set: owners at once, admins after 15 min, 3 repeats; then nothing to do", async () => {
+  it("creates the policies of each owner set; Critical pages owners at once, admins after 15 min, 3 repeats; then nothing to do", async () => {
     const d = await desired();
     const fake = fakeWith(EVERYONE);
     const first = await converge(d, fake);
@@ -254,16 +257,17 @@ describe("on-call policies: plan and apply", () => {
     const fake = fakeWith(ADMINS.concat("dev@example.com"));
     const first = await converge(d, fake);
     const toolsSet = setOf(d, "tools.example.net");
-    expect(first.plan.diagnostics.map((x) => [x.level, x.code])).toEqual([["warning", "oneuptime-policy-user-missing"]]);
+    expect(first.plan.diagnostics.map((x) => [x.level, x.code])).toEqual(Array(3).fill(["warning", "oneuptime-policy-user-missing"]));
     expect(first.plan.diagnostics[0]!.message).toContain("tools-owner@example.com");
     expect(stored(fake, toolsSet).rules[0]!.users).toEqual([]);
 
     fake.addMember("tools-owner@example.com", { accepted: false });
     fake.calls.length = 0;
     const second = await converge(d, fake);
-    expect(second.plan.ops.map((o) => [o.action, o.key])).toEqual([["update", toolsSet]]);
-    expect(fake.writes().map((c) => `${c.method} ${c.path}`)).toEqual(["POST /on-call-duty-policy-escalation-rule-user"]);
-    expect(stored(fake, toolsSet).rules[0]!.users).toEqual(["tools-owner@example.com"]);
+    const toolsKeys = [toolsSet, `${toolsSet}:major`, `${toolsSet}:minor`];
+    expect(second.plan.ops.map((o) => [o.action, o.key])).toEqual(toolsKeys.map((k) => ["update", k]));
+    expect(fake.writes().map((c) => `${c.method} ${c.path}`)).toEqual(Array(3).fill("POST /on-call-duty-policy-escalation-rule-user"));
+    for (const k of toolsKeys) expect(stored(fake, k).rules[0]!.users).toEqual(["tools-owner@example.com"]);
     expect((await plan(d, fake)).plan.ops).toEqual([]);
   });
 
@@ -318,7 +322,7 @@ describe("on-call policies: plan and apply", () => {
     expect((await plan(d, fake)).plan.ops).toEqual([]);
   });
 
-  it("reports owned policies no droplet needs, duplicates and hand-renumbered rules; never touches foreign ones", async () => {
+  it("reports owned policies no service needs, duplicates and hand-renumbered rules; never touches foreign ones", async () => {
     const d = await desired();
     const fake = fakeWith(EVERYONE);
     await converge(d, fake);
@@ -340,7 +344,7 @@ describe("on-call policies: plan and apply", () => {
       ["report", toolsSet],
     ].sort((a, b) => a[1]!.localeCompare(b[1]!)));
     const reasons = Object.fromEntries(p.plan.ops.map((o) => [o.key, o.reason]));
-    expect(reasons["aaaaaaaaaaaa"]).toMatch(/no monitored droplet/);
+    expect(reasons["aaaaaaaaaaaa"]).toMatch(/no monitored service/);
     expect(reasons[shopSet]).toMatch(/duplicate/);
     expect(reasons[toolsSet]).toMatch(/renumbered by hand/);
     const res = await applyPolicies(ctxFor(d, fake), p.plan.ops);

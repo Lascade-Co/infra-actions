@@ -2,7 +2,7 @@
 //
 // The droplets module (src/droplets) reads them; the engine joins them with the droplet
 // files (core/desired.ts) before any other module plans. Each module keeps the rest of
-// its observed state (Cloudflare apps, firewalls, monitors...) in its own types.
+// its observed state (Cloudflare apps, firewalls, policies...) in its own types.
 
 export interface ObservedDroplet {
   id: number;

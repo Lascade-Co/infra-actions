@@ -25,8 +25,8 @@ const EXISTING = [
 const op = (over: Partial<PlanOp>): PlanOp => ({
   provider: "oneuptime",
   module: "oneuptime",
-  kind: "monitor",
-  key: "shop.example.com/healthcheck/",
+  kind: "on-call-policy",
+  key: "0123456789ab",
   action: "create",
   before: null,
   after: { name: "x" },
@@ -37,8 +37,8 @@ const op = (over: Partial<PlanOp>): PlanOp => ({
 const PLAN_OPS: PlanOp[] = [
   op({ kind: "team-member", key: "dev@example.com", reason: "owns shop" }),
   op({ kind: "on-call-policy", key: "0123456789ab", reason: "no policy" }),
-  op({ kind: "monitor", key: "shop.example.com/healthcheck/", droplet: "shop.example.com" }),
-  op({ kind: "monitor", key: "old.example.com/", action: "report", reason: "unwanted", after: null }),
+  op({ kind: "on-call-policy", key: "0123456789ab:major" }),
+  op({ kind: "on-call-policy", key: "aaaaaaaaaaaa", action: "report", reason: "unwanted", after: null }),
 ];
 
 interface Hostile {
@@ -282,7 +282,7 @@ describe("engine: oneuptime.mode apply", () => {
     expect(h.refused).toEqual(["observe POST /api/monitor", "observe GET /api/team-member/1/delete-item", "observe POST /api/monitor", "observe GET /api/team-member/1/delete-item"]);
     expect(writesReached(h)).toEqual(["POST /api/monitor", "DELETE /api/monitor/abc"]);
     expect(h.applyCalls).toHaveLength(1);
-    expect(h.applyCalls[0]!.map((o) => o.kind)).toEqual(["team-member", "on-call-policy", "monitor"]);
+    expect(h.applyCalls[0]!.map((o) => o.kind)).toEqual(["team-member", "on-call-policy", "on-call-policy"]);
     expect(h.inviteCalls).toEqual([]);
     expect(report.oneuptime).toEqual({ mode: "apply" });
   });

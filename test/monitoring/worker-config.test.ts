@@ -57,7 +57,7 @@ function infra(): InfraConfig {
       github: { infra_repo: "", ssh_config_branch: "", ssh_config_file: "", snapshot_branch: "" },
       email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ssh_config: { title: "", user: "" },
       monitoring: { agent: { version: "1.2.3" } },
-      oneuptime: { mode: "apply", probes: {}, url: "https://status.example.com", project_id: "synthetic-project", team_id: "" },
+      oneuptime: { mode: "apply", url: "https://status.example.com", project_id: "synthetic-project", team_id: "" },
     },
     profiles: {},
     monitoringProfiles: {

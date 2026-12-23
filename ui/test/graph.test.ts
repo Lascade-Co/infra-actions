@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
 import type { InfraConfig } from "../../src/core/model.js";
 import type { Snapshot } from "../../src/snapshot/index.js";
-import { alerts, buildMap, dropletCallers, inboundByPort, nothingReachesIt, outbound, portVerdict, webInbound, webOutbound } from "../src/model/graph";
+import { buildMap, dropletCallers, inboundByPort, nothingReachesIt, outbound, portVerdict, webInbound, webOutbound } from "../src/model/graph";
 
 const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
 const base: InfraFiles = {};
@@ -178,37 +178,9 @@ describe("ranges", () => {
   });
 });
 
-describe("health", () => {
-  const WORKER = "droplets/worker.example.com.yaml";
-  it("an http health probe is a system caller of its port", () => {
-    const m = buildMap(load(), null);
-    const r = new Map(inboundByPort(m, "worker.example.com"));
-    const callers = r.get("8080/tcp")!;
-    expect(callers.some((c) => c.kind === "health")).toBe(true);
-    expect(portVerdict(callers).keep).toBe(true);
-  });
-
-  it("a tcp health probe is a system caller of its port, and ranges over it keep open", () => {
-    const text =
-      base[WORKER]!.replace(/^health:\n {2}http: .*$/m, "health:\n  tcp: 6379") + "allow:\n  ip:\n    - from: 203.0.113.0/24\n      ports: [6000-7000/tcp]\n";
-    const r = new Map(inboundByPort(buildMap(load({ [WORKER]: text }), null), "worker.example.com"));
-    expect(r.get("6379/tcp")!.some((c) => c.kind === "health")).toBe(true);
-    expect(r.has("8080/tcp")).toBe(false);
-    expect(portVerdict(r.get("6000-7000/tcp")!).keep).toBe(true);
-  });
-
-  it("a droplet with only ssh and health is reached", () => {
-    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nssh: [admins]\nowners: [admins]\nhealth:\n  tcp: 9000\n" });
-    expect(nothingReachesIt(buildMap(c, null), "lonely.example.com")).toBe(false);
-  });
-});
-
 describe("portVerdict", () => {
   it("verdict keeps system ports", () => {
     expect(portVerdict([{ kind: "site", name: "Cloudflare tunnel → site" }]).keep).toBe(true);
-  });
-  it("keeps for a health probe", () => {
-    expect(portVerdict([{ kind: "health", name: "OneUptime health probe" }]).keep).toBe(true);
   });
   it("keeps for ssh, swarm and mixed system plus declared", () => {
     expect(portVerdict([{ kind: "ssh", name: "Cloudflare SSH" }]).keep).toBe(true);
@@ -226,22 +198,6 @@ describe("portVerdict", () => {
     expect(v.text).toContain("allow:");
     expect(v.text).toContain("Check live traffic");
     expect(v.text).toContain("2 declared callers");
-  });
-});
-
-describe("alerts", () => {
-  it("owners expand groups", () => {
-    const c = load();
-    const f = c.droplets.find((d) => d.file.name === "shop.example.com")!.file;
-    const a = alerts(f, c.account);
-    expect(a.owners).toEqual(c.account.groups["shop-team"]);
-    expect(a.checks).toEqual(["shop.example.com/healthcheck/", "shop.example.net/healthcheck/"]);
-  });
-  it("no owners is null; health droplet lists its entry", () => {
-    const c = load();
-    const w = c.droplets.find((d) => d.file.name === "worker.example.com")!.file;
-    expect(alerts(w, c.account).checks).toEqual(["8080/healthz"]);
-    expect(alerts({ ...w, owners: undefined }, c.account).owners).toBeNull();
   });
 });
 

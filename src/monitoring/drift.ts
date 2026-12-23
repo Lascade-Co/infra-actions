@@ -107,7 +107,7 @@ function operatorOrigin(raw: string, desired: DesiredState): string | undefined 
   add(urlHostname(desired.account.cloudflare.team_domain));
   for (const node of desired.droplets) {
     for (const name of [node.name, node.sshHostname, node.vpcHostname, node.monitoring?.service, urlHostname(node.web?.origin),
-      ...(node.web?.hostnames ?? []), ...(node.monitoring?.hosts ?? []), ...node.monitors.map((m) => m.hostname)]) add(name);
+      ...(node.web?.hostnames ?? []), ...(node.monitoring?.hosts ?? [])]) add(name);
   }
   for (const node of desired.unmanaged) add(node.name);
   return names.has(host) ? undefined : `https://${host}`;
