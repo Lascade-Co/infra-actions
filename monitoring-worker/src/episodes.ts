@@ -570,8 +570,8 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   const evidenceAt = input.kind === "edge" ? input.at : s.now;
   update(s, out, settings, signals, pulse?.key, evidenceAt);
   if (pulse) update(s, out, settings, [pulse]);
-  // After the recovery a gap only delays closing: nothing a responder needs to hear about.
-  if (s.peak && s.gap && s.recoveredAt === null && !s.gapsNoted?.includes(s.gap)) {
+  // Once per episode, also after the recovery: the note is what marks the incident's evidence as partial.
+  if (s.peak && s.gap && !s.gapsNoted?.includes(s.gap)) {
     s.gapsNoted = [...s.gapsNoted ?? [], s.gap];
     note(s, out, s.gap);
   }
