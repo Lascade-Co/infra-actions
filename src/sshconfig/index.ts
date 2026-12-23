@@ -423,8 +423,8 @@ export function createSshConfigProvider(ctx: RunContext): Provider<SshConfigObse
     observe: () => observeSshConfig(ctx),
     diff: (desired, observed) => planSshConfig(desired, observed),
     apply: (ops, observed) => applySshConfig(ctx, ops, observed),
-    credentials: (observed): CredentialStatus[] => [
-      { name: "INFRA_GH_TOKEN", ...(observed.tokenExpiresAt ? { expiresAt: observed.tokenExpiresAt } : {}) },
-    ],
+    // GitHub sends an expiry only for a person's token. The workflows use an App's, minted for each run.
+    credentials: (observed): CredentialStatus[] =>
+      observed.tokenExpiresAt ? [{ name: "INFRA_GH_TOKEN", expiresAt: observed.tokenExpiresAt }] : [],
   };
 }
