@@ -1,8 +1,9 @@
 import { bearer, heartbeatTarget, isCommand, matches, observation, permits, readBody, sha256, trust } from "./auth.js";
 import type { OneUptimeEnv } from "./delivery.js";
+import { describeFailures } from "./edge-details.js";
 import { collectEdge, isDataQuality } from "./edge.js";
 import { SHADOW_PAGE_SIZE } from "./storage.js";
-import type { EdgeCollection } from "./types.js";
+import type { EdgeCollection, QueryGraphQL } from "./types.js";
 export { Coordinator } from "./coordinator.js";
 
 const reply = (status: number, data?: unknown) => Response.json(data ?? { ok: status === 200 }, {
@@ -93,10 +94,14 @@ async function evaluate(env: Env, at: number): Promise<boolean> {
   if (targets.length) {
     if (cooldown > Date.now()) collection.issues.push("rate_limited");
     else if (!env.ANALYTICS_TOKEN) collection.issues.push("transport");
-    else collection = await collectEdge(targets, at, (query, signal) => fetch("https://api.cloudflare.com/client/v4/graphql", {
-      method: "POST", headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify(query), signal, redirect: "manual",
-    }));
+    else {
+      const send: QueryGraphQL = (query, signal) => fetch("https://api.cloudflare.com/client/v4/graphql", {
+        method: "POST", headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(query), signal, redirect: "manual",
+      });
+      collection = await collectEdge(targets, at, send);
+      if (!collection.issues.includes("rate_limited")) await describeFailures(collection.recent, targets, send);
+    }
   }
   const retryAt = collection.retryAfterMs === undefined ? cooldown : Math.max(cooldown, Date.now() + collection.retryAfterMs);
   // Sampled analytics is a data-quality state of the services it affected, not a pipeline fault.

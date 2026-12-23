@@ -188,9 +188,9 @@
       "additionalProperties": false,
       "properties": {
         "http_unavailable": {"$ref": "#/definitions/unavailableCheck", "description": "Service-wide HTTP unavailability."},
-        "http_5xx": {"$ref": "#/definitions/http5xxCheck", "description": "Increased HTTP 5xx failures."},
+        "http_5xx": {"$ref": "#/definitions/http5xxCheck", "description": "Increased HTTP 5xx failures: over the limit across the whole window and still over it in the last five minutes. It ends once the last five minutes are under half the limit."},
         "brand_unreachable": {"$ref": "#/definitions/basicCheck", "description": "One hostname failing while the service is healthy elsewhere."},
-        "http_4xx_spike": {"$ref": "#/definitions/basicCheck", "description": "A spike in application 4xx, excluding blocks and rate limits: at least 10 in five minutes, at least 5% of the traffic, and at least 3 times the rate of the same time last week."},
+        "http_4xx_spike": {"$ref": "#/definitions/basicCheck", "description": "A spike in application 4xx, excluding blocks, rate limits and clients trying many paths that do not exist: at least 10 in five minutes, at least 5% of the traffic, and at least 3 times the rate of the same time last week."},
         "container_restart": {"$ref": "#/definitions/basicCheck", "description": "An unplanned restart or failed task."},
         "restart_loop": {"$ref": "#/definitions/restartLoopCheck", "description": "Repeated failed tasks."},
         "memory_high": {"$ref": "#/definitions/basicCheck", "description": "High memory on the host or an approved workload."},
@@ -204,14 +204,14 @@
       "additionalProperties": false,
       "properties": {
         "http_unavailable": {"$ref": "#/definitions/unavailableCheckOverride", "description": "Service-wide HTTP unavailability."},
-        "http_5xx": {"$ref": "#/definitions/http5xxCheckOverride", "description": "Increased HTTP 5xx failures."},
+        "http_5xx": {"$ref": "#/definitions/http5xxCheckOverride", "description": "Increased HTTP 5xx failures: over the limit across the whole window and still over it in the last five minutes. It ends once the last five minutes are under half the limit."},
         "brand_unreachable": {
           "$ref": "#/definitions/basicCheckOverride",
           "description": "One hostname failing while the service is healthy elsewhere."
         },
         "http_4xx_spike": {
           "$ref": "#/definitions/basicCheckOverride",
-          "description": "A spike in application 4xx, excluding blocks and rate limits: at least 10 in five minutes, at least 5% of the traffic, and at least 3 times the rate of the same time last week."
+          "description": "A spike in application 4xx, excluding blocks, rate limits and clients trying many paths that do not exist: at least 10 in five minutes, at least 5% of the traffic, and at least 3 times the rate of the same time last week."
         },
         "container_restart": {"$ref": "#/definitions/basicCheckOverride", "description": "An unplanned restart or failed task."},
         "restart_loop": {"$ref": "#/definitions/restartLoopCheckOverride", "description": "Repeated failed tasks."},

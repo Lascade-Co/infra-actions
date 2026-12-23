@@ -216,6 +216,57 @@
           "items": {"$ref": "#/definitions/edgeHost", "description": "One hostname summary."},
           "maxItems": 128,
           "uniqueItems": true
+        },
+        "details": {
+          "description": "On the newest minute of a failing service only: what the last minutes answered. Counts leave out scans.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minutes", "statuses", "routes"],
+          "properties": {
+            "minutes": {"type": "integer", "minimum": 1, "maximum": 60, "description": "How many minutes the counts cover."},
+            "statuses": {
+              "description": "Requests per status code, 400 and above.",
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "description": "One status code.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "count"],
+                "properties": {
+                  "status": {"type": "integer", "minimum": 400, "maximum": 599, "description": "Status code the visitor got."},
+                  "count": {"$ref": "#/definitions/count", "description": "Requests that got it."}
+                }
+              }
+            },
+            "routes": {
+              "description": "The most frequent failing routes, 5xx first.",
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "description": "One route template and status code.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["host", "route", "status", "count"],
+                "properties": {
+                  "host": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain", "description": "One approved hostname."},
+                  "route": {"type": "string", "minLength": 1, "maxLength": 200, "pattern": "^/[^?#]*$", "description": "Route template: ids, addresses and long tokens replaced, never a query string."},
+                  "status": {"type": "integer", "minimum": 400, "maximum": 599, "description": "Status code the visitor got."},
+                  "count": {"$ref": "#/definitions/count", "description": "Requests that got it."}
+                }
+              }
+            },
+            "scan": {
+              "description": "404s of clients that tried many different paths, left out of the counts and of the 4xx check.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "clients"],
+              "properties": {
+                "count": {"$ref": "#/definitions/count", "description": "Their 404s."},
+                "clients": {"$ref": "#/definitions/count", "description": "How many such clients. Their addresses are never kept."}
+              }
+            }
+          }
         }
       }
     },

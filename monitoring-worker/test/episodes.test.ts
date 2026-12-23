@@ -422,8 +422,8 @@ it("closes a quiet site's incident after 30 healthy minutes, counting minutes wi
   expect(r.opened()).toHaveLength(1);
   expect(r.resolvedAt()).toBe("10:34");
   expect(notes(r.effects).filter((n) => n === "recovered")).toHaveLength(1);
-  // The outage's own first minute cannot be judged yet; nothing after the recovery adds a note.
-  expect(notes(r.effects)).toEqual(["promotion", "unknown", "recovered"]);
+  // Nothing after the recovery adds a note.
+  expect(notes(r.effects)).toEqual(["promotion", "recovered"]);
 });
 
 it.each([["no requests", 0], ["no usable data", "unknown"]] as const)("pauses the recovery clock for minutes with %s", (_, ok) => {

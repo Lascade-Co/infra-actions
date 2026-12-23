@@ -64,17 +64,19 @@ it("opens once for three brands, OOM and duplicate ticks; a healthy sibling cann
   expect(reduce(r.state, brands(4, 0), settings).state.recoveredAt).toBe(at(4));
 });
 
-it("keeps the threshold history but clears a current symptom on a clean minute, even in reordered overlapping batches", () => {
+it("keeps the threshold history and clears a symptom once its failures have left it, even in reordered overlapping batches", () => {
   const using = check({ http_5xx: { enabled: true, severity: "major", window_minutes: 3, min_ratio: 0.05, min_errors: 3 } });
   const batch = { recent: [healthy(3), healthy(1), bad(2), healthy(0), bad(2)], baseline: [] };
   const result = reduceEdgeBatch(initialState(service), batch, using);
   expect(result.effects.filter((e) => e.kind === "page")).toMatchObject([{ at: at(2), severity: "major" }]);
-  expect(result.state).toMatchObject({ active: {}, recoveredAt: at(3), pending: null });
+  expect(result.state.active).toHaveProperty("http_5xx"); // One clean minute is not a recovery.
   const replay = reduceEdgeBatch(result.state, batch, using);
   expect(replay.effects).toEqual([]);
   expect(replay.state).toEqual(result.state);
-  const stale = reduce(result.state, bad(3), using);
-  expect(stale.state.recoveredAt).toBe(at(3));
+  const cleared = reduceEdgeBatch(result.state, { recent: [healthy(5), healthy(4), bad(2)], baseline: [] }, using);
+  expect(cleared.state).toMatchObject({ active: {}, recoveredAt: at(5), pending: null });
+  const stale = reduce(cleared.state, bad(5), using);
+  expect(stale.state.recoveredAt).toBe(at(5));
   expect(stale.effects.some((e) => e.kind === "page")).toBe(false);
 });
 

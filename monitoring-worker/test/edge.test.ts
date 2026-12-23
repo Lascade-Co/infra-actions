@@ -215,10 +215,40 @@ describe("edge_classifier", () => {
     expect(active(traffic(minute, 18, 2), idle)).toEqual([]);
     expect(active(traffic(minute, 57, 3), idle.slice(1))).toEqual([]);
     expect(active(traffic(minute, 57, 3), [...idle.slice(1), observe(minute - min, [], false)])).toEqual([]);
+    // Without a complete lookback nothing can raise it again, so one clean minute is enough to clear it.
     expect(evaluateEdge(traffic(minute, 57, 0), rememberEdge(new Map(), [traffic(minute - min, 0, 4)]), settings))
       .toContainEqual(expect.objectContaining({ key: "http_5xx", active: false }));
     expect(evaluateEdge(traffic(minute, 100, 1), rememberEdge(new Map(), idle), settings))
       .toContainEqual(expect.objectContaining({ key: "http_5xx", active: false }));
+  });
+
+  /** Evaluates every minute in order and returns when http_5xx switched on or off, in minutes from the start. */
+  function switches(minutes: EdgeObservation[]): [number, boolean][] {
+    let history = rememberEdge(new Map(), Array.from({ length: 14 }, (_, i) => traffic(minute - (i + 1) * min, 100, 0)));
+    const out: [number, boolean][] = [];
+    for (const [i, window] of minutes.entries()) {
+      const ongoing = new Set(out.at(-1)?.[1] ? ["http_5xx"] : []);
+      const signal = evaluateEdge(window, history, settings, ongoing).find((s) => s.key === "http_5xx");
+      expect(signal, `minute ${i} needs a verdict`).toBeDefined();
+      if (signal && signal.active !== (out.at(-1)?.[1] ?? false)) out.push([i, signal.active]);
+      history = rememberEdge(history, [window]);
+    }
+    return out;
+  }
+  const series = (failed: number[]) => failed.map((f, i) => traffic(minute + i * min, 100 - f, f));
+
+  it("keeps an intermittent partial failure one symptom instead of raising it again after each clean minute", () => {
+    // 90 errors in the last 15 minutes stay above 5%; each clean minute used to clear them and the next error raise them.
+    expect(switches(series([90, 0, 3, 0, 0, 4, 0, 5, 0, 6]))).toEqual([[0, true], [5, false]]);
+    expect(switches(series([30, 40, 0, 20, 0, 30, 0, 25, 0, 30, 0, 20]))).toEqual([[3, true]]);
+  });
+
+  it("clears five minutes after a short outage, well before the 15-minute call", () => {
+    expect(switches(series([40, 45, ...Array<number>(18).fill(0)]))).toEqual([[1, true], [6, false]]);
+  });
+
+  it("does not raise on old failures and one new error", () => {
+    expect(switches(series([80, 0, 0, 0, 0, 0, 1, 0, 1]))).toEqual([[0, true], [5, false]]);
   });
 
   it("reports a 4xx spike only against a comparable last-week window", () => {
@@ -272,7 +302,7 @@ describe("edge_classifier", () => {
       key: "http_5xx",
       earlier: Array.from({ length: 14 }, (_, i) => traffic(minute - (i + 1) * min, 0, 0)),
       onset: traffic(minute, 50, 3),
-      cleared: traffic(minute + min, 7, 0), // 3/60 remains at the rolling threshold.
+      cleared: traffic(minute + min, 200, 0), // 3/253 is under half the limit.
     },
     {
       key: "http_4xx_spike",

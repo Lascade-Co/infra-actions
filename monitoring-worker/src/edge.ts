@@ -14,6 +14,12 @@ const MIN_RESPONSES = 3;
 /** The least share of the responses that a 4xx spike must make up. Below it a busy site's ordinary "not found" answers
  * can triple without anyone noticing. */
 const MIN_4XX_SHARE = 0.05;
+/** A partial 5xx failure must still be going on in this many latest minutes, and is over once their share falls under QUIET
+ * of the limit or the whole lookback's under SETTLED of it. Chosen by replaying 44 hours of real traffic: short outages
+ * clear within about six minutes, and services failing on and off raised a third of the alerts or fewer. */
+const LATEST = 5;
+const QUIET = 0.5;
+const SETTLED = 0.8;
 /** Cloudflare estimates busy hosts from sampled requests. Asked for this confidence level, it returns the range the true
  * count lies in, Z standard deviations to each side. A check then acts only on what the whole range agrees on. */
 const CONFIDENCE = 0.95;
@@ -207,6 +213,18 @@ function summary(series: readonly EdgeObservation[], only?: string): SanitisedSu
     ...(estimated ? { estimated } : {}) };
 }
 
+/** The part of the window's details that explains a symptom. */
+function explain(window: EdgeObservation, kind: "4xx" | "5xx", host?: string): Pick<SanitisedSummary, "details"> {
+  const all = window.payload.details;
+  if (!all) return {};
+  const fits = ({ status }: { status: number }) => (status >= 500) === (kind === "5xx");
+  const routes = all.routes.filter((r) => fits(r) && (host === undefined || r.host === host));
+  // Statuses are totals of every host, so they say nothing about one of them.
+  const statuses = host === undefined ? all.statuses.filter(fits) : [];
+  const scan = kind === "4xx" && all.scan ? { scan: all.scan } : {};
+  return routes.length || "scan" in scan ? { details: { minutes: all.minutes, statuses, routes, ...scan } } : {};
+}
+
 /** What a check may conclude. `unsure`: the limit lies inside the range of an estimate, so the minute decides nothing. */
 type Verdict = "yes" | "no" | "unsure";
 
@@ -256,15 +274,24 @@ function failingShare(series: readonly EdgeObservation[], min: number, ratio: nu
   return failed + off < min || excess + wide < 0 ? "no" : "unsure";
 }
 
-/** No failure in this minute, or none seen and too few possibly unseen ones to matter for the share. */
-function clean(window: EdgeObservation, ratio: number): boolean {
-  const { failed, rest, unseen } = tally([window]);
+/** No failure in these minutes, or none seen and too few possibly unseen ones to matter for the share. */
+function clean(series: readonly EdgeObservation[], ratio: number): boolean {
+  const { failed, rest, unseen } = tally(series);
   return !failed && (!unseen || unseen / (rest + unseen) < ratio);
 }
 
-/** At least ten app 4xx responses, making up at least MIN_4XX_SHARE of the traffic, at three times the baseline's rate or more. */
-function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[]): Verdict {
+/** Surely fewer than `min` failures or a smaller share than `ratio`. */
+function under(series: readonly EdgeObservation[], min: number, ratio: number): boolean {
+  return tally(series).failed ? failingShare(series, min, ratio) === "no" : clean(series, ratio);
+}
+
+/** At least ten app 4xx responses, making up at least MIN_4XX_SHARE of the traffic, at three times the baseline's rate or
+ * more. The `scanned` ones, someone trying paths that don't exist, don't count. */
+function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[], scanned: number): Verdict {
   const now = tally(recent), then = tally(baseline);
+  const cut = Math.min(scanned, now.app4xx);
+  now.app4xx -= cut;
+  now.rest -= cut;
   const n = now.failed + now.rest, m = then.failed + then.rest;
   const excess = now.app4xx * m - 3 * then.app4xx * n, off = margin(now.spread.app4xx);
   // First-order variance of the difference of the two products.
@@ -280,11 +307,12 @@ function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObse
 /**
  * Per-minute contract: call once for each newly settled minute in ascending UTC order, after `history`
  * holds the preceding minutes and the baseline. Skipping the onset minute loses its transition; a
- * clean minute clears a symptom at once, though a threshold lookback still contains older failures.
+ * clean minute clears a symptom at once, though a threshold lookback still contains older failures. Only
+ * http_5xx, an average over many minutes, also looks at whether it is `ongoing` (the keys active before this minute).
  * Unknown and idle minutes yield no signals, nor does a check whose limit lies inside an estimate's range, so absent
  * or inconclusive data never clears or raises one.
  */
-export function inspectEdge(window: ObservationV1, history: EdgeHistory, settings: Settings): {
+export function inspectEdge(window: ObservationV1, history: EdgeHistory, settings: Settings, ongoing: ReadonlySet<string> = new Set()): {
   signals: Signal[]; diagnostics: EdgeDiagnostic[];
 } {
   const signals: Signal[] = [];
@@ -302,7 +330,7 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
       const run = span(window, history, availability.duration_minutes);
       if (run?.every((w) => mostlyFailed([w]) === "yes")) {
         serviceWide = true;
-        emit("http_unavailable", true, availability.severity, summary(run));
+        emit("http_unavailable", true, availability.severity, { ...summary(run), ...explain(window, "5xx") });
       }
     }
   }
@@ -318,20 +346,33 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
       else if (failing === "yes" && run?.every((w) => mostlyFailed([w], h.name) === "yes" &&
           w.payload.hosts.some((p) => p.name !== h.name && p.ok > 0))) {
         isolated.add(h.name);
-        emit(key, true, brand.severity, summary(run, h.name));
+        emit(key, true, brand.severity, { ...summary(run, h.name), ...explain(window, "5xx", h.name) });
       }
     }
   }
   const partial = settings.checks.http_5xx;
   if (partial?.enabled) {
-    // A trailing lookback can prove onset, but cannot keep a recovered symptom active.
-    if (clean(window, partial.min_ratio)) emit("http_5xx", false, partial.severity, current);
-    else if (!serviceWide && window.payload.hosts.some((h) => h.failed && !isolated.has(h.name))) {
-      const lookback = span(window, history, partial.window_minutes);
-      if (lookback) {
-        const failing = failingShare(lookback, partial.min_errors, partial.min_ratio);
-        if (failing !== "unsure") emit("http_5xx", failing === "yes", partial.severity, summary(lookback));
-      }
+    const { min_errors: errors, min_ratio: ratio } = partial;
+    const lookback = span(window, history, partial.window_minutes);
+    const latest = span(window, history, Math.min(LATEST, partial.window_minutes));
+    const off = (series: readonly EdgeObservation[]) => emit("http_5xx", false, partial.severity, summary(series));
+    const on = (series: readonly EdgeObservation[]) =>
+      emit("http_5xx", true, partial.severity, { ...summary(series), ...explain(window, "5xx") });
+    // The outage itself, already reported as one. Left active, this would outlast it and be announced on its own.
+    if (serviceWide) off([window]);
+    // Nothing can raise it without a complete lookback, so one clean minute is enough.
+    else if (!lookback || !latest) { if (clean([window], ratio)) off([window]); }
+    else if (ongoing.has("http_5xx")) {
+      // Over once the latest minutes are well under the limit, or the whole lookback is. Until then it stays one symptom
+      // instead of coming back after each clean minute.
+      if (under(latest, 1, ratio * QUIET) || under(lookback, errors, ratio * SETTLED)) off(latest);
+      else if (failingShare(latest, 1, ratio * QUIET) === "yes" && failingShare(lookback, errors, ratio * SETTLED) === "yes") on(lookback);
+    } else {
+      // Both must be over the limit: old failures and one new one are not a new problem.
+      const verdicts = [failingShare(lookback, errors, ratio), failingShare(latest, errors, ratio)];
+      const fails = window.payload.hosts.some((h) => h.failed && !isolated.has(h.name));
+      if (clean([window], ratio) || verdicts.includes("no") && tally([window]).failed) off(lookback);
+      else if (fails && verdicts.every((v) => v === "yes")) on(lookback);
     }
   }
   const client = settings.checks.http_4xx_spike;
@@ -345,8 +386,9 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
       const normal = summary(baseline);
       if (normal.responses < 30 || evidence.responses < 30) diagnostics.push({ check: "http_4xx_spike", reason: "low_volume" });
       else {
-        const spike = current.app4xx > 0 ? tripled(recent, baseline) : "no";
-        if (spike !== "unsure") emit("http_4xx_spike", spike === "yes", client.severity, { ...evidence, baseline: { responses: normal.responses, app4xx: normal.app4xx } });
+        const spike = current.app4xx > 0 ? tripled(recent, baseline, window.payload.details?.scan?.count ?? 0) : "no";
+        if (spike !== "unsure") emit("http_4xx_spike", spike === "yes", client.severity, { ...evidence,
+          baseline: { responses: normal.responses, app4xx: normal.app4xx }, ...(spike === "yes" ? explain(window, "4xx") : {}) });
       }
     }
   }
@@ -357,8 +399,8 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
  * but a later healthy minute can clear the symptom even when older failures remain in history.
  * Refresh older buckets as evidence only; do not replay their state transitions.
  */
-export function evaluateEdge(window: ObservationV1, history: EdgeHistory, settings: Settings): Signal[] {
-  return inspectEdge(window, history, settings).signals;
+export function evaluateEdge(window: ObservationV1, history: EdgeHistory, settings: Settings, ongoing?: ReadonlySet<string>): Signal[] {
+  return inspectEdge(window, history, settings, ongoing).signals;
 }
 
 interface Scope {
