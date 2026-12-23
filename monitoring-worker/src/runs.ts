@@ -72,9 +72,10 @@ function readSchedules(state: RunsState, at: number, entries: readonly ScheduleE
     if (job?.recent.length && parsed && !known?.readable) {
       // These were stored by the minute they ran. By due time from now on, or one run would count twice.
       const due = dueTimes(parsed, job.recent[0]!.due - LATE - 1, at, Infinity);
-      // One at a time that was never due is dropped: with the lower limit it could page long after it ran.
+      // A failure at a time that was never due is dropped: with the lower limit it could page long after it ran.
+      // A success stays, or the failure it settled would come back.
       jobs[cron] = { recent: [...byDue(job.recent.flatMap((run) => {
-        const time = dueOf(due, run.due);
+        const time = dueOf(due, run.due) ?? (run.outcome === "ok" ? run.due : undefined);
         return time === undefined ? [] : [{ ...run, due: time }];
       })).values()] };
     }

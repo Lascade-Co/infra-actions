@@ -244,6 +244,16 @@ describe("never missed", () => {
     expect(state.schedules![HOURLY]).toMatchObject({ readable: true, limit: 1 });
   });
 
+  it("a success at an unexpected time still settles the failure before it once the schedule changed", () => {
+    expect(play(HOURLY, { runs: { "10:00": FAILED }, extra: { "10:25:48": "success" }, modified: (at) => at < time("10:40") ? "00:00" : "10:35" }).log)
+      .toEqual(["10:04 raised", "10:29 cleared"]);
+    // The run at 02:30 has already turned the due times off, so one failure raises nothing.
+    const { log, state } = play("0 3 * * *", { start: "02:00", since: "01:55", end: "16:30", runs: { "03:00": FAILED },
+      extra: { "02:30:48": "success", "15:00:48": "success" }, modified: (at) => at < time("16:00") ? "00:00" : "16:00" });
+    expect(log).toEqual([]);
+    expect(state.schedules!["0 3 * * *"]).toMatchObject({ readable: true, limit: 1 });
+  });
+
   it("missed runs already counted are taken back when the due times prove wrong", () => {
     const { log, state } = play(HOURLY, { ...gone, extra: { "10:12:48": FAILED } });
     expect(log).toEqual(["10:10 raised"]);
