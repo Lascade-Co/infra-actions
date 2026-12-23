@@ -206,6 +206,13 @@ jobs:
           MONITORING_WORKER_TOKEN: ${{ secrets.MONITORING_WORKER_TOKEN }}
           MONITORING_OPERATOR_TOKEN: ${{ secrets.MONITORING_OPERATOR_TOKEN }}
           MONITORING_OPERATOR_READ_TOKEN: ${{ secrets.MONITORING_OPERATOR_READ_TOKEN }}
+          # The monitoring Worker's own login to OneUptime, for live paging (all six or none).
+          MONITORING_PAGING_ORIGIN: ${{ secrets.MONITORING_PAGING_ORIGIN }}
+          MONITORING_PAGING_PROJECT_ID: ${{ secrets.MONITORING_PAGING_PROJECT_ID }}
+          MONITORING_PAGING_VERSION: ${{ secrets.MONITORING_PAGING_VERSION }}
+          MONITORING_PAGING_API_KEY: ${{ secrets.MONITORING_PAGING_API_KEY }}
+          MONITORING_PAGING_ACCESS_ID: ${{ secrets.MONITORING_PAGING_ACCESS_ID }}
+          MONITORING_PAGING_ACCESS_SECRET: ${{ secrets.MONITORING_PAGING_ACCESS_SECRET }}
           MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
           # This job's own token (contents: read), to read the public agent release without the anonymous rate limit.
           AGENT_DOWNLOAD_TOKEN: ${{ github.token }}
