@@ -1410,11 +1410,15 @@ describe("the production applier", () => {
     // The SSH edge: an install switches the agent, which then beats with the coordinator token of its credentials.env.
     const switched = new WeakMap<RemoteStatus, { switchedAt: number }>();
     const running = new Map<string, { state: AgentState; token: string }>();
+    // As infra-agent v0.1.1 does: the beat it sends as it starts names no feature; the next one names host_metrics.
+    const started = new WeakSet<AgentState>();
     const beat = async (node: string) => {
       const { state: s, token } = running.get(node)!;
+      const features = started.has(s) ? ["host_metrics"] : [];
+      started.add(s);
       await advance();
       return c.event({ v: 1, id: `beat:${node}:${now}`, service: serviceOf(node), node, at: now, kind: "heartbeat",
-        payload: { version: s.version, configHash: s.configHash, bootId: s.bootId, features: ["host_metrics"], telemetryDrops: 0, recordingBytes: 0 } }, token);
+        payload: { version: s.version, configHash: s.configHash, bootId: s.bootId, features, telemetryDrops: 0, recordingBytes: 0 } }, token);
     };
     let given: SshRemoteOptions | undefined;
     const remote = (options: SshRemoteOptions) => {
@@ -1537,8 +1541,11 @@ describe("the production applier", () => {
       const sleep = async (ms: number) => {
         slept.push(ms);
         if (control.clock) now += ms;
-        // While a promotion rolls out, an agent whose token the new version dropped is refused.
-        for (const node of running.keys()) { const { status } = await beat(node); if (ms !== PROPAGATION_POLL_MS) expect(status).toBe(200); }
+        // An agent whose token the serving version dropped (its removal is under way) is refused; every other one is accepted.
+        for (const node of running.keys()) {
+          const { status } = await beat(node), served = serving.config.services.some((x) => x.nodes.some((n) => n.node === node));
+          if (ms !== PROPAGATION_POLL_MS) expect([node, status]).toEqual([node, served ? 200 : 403]);
+        }
       };
       const review = base ? previewMonitoring(base, infra) : undefined;
       const ctx: RunContext = { mode, account, secrets: new Secrets({}), fetch, allowWrites: mode === "apply", now: () => new Date(now), sleep,

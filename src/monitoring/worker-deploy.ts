@@ -7,7 +7,7 @@ import type { FetchFn } from "../core/http.js";
 import { canonicalJson } from "./canonical.js";
 import { encodeWorkerBindings, WORKER_RESERVED_BINDINGS } from "./worker-bindings.js";
 import { createPropagation, PROPAGATION_READS, type Propagation } from "./worker-propagation.js";
-import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
+import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, requestedFeatures, trust, validRouting, type ActivationProof, type SwitchProof } from "./worker-contract.js";
 import type { AgentObserved } from "./plan.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
@@ -288,11 +288,16 @@ function sameBindings(a: Bindings, b: Bindings) {
 function sameStatus(a: Status, b: Status) {
   return a.highWater === b.highWater && a.activeHash === b.activeHash && a.candidate?.hash === b.candidate?.hash;
 }
-function fresh(node: WorkerNode, c: NonNullable<Status["candidate"]>, now: number, proof?: SwitchProof) {
+/** The node's beat of the candidate's pair (and its proof's boot), recent and after its switch; its features not judged. */
+function currentBeat(node: WorkerNode, c: NonNullable<Status["candidate"]>, now: number, proof?: SwitchProof) {
   const b = c.heartbeats[node.node];
-  if (!b || b.at < c.preparedAt || b.at > now + MAX_CLOCK_SKEW_MS || now - b.at > ACTIVATION_WINDOW_MS || b.version !== node.version || b.configHash !== node.configHash) return false;
-  if (proof && (proof.switchedAt < c.preparedAt || b.at <= proof.switchedAt || b.bootId !== proof.bootId)) return false;
-  return readyFeatures(node.settings.diagnostics, b.features);
+  if (!b || b.at < c.preparedAt || b.at > now + MAX_CLOCK_SKEW_MS || now - b.at > ACTIVATION_WINDOW_MS || b.version !== node.version || b.configHash !== node.configHash) return;
+  if (proof && (proof.switchedAt < c.preparedAt || b.at <= proof.switchedAt || b.bootId !== proof.bootId)) return;
+  return b;
+}
+function fresh(node: WorkerNode, c: NonNullable<Status["candidate"]>, now: number, proof?: SwitchProof) {
+  const b = currentBeat(node, c, now, proof);
+  return !!b && readyFeatures(node.settings.diagnostics, b.features);
 }
 
 interface Change {
@@ -790,17 +795,26 @@ class Deployment {
       // The cohort's own members proved their beat before this call. A member left unchanged beats on its own interval and
       // may not have beaten since the candidate was prepared: wait for it, bounded by HEARTBEAT_DEADLINE_MS (the bound apply
       // gives any agent's beat) from the preparation and from the start of the wait, polling at the heartbeat pace.
-      // Only a member with no beat since the preparation, or only an old one, can be fixed by waiting. A recent beat of
-      // another pair or without its ready features is the agent's answer, and the row fails at once as before.
+      // An unchanged member with no beat since the preparation, or only an old one, can be fixed by waiting. So can any
+      // member whose beat is otherwise good but does not name its ready features yet: the agent beats as it starts, before
+      // it has collected anything, and names host_metrics from its next beat, a minute later. A recent beat of another
+      // pair, or a cohort member's beat that does not match its proof, is the agent's answer: the row fails at once.
       const late = (s: NonNullable<Status["candidate"]>, node: string) => {
         const beat = s.heartbeats[node];
         return !beat || beat.at < s.preparedAt || this.deps.now() - beat.at > ACTIVATION_WINDOW_MS;
       };
+      const starting = (s: NonNullable<Status["candidate"]>, node: string) => {
+        const n = entry.nodes.find((x) => x.node === node)!, beat = currentBeat(n, s, this.deps.now(), proofs.get(node));
+        return !!beat && requestedFeatures(n.settings.diagnostics, beat.features);
+      };
       const prepared = c;
-      if (rollout.cohort.length && stale(prepared).length && stale(prepared).every((node) => !rollout.cohort.includes(node) && late(prepared, node))) {
+      if (rollout.cohort.length && stale(prepared).length &&
+          stale(prepared).every((node) => starting(prepared, node) || (!rollout.cohort.includes(node) && late(prepared, node)))) {
         const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
         const start = this.deps.now();
-        const deadline = Math.min(start + HEARTBEAT_DEADLINE_MS, Math.max(start, c.preparedAt + HEARTBEAT_DEADLINE_MS + MAX_CLOCK_SKEW_MS));
+        // A just-installed member's next beat is counted from its start, not from the preparation: a slow install must not use it up.
+        const deadline = stale(c).some((node) => rollout.cohort.includes(node)) ? start + HEARTBEAT_DEADLINE_MS
+          : Math.min(start + HEARTBEAT_DEADLINE_MS, Math.max(start, c.preparedAt + HEARTBEAT_DEADLINE_MS + MAX_CLOCK_SKEW_MS));
         for (let polls = 0; stale(c).length && this.deps.now() < deadline && polls < Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS); polls++) {
           await sleep(Math.max(0, Math.min(HEARTBEAT_POLL_MS, deadline - this.deps.now())));
           // A failed poll is only a missed poll: the next one, or the final check on the last good read, decides.
