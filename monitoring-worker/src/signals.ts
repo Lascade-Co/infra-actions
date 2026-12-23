@@ -1,3 +1,4 @@
+import type { CrashEvidence } from "./crashes.js";
 import { inspectEdge, rememberEdge } from "./edge.js";
 import type { JobEvidence, RunsState, ScheduleEvidence } from "./runs.js";
 import type { EdgeObservation, ObservationV1, SanitisedSummary, Settings, Severity } from "./types.js";
@@ -17,7 +18,7 @@ export interface Symptom {
   active: boolean;
   severity: Severity;
   at: number;
-  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number } | JobEvidence | ScheduleEvidence;
+  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number } | JobEvidence | ScheduleEvidence | CrashEvidence;
   /** Retain the last known failure during an evidence gap, without paging on it. */
   uncertain?: boolean;
   /** Capacity prevented announcing this failure. Only a fresh verdict for this key can page or clear it. */
