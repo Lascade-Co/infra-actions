@@ -362,11 +362,11 @@
       "properties": {
         "profile": {"$ref": "#/definitions/slug", "description": "Reusable monitoring profile. Not the droplet creation profile."},
         "mode": {
-          "description": "Rollout mode for new monitoring.",
+          "description": "Whether problems page the owners. Leave out for live. Set shadow to try a service out, or to stop its paging.",
           "enum": ["shadow", "live"],
           "x-enum-descriptions": {
-            "shadow": "Evaluate without incident notifications.",
-            "live": "Allow incident handling after approval and enrollment."
+            "shadow": "Record what would have happened. No incidents, messages or calls.",
+            "live": "Open incidents and page the owners. The default."
           }
         },
         "service": {

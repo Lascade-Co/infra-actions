@@ -34,7 +34,7 @@ export function config(count = 1, { observe = false } = {}): InfraConfig {
     files[`droplets/${name}.yaml`] = stringify({
       name, env: "prod", owners: ["shop-team"], ssh: ["admins"], swarm: { cluster: "shop", role: i ? "worker" : "manager" },
       ...(i ? {} : { web: { access: { "/": ["everyone"] } } }),
-      monitoring: { profile: "web", workloads: ["shop/web", "shop/tasks"], ...(i ? { service: shop } : {}) },
+      monitoring: { profile: "web", mode: "shadow", workloads: ["shop/web", "shop/tasks"], ...(i ? { service: shop } : {}) },
     });
   }
   const loaded = loadInfraFiles(files);

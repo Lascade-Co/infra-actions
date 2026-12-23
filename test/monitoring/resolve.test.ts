@@ -84,7 +84,7 @@ describe("effective monitoring settings", () => {
     expect(node.settings.checks.memory_high?.enabled).toBe(true);
     expect(node.settings.checks.agent_silent?.enabled).toBe(true);
     expect(diagnostics).toContainEqual(expect.objectContaining({ path: "monitoring.diagnostics.host_metrics", message: expect.stringMatching(/host memory/i) }));
-    expect(node).toMatchObject({ mode: "shadow", needsAgent: true, version: "1.2.3", workloads: ["shop/web", "shop/tasks"] });
+    expect(node).toMatchObject({ mode: "live", needsAgent: true, version: "1.2.3", workloads: ["shop/web", "shop/tasks"] });
     node.settings.checks.agent_silent!.minutes++;
     node.settings.diagnostics.traces!.slow_request_seconds++;
     node.workloads.pop();
@@ -296,7 +296,7 @@ describe("service membership", () => {
     rejected(cohort({ service: "brand.example.com" }), worker, "monitoring.service");
     rejected(cohort({ service: worker }), worker, "monitoring.service");
     rejected(cohort({ workloads: [] }), worker, "monitoring.workloads");
-    rejected(cohort({ mode: "live" }), worker, "monitoring.mode");
+    rejected(cohort({ mode: "shadow" }), worker, "monitoring.mode"); // The root has no mode: live.
     rejected(cohort({ incident: { recovery_minutes: 15 } }), worker, "monitoring.incident.recovery_minutes");
     const invalid: Array<(c: InfraConfig) => void> = [
       (c) => { delete root(c).monitoring; }, (c) => { delete root(c).web; },

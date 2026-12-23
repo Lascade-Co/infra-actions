@@ -252,7 +252,7 @@ describe("approved agent intent", () => {
     for (const c of [f.base, f.head.config]) {
       c.monitoringProfiles["edge"] = { name: "edge", checks: {}, diagnostics: {}, incident: { recovery_minutes: 30 } };
       const worker = c.droplets[1]!.file;
-      worker.monitoring = { profile: "edge", service: shop, workloads: ["shop/tasks"] };
+      worker.monitoring = { profile: "edge", mode: "shadow", service: shop, workloads: ["shop/tasks"] };
     }
     const worker = f.head.config.droplets[1]!.file;
     if (state === "frozen") worker.frozen = true;

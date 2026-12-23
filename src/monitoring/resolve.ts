@@ -194,7 +194,7 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     const input = typeof monitoring === "string" ? { profile: monitoring } : monitoring;
     const settings = settingsFor(config, input, report);
     if (!settings) return;
-    const mode = input.mode ?? "shadow";
+    const mode = input.mode ?? "live";
     const workloads = [...(input.workloads ?? [])];
     let owners = audience(config.account, spec);
     if (input.service !== undefined) {

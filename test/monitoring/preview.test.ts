@@ -44,7 +44,7 @@ describe("monitoring preview", () => {
     const snapshot = structuredClone(head);
     const delta = previewMonitoring(base, head);
     expect(delta.map((d) => d.node)).toEqual(["a.example.com", "b.example.com"]);
-    expect(delta[0]).toMatchObject({ service: "a.example.com", frozen: true, installer: "add", newPin: "1.2.3", newMode: "shadow" });
+    expect(delta[0]).toMatchObject({ service: "a.example.com", frozen: true, installer: "add", newPin: "1.2.3", newMode: "live" });
     expect(delta[1]!.changedPaths).toContain("diagnostics.host_metrics");
     expect(head).toEqual(snapshot);
     const r = report(base, head);
@@ -147,7 +147,8 @@ describe("monitoring preview", () => {
     delete worker.owners;
     first(base).swarm = { cluster: "shop", role: "manager", encrypted_overlay: false };
     worker.swarm = { cluster: "shop", role: "worker", encrypted_overlay: false };
-    worker.monitoring = { profile: "web", service: "a.example.com", workloads: ["shop/tasks"] };
+    first(base).monitoring = { profile: "web", mode: "shadow" };
+    worker.monitoring = { profile: "web", mode: "shadow", service: "a.example.com", workloads: ["shop/tasks"] };
     const head = structuredClone(base);
     head.account.groups["shop-team"] = ["new@example.com"];
     first(head).monitoring = { profile: "web", mode: "live" };

@@ -2076,7 +2076,7 @@ describe("the production applier", () => {
     function edgeOnly(threshold?: number) {
       const infra = head([W1]);
       const file = infra.droplets.find((d) => d.file.name === shop)!.file;
-      file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+      file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
         checks: { agent_silent: { enabled: false }, ...(threshold ? { http_5xx: { min_errors: threshold } } : {}) } } as typeof file.monitoring;
       expect(resolveMonitoring(infra).nodes.get(shop)).toMatchObject({ needsAgent: false });
       return infra;
@@ -2595,7 +2595,7 @@ describe("the production applier", () => {
           // shop and W1 each the root of an edge-only service of its own.
           const both = head([], own);
           for (const { file } of both.droplets) {
-            file.monitoring = { profile: "web", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
+            file.monitoring = { profile: "web", mode: "shadow", diagnostics: { host_metrics: false, local_recording: { enabled: false, max_mb: 500 } },
               checks: { agent_silent: { enabled: false } } } as typeof file.monitoring;
           }
           for (const n of [shop, W1]) expect(resolveMonitoring(both).nodes.get(n)).toMatchObject({ service: n, needsAgent: false });
