@@ -5,7 +5,7 @@
 // exactly those ops and runs it. Check and drift never build or call the applier.
 import type { DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
-import { createAgentApplier, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
+import { createAgentApplier, OVERTAKEN, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
 import { PENDING_DUE, planAgents, RETIRE_CLOSING_OUT, RETIRE_DUE, RETIRED_NOTE, WITHDRAW_DUE, WITHDRAWN_NOTE, SWITCHED_DUE, type AgentAccess, type AgentGate, type AgentObserved, type Enrollment } from "./plan.js";
 import type { MonitoringDelta } from "./preview.js";
@@ -79,7 +79,7 @@ export interface BuiltApplier {
       retiring?: ReadonlySet<string> }>;
   };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
-  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string }>;
+  pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string; waiting?: "open-incident" | { nodes: string[] } }>;
     /** Per pending service: "settled" (its landed activation was recorded) or why it was not. */
     notes?: ReadonlyMap<string, string>;
     /** Per service head publishes again over an unrecorded or stalled retirement: "withdrawn" (read back, its mark
@@ -228,6 +228,9 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   resumed = false): "done" | { held: string } | { error: string } {
   const rollout = pass?.services.get(service);
   const detail = pass?.notes?.get(service) ?? pass?.reason ?? rollout?.failure ?? rollout?.state ?? pass?.outcome ?? "no Worker pass";
+  // The Worker's own reason first: it says what to do, where the generic text only names a runbook section.
+  if (rollout?.waiting === "open-incident") return { error: OPEN_INCIDENT };
+  if (pass?.reason === "stale-approval") return { error: OVERTAKEN };
   if (pending.has(service)) {
     return { error: `activation pending: still unresolved after this run (${detail}); see the runbook's "If an agent rollout stops midway"` };
   }
@@ -246,7 +249,12 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   if (rollout?.failure) {
     return { error: `the Worker refused this service's resent activation (${rollout.failure}): the row is cleared and the next apply plans the change again or resumes its switch` };
   }
-  if (rollout?.state === "prepared") return { error: "the Worker prepared the new generation but did not activate it (an agent's heartbeat was not fresh): re-run apply" };
+  if (rollout?.state === "prepared") {
+    const nodes = rollout.waiting?.nodes.join(", ");
+    return { error: nodes ? `not live yet: no fresh heartbeat from ${nodes}, and the new settings need one. Check the agent there ` +
+      "(systemctl status infra-agent), then run apply again. The previous settings stay active until then"
+      : "not live yet: the Worker prepared the new settings but did not switch to them. Run apply again" };
+  }
   if (rollout && !["unchanged", "activated"].includes(rollout.state)) return { error: `the Worker pass left this service ${rollout.state}` };
   if (pass.outcome === "refused") {
     const reasons = [...pass.services.values()].filter((r) => r.state === "refused").map((r) => r.reason ?? "refused");
@@ -260,6 +268,10 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   if (!resumed && (!rollout || rollout.state === "unchanged")) return { held: NO_OP };
   return "done";
 }
+
+/** A live service keeps its settings while it has an open incident, so that nothing it is still paging about is orphaned. */
+export const OPEN_INCIDENT = "not live yet: this service has an open incident, and its settings can't change until that closes. " +
+  "Resolve the incident in OneUptime, wait a minute, then run apply again. The previous settings stay active until then";
 
 /** A pending row whose activation never landed: the Worker serves the previous slot, so the pass cleared the row. */
 export const RESTORED = "not deployed: the earlier run's activation never landed and the Worker serves the previous config; " +

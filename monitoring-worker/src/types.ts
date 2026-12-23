@@ -1,6 +1,6 @@
-import type { EdgeHost, ObservationV1, Settings, Severity } from "../../src/monitoring/types.js";
+import type { EdgeDetails, EdgeHost, ObservationV1, Settings, Severity } from "../../src/monitoring/types.js";
 
-export type { EdgeHost, ObservationV1, Settings, Severity };
+export type { EdgeDetails, EdgeHost, ObservationV1, Settings, Severity };
 export type EdgeObservation = Extract<ObservationV1, { kind: "edge" }>;
 
 export interface ApprovedHost {
@@ -49,6 +49,8 @@ export interface SanitisedSummary {
   /** Some counts are Cloudflare's estimates from sampled requests. */
   estimated?: true;
   baseline?: { responses: number; app4xx: number };
+  /** What the failing requests were, on an active symptom when Cloudflare said. */
+  details?: EdgeDetails;
 }
 
 export interface Signal {

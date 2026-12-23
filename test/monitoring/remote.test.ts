@@ -43,10 +43,9 @@ const credentials: AgentCredentials = {
   otlpOrigin: "https://telemetry.example.com",
   coordinatorToken: `synthetic-coordinator-token-${"1".repeat(24)}`,
   otlpToken: `synthetic-otlp-token-${"2".repeat(24)}`,
-  receiverToken: `synthetic-receiver-token-${"3".repeat(24)}`,
   credentialGeneration: 0,
 };
-const secrets = [sshKey.split("\n")[1]!, accessClientSecret, accessClientId, credentials.coordinatorToken, credentials.otlpToken, credentials.receiverToken!];
+const secrets = [sshKey.split("\n")[1]!, accessClientSecret, accessClientId, credentials.coordinatorToken, credentials.otlpToken];
 
 const input = v1.hashCases[0]!.input as unknown as ConfigHashInput;
 const hash = v1.hashCases[0]!.configHash;
@@ -312,7 +311,7 @@ test("install: status probe, then the T13-verified binary, exact config and enro
   expect(frame.credentials).toBe([
     "COORDINATOR_ORIGIN=https://coordinator.example.com", "OTLP_ORIGIN=https://telemetry.example.com",
     `COORDINATOR_TOKEN=${credentials.coordinatorToken}`, `OTLP_TOKEN=${credentials.otlpToken}`,
-    `RECEIVER_TOKEN=${credentials.receiverToken}`, "CREDENTIAL_GENERATION=0", "",
+    "CREDENTIAL_GENERATION=0", "",
   ].join("\n"));
   expect(frame.binary.equals(binaryBytes)).toBe(true);
   expect(frame.trailing).toBe(0);
