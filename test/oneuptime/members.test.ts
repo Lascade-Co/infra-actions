@@ -75,9 +75,9 @@ describe("members: observe and derived views", () => {
   it("needs the service audience and admins; never invites for the linked worker separately", async () => {
     const d = await desiredService();
     expect(neededPeople(d)).toEqual([
-      { email: "admin@example.com", droplets: [], admin: true },
-      { email: "dev@example.com", droplets: ["shop.example.com"], admin: false },
-      { email: "ops@example.com", droplets: [], admin: true },
+      { email: "admin@example.com", services: [], admin: true },
+      { email: "dev@example.com", services: ["shop.example.com"], admin: false },
+      { email: "ops@example.com", services: [], admin: true },
     ]);
     const fake = fakePeople();
     fake.addMember("dev@example.com", { accepted: false });
@@ -90,7 +90,7 @@ describe("members: observe and derived views", () => {
   it("needs every owner of a monitored service plus admins", async () => {
     const d = await desired();
     expect(neededPeople(d).map((p) => p.email)).toEqual(ALL_NEEDED);
-    expect(neededPeople(d).find((p) => p.email === "dev@example.com")).toMatchObject({ admin: false, droplets: ["shop.example.com", "staging-shop.example.com"] });
+    expect(neededPeople(d).find((p) => p.email === "dev@example.com")).toMatchObject({ admin: false, services: ["shop.example.com", "staging-shop.example.com"] });
     expect(neededPeople(d).find((p) => p.email === "ops@example.com")?.admin).toBe(true);
   });
 });
@@ -136,7 +136,7 @@ describe("members: plan", () => {
   });
 
   it("does nothing without the oneuptime section, and needs no one when nothing is monitored", async () => {
-    const d = await desired();
+    const d = await desired({ "workers/mail-engine.yaml": null });
     const { oneuptime: _o, ...rest } = d.account;
     expect(planMembers({ ...d, account: rest }, { rows: [], unreadable: 0 }).ops).toEqual([]);
     const none = { ...d, droplets: d.droplets.map(({ monitoring: _m, ...x }) => x) };

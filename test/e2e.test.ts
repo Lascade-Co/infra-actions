@@ -167,6 +167,8 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
     ],
   });
   const ou = fakeOneUptimeAll();
+  // The example's mail-engine Worker is monitored live, which needs all three severities.
+  ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
   for (const email of opts.members ?? NEEDED) ou.people.addMember(email);
   const gh = fakeGitHub(
     account.github.infra_repo,
@@ -253,9 +255,11 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(snap.droplets.every((d: { managed: boolean }) => d.managed)).toBe(true);
     expect(w.gh.snapshotPuts()).toBe(1);
     const firstWrites = w.writes();
-    // No example droplet opts in to monitoring, so OneUptime needs nothing.
-    expect(firstWrites.oneuptime).toBe(0);
-    for (const n of [firstWrites.digitalocean, firstWrites.cloudflare, firstWrites.github]) expect(n).toBeGreaterThan(0);
+    // No example droplet opts in to monitoring; the mail-engine Worker does, so only its owners (the admins, all
+    // members already) get their three policies.
+    expect(w.ou.people.policies).toHaveLength(3);
+    expect(w.ou.writes().filter((c) => !c.path.startsWith("/on-call-duty-policy"))).toEqual([]);
+    for (const n of [firstWrites.digitalocean, firstWrites.cloudflare, firstWrites.oneuptime, firstWrites.github]) expect(n).toBeGreaterThan(0);
 
     const second = await run(w, "apply");
     expect(reportPassed(second)).toBe(true);
@@ -368,10 +372,10 @@ describe("end to end: the example checkout against fakes of every API", () => {
 });
 
 /** The example checkout with its services opted in to shadow monitoring, written to `tmp`, with account.yaml's oneuptime.mode set. */
-async function monitoredWithMode(mode: "observe" | "apply"): Promise<string> {
+async function monitoredWithMode(mode: "observe" | "apply", changes: Record<string, string | null> = {}): Promise<string> {
   tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
   const dir = join(tmp, "infra");
-  for (const [path, text] of Object.entries(await monitoredExample())) {
+  for (const [path, text] of Object.entries(await monitoredExample(changes))) {
     await mkdir(dirname(join(dir, path)), { recursive: true });
     await writeFile(join(dir, path), path === "account.yaml" ? text.replace("  mode: apply\n", `  mode: ${mode}\n`) : text);
   }
@@ -462,7 +466,8 @@ describe("end to end: OneUptime (F1.3)", () => {
   });
 
   it("mode observe: check, apply and drift plan everything, label it, and never write to OneUptime or invite anyone", async () => {
-    const dir = await monitoredWithMode("observe");
+    // Without the live Worker: live monitoring under observe mode fails the check.
+    const dir = await monitoredWithMode("observe", { "workers/mail-engine.yaml": null });
     const w = await world({ members: ["admin@example.com"] });
     const out = join(tmp!, "comment.md");
     const code = await main(["check", dir, "--base", dir, "--out", out], { stdout: () => {}, stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
@@ -495,6 +500,8 @@ describe("end to end: OneUptime (F1.3)", () => {
     const bare = text.replace(/\noneuptime:\n(?:  .*\n)+/, "\n");
     expect(bare).not.toContain("oneuptime:");
     await writeFile(file, bare);
+    // The live Worker needs a oneuptime section, so a checkout without one has none.
+    await rm(join(dir, "workers", "mail-engine.yaml"));
     const w = await world();
     const out = join(tmp, "comment.md");
     const stdout: string[] = [];
@@ -1140,7 +1147,6 @@ describe("end to end: run results reach monitoring in the real registry order", 
   it("monitoring, before workers, sees the zones Cloudflare and the routes OneUptime published in this apply", async () => {
     const dir = await monitored();
     const w = await world();
-    w.ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
     const order: string[] = [];
     const seen: { zones?: unknown; routes?: unknown; refs?: boolean } = {};
     let setId: string | undefined;
@@ -1187,7 +1193,6 @@ describe("end to end: run results reach monitoring in the real registry order", 
     const dir = await monitored();
     await rm(join(dir, "workers"), { recursive: true });
     const w = await world();
-    w.ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
     const paths: string[] = [];
     const fetch = (input: string, init?: RequestInit) => {
       paths.push(new URL(input).pathname);

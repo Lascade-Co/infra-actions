@@ -6,7 +6,7 @@
 // (account.yaml oneuptime.team_id, the hand-made Viewers team), through the invite-only client.
 // Add only: nobody is ever removed; people who own nothing any more are reported (info).
 
-import type { DesiredState } from "../core/desired.js";
+import { type DesiredState, type MonitoredMember, monitoredMembers } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { ApiClient } from "../core/http.js";
 import type { ApplyResult, ModulePlan, PlanOp, ResourceKind, RunContext } from "../core/plan.js";
@@ -107,16 +107,16 @@ export const teamEmails = (observed: MembersObserved, teamId: string): string[] 
 export const pendingEmails = (observed: MembersObserved): string[] =>
   [...projectPeople(observed).values()].filter((p) => !p.accepted).map((p) => p.email).sort();
 
-/** Why a person must be in the project: the droplets they own, and whether they are an admin. */
+/** Why a person must be in the project: the services they own (droplets and Workers), and whether they are an admin. */
 export interface NeededPerson {
   email: string;
-  droplets: string[];
+  services: string[];
   admin: boolean;
 }
 
 /** A service contributes its audience once, at the resolved root. Linked nodes
  * never grant their own owners access to a service's paging policy. */
-export const isMonitored = (d: DesiredState["droplets"][number]): boolean => d.monitoring?.service === d.name;
+export const isMonitored = (m: MonitoredMember): boolean => m.monitoring.service === m.name;
 
 /** The `admins` group, lowercase, deduplicated, sorted. */
 export const adminEmails = (desired: DesiredState): string[] =>
@@ -127,16 +127,17 @@ export function neededPeople(desired: DesiredState): NeededPerson[] {
   const out = new Map<string, NeededPerson>();
   const get = (email: string) => {
     let p = out.get(email);
-    if (!p) out.set(email, (p = { email, droplets: [], admin: false }));
+    if (!p) out.set(email, (p = { email, services: [], admin: false }));
     return p;
   };
-  for (const d of desired.droplets) if (isMonitored(d)) for (const e of d.ownerEmails) get(e).droplets.push(d.name);
-  if (desired.droplets.some(isMonitored)) for (const e of adminEmails(desired)) get(e).admin = true;
+  const roots = monitoredMembers(desired).filter(isMonitored);
+  for (const m of roots) for (const e of m.ownerEmails) get(e).services.push(m.label);
+  if (roots.length) for (const e of adminEmails(desired)) get(e).admin = true;
   return [...out.values()].sort((a, b) => a.email.localeCompare(b.email));
 }
 
 const whyNeeded = (p: NeededPerson): string =>
-  [p.droplets.length ? `owns ${p.droplets.join(", ")}` : "", p.admin ? `is in ${ADMINS_GROUP}` : ""].filter(Boolean).join(" and ");
+  [p.services.length ? `owns ${p.services.join(", ")}` : "", p.admin ? `is in ${ADMINS_GROUP}` : ""].filter(Boolean).join(" and ");
 
 // ---------- plan ----------
 
