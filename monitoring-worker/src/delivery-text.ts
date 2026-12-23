@@ -1,5 +1,8 @@
 // Correlation markers and bounded, Markdown-inert text for the OneUptime delivery adapter (src/delivery.ts).
+import { displayName } from "../../src/monitoring/worker-contract.js";
+import type { CrashEvidence } from "./crashes.js";
 import type { Effect } from "./episodes.js";
+import type { JobEvidence, ScheduleEvidence } from "./runs.js";
 import type { Symptom } from "./signals.js";
 import type { EdgeDetails } from "./types.js";
 
@@ -50,7 +53,29 @@ function detailLines(s: Symptom): string[] {
   return lines;
 }
 
+/** A job keeps its last 20 runs (runs.ts), so a longer row of failures can't be counted. */
+const MAX_COUNTED = 20;
+function jobText({ cron, failed, missed, due, status }: JobEvidence, active: boolean): string {
+  // It succeeded, or its schedule is gone: the evidence doesn't say which.
+  if (!active) return `job ${code(cron)} is no longer failing`;
+  const n = failed + missed;
+  const what = !missed ? "failed" : failed ? "failed or did not start" : "did not start";
+  const times = n < 2 ? "" : ` ${n < MAX_COUNTED ? n : `at least ${MAX_COUNTED}`} times in a row`;
+  // The status is of the last failed run. After a missed one it would read as the status of a run that never was.
+  return `job ${code(cron)} ${what}${times}${failed && missed ? ` (${missed} not started)` : ""}, ${n < 2 ? "" : "last "}due ${iso(due)}${
+    status !== undefined && !missed ? ` (${code(status)})` : ""}`;
+}
+const crashText = (c: CrashEvidence) => `${c.estimated ? "about " : ""}${c.crashes} of ${c.runs} runs crashed over ${c.minutes} min`;
+function scheduleText({ removed, added }: ScheduleEvidence, active: boolean): string {
+  if (!active) return "no other schedule removed since";
+  const list = (crons: string[]) => crons.slice(0, 10).map((c) => code(c)).join(", ") + (crons.length > 10 ? ` and ${crons.length - 10} more` : "");
+  return `schedule removed: ${list(removed)}${added.length ? `; added: ${list(added)}` : ""}`;
+}
+
 function evidence(s: Symptom): string {
+  if (s.check === "scheduled_job") return jobText(s.evidence as JobEvidence, s.active);
+  if (s.check === "worker_crash") return crashText(s.evidence as CrashEvidence);
+  if (s.check === "schedule_removed") return scheduleText(s.evidence as ScheduleEvidence, s.active);
   const ev = s.evidence as unknown as Record<string, unknown>;
   const parts: string[] = [];
   if (Array.isArray(ev["hosts"])) parts.push(`hosts ${ev["hosts"].slice(0, 5).map((h) => code(h)).join(", ")}`);
@@ -84,11 +109,11 @@ function named(signals: readonly Symptom[]): string {
   const checks = [...new Set(signals.map((s) => s.check))];
   return checks.slice(0, 3).join(", ") + (checks.length > 3 ? ` (+${checks.length - 3} more)` : "");
 }
-export const incidentTitle = (e: Of<"open">) => clip(`${e.service}: ${named(e.signals) || `${e.severity} failure`}`, 200);
+export const incidentTitle = (e: Of<"open">) => clip(`${displayName(e.service)}: ${named(e.signals) || `${e.severity} failure`}`, 200);
 
 export function incidentDescription(e: Of<"open">, marker: string, generation: string): string {
   return [
-    `Grouped incident for ${code(e.service)}, opened by the infra monitoring coordinator at ${iso(e.at)} with severity **${e.severity}** (incident generation ${e.generation}).`,
+    `Grouped incident for ${code(displayName(e.service))}, opened by the infra monitoring coordinator at ${iso(e.at)} with severity **${e.severity}** (incident generation ${e.generation}).`,
     "",
     "Evidence:",
     ...(e.signals.length ? signalLines(e.signals) : ["- evidence missing"]),
@@ -117,12 +142,12 @@ export function noteText(e: Of<"note">, marker: string): string {
 }
 
 export const alertTitle = (e: Of<"page">) =>
-  clip(`${e.service}: ${e.severity} failure${e.signals?.length ? ` (${named(e.signals)})` : ""}`, 200);
+  clip(`${displayName(e.service)}: ${e.severity} failure${e.signals?.length ? ` (${named(e.signals)})` : ""}`, 200);
 
 export function alertDescription(e: Of<"page">, incidentId: string, tag: string, marker: string): string {
   return [
     ...(e.signals?.length ? [...signalLines(e.signals), ""] : []),
-    `Notification for OneUptime incident ${code(incidentId)} (${code(e.service)}), severity **${e.severity}**. Acknowledge to stop this notification's escalation; the incident timeline holds the evidence.`,
+    `Notification for OneUptime incident ${code(incidentId)} (${code(displayName(e.service))}), severity **${e.severity}**. Acknowledge to stop this notification's escalation; the incident timeline holds the evidence.`,
     "",
     `page: ${e.id}`,
     `Correlation: ${tag} ${marker}`,

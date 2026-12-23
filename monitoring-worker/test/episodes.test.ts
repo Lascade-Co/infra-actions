@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import fixture from "../../test/fixtures/monitoring/v1.json" with { type: "json" };
-import { acknowledge, dismiss, enroll, initialState, reconcileClosedNote, reduce, sequenceOf, type Effect, type ServiceState } from "../src/episodes.js";
+import type { CrashMinute, RunRecord, RunsPayload } from "../../src/monitoring/types.js";
+import { dueTimes, parseCron } from "../src/cron.js";
+import { SETTLE_MINUTES } from "../src/edge.js";
+import { acknowledge, closeOut, dismiss, enroll, initialState, reconcileClosedNote, reduce, retire, sequenceOf, type Effect, type ServiceState } from "../src/episodes.js";
+import { carryRuns } from "../src/runs.js";
 import type { ObservationV1, Settings } from "../src/types.js";
 
 const service = "shop.example.test";
@@ -492,4 +496,200 @@ it("counts an episode that starts Minor and turns Major", () => {
   expect(replay([lost], undefined, using).state.starts).toEqual([]);
   const r = replay([lost, memory(2, true), memory(3, true)], undefined, using);
   expect(r.state.starts).toEqual([at(2)]);
+});
+
+// ---------- a Worker's runs ----------
+
+const engine = "mail-engine.worker.internal", FIVE = "*/5 * * * *", FAILED = "scriptThrewException";
+const workerChecks: Settings = { ...defaults, checks: { ...site.checks, flapping: flapping.checks.flapping!,
+  scheduled_job: { enabled: true, severity: "major" }, schedule_removed: { enabled: true, severity: "minor" },
+  worker_crash: { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } } };
+interface Script {
+  /** The schedules at a minute. Read every ten minutes, from the first one. */
+  crons?: string[] | ((m: number) => string[]);
+  /** What a run due at that minute did: a status, or null for one that never started. The others succeed. */
+  runs?: Record<number, string | null>;
+  /** When the schedules last changed. */
+  modified?: (m: number) => number;
+  /** Of 10 runs in that minute, how many crashed. */
+  crashes?: (m: number) => number;
+}
+/** What the collector gives at that minute: records come 3 minutes after a run, crashes are settled after 5. */
+function runs(m: number, { crons = [FIVE], runs: did = {}, modified = () => -600, crashes = () => 0 }: Script = {}): ObservationV1 {
+  const from = at(m - 30), now = typeof crons === "function" ? crons(m) : crons;
+  const rows = now.flatMap((cron): RunRecord[] => dueTimes(parseCron(cron)!, from - 1, at(m - 4)).flatMap((due) => {
+    const status = did[(due - at(0)) / minute];
+    return status === null ? [] : [{ cron, at: due + 20_000, status: status ?? "success" }];
+  }));
+  const payload: RunsPayload = { since: at(-120), records: { from, rows, canary: Array.from({ length: 27 }, (_, i) => at(m - 30 + i)) },
+    crashes: { end: at(m - 5), minutes: Array.from({ length: 15 }, (_, i): CrashMinute => ({ minute: at(m - 20 + i), runs: 10,
+      crashes: crashes(m - 20 + i), interval: 1, variance: { runs: 0, crashes: 0 } })) },
+    ...(m % 10 === 0 ? { schedules: now.map((cron) => ({ cron, modifiedAt: at(modified(m)) })) } : {}) };
+  return { v: 1, kind: "runs", service: engine, node: engine, id: `runs:${at(m)}`, at: at(m), payload };
+}
+const every = (from: number, to: number, script?: Script) => Array.from({ length: to - from + 1 }, (_, i) => runs(from + i, script));
+const traffic = (m: number, ok: number | "unknown", failed = 0) => ({ ...edge(m, ok, failed), service: engine, node: engine }) as ObservationV1;
+/** Every minute as the coordinator gives it: the newest settled minute of traffic first, then the runs. */
+const both = (from: number, to: number, script: Script, answers: (m: number) => [ok: number, failed: number]) =>
+  every(from, to, script).flatMap((input, i) => [traffic(from + i - SETTLE_MINUTES, ...answers(from + i - SETTLE_MINUTES)), input]);
+const playRuns = (inputs: ObservationV1[], from = initialState(engine, "live"), using = workerChecks) => replay(inputs, from, using);
+const withSite = () => initialState(engine, "live", true);
+const kinds = (effects: Effect[]) => effects.map((e) => `${time(e.at)} ${e.kind}${"reason" in e ? ` ${e.reason}` : ""}`);
+const twice = { 5: FAILED, 10: FAILED };
+
+it("a job's second failure opens an incident and pages Major with a call after 15 minutes", () => {
+  const r = playRuns(every(0, 18, { runs: twice }));
+  expect(kinds(r.effects)).toEqual(["10:14 open", "10:14 page"]);
+  expect(r.effects[1]).toMatchObject({ kind: "page", severity: "major", callAt: at(29), service: engine, signals: [
+    { key: `scheduled_job:${FIVE}`, evidence: { worker: "mail-engine", cron: FIVE, failed: 2, missed: 0, due: at(10), status: FAILED } }] });
+});
+
+it("the next success cancels the call; 30 minutes later a timer resolves the incident as healthy", () => {
+  const r = playRuns(every(0, 48, { runs: twice }));
+  expect(kinds(r.effects)).toEqual(["10:14 open", "10:14 page", "10:19 cancel", "10:19 note recovered"]);
+  const end = reduce(r.state, { ...tick(49), service: engine, node: engine } as ObservationV1, workerChecks);
+  expect(end.effects).toMatchObject([{ kind: "resolve", reason: "healthy", at: at(49) }]);
+  // The alarm may be late: the next reading does the same.
+  expect(kinds(reduce(r.state, runs(49, { runs: twice }), workerChecks).effects)).toEqual(["10:49 resolve healthy"]);
+});
+
+it("a daily job that failed once pages once, though its symptom is repeated every minute for a day", () => {
+  const daily = { crons: ["0 11 * * *"], runs: { 60: FAILED } };
+  const r = playRuns(every(0, 60 + 24 * 60, daily));
+  expect(kinds(r.effects)).toEqual(["11:04 open", "11:04 page"]);
+  expect(r.state.active["scheduled_job:0 11 * * *"]!.repeats).toBeGreaterThan(1_400);
+  // The next day's run succeeds.
+  expect(kinds(playRuns(every(1501, 1504, daily), r.state).effects)).toEqual(["11:04 cancel", "11:04 note recovered"]);
+});
+
+it("a job failing on and off 3 times in 30 minutes becomes Critical", () => {
+  const r = playRuns(every(0, 20, { crons: ["* * * * *"], runs: Object.fromEntries([1, 2, 6, 7, 11, 12].map((m) => [m, FAILED])) }));
+  expect(pagesOf(r.effects)).toEqual([["10:06", "major", "call"], ["10:11", "major", "call"], ["10:16", "critical", "call"]]);
+  expect(r.opened()).toHaveLength(1);
+});
+
+it("a runs observation not newer than the last one changes nothing", () => {
+  const r = playRuns(every(0, 14, { runs: twice }));
+  for (const m of [14, 13]) {
+    const again = reduce(r.state, runs(m), workerChecks);
+    expect(again.state).toBe(r.state);
+    expect(again.effects).toEqual([]);
+  }
+});
+
+it("refuses runs for a service that is no Worker, or another one", () => {
+  expect(() => reduce(initialState(service, "live"), { ...runs(0), service, node: service }, workerChecks)).toThrow("not a Worker");
+  expect(() => reduce(initialState("other.worker.internal", "live"), runs(0), workerChecks)).toThrow("wrong service");
+});
+
+it("a crash and an http_5xx in the same minutes are one incident with one page", () => {
+  const down = (m: number) => m >= 20 && m < 40;
+  const r = playRuns(both(5, 90, { crashes: (m) => down(m) ? 5 : 0 }, (m) => [down(m) ? 7 : 10, down(m) ? 3 : 0]), withSite());
+  expect(r.opened()).toHaveLength(1);
+  expect(pagesOf(r.effects)).toHaveLength(1);
+  const shown = new Set(r.effects.flatMap((e) => "signals" in e ? e.signals ?? [] : []).filter((c) => c.active).map((c) => c.check));
+  expect([...shown].sort()).toEqual(["http_5xx", "worker_crash"]);
+  expect(r.effects.filter((e) => e.kind === "resolve")).toMatchObject([{ reason: "healthy" }]);
+});
+
+it("crashes that go on just under the limit stay one symptom", () => {
+  const r = playRuns(every(0, 50, { crashes: (m) => m < 15 ? 0 : m < 40 || m % 5 < 2 ? 1 : 0 }));
+  expect(pagesOf(r.effects)).toHaveLength(1);
+  expect(kinds(r.effects).slice(2)).toEqual([]);
+  expect(r.state.active["worker_crash"]).toMatchObject({ active: true, evidence: { worker: "mail-engine", crashes: 12, runs: 150 } });
+});
+
+it("a recovered job cancels its call at once, while the incident waits for the site to answer requests", () => {
+  // Nobody visits until 10:35.
+  const r = playRuns(both(0, 80, { runs: twice }, (m) => [m >= 35 ? 10 : 0, 0]), withSite());
+  expect(pagesOf(r.effects)).toEqual([["10:14", "major", "call"]]);
+  expect(r.states.findLast((s) => s.now === at(35))).toMatchObject({ peak: "major", activeSeverity: null, recoveredAt: null });
+  // The first answered minute is judged two minutes after it ended, and the 30 minutes count from its end.
+  expect(r.states.findLast((s) => s.now === at(36))!.recoveredAt).toBe(at(35));
+
+  expect(kinds(r.effects)).toEqual(["10:14 open", "10:14 page", "10:14 note unknown", "10:14 note idle",
+    "10:19 cancel", "10:19 note symptoms", "10:36 note recovered", "11:06 resolve healthy"]);
+  // Without any visit the incident ends all the same, saying that nobody could tell.
+  const empty = playRuns(both(0, 80, { runs: twice }, () => [0, 0]), withSite());
+  expect(kinds(empty.effects).slice(-3)).toEqual(["10:19 note symptoms", "10:48 note recovery_unconfirmed", "10:48 resolve recovery_unconfirmed"]);
+});
+
+it("a removed schedule alone opens a Minor incident without a call; during an open Major incident it's only a note", () => {
+  const removed = (m: number) => m < 25 ? [FIVE, "0 3 * * *"] : [FIVE];
+  const alone = playRuns(every(0, 45, { crons: removed }));
+  expect(pagesOf(alone.effects)).toEqual([["10:30", "minor", "message"]]);
+  expect(alone.opened()).toMatchObject([{ severity: "minor", signals: [{ check: "schedule_removed",
+    evidence: { worker: "mail-engine", removed: ["0 3 * * *"], added: [] } }] }]);
+  expect(kinds(alone.effects).at(-1)).toBe("10:40 note recovered");
+  const failing = Object.fromEntries([5, 10, 15, 20, 25, 30, 35, 40].map((m) => [m, FAILED]));
+  const during = playRuns(every(0, 45, { crons: removed, runs: failing }));
+  expect(pagesOf(during.effects)).toEqual([["10:14", "major", "call"]]);
+  expect(kinds(during.effects).slice(2)).toEqual(["10:30 note symptoms", "10:40 note symptoms"]);
+});
+
+it("a failing job whose schedule is removed stops failing: its call is cancelled and nothing new is sent", () => {
+  const r = playRuns(every(0, 32, { crons: (m) => m < 25 ? [FIVE] : ["0 4 * * *"], runs: Object.fromEntries([5, 10, 15, 20, 25].map((m) => [m, FAILED])) }));
+  expect(pagesOf(r.effects)).toEqual([["10:14", "major", "call"]]);
+  expect(kinds(r.effects).slice(2)).toEqual(["10:30 note symptoms", "10:30 cancel"]);
+  expect(Object.keys(r.state.active)).toEqual(["schedule_removed"]);
+});
+
+it("after a person closes the incident, the same failing job stays quiet until it succeeds", () => {
+  const script = { runs: { 5: FAILED, 10: FAILED, 15: FAILED, 20: FAILED, 30: FAILED, 35: FAILED } };
+  const first = playRuns(every(0, 16, script));
+  const closed = dismiss(first.state, { generation: 1, at: at(16.5), confirmed: first.state.sequence }, workerChecks).state;
+  const quiet = playRuns(every(17, 38, script), closed);
+  expect(quiet.effects).toEqual([]);
+  expect(Object.keys(quiet.states.find((s) => s.now === at(28))!.dismissed)).toHaveLength(1);
+  expect(quiet.state.dismissed).toEqual({});
+  expect(kinds(playRuns(every(39, 40, script), quiet.state).effects)).toEqual(["10:39 open", "10:39 page"]);
+});
+
+it("a muted job that is removed and put back is no longer muted", () => {
+  // It never succeeds: only the removal can end the mute.
+  const script: Script = { crons: (m) => m >= 20 && m < 30 ? [] : [FIVE], modified: (m) => m < 30 ? -600 : 29,
+    runs: Object.fromEntries([5, 10, 15, 30, 35, 40, 45, 50, 55].map((m) => [m, FAILED])) };
+  const first = playRuns(every(0, 16, script));
+  const closed = dismiss(first.state, { generation: 1, at: at(16.5), confirmed: first.state.sequence }, workerChecks).state;
+  const r = playRuns(every(17, 50, script), closed);
+  expect(r.states.find((s) => s.now === at(20))!.dismissed).toEqual({});
+  expect(pagesOf(r.effects)).toEqual([["10:20", "minor", "message"], ["10:39", "major", "call"]]);
+});
+
+it("closing out to shadow and back: the job is announced again on its next judgement", () => {
+  const script = { runs: { 5: FAILED, 10: FAILED, 15: FAILED, 20: FAILED, 25: FAILED, 30: FAILED } };
+  const first = playRuns(every(0, 16, script));
+  const out = closeOut(first.state, at(16.5), workerChecks);
+  expect(kinds(out.effects.filter((e) => e.generation === 1))).toEqual(["10:16 cancel", "10:16 note switched_to_shadow", "10:16 resolve switched_to_shadow"]);
+  const paused = retire(out.state);
+  expect(paused).toMatchObject({ peak: null, active: { [`scheduled_job:${FIVE}`]: { deferred: true } } });
+  const back = playRuns(every(30, 34, script), paused);
+  expect(kinds(back.effects)).toEqual(["10:30 open", "10:30 page"]);
+  expect(back.effects[1]).toMatchObject({ severity: "major", callAt: at(45) });
+  // It recovered in the meantime: nothing to say.
+  const healthy = playRuns(every(40, 45, { runs: twice }), paused);
+  expect(healthy.effects).toEqual([]);
+  expect(healthy.state.active).toEqual({});
+});
+
+it("a stored state without `runs` reduces edge, host, heartbeat and runs observations", () => {
+  const stored = JSON.parse(JSON.stringify(initialState(engine, "live", true))) as ServiceState;
+  expect(stored).not.toHaveProperty("runs");
+  const of = (input: ObservationV1) => ({ ...input, service: engine, node: engine }) as ObservationV1;
+  const others = playRuns([traffic(1, 10), of(memory(1, true)), of(beat(2))], stored, { ...workerChecks, checks: { ...workerChecks.checks, ...settings.checks } });
+  expect(others.opened()).toHaveLength(1);
+  expect(others.state).not.toHaveProperty("runs");
+  const r = playRuns(every(10, 14, { runs: twice }), stored);
+  expect(r.opened()).toHaveLength(1);
+  expect(r.state.runs).toMatchObject({ at: at(14), readAt: at(10) });
+});
+
+it("keeps what the runs showed when a fence drops their signals, and starts from the schedules it is given", () => {
+  const known = carryRuns(playRuns(every(0, 5, { crons: [FIVE, "0 3 * * *"] })).state.runs!);
+  const state = initialState(engine, "live", false, known);
+  expect(state.runs).toEqual(known);
+  expect(pagesOf(playRuns(every(10, 10), state).effects)).toEqual([["10:10", "minor", "message"]]);
+  const fenced = playRuns(every(0, 14, { runs: twice }), { ...initialState(engine, "live"), closedAt: at(14) + 1 });
+  expect(fenced.effects).toEqual([]);
+  expect(fenced.state.runs!.jobs[FIVE]!.recent.at(-1)).toMatchObject({ due: at(10), outcome: "failed" });
 });

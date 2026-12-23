@@ -1,9 +1,10 @@
 import type { MonitoringMode } from "../../src/monitoring/types.js";
 import { SETTLE_MINUTES, settledEnd } from "./edge.js";
+import type { RunsState } from "./runs.js";
 import type { EdgeCollection, ObservationV1, Settings, Severity } from "./types.js";
 import {
   edgeSignals, emptySources, heartbeatSignals, hostEvidence, heartbeatDeadline, hostKey, hostSignal, MINUTE, ordered, rank,
-  recordHeartbeat, rememberAgent, type Sources, type Symptom,
+  recordHeartbeat, rememberAgent, runsSignals, type Sources, type Symptom,
 } from "./signals.js";
 
 /** A page names a few causes; the incident lists them all. */
@@ -68,9 +69,10 @@ function incident() {
     pending: null, lastLateMinute: null };
 }
 
-/** hasWeb is the root's enabled edge-monitoring capability, not the reporting node's. */
-export function initialState(service: string, mode: MonitoringMode = "shadow", hasWeb = false): ServiceState {
-  return { service, mode, hasWeb, now: 0, generation: 0, sequence: 0, closedAt: null, dismissed: {}, ...incident(), ...emptySources() };
+/** hasWeb is the root's enabled edge-monitoring capability, not the reporting node's. `runs`: only for a Worker's service. */
+export function initialState(service: string, mode: MonitoringMode = "shadow", hasWeb = false, runs?: RunsState): ServiceState {
+  return { service, mode, hasWeb, now: 0, generation: 0, sequence: 0, closedAt: null, dismissed: {}, ...incident(), ...emptySources(),
+    ...(runs ? { runs } : {}) };
 }
 
 const needsEdge = (s: ServiceState) => s.hasWeb || s.edgeChecks.length > 0;
@@ -270,13 +272,14 @@ export function closeOut(state: ServiceState, at: number, settings: Settings, re
 
 /** A writer handed over to another keeps its evidence but announces nothing. Its incident was closed
  * out and any later announcement was held back. A restore re-announces edge failures still in its evidence,
- * and host failures only once they are reported again. Agent silence restarts its window at the restore. */
+ * and every other failure only once it is reported again. Agent silence restarts its window at the restore. */
 export function retire(state: ServiceState): ServiceState {
   if (!state.peak) return state;
   const silence = (key: string) => key.startsWith("agent_silent:");
   const active = Object.fromEntries(Object.entries(state.active).filter(([key]) => !silence(key)).map(([key, c]) => {
     // The slot hears nothing after the switch and agents never resend a one-shot clear, so a host symptom
-    // kept here may be long over by a restore. Only fresh evidence for its key can page or clear it.
+    // kept here may be long over by a restore. So may a failing job or a crash, whose runs aren't read in the slot.
+    // Only fresh evidence for its key can page or clear it.
     const copy: Symptom = c.source === "edge" ? { ...c } : { ...c, deferred: true };
     delete copy.announced;
     return [key, copy];
@@ -515,6 +518,8 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   const stamp = Math.min(input.at, receivedAt);
   if (input.kind === "tick" && (input.payload.generation !== state.generation || input.payload.deadline !== wakeAt(state) ||
       input.at < input.payload.deadline)) return result(state);
+  // Runs are read again every minute. The same or an older reading has nothing new, and could only undo what is known.
+  if (input.kind === "runs" && state.runs && state.runs.at !== null && input.at <= state.runs.at) return result(state);
   const s = { ...state, active: { ...state.active }, dismissed: { ...state.dismissed } };
   const out: Effect[] = [];
   const signals: Symptom[] = [];
@@ -525,6 +530,8 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
     signals.push(...edgeSignals(s, input, settings, s.active));
     if ((state.edge.lastAt !== null && input.at <= state.edge.lastAt) || input.at < (state.lastRecoveryAt ?? 0)) return result(s);
   }
+  // Before any fence: what the runs showed is kept even when their signals are dropped.
+  if (input.kind === "runs") signals.push(...runsSignals(s, input, settings, state.active, state.dismissed));
   if (input.kind === "host" || input.kind === "heartbeat") {
     if (!rememberAgent(s, input)) return result(state);
   }

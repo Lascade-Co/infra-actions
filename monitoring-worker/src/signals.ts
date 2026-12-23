@@ -1,6 +1,7 @@
-import type { CrashEvidence } from "./crashes.js";
+import { displayName, workerOf } from "../../src/monitoring/worker-contract.js";
+import { judgeCrashes, type CrashEvidence } from "./crashes.js";
 import { inspectEdge, rememberEdge } from "./edge.js";
-import type { JobEvidence, RunsState, ScheduleEvidence } from "./runs.js";
+import { emptyRuns, judgeJobs, type JobEvidence, type RunsState, type ScheduleEvidence } from "./runs.js";
 import type { EdgeObservation, ObservationV1, SanitisedSummary, Settings, Severity } from "./types.js";
 
 export const MINUTE = 60_000;
@@ -11,6 +12,7 @@ const REPLAY_WINDOW = 5 * MINUTE;
 
 type Host = Extract<ObservationV1, { kind: "host" }>;
 type Heartbeat = Extract<ObservationV1, { kind: "heartbeat" }>;
+type Runs = Extract<ObservationV1, { kind: "runs" }>;
 export interface Symptom {
   key: string;
   check: keyof Settings["checks"];
@@ -177,6 +179,19 @@ export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settin
   s.edge = { lastAt: through, recent: [...next.values()].filter((w) => w.at > through - length * MINUTE),
     baseline: baseline.filter((w) => w.at > through - WEEK - BASELINE * MINUTE) };
   return signals.map((signal) => ({ ...signal, source: "edge", check: edgeCheck(signal.key) }));
+}
+
+/** Judges a Worker's scheduled jobs and crashes. One that goes on is reported again on every call, so when a fence drops
+ * its signal, the next call brings it back. Only a removed schedule is reported once. */
+export function runsSignals(s: Sources, input: Runs, settings: Settings, active: Readonly<Record<string, Symptom>>,
+    dismissed: Readonly<Record<string, Symptom>>): Symptom[] {
+  if (workerOf(input.service) === undefined) throw new Error("runs for a service that is not a Worker");
+  const worker = displayName(input.service);
+  // A removed schedule also ends a mute. Otherwise its job would still be muted when it is put back.
+  const jobs = judgeJobs(s.runs ?? emptyRuns(), input.at, input.payload, settings, worker,
+    [...new Set([...Object.keys(active), ...Object.keys(dismissed)])]);
+  s.runs = jobs.state;
+  return [...jobs.signals, ...judgeCrashes(input.at, input.payload, settings, worker, Object.hasOwn(active, "worker_crash"))];
 }
 
 function edgeCheck(key: string): Symptom["check"] {
