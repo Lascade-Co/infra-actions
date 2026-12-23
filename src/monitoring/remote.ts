@@ -57,8 +57,6 @@ export interface AgentCredentials {
   otlpOrigin: string;
   coordinatorToken: string;
   otlpToken: string;
-  /** Required when the node's config enables traces. */
-  receiverToken?: string;
   credentialGeneration: number;
 }
 
@@ -169,15 +167,11 @@ export function renderCredentials(c: AgentCredentials, input: ConfigHashInput): 
   const origin = (v: unknown) => typeof v === "string" && v.startsWith("https://") && DOMAIN.test(v.slice("https://".length));
   const token = (v: unknown) => typeof v === "string" && TOKEN.test(v);
   if (!origin(c.coordinatorOrigin) || !origin(c.otlpOrigin) || !token(c.coordinatorToken) || !token(c.otlpToken)) return undefined;
-  if (c.receiverToken !== undefined && !token(c.receiverToken)) return undefined;
-  if (input.settings.diagnostics.traces?.enabled && c.receiverToken === undefined) return undefined;
-  const tokens = [c.coordinatorToken, c.otlpToken, ...(c.receiverToken !== undefined ? [c.receiverToken] : [])];
-  if (new Set(tokens).size !== tokens.length) return undefined;
+  if (c.coordinatorToken === c.otlpToken) return undefined;
   if (!Number.isSafeInteger(c.credentialGeneration) || c.credentialGeneration !== input.credentialGeneration) return undefined;
   const text = [
     `COORDINATOR_ORIGIN=${c.coordinatorOrigin}`, `OTLP_ORIGIN=${c.otlpOrigin}`,
     `COORDINATOR_TOKEN=${c.coordinatorToken}`, `OTLP_TOKEN=${c.otlpToken}`,
-    ...(c.receiverToken !== undefined ? [`RECEIVER_TOKEN=${c.receiverToken}`] : []),
     `CREDENTIAL_GENERATION=${c.credentialGeneration}`, "",
   ].join("\n");
   return Buffer.byteLength(text) <= MAX_CREDENTIALS_BYTES ? text : undefined;

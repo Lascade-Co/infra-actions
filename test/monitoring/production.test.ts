@@ -313,11 +313,19 @@ describe("production monitoring deps: the switch and missing inputs", () => {
     expect(ok.observed.holds).toBeUndefined();
   });
 
-  it("holds a node whose configuration enables traces: there is no receiver token yet", async () => {
-    const r = await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv(), fixture());
-    const row = agentRows(r.plan.ops).find((op) => op.kind === "agent-installation")!;
-    expect(row).toMatchObject({ key: shop, action: "report" });
-    expect(row.reason.startsWith(TRACES_HELD)).toBe(true);
+  it("holds traces only on an agent too old to accept them from containers", async () => {
+    const row = async (version: string, enabled = true) => {
+      const f = fixture();
+      const m = f.desired.droplets.find((d) => d.name === shop)!.monitoring!;
+      m.version = version;
+      m.settings.diagnostics.traces = { ...m.settings.diagnostics.traces!, enabled };
+      return agentRows((await plan("apply", { [BOOTSTRAP_FILE]: bootstrap }, allEnv(), f)).plan.ops).find((op) => op.kind === "agent-installation")!;
+    };
+    for (const version of ["0.1.0", "0.1.1", "0.1.99"]) {
+      expect(await row(version), version).toMatchObject({ key: shop, action: "report", reason: expect.stringContaining(TRACES_HELD) as string });
+      expect((await row(version, false)).reason, version).not.toContain(TRACES_HELD);
+    }
+    for (const version of ["0.2.0", "0.10.0", "1.0.0"]) expect((await row(version)).reason, version).not.toContain(TRACES_HELD);
   });
 
   it("keeps a held node out of its service's Worker cohort and retirement, even with access, and says why", () => {
