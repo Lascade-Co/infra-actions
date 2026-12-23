@@ -646,7 +646,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const deploy = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>, journal = session.journal) =>
       createWorkerDeployer({ ...deployDeps, journal, committed, holdOut }).deployWorker(i.source, desiredConfig);
     const deployMain = (desiredConfig: WorkerConfigV1, committed: ReadonlyMap<string, string>) =>
-      createWorkerDeployer({ ...deployDeps, journal: fence.journal, committed, holdOut: deployHoldOut, resendable, recovered: first.proofs })
+      createWorkerDeployer({ ...deployDeps, waitForSettings: true, journal: fence.journal, committed, holdOut: deployHoldOut, resendable, recovered: first.proofs })
         .deployWorker(i.source, desiredConfig);
     // Resume every activation an earlier run (of any approval) left unresolved, from verified evidence only (U3): settle a
     // landed one, build fresh proofs for one not landed, adopt an unjournaled switch this commit wants. Before the Worker

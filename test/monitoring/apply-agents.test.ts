@@ -492,7 +492,7 @@ describe("approved agent apply", () => {
     const f = fixture(); f.deploy();
     const activate = f.deps.worker.activate;
     f.deps.worker.activate = async (node, proof) => { await activate(node, proof); f.stale(); };
-    expect(notes(await f.apply())).toContain("approved head changed");
+    expect(notes(await f.apply())).toContain("another pull request was merged while this apply ran");
     expect(f.rollouts.get(name)?.state).toBe("restored");
     expect(mutations(f).map((w) => w.operation)).toEqual(["install", "rollback"]);
   });

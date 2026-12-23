@@ -14,6 +14,8 @@ const MIN_RESPONSES = 3;
 /** The least share of the responses that a 4xx spike must make up. Below it a busy site's ordinary "not found" answers
  * can triple without anyone noticing. */
 const MIN_4XX_SHARE = 0.05;
+/** And the least number of them in the last OVERLAP minutes. */
+const MIN_4XX = 10;
 /** A partial 5xx failure must still be going on in this many latest minutes, and is over once their share falls under QUIET
  * of the limit or the whole lookback's under SETTLED of it. Chosen by replaying 44 hours of real traffic: short outages
  * clear within about six minutes, and services failing on and off raised a third of the alerts or fewer. */
@@ -300,8 +302,8 @@ function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObse
   // As in failingShare: the share as one sum whose variance is known.
   const share = (1 - MIN_4XX_SHARE) * now.app4xx - MIN_4XX_SHARE * (n - now.app4xx);
   const shareOff = margin((1 - MIN_4XX_SHARE) ** 2 * now.spread.app4xx + MIN_4XX_SHARE ** 2 * (now.spread.failed + now.spread.rest - now.spread.app4xx));
-  if (now.app4xx - off >= 10 && excess - wide >= 0 && share - shareOff >= -1e-9) return "yes";
-  return now.app4xx + off < 10 || excess + wide < 0 || share + shareOff < -1e-9 ? "no" : "unsure";
+  if (now.app4xx - off >= MIN_4XX && excess - wide >= 0 && share - shareOff >= -1e-9) return "yes";
+  return now.app4xx + off < MIN_4XX || excess + wide < 0 || share + shareOff < -1e-9 ? "no" : "unsure";
 }
 
 /**
@@ -379,7 +381,11 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
   if (client?.enabled) {
     const recent = span(window, history, OVERLAP);
     const baseline = span(window, history, OVERLAP, window.payload.minute - WEEK);
-    if (!baseline) diagnostics.push({ check: "http_4xx_spike", reason: "baseline_incomplete" });
+    const left = recent && tally(recent);
+    // Too few for a spike whatever last week looked like. Without this a quiet site, which never has enough requests to
+    // compare, would keep its incident open for good.
+    if (recent && left && left.app4xx + margin(left.spread.app4xx) < MIN_4XX) emit("http_4xx_spike", false, client.severity, summary(recent));
+    else if (!baseline) diagnostics.push({ check: "http_4xx_spike", reason: "baseline_incomplete" });
     else if (!recent) diagnostics.push({ check: "http_4xx_spike", reason: "current_incomplete" });
     else {
       const evidence = summary(recent);

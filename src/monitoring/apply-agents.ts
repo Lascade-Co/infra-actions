@@ -146,6 +146,9 @@ const FORGOTTEN = RETAINED_MARKER_CLEARED;
 /** The transport's proof that units and files are gone and only recordings and state remain. */
 const retentionPending = (reply: RemoteStatus) => "retention" in reply && reply.retention === "pending-manual" &&
   !reply.ok && !reply.current && !reply.previous;
+/** A newer merge moved the approved commit while this run worked. Its own apply does what is left. */
+export const OVERTAKEN = "stopped: another pull request was merged while this apply ran, so its plan is out of date. " +
+  "The apply of that merge does the rest: nothing to do unless that one fails too";
 const activationPending = (state: string | undefined) => state === "activation-pending";
 
 class Stop extends Error {}
@@ -310,7 +313,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       const snapshot = await deps.recheck(nodes);
       if (forward) {
         requireCondition(snapshot.rolloutAllowed === true, "agent rollout guard is closed");
-        requireCondition(snapshot.head === sha, "approved head changed");
+        requireCondition(snapshot.head === sha, OVERTAKEN);
       }
       return snapshot;
     };

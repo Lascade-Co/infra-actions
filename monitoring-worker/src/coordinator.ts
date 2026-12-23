@@ -373,7 +373,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     const installed = (!a || this.installed(a.config, deployments)) && (!c || this.installed(c.config, deployments));
     return { generation: a?.config.generation ?? null, mode: a?.config.mode ?? null, revision: s.revision,
       highWater: s.highWater, installed, activeHash, heartbeats: a?.heartbeats ?? {}, candidate,
-      incidentGeneration: a?.state.generation ?? s.incidentGeneration, activeSeverity: a?.state.activeSeverity ?? null,
+      incidentGeneration: a?.state.generation ?? s.incidentGeneration, openIncident: unresolved(a), activeSeverity: a?.state.activeSeverity ?? null,
       pendingSeverity: a?.state.pending?.severity ?? null, recoveredAt: a?.state.recoveredAt ?? null,
       lastProcessedMinute: a?.state.edge.lastAt == null ? null : a.state.edge.lastAt - MINUTE,
       shadow: a?.shadow ?? counters(), outboundPages: a?.outboundPages ?? 0, queued: a?.outbox.length ?? 0,
