@@ -173,6 +173,18 @@
           },
           "maxItems": 20,
           "uniqueItems": true
+        },
+        "spread": {
+          "description": "Present only when the counts are estimates from sampled requests: a variance per count and the average number of requests one recorded request stands for.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "app4xx", "failed", "interval"],
+          "properties": {
+            "ok": {"$ref": "#/definitions/count", "description": "Variance of ok."},
+            "app4xx": {"$ref": "#/definitions/count", "description": "Variance of app4xx."},
+            "failed": {"$ref": "#/definitions/count", "description": "Variance of failed."},
+            "interval": {"type": "number", "minimum": 1, "description": "Average sample interval of the minute."}
+          }
         }
       }
     },

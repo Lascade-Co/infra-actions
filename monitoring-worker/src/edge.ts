@@ -11,6 +11,10 @@ const ZONES_PER_REQUEST = 10;
 const MAX_ROUTES = 5;
 const MAX_BODY = 2 * 1024 * 1024;
 const MIN_RESPONSES = 3;
+/** Cloudflare estimates busy hosts from sampled requests. Asked for this confidence level, it returns the range the true
+ * count lies in, Z standard deviations to each side. A check then acts only on what the whole range agrees on. */
+const CONFIDENCE = 0.95;
+const Z = 1.959964;
 /**
  * Settling margin: judge a minute only once it closed at least this many minutes before the cron.
  * Spec §3 saw analytics about a minute behind, with no freshness guarantee, and an empty minute
@@ -43,7 +47,7 @@ export function batchSizes(zones: number): number[] {
 }
 
 /** Classify the response seen by the user. No origin status can also mean a cache hit. */
-export function classify(edge: number, origin: number): Exclude<keyof EdgeHost, "name" | "topRoutes"> | "ignored" {
+export function classify(edge: number, origin: number): Exclude<keyof EdgeHost, "name" | "topRoutes" | "spread"> | "ignored" {
   if (edge === 499) return "aborted";
   if (edge === 429) return "rateLimited";
   if (edge >= 500 && edge < 600) return "failed";
@@ -67,6 +71,9 @@ function topRoutes(counts: ReadonlyMap<string, number>): EdgeHost["topRoutes"] {
     .sort((a, b) => b.failed - a.failed || a.route.localeCompare(b.route)).slice(0, MAX_ROUTES);
 }
 
+/** An exact count, or an estimate whose range Cloudflare gave. */
+const usable = (row: EdgeRow) => row.sampleInterval === 1 || (row.sampleInterval > 1 && row.variance !== undefined);
+
 function add<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   const list = map.get(key);
   if (list) list.push(value);
@@ -78,12 +85,14 @@ function summarizeHost(rows: EdgeRow[], approved: ApprovedHost): EdgeHost | unde
   const buckets = new Map<string, number>();
   const paths = new Map<string, number>();
   const ambiguousPaths = new Set<string>();
+  const spread = { ok: 0, app4xx: 0, failed: 0 };
+  let sampled = false, estimated = 0, recorded = 0;
   for (const row of rows) {
     if (row.requestSource !== undefined && row.requestSource !== "eyeball") continue;
     if (row.userAgent !== undefined && approved.probeUserAgents?.includes(row.userAgent)) continue;
     const path = row.diagnostic ? row.path : undefined;
     if (row.diagnostic && (path === undefined || !isStaticPath(path) || !approved.failurePaths?.includes(path))) continue;
-    if (!isStatus(row.edgeStatus) || !isStatus(row.originStatus) || !isCount(row.count) || row.sampleInterval !== 1) {
+    if (!isStatus(row.edgeStatus) || !isStatus(row.originStatus) || !isCount(row.count) || !usable(row)) {
       if (path === undefined) return undefined;
       ambiguousPaths.add(path);
       continue;
@@ -102,12 +111,22 @@ function summarizeHost(rows: EdgeRow[], approved: ApprovedHost): EdgeHost | unde
     if (path === undefined) {
       host[kind] += row.count;
       if (!isCount(host[kind])) return undefined;
+      sampled ||= row.sampleInterval !== 1;
+      estimated += row.count;
+      recorded += row.count / row.sampleInterval;
+      if (kind === "ok" || kind === "app4xx" || kind === "failed") spread[kind] += row.variance ?? 0;
     } else if (kind === "failed") {
       paths.set(path, (paths.get(path) ?? 0) + row.count);
     }
   }
   if (!isCount(responses(host))) return undefined;
   host.topRoutes = topRoutes(new Map([...paths].filter(([p, n]) => !ambiguousPaths.has(p) && n <= host.failed)));
+  if (sampled) {
+    // Rounded up: a stored minute never claims to be more accurate than it was.
+    const up = (v: number) => Math.max(0, Math.ceil(v - 1e-6));
+    host.spread = { ok: up(spread.ok), app4xx: up(spread.app4xx), failed: up(spread.failed), interval: up(estimated / recorded * 100) / 100 };
+    if (![host.spread.ok, host.spread.app4xx, host.spread.failed].every(isCount)) return undefined;
+  }
   return host;
 }
 
@@ -169,7 +188,7 @@ function span(window: EdgeObservation, history: EdgeHistory, length: number, end
 }
 
 function summary(series: readonly EdgeObservation[], only?: string): SanitisedSummary {
-  let n = 0, failures = 0, app4xx = 0;
+  let n = 0, failures = 0, app4xx = 0, estimated = false;
   const hosts = new Set<string>();
   const paths = new Map<string, number>();
   for (const { payload } of series) for (const h of payload.hosts) {
@@ -178,18 +197,86 @@ function summary(series: readonly EdgeObservation[], only?: string): SanitisedSu
     n += responses(h);
     failures += h.failed;
     app4xx += h.app4xx;
+    estimated ||= h.spread !== undefined;
     for (const { route, failed } of h.topRoutes) paths.set(route, (paths.get(route) ?? 0) + failed);
   }
-  return { hosts: [...hosts].sort(), responses: n, failures, app4xx, minutes: series.length, topRoutes: topRoutes(paths) };
+  return { hosts: [...hosts].sort(), responses: n, failures, app4xx, minutes: series.length, topRoutes: topRoutes(paths),
+    ...(estimated ? { estimated } : {}) };
 }
 
-const mostlyFailed = (failures: number, total: number) => total >= MIN_RESPONSES && failures > total / 2;
+/** What a check may conclude. `unsure`: the limit lies inside the range of an estimate, so the minute decides nothing. */
+type Verdict = "yes" | "no" | "unsure";
+
+interface Tally {
+  failed: number;
+  rest: number;
+  app4xx: number;
+  /** Variances; all 0 when every count is exact. */
+  spread: { failed: number; rest: number; app4xx: number };
+  /** How many requests of a kind nobody recorded may still have happened (95%); 0 when every count is exact. */
+  unseen: number;
+}
+
+function tally(series: readonly EdgeObservation[], only?: string): Tally {
+  const t: Tally = { failed: 0, rest: 0, app4xx: 0, spread: { failed: 0, rest: 0, app4xx: 0 }, unseen: 0 };
+  for (const { payload } of series) for (const h of payload.hosts) {
+    if (only !== undefined && h.name !== only) continue;
+    t.failed += h.failed;
+    t.rest += h.ok + h.app4xx;
+    t.app4xx += h.app4xx;
+    if (!h.spread) continue;
+    t.spread.failed += h.spread.failed;
+    t.spread.rest += h.spread.ok + h.spread.app4xx;
+    t.spread.app4xx += h.spread.app4xx;
+    t.unseen = Math.max(t.unseen, 3 * (h.spread.interval - 1));
+  }
+  return t;
+}
+const margin = (variance: number) => Z * Math.sqrt(variance);
+
+/** More than half of at least MIN_RESPONSES responses failed. */
+function mostlyFailed(series: readonly EdgeObservation[], only?: string): Verdict {
+  const { failed, rest, spread, unseen } = tally(series, only);
+  const lead = failed - rest, off = margin(spread.failed + spread.rest);
+  if (failed + rest - off >= MIN_RESPONSES && lead - off > 0) return "yes";
+  return failed + rest < MIN_RESPONSES || lead + off + (failed ? 0 : unseen) <= 0 ? "no" : "unsure";
+}
+
+/** At least `min` failures making up at least `ratio` of the responses. */
+function failingShare(series: readonly EdgeObservation[], min: number, ratio: number): Verdict {
+  const { failed, rest, spread } = tally(series);
+  const off = margin(spread.failed);
+  if (!spread.failed && !spread.rest) return failed >= min && failed / (failed + rest) >= ratio ? "yes" : "no";
+  // failed / (failed + rest) >= ratio, as one sum whose variance is known.
+  const excess = (1 - ratio) * failed - ratio * rest, wide = margin((1 - ratio) ** 2 * spread.failed + ratio ** 2 * spread.rest);
+  if (failed - off >= min && excess - wide >= 0) return "yes";
+  return failed + off < min || excess + wide < 0 ? "no" : "unsure";
+}
+
+/** No failure in this minute, or none seen and too few possibly unseen ones to matter for the share. */
+function clean(window: EdgeObservation, ratio: number): boolean {
+  const { failed, rest, unseen } = tally([window]);
+  return !failed && (!unseen || unseen / (rest + unseen) < ratio);
+}
+
+/** At least ten app 4xx responses, at three times the baseline's rate or more. */
+function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[]): Verdict {
+  const now = tally(recent), then = tally(baseline);
+  const n = now.failed + now.rest, m = then.failed + then.rest;
+  const excess = now.app4xx * m - 3 * then.app4xx * n, off = margin(now.spread.app4xx);
+  // First-order variance of the difference of the two products.
+  const wide = margin(m ** 2 * now.spread.app4xx + 9 * n ** 2 * then.spread.app4xx +
+    now.app4xx ** 2 * (then.spread.failed + then.spread.rest) + 9 * then.app4xx ** 2 * (now.spread.failed + now.spread.rest));
+  if (now.app4xx - off >= 10 && excess - wide >= 0) return "yes";
+  return now.app4xx + off < 10 || excess + wide < 0 ? "no" : "unsure";
+}
 
 /**
  * Per-minute contract: call once for each newly settled minute in ascending UTC order, after `history`
  * holds the preceding minutes and the baseline. Skipping the onset minute loses its transition; a
  * clean minute clears a symptom at once, though a threshold lookback still contains older failures.
- * Unknown, idle or sampled-out minutes yield no signals, so absent data never clears or raises one.
+ * Unknown and idle minutes yield no signals, nor does a check whose limit lies inside an estimate's range, so absent
+ * or inconclusive data never clears or raises one.
  */
 export function inspectEdge(window: ObservationV1, history: EdgeHistory, settings: Settings): {
   signals: Signal[]; diagnostics: EdgeDiagnostic[];
@@ -203,13 +290,11 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
   const availability = settings.checks.http_unavailable;
   let serviceWide = false;
   if (availability?.enabled && current.responses >= MIN_RESPONSES) {
-    if (!mostlyFailed(current.failures, current.responses)) emit("http_unavailable", false, availability.severity, current);
-    else {
+    const failing = mostlyFailed([window]);
+    if (failing === "no") emit("http_unavailable", false, availability.severity, current);
+    else if (failing === "yes") {
       const run = span(window, history, availability.duration_minutes);
-      if (run?.every((w) => {
-        const m = summary([w]);
-        return mostlyFailed(m.failures, m.responses);
-      })) {
+      if (run?.every((w) => mostlyFailed([w]) === "yes")) {
         serviceWide = true;
         emit("http_unavailable", true, availability.severity, summary(run));
       }
@@ -222,11 +307,10 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
     for (const h of window.payload.hosts) {
       const key = `brand_unreachable:${h.name}`;
       if (responses(h) < MIN_RESPONSES) continue;
-      if (!mostlyFailed(h.failed, responses(h))) emit(key, false, brand.severity, summary([window], h.name));
-      else if (run?.every(({ payload }) => {
-        const same = payload.hosts.find((p) => p.name === h.name);
-        return same && mostlyFailed(same.failed, responses(same)) && payload.hosts.some((p) => p.name !== h.name && p.ok > 0);
-      })) {
+      const failing = mostlyFailed([window], h.name);
+      if (failing === "no") emit(key, false, brand.severity, summary([window], h.name));
+      else if (failing === "yes" && run?.every((w) => mostlyFailed([w], h.name) === "yes" &&
+          w.payload.hosts.some((p) => p.name !== h.name && p.ok > 0))) {
         isolated.add(h.name);
         emit(key, true, brand.severity, summary(run, h.name));
       }
@@ -235,13 +319,12 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
   const partial = settings.checks.http_5xx;
   if (partial?.enabled) {
     // A trailing lookback can prove onset, but cannot keep a recovered symptom active.
-    if (!current.failures) emit("http_5xx", false, partial.severity, current);
+    if (clean(window, partial.min_ratio)) emit("http_5xx", false, partial.severity, current);
     else if (!serviceWide && window.payload.hosts.some((h) => h.failed && !isolated.has(h.name))) {
       const lookback = span(window, history, partial.window_minutes);
       if (lookback) {
-        const evidence = summary(lookback);
-        emit("http_5xx", evidence.failures >= partial.min_errors && evidence.failures / evidence.responses >= partial.min_ratio,
-          partial.severity, evidence);
+        const failing = failingShare(lookback, partial.min_errors, partial.min_ratio);
+        if (failing !== "unsure") emit("http_5xx", failing === "yes", partial.severity, summary(lookback));
       }
     }
   }
@@ -256,9 +339,8 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
       const normal = summary(baseline);
       if (normal.responses < 30 || evidence.responses < 30) diagnostics.push({ check: "http_4xx_spike", reason: "low_volume" });
       else {
-        const spike = current.app4xx > 0 && evidence.app4xx >= 10 &&
-          evidence.app4xx * normal.responses >= 3 * normal.app4xx * evidence.responses;
-        emit("http_4xx_spike", spike, client.severity, { ...evidence, baseline: { responses: normal.responses, app4xx: normal.app4xx } });
+        const spike = current.app4xx > 0 ? tripled(recent, baseline) : "no";
+        if (spike !== "unsure") emit("http_4xx_spike", spike === "yes", client.severity, { ...evidence, baseline: { responses: normal.responses, app4xx: normal.app4xx } });
       }
     }
   }
@@ -306,7 +388,7 @@ function buildRequest(scopes: Scope[], limit: number, paths: boolean): GraphQLRe
     };
     fields.push(`z${i}: zones(filter: {zoneTag: $zone${i}}) {
       httpRequestsAdaptiveGroups(limit: ${limit}, filter: $scope${i}${paths ? ", orderBy: [count_DESC]" : ""}) {
-        count avg { sampleInterval }
+        count avg { sampleInterval } confidence(level: ${CONFIDENCE}) { count { upper } }
         dimensions { clientRequestHTTPHost datetimeMinute edgeResponseStatus originResponseStatus${paths ? " clientRequestPath" : ""} }
       }
     }`);
@@ -360,7 +442,11 @@ function parseGroups(groups: unknown[], scope: Scope, paths: boolean): EdgeRow[]
     if (!host || !Number.isFinite(minute) || minute % MINUTE !== 0 || minute < scope.start || minute >= scope.end) return undefined;
     const path = dims?.["clientRequestPath"];
     if (paths && (typeof path !== "string" || !isStaticPath(path) || !host.failurePaths?.includes(path))) continue;
-    rows.push({ name, minute, edgeStatus, originStatus, count, sampleInterval,
+    // An exact row's range has no width. A sampled row without a usable one stays without a variance: unknown, as before.
+    const upper = record(record(group?.["confidence"])?.["count"])?.["upper"];
+    const variance = sampleInterval > 1 && typeof upper === "number" && Number.isFinite(upper) && upper > count
+      ? ((upper - count) / Z) ** 2 : undefined;
+    rows.push({ name, minute, edgeStatus, originStatus, count, sampleInterval, ...(variance === undefined ? {} : { variance }),
       ...(paths && typeof path === "string" ? { path, diagnostic: true } : {}) });
   }
   return rows;
@@ -454,9 +540,9 @@ export async function collectEdge(
       const parsed = parseGroups(groups, scope, paths);
       if (!parsed) { issues.add("invalid_response"); continue; }
       for (const row of parsed) {
-        if (row.sampleInterval === 1) continue;
+        if (usable(row)) continue;
         issues.add("sampled");
-        // Extrapolated totals leave that service's minute unknown: a data-quality state, not a collection fault.
+        // Estimates of unknown accuracy leave that service's minute unknown: a data-quality state, not a collection fault.
         if (!row.diagnostic) sampledHosts.add(row.name);
       }
       accept(scope, parsed);
@@ -499,7 +585,7 @@ export async function collectEdge(
         normalized.forEach((obs, i) => {
           const target = services[i]!;
           if (obs.payload.quality === "unknown" && target.hosts.length && covered(target) &&
-              !data.some((r) => r.sampleInterval !== 1 && target.hosts.some((h) => h.name === r.name))) issues.add("ambiguous");
+              !data.some((r) => !usable(r) && target.hosts.some((h) => h.name === r.name))) issues.add("ambiguous");
         });
         out.push(...normalized);
       }

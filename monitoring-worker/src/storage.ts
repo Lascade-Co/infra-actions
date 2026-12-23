@@ -121,8 +121,8 @@ export function historyBytes(d: ServiceConfig): number {
   if (!d.hosts.length) return 0;
   const checks = d.nodes.find((n) => n.node === d.service)?.settings.checks ?? {};
   const minutes = Math.max(5, checks.http_unavailable?.duration_minutes ?? 0, checks.http_5xx?.window_minutes ?? 0);
-  // Every count may be a 16-digit safe integer; topRoutes are capped at five per host.
-  const window = 160 + 2 * d.service.length + d.hosts.reduce((n, h) => n + h.name.length + 180 +
+  // Every count and variance may be a 16-digit safe integer; topRoutes are capped at five per host.
+  const window = 160 + 2 * d.service.length + d.hosts.reduce((n, h) => n + h.name.length + 290 +
     Math.min(5, h.failurePaths?.length ?? 0) * (Math.max(0, ...(h.failurePaths ?? []).map((p) => p.length)) + 40), 0);
   return (minutes + 10) * window;
 }
