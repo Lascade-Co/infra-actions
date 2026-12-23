@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
+import type { RunsPayload } from "../../src/monitoring/types.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { observation, trust } from "../src/auth.js";
 import { fixture, hash, heartbeat, host, key, min, node, read, root, runtime, stage, start, switches, target, write } from "./runtime.js";
@@ -15,7 +16,10 @@ it("bounds and authenticates before routing; no arbitrary node/service, internal
     expect((await event(heartbeat(), read)).status).toBe(403);
     const oversize = await event({ ...heartbeat(), extra: "x".repeat(64 * 1024) });
     expect(oversize.status).toBe(413);
-    for (const body of [null, { ...host(), kind: "tick" }, { ...host(), kind: "runs" }, { ...host(), kind: "edge" }, { ...host(), v: 2 },
+    // Valid for the Coordinator, so only its kind can be why it is refused.
+    const payload: RunsPayload = { since: start - 60 * min, records: { from: start - 30 * min, canary: [start - 5 * min],
+      rows: [{ cron: "*/5 * * * *", at: start - 5 * min, status: "success" }] }, schedules: [{ cron: "*/5 * * * *", modifiedAt: start - 60 * min }] };
+    for (const body of [null, { ...host(), kind: "tick" }, { ...host(), kind: "runs", payload }, { ...host(), kind: "edge" }, { ...host(), v: 2 },
       { ...host(), payload: { ...host().payload, command: "whoami" } }, { ...host(), payload: { ...host().payload, route: "/users/123?x=y" } },
       { ...heartbeat(), payload: { ...heartbeat().payload, features: ["bogus"] } }, host(start - 5 * min - 1), host(start + 6 * min)]) {
       expect((await event(body)).status).toBe(400);
@@ -58,6 +62,26 @@ it("trusts a Worker service only with its account, one node of its own name and 
   for (const bad of [without, ...refused]) expect(() => trust(bad)).toThrow(/^invalid deployment$/);
   // A config without Worker services needs no account, as before.
   expect(trust(fixture()).account).toBeUndefined();
+});
+
+it("trusts the checks of a Worker service only as the contract describes them", () => {
+  const rule = { enabled: true, severity: "major" as const }, crash = { ...rule, window_minutes: 15, min_ratio: 0.05, min_errors: 3 };
+  const good = { scheduled_job: { ...rule, failures: 3 }, worker_crash: crash, schedule_removed: { enabled: true, severity: "minor" as const } };
+  const read = (checks: object) => () => {
+    const t = target("shadow", 1, "mail-engine.worker.internal");
+    delete t.nodes[0]!.version;
+    t.nodes[0]!.settings.checks = checks;
+    const b = fixture([t]);
+    return trust({ ...b, MONITORING_CONFIG: JSON.stringify({ ...JSON.parse(b.MONITORING_CONFIG), account: "a".repeat(32) }) });
+  };
+  expect(read(good)().deployments[0]!.nodes[0]!.settings.checks).toEqual(good);
+  expect(read({ ...good, scheduled_job: rule })).not.toThrow(); // `failures` is optional
+  const { min_errors: _, ...short } = crash;
+  for (const bad of [{ scheduled_job: { ...rule, failures: 0 } }, { scheduled_job: { ...rule, failures: 11 } }, { scheduled_job: { enabled: true } },
+    { worker_crash: short }, { worker_crash: { ...crash, min_ratio: 0 } }, { worker_crash: { ...crash, window_minutes: 1.5 } },
+    { schedule_removed: { ...rule, severity: "none" } }, { schedule_removed: { ...rule, failures: 1 } }]) {
+    expect(read({ ...good, ...bad })).toThrow(/^invalid deployment$/);
+  }
 });
 
 it("decodes both chunk families, refuses oversized legacy, mixed and missing parts, and hides parser errors", async () => {
