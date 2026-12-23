@@ -70,6 +70,7 @@ async function deployment(mode: MonitoringMode) {
     access: [{ path: "/", who: ["everyone"] }] };
   const linked = droplet(node, "worker", { mode, service: root, workloads: ["shop/jobs"], incident: { recovery_minutes: 30 },
     diagnostics: { docker_events: true }, checks: { container_restart: { enabled: true, severity: "minor" } } });
+  config.workers = [];
   config.droplets = [web, linked].map((file) => ({ file, source: `droplets/${file.name}.yaml` }));
   const desired = buildDesired(config, []);
   const ownerSet = desired.droplets.find((d) => d.name === root)?.ownerSetId;

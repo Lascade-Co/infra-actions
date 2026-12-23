@@ -66,6 +66,16 @@ export function desiredWorkers(config: InfraConfig, monitored?: ReadonlyMap<stri
 }
 
 /**
+ * The Workers that are frozen: by their head file, or, for a Worker the head has no file for, by
+ * its base file (so removing a frozen Worker's file changes nothing).
+ */
+export function frozenWorkerNames(head: InfraConfig, base: InfraConfig | undefined): Set<string> {
+  const inHead = new Set(head.workers.map((w) => w.file.name));
+  const removed = (base?.workers ?? []).filter((w) => !inHead.has(w.file.name));
+  return new Set([...head.workers, ...removed].filter((w) => w.file.frozen).map((w) => w.file.name));
+}
+
+/**
  * Who a Worker's access rule lets in, as `resolve` in cloudflare/plan.ts does for a site, except
  * that a droplet caller with no address is a problem, not left out: a login is never built with a
  * caller silently missing. `pending`: a caller's droplet is about to be created.

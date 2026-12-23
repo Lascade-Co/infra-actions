@@ -51,6 +51,7 @@ import { monitoringWorkerOrigin } from "./monitoring/resolve.js";
 import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { buildSnapshot } from "./snapshot/index.js";
+import { frozenWorkerNames } from "./workers/desired.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
 export interface EngineOptions {
@@ -132,16 +133,6 @@ export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>, frozenW
       return report(op, "droplet");
     }),
   };
-}
-
-/**
- * The Workers that are frozen: by their head file, or, for a Worker the head has no file for, by
- * its base file (so removing a frozen Worker's file changes nothing).
- */
-function frozenWorkerNames(head: InfraConfig, base: InfraConfig | undefined): Set<string> {
-  const inHead = new Set(head.workers.map((w) => w.file.name));
-  const removed = (base?.workers ?? []).filter((w) => !inHead.has(w.file.name));
-  return new Set([...head.workers, ...removed].filter((w) => w.file.frozen).map((w) => w.file.name));
 }
 
 /** Reason prefix of a OneUptime change shown, but not applied, in `oneuptime.mode: observe`. */
@@ -390,7 +381,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   }
 
   // Compare the complete checkouts once, even if observation fails or apply re-plans.
-  const optedIn = (c: InfraConfig) => c.droplets.some(({ file }) => file.monitoring !== undefined);
+  const optedIn = (c: InfraConfig) => [...c.droplets, ...c.workers].some(({ file }) => file.monitoring !== undefined);
   if (optedIn(config) || (base && optedIn(base))) {
     const preview = await stages.run("preview monitoring", () => previewMonitoring(base, config));
     if (preview.ok) report.monitoring = preview.value;

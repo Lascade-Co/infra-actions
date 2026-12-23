@@ -19,7 +19,7 @@ import { runEngine } from "../src/engine.js";
 import { createModules } from "../src/registry.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
-import { EDGE_PROFILE, EXAMPLE_DIR, exampleFiles, monitoredExample } from "./helpers.js";
+import { EDGE_PROFILE, EXAMPLE_DIR, exampleFiles, monitoredExample, tempDir } from "./helpers.js";
 import { fakeOneUptimeAll } from "./oneuptime/fake-all.js";
 import { SECRETS_ENV as OU_SECRETS } from "./oneuptime/fake-oneuptime.js";
 import { FakeWorkers, WORKERS_TOKEN } from "./workers/fake.js";
@@ -1205,7 +1205,13 @@ describe("end to end: run results reach monitoring in the real registry order", 
     expect(paths.filter((p) => /\/(workers|pages)\//.test(p))).toEqual([]);
   });
 
-  it("a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", async () => {
+  it.each([
+    ["a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", false],
+    ["an apply whose only monitored file is a Worker's reads Monitoring state", true],
+  ])("%s", async (_, monitored) => {
+    const { dir, cleanup } = await tempDir();
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    if (!monitored) await rm(join(dir, "workers", "mail-engine.yaml"));
     const w = await world();
     const urls: string[] = [];
     const fetch = (input: string, init?: RequestInit) => {
@@ -1216,13 +1222,15 @@ describe("end to end: run results reach monitoring in the real registry order", 
     vi.stubEnv("MONITORING_AGENTS_ENABLED", "true");
     vi.stubEnv("INFRA_GH_TOKEN", "synthetic-infra-gh-token-value");
     try {
-      const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, infraCommit: "a".repeat(40), env: ENV, fetch,
+      const report = await runEngine({ mode: "apply", infraDir: dir, infraCommit: "a".repeat(40), env: ENV, fetch,
         now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
       expect(reportPassed(report)).toBe(true);
     } finally {
       vi.unstubAllEnvs();
+      await cleanup();
     }
-    // Opening the state branch starts with its ref: never read here.
-    expect(urls.filter((u) => u.includes("monitoring-state") || u.endsWith("/access/policies"))).toEqual([]);
+    // Opening the state branch starts with its ref: never read by a legacy apply. A Worker needs no Access policy either way.
+    expect(urls.some((u) => u.includes("monitoring-state"))).toBe(monitored);
+    expect(urls.filter((u) => (u.includes("monitoring-state") && !u.startsWith("GET ")) || u.endsWith("/access/policies"))).toEqual([]);
   });
 });

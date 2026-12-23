@@ -7,7 +7,7 @@
 import { formatDiagnostic, NotImplementedError } from "../core/diagnostics.js";
 import type { PlanOp } from "../core/plan.js";
 import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
-import { allDiagnostics } from "./common.js";
+import { allDiagnostics, opName } from "./common.js";
 import { renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
 
 export { PR_COMMENT_MARKER, PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
@@ -49,7 +49,7 @@ export function renderLogLine(r: RunReport): string {
  * line behind a fixed prefix, so no text from an API can start a workflow command.
  */
 export function renderSealedLog(r: RunReport): string[] {
-  const row = (op: PlanOp) => `${op.provider} ${op.kind} ${op.key}`;
+  const row = (op: PlanOp) => `${op.provider} ${op.kind} ${opName(op)}`;
   return [
     ...r.stages.filter((s) => s.status === "failed" || s.status === "skipped").map((s) => `stage ${s.stage}: ${s.status}${s.error ? `: ${s.error}` : ""}`),
     ...allDiagnostics(r).filter((d) => d.level === "error").map((d) => `error ${formatDiagnostic(d)}`),
@@ -64,7 +64,7 @@ export function renderSealedLog(r: RunReport): string[] {
 }
 
 const opLine = (op: PlanOp): string =>
-  `| ${op.action} | ${op.provider} | ${op.kind} | \`${op.key}\` | ${op.droplet ?? ""} | ${op.reason.replace(/\|/g, "\\|")} |`;
+  `| ${op.action} | ${op.provider} | ${op.kind} | \`${opName(op)}\` | ${op.droplet ?? ""} | ${op.reason.replace(/\|/g, "\\|")} |`;
 
 /**
  * Plain markdown with everything in the report: stages, diagnostics, every op. Used for the

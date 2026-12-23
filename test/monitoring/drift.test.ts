@@ -386,3 +386,55 @@ it("sends the Drift credential to no hostname that a Worker file claims", async 
   desired.workers = [];
   expect((await run(fetch, { desired })).drift).toMatchObject({ services: 1, statusAvailable: 1 });
 });
+
+/** config() with every droplet opted out and one live Worker, "mail-engine", without hostnames. */
+function jobs(checks: object = { scheduled_job: { enabled: true, severity: "major" } }) {
+  const c = config();
+  for (const { file } of c.droplets) delete file.monitoring;
+  c.monitoringProfiles["jobs"] = { name: "jobs", checks, diagnostics: {}, incident: { recovery_minutes: 30 } } as (typeof c.monitoringProfiles)[string];
+  c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", owners: ["admins"], hostnames: [], access: [], frozen: false, monitoring: "jobs" } }];
+  return desiredOf(c);
+}
+async function runsDrift(runs: unknown, desired = jobs(), over: object = {}) {
+  const fetch = vi.fn<FetchFn>(async () => json({ ...status, mode: "live", lastProcessedMinute: null, ...(runs === undefined ? {} : { runs }), ...over }));
+  const { drift } = await run(fetch, { desired });
+  expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get("service"))).toEqual(["mail-engine.worker.internal"]);
+  return drift!;
+}
+const MINUTE = 60_000;
+
+it("drift reports a schedule that can't be read, and stale runs, by count", async () => {
+  const drift = await runsDrift({ through: now - 16 * MINUTE, readAt: now - MINUTE, unreadable: 2 });
+  expect(drift).toMatchObject({ services: 1, statusAvailable: 1, unreadableSchedules: 2, runGaps: 1, pipelineGaps: 0, modeMismatches: 0, unknownAgents: 0 });
+  expect(monitoringDriftNeedsAttention(drift)).toBe(true);
+  const lines = monitoringDriftLines(drift);
+  expect(lines).toContain("Worker schedules that can't be read: 2; services whose scheduled-job checks are behind: 1");
+  // Late records, unreadable schedules and a Worker that is gone all look like this: the text claims none of them.
+  expect(lines.join("\n")).not.toMatch(/mail-engine|run records|missing run/i);
+});
+
+it.each([
+  ["15 minutes behind", { through: now - 15 * MINUTE, readAt: now, unreadable: 0 }, 0],
+  ["just over 15 minutes behind", { through: now - 15 * MINUTE - 1, readAt: now, unreadable: 0 }, 1],
+  ["never proven", { through: null, readAt: null, unreadable: 0 }, 1],
+  ["absent (an older Worker)", undefined, 0], ["null", null, 0],
+])("runs %s", async (_, runs, runGaps) => {
+  const drift = await runsDrift(runs);
+  expect(drift).toMatchObject({ statusAvailable: 1, runGaps, unreadableSchedules: 0 });
+  expect(monitoringDriftNeedsAttention(drift)).toBe(runGaps > 0);
+  expect(monitoringDriftLines(drift).some((l) => l.includes("scheduled-job checks"))).toBe(runGaps > 0);
+});
+
+it("counts neither for a Worker with its three Worker checks off, nor before its first activation", async () => {
+  const stale = { through: null, readAt: null, unreadable: 1 };
+  const off = jobs({ scheduled_job: { enabled: false, severity: "major" }, flapping: { enabled: true, severity: "critical", failures: 3, window_minutes: 30 } });
+  expect(await runsDrift(stale, off)).toMatchObject({ statusAvailable: 1, runGaps: 0, unreadableSchedules: 0 });
+  expect(await runsDrift(stale, jobs(), { generation: null, activeHash: null, mode: null })).toMatchObject({ statusAvailable: 1, runGaps: 0, unreadableSchedules: 0, modeMismatches: 1 });
+});
+
+it.each([
+  ["from the future", { through: now + 1, readAt: null, unreadable: 0 }], ["with a negative count", { through: null, readAt: null, unreadable: -1 }],
+  ["without a time", { readAt: null, unreadable: 0 }], ["as a list", []],
+])("does not read a status with runs %s", async (_, runs) => {
+  expect(await runsDrift(runs)).toMatchObject({ statusAvailable: 0 });
+});

@@ -12,7 +12,7 @@ import type { AgentObserved } from "./plan.js";
 import { workerHostnames } from "./resolve.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS } from "./installer.js";
 import {
-  HISTORY_BUDGET, historyBytes, serviceContent, workerConfigJson,
+  HISTORY_BUDGET, historyBytes, serviceContent, withAccount, workerConfigJson,
   type ServiceConfig, type Tombstone, type VerifierMaterial, type WorkerConfigV1, type WorkerNode,
 } from "./worker-config.js";
 
@@ -666,7 +666,9 @@ class Deployment {
       r.cohort = cohortOf(entry, active);
       this.changes.set(service, { entry, previous: active?.generation ?? null, rollout: r, proofs: new Map() });
     }
-    return { config: { v: 1, services: services.sort(byService), tombstones: [...tombstones.values()].sort(byService) },
+    // A pass that names only other services (a removal, a retirement) says no account: the serving one stays.
+    return { config: withAccount({ v: 1, services: services.sort(byService), tombstones: [...tombstones.values()].sort(byService) },
+      this.desired.account ?? config.account),
       verifiers: keys.sort((a, b) => byService(a, b) || compare(a.node, b.node)) };
   }
 
@@ -700,7 +702,7 @@ class Deployment {
     }
     // Cleanup is independently retryable. Keep the tombstones for high-water reads on re-add.
     const { config, verifiers } = this.current;
-    await this.publish({ config: { ...config, services: config.services.filter((s) => !removed.has(s.service)) },
+    await this.publish({ config: withAccount({ ...config, services: config.services.filter((s) => !removed.has(s.service)) }, config.account),
       verifiers: verifiers.filter((k) => !removed.has(k.service)) });
     this.deps.log?.("worker-revoked", { services: removed.size });
   }
