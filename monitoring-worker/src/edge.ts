@@ -276,7 +276,7 @@ function failingShare({ failed, rest, spread }: Tally, min: number, ratio: numbe
 }
 
 /** No failure in these minutes, or none seen and too few possibly unseen ones to matter for the share. */
-function clean({ failed, rest, unseen }: Tally, ratio: number): boolean {
+export function clean({ failed, rest, unseen }: Tally, ratio: number): boolean {
   return !failed && (!unseen || unseen / (rest + unseen) < ratio);
 }
 

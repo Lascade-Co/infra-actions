@@ -1,5 +1,5 @@
 import type { CrashMinute, RunsPayload } from "../../src/monitoring/types.js";
-import { LATEST, partialFailure, type Tally } from "./edge.js";
+import { clean, LATEST, partialFailure, type Tally } from "./edge.js";
 import type { Symptom } from "./signals.js";
 import type { Settings } from "./types.js";
 
@@ -40,11 +40,9 @@ export function judgeCrashes(at: number, payload: RunsPayload, settings: Setting
       ...(shown.unseen ? { estimated: true as const } : {}) } }];
 
   // As for server errors: only minutes since the activation or restore can raise, and until the lookback holds nothing
-  // else, one clean minute is enough to clear. With the newest minute as all there is, "off" without a crash means clean.
+  // else, one clean minute is enough to clear.
   if (end - window * MINUTE < payload.since) {
-    const clean = end - MINUTE >= payload.since && !newest.failed &&
-      partialFailure({ lookback: newest, latest: newest, newest }, limits, false) === "off";
-    return clean ? signal(false, newest, 1) : [];
+    return end - MINUTE >= payload.since && clean(newest, rule.min_ratio) ? signal(false, newest, 1) : [];
   }
   const verdict = partialFailure({ lookback, latest, newest }, limits, ongoing);
   if (!verdict) return [];
