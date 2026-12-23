@@ -31,14 +31,23 @@ export function judgeCrashes(at: number, payload: RunsPayload, settings: Setting
   if (!rule?.enabled || !payload.crashes) return [];
   const { end, minutes } = payload.crashes;
   const window = rule.window_minutes, last = Math.min(LATEST, window);
-  const lookback = tally(minutes, end, window), latest = tally(minutes, end, last);
-  const verdict = partialFailure({ lookback, latest, newest: tally(minutes, end, 1) },
-    { errors: rule.min_errors, ratio: rule.min_ratio }, ongoing);
-  if (!verdict) return [];
-  // A symptom that ends shows the minutes that ended it.
-  const [shown, length] = verdict === "off" && ongoing ? [latest, last] : [lookback, window];
-  return [{ key: "worker_crash", check: "worker_crash", source: "runs", active: verdict === "on", severity: rule.severity, at,
+  const lookback = tally(minutes, end, window), latest = tally(minutes, end, last), newest = tally(minutes, end, 1);
+  const limits = { errors: rule.min_errors, ratio: rule.min_ratio };
+  const signal = (active: boolean, shown: Tally, length: number): Symptom[] => [{ key: "worker_crash", check: "worker_crash",
+    source: "runs", active, severity: rule.severity, at,
     evidence: { worker, crashes: shown.failed, runs: shown.failed + shown.rest, minutes: length,
       // Only sampled minutes leave anything unseen.
       ...(shown.unseen ? { estimated: true as const } : {}) } }];
+
+  // As for server errors: only minutes since the activation or restore can raise, and until the lookback holds nothing
+  // else, one clean minute is enough to clear. With the newest minute as all there is, "off" without a crash means clean.
+  if (end - window * MINUTE < payload.since) {
+    const clean = end - MINUTE >= payload.since && !newest.failed &&
+      partialFailure({ lookback: newest, latest: newest, newest }, limits, false) === "off";
+    return clean ? signal(false, newest, 1) : [];
+  }
+  const verdict = partialFailure({ lookback, latest, newest }, limits, ongoing);
+  if (!verdict) return [];
+  // A symptom that ends shows the minutes that ended it.
+  return verdict === "off" && ongoing ? signal(false, latest, last) : signal(verdict === "on", lookback, window);
 }

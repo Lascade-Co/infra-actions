@@ -14,8 +14,8 @@ const minute = (ago: number, runs: number, crashes = 0, extra: Partial<CrashMinu
 const lookback = (runs: number, crashes: Record<number, number> = {}) =>
   Array.from({ length: 15 }, (_, ago) => minute(ago, runs, crashes[ago] ?? 0));
 
-const judge = (minutes: CrashMinute[] | undefined, ongoing = false, using = settings()) => {
-  const payload: RunsPayload = { since: at - 60 * MINUTE, ...(minutes ? { crashes: { end, minutes } } : {}) };
+const judge = (minutes: CrashMinute[] | undefined, ongoing = false, using = settings(), since = at - 60 * MINUTE) => {
+  const payload: RunsPayload = { since, ...(minutes ? { crashes: { end, minutes } } : {}) };
   return judgeCrashes(at, payload, using, WORKER, ongoing);
 };
 const symptom = (active: boolean, crashes: number, runs: number, minutes = 15, estimated?: true) => [{
@@ -36,6 +36,10 @@ describe("worker_crash", () => {
   it("doesn't raise when the 3 crashes are older than 5 minutes", () => {
     // Nothing ran in the last 5 minutes, so the answer leaves them out.
     expect(judge([minute(5, 4, 1), minute(6, 4, 1), minute(7, 4, 1)])).toStrictEqual(symptom(false, 3, 12));
+  });
+
+  it("doesn't raise when the last 5 minutes are under the limit, though the newest crashed", () => {
+    expect(judge([minute(0, 4, 1), minute(5, 4, 1), minute(6, 4, 1), minute(7, 4, 1)])).toStrictEqual(symptom(false, 4, 16));
   });
 
   it("doesn't raise while the newest minute is clean, however many crashed just before", () => {
@@ -97,5 +101,38 @@ describe("worker_crash", () => {
     const unseen = [minute(0, 40, 0, { interval: 10, variance: { runs: 360, crashes: 0 } })];
     expect(judge(unseen)).toEqual([]);
     expect(judge(unseen, true)).toEqual([]);
+  });
+
+  describe("since the activation or restore", () => {
+    const start = end - 15 * MINUTE;
+    const crashing = lookback(4, { 0: 1, 2: 1, 4: 1 });
+
+    it("raises on a window that starts exactly there", () => {
+      expect(judge(crashing, false, settings(), start)).toStrictEqual(symptom(true, 3, 60));
+    });
+
+    it("raises nothing on a window that starts before it", () => {
+      expect(judge(crashing, false, settings(), start + 1)).toEqual([]);
+      expect(judge(crashing, true, settings(), start + 1)).toEqual([]);
+    });
+
+    it("still clears on a clean newest minute before the window is complete", () => {
+      const minutes = lookback(4, { 1: 3 });
+      expect(judge(minutes, false, settings(), end - MINUTE)).toStrictEqual(symptom(false, 0, 4, 1));
+      expect(judge(minutes, true, settings(), end - MINUTE)).toStrictEqual(symptom(false, 0, 4, 1));
+      // The newest minute itself began before it.
+      expect(judge(minutes, false, settings(), end - MINUTE + 1)).toEqual([]);
+    });
+
+    it("doesn't clear early while crashes may have gone unseen", () => {
+      const unseen = [minute(0, 40, 0, { interval: 10, variance: { runs: 360, crashes: 0 } })];
+      expect(judge(unseen, false, settings(), end - MINUTE)).toEqual([]);
+    });
+
+    it("leaves crashes from before it behind once the full window has passed", () => {
+      // 15 minutes on from the restore: everything that crashed is older than the window.
+      const before = [minute(15, 10, 10), minute(16, 10, 10), minute(0, 100, 1)];
+      expect(judge(before, false, settings(), start)).toStrictEqual(symptom(false, 1, 100));
+    });
   });
 });
