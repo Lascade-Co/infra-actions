@@ -182,6 +182,62 @@
         "window_minutes": {"$ref": "#/definitions/minutes", "description": "Minutes in which to count failure starts."}
       }
     },
+    "scheduledJobCheckOverride": {
+      "description": "Partial failed or missed runs of a Worker's scheduled job.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "failures": {"description": "Failed or missed runs in a row required. Leave out for 2 on a job that runs more often than hourly, otherwise 1.", "type": "integer", "minimum": 1, "maximum": 10}
+      }
+    },
+    "scheduledJobCheck": {
+      "description": "Failed or missed runs of a Worker's scheduled job.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "failures": {"description": "Failed or missed runs in a row required. Leave out for 2 on a job that runs more often than hourly, otherwise 1.", "type": "integer", "minimum": 1, "maximum": 10}
+      }
+    },
+    "crashCheckOverride": {
+      "description": "Partial increased Worker crashes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Lookback window in minutes."},
+        "min_ratio": {
+          "description": "Minimum crashed fraction of runs, greater than zero and at most one.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "min_errors": {"description": "Minimum crashes within the window.", "type": "integer", "minimum": 1, "maximum": 1000000}
+      }
+    },
+    "crashCheck": {
+      "description": "Increased Worker crashes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "severity", "window_minutes", "min_ratio", "min_errors"],
+      "properties": {
+        "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
+        "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
+        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Lookback window in minutes."},
+        "min_ratio": {
+          "description": "Minimum crashed fraction of runs, greater than zero and at most one.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "min_errors": {"description": "Minimum crashes within the window.", "type": "integer", "minimum": 1, "maximum": 1000000}
+      }
+    },
     "checks": {
       "description": "Complete settings of each configured check.",
       "type": "object",
@@ -195,7 +251,10 @@
         "restart_loop": {"$ref": "#/definitions/restartLoopCheck", "description": "Repeated failed tasks."},
         "memory_high": {"$ref": "#/definitions/basicCheck", "description": "High memory on the host or an approved workload."},
         "agent_silent": {"$ref": "#/definitions/agentSilentCheck", "description": "Missing heartbeat from a confirmed agent."},
-        "flapping": {"$ref": "#/definitions/flappingCheck", "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor."}
+        "flapping": {"$ref": "#/definitions/flappingCheck", "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor."},
+        "scheduled_job": {"$ref": "#/definitions/scheduledJobCheck", "description": "A Worker's scheduled job failing, or not running when its cron schedule says it should."},
+        "worker_crash": {"$ref": "#/definitions/crashCheck", "description": "Increased runs of a Worker that crashed: over the limit within the window."},
+        "schedule_removed": {"$ref": "#/definitions/basicCheck", "description": "A Worker's cron schedule that is gone."}
       }
     },
     "checksOverride": {
@@ -217,7 +276,10 @@
         "restart_loop": {"$ref": "#/definitions/restartLoopCheckOverride", "description": "Repeated failed tasks."},
         "memory_high": {"$ref": "#/definitions/basicCheckOverride", "description": "High memory on the host or an approved workload."},
         "agent_silent": {"$ref": "#/definitions/agentSilentCheckOverride", "description": "Missing heartbeat from a confirmed agent."},
-        "flapping": {"$ref": "#/definitions/flappingCheckOverride", "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor."}
+        "flapping": {"$ref": "#/definitions/flappingCheckOverride", "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor."},
+        "scheduled_job": {"$ref": "#/definitions/scheduledJobCheckOverride", "description": "A Worker's scheduled job failing, or not running when its cron schedule says it should."},
+        "worker_crash": {"$ref": "#/definitions/crashCheckOverride", "description": "Increased runs of a Worker that crashed: over the limit within the window."},
+        "schedule_removed": {"$ref": "#/definitions/basicCheckOverride", "description": "A Worker's cron schedule that is gone."}
       }
     },
     "tracesOverride": {
@@ -383,6 +445,26 @@
         },
         "checks": {"$ref": "#/definitions/checksOverride", "description": "Checks to evaluate for the service."},
         "diagnostics": {"$ref": "#/definitions/diagnosticsOverride", "description": "Evidence to collect on the node."},
+        "incident": {"$ref": "#/definitions/incidentOverride", "description": "Grouped incident recovery policy."}
+      },
+      "if": {"type": "string"},
+      "then": {"$ref": "#/definitions/slug"}
+    },
+    "workerBlock": {
+      "description": "Opt a Worker in using a profile name or a map with partial overrides.",
+      "type": ["string", "object"],
+      "additionalProperties": false,
+      "properties": {
+        "profile": {"$ref": "#/definitions/slug", "description": "Reusable monitoring profile."},
+        "mode": {
+          "description": "Whether problems page the owners. Leave out for live. Set shadow to try a Worker out, or to stop its paging.",
+          "enum": ["shadow", "live"],
+          "x-enum-descriptions": {
+            "shadow": "Record what would have happened. No incidents, messages or calls.",
+            "live": "Open incidents and page the owners. The default."
+          }
+        },
+        "checks": {"$ref": "#/definitions/checksOverride", "description": "Checks to evaluate for the Worker."},
         "incident": {"$ref": "#/definitions/incidentOverride", "description": "Grouped incident recovery policy."}
       },
       "if": {"type": "string"},

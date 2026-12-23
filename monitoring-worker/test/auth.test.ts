@@ -15,7 +15,7 @@ it("bounds and authenticates before routing; no arbitrary node/service, internal
     expect((await event(heartbeat(), read)).status).toBe(403);
     const oversize = await event({ ...heartbeat(), extra: "x".repeat(64 * 1024) });
     expect(oversize.status).toBe(413);
-    for (const body of [null, { ...host(), kind: "tick" }, { ...host(), kind: "edge" }, { ...host(), v: 2 },
+    for (const body of [null, { ...host(), kind: "tick" }, { ...host(), kind: "runs" }, { ...host(), kind: "edge" }, { ...host(), v: 2 },
       { ...host(), payload: { ...host().payload, command: "whoami" } }, { ...host(), payload: { ...host().payload, route: "/users/123?x=y" } },
       { ...heartbeat(), payload: { ...heartbeat().payload, features: ["bogus"] } }, host(start - 5 * min - 1), host(start + 6 * min)]) {
       expect((await event(body)).status).toBe(400);
@@ -35,6 +35,29 @@ it("requires distinct verifier scopes and allowlisted settings even in deployed 
     expect((await command("prepare")).status).toBe(503);
     expect(await mf.listDurableObjectIds("Coordinator")).toEqual([]);
   });
+});
+
+it("trusts a Worker service only with its account, one node of its own name and no agent", () => {
+  const name = "mail-engine.worker.internal";
+  const bindings = (change: (t: ReturnType<typeof target>) => void = () => {}, account: string | undefined = "a".repeat(32)) => {
+    const t = target("shadow", 1, name);
+    delete t.nodes[0]!.version;
+    change(t);
+    const b = fixture([t]);
+    return { ...b, MONITORING_CONFIG: JSON.stringify({ ...JSON.parse(b.MONITORING_CONFIG), account }) };
+  };
+  expect(trust(bindings()).account).toBe("a".repeat(32));
+  expect(trust(bindings()).deployments[0]!.service).toBe(name);
+  const refused = [
+    bindings(() => {}, ""), bindings(() => {}, "a".repeat(31)), bindings(() => {}, "A".repeat(32)),
+    bindings((t) => t.nodes.push({ ...t.nodes[0]!, node: "peer.example.test" })),
+    bindings((t) => { t.nodes[0]!.version = "1.2.3"; }),
+  ];
+  const without = bindings();
+  without.MONITORING_CONFIG = JSON.stringify({ ...JSON.parse(without.MONITORING_CONFIG), account: undefined });
+  for (const bad of [without, ...refused]) expect(() => trust(bad)).toThrow(/^invalid deployment$/);
+  // A config without Worker services needs no account, as before.
+  expect(trust(fixture()).account).toBeUndefined();
 });
 
 it("decodes both chunk families, refuses oversized legacy, mixed and missing parts, and hides parser errors", async () => {

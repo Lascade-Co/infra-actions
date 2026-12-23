@@ -8,6 +8,7 @@ import { peopleSetId } from "../core/naming.js";
 import { validate, validateMonitoringSettings } from "../core/schema.js";
 import { parseWhoList } from "../core/values.js";
 import type { MonitoringMode, MonitoringOverrides, MonitoringProfile, Settings } from "./types.js";
+import { MONITORING_WORKER } from "./worker-contract.js";
 
 export const INSTALLER_TOKEN = "infra-monitoring";
 
@@ -17,8 +18,8 @@ export function monitoringWorkerOrigin(account: AccountConfig): string | undefin
   return hostname === undefined ? undefined : `https://${hostname}`;
 }
 
-/** The monitoring Worker's name in Cloudflare. Monitoring manages it, so it may have no Worker file (src/checks/workers.ts). */
-export const MONITORING_WORKER = "monitoring-worker";
+// Declared in the wire contract, which the monitoring Worker imports too.
+export { MONITORING_WORKER };
 
 /**
  * The hostnames the Worker files claim: the operator tokens must never be sent to a name that another

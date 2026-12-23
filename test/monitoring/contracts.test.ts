@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { parse as parseYaml, stringify } from "yaml";
 import { dropletFromData, loadInfraDir, loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
 import { monitoringWorkerOrigin } from "../../src/monitoring/resolve.js";
+import { displayName, workerOf, workerService } from "../../src/monitoring/worker-contract.js";
 import { validate, validateAgentObservation, validateMonitoringSettings } from "../../src/core/schema.js";
 import type { Settings } from "../../src/monitoring/types.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
@@ -37,6 +38,15 @@ async function onDisk<T>(files: InfraFiles, fn: (dir: string) => Promise<T>): Pr
 }
 
 describe("monitoring contracts", () => {
+  it("names a Worker's service after the Worker, and reads the name back", () => {
+    expect(workerService("mail-engine")).toBe("mail-engine.worker.internal");
+    expect(workerOf(workerService("mail-engine"))).toBe("mail-engine");
+    expect(workerOf("shop.example.com")).toBeUndefined();
+    expect(workerOf("a.b.worker.internal")).toBeUndefined();
+    expect(displayName(workerService("mail-engine"))).toBe("mail-engine");
+    expect(displayName("shop.example.com")).toBe("shop.example.com");
+  });
+
   it("loads_closed_contracts", async () => {
     const files = await exampleWith({
       [PROFILE]: profileText,
