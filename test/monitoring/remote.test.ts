@@ -411,7 +411,9 @@ test("only a VerifiedBinary for exactly the reviewed release is transferred", as
   // A staging (download or attestation) failure is unverified, never a transfer.
   const failing: WithVerifiedAgent = async () => { throw new Error(`attestation failed ${accessClientSecret}`); };
   const third = fakeRunner(script(out(state(old), "IAR-RESULT ok")));
-  const result = await remote(third.runner, { withVerifiedAgent: failing }).run(node, "upgrade", release);
+  const traced: string[] = [];
+  const result = await remote(third.runner, { withVerifiedAgent: failing, trace: (line) => traced.push(line) }).run(node, "upgrade", release);
+  expect(traced).toEqual([expect.stringMatching(new RegExp(`^agent download for ${node}: `))]);
   expect(result).toEqual({ ok: false, code: "unverified" });
   expect(await leftovers()).toEqual([]);
 });

@@ -194,6 +194,8 @@ jobs:
           MONITORING_OPERATOR_TOKEN: ${{ secrets.MONITORING_OPERATOR_TOKEN }}
           MONITORING_OPERATOR_READ_TOKEN: ${{ secrets.MONITORING_OPERATOR_READ_TOKEN }}
           MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
+          # This job's own token (contents: read), to read the public agent release without the anonymous rate limit.
+          AGENT_DOWNLOAD_TOKEN: ${{ github.token }}
         run: |
           base=()
           if [ "$HAS_BASE" = true ]; then base=(--base "$RUNNER_TEMP/infra-base"); fi
