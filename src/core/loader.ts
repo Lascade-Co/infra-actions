@@ -8,9 +8,9 @@
 //   - YAML: one document per file, no duplicate keys;
 //   - the JSON Schema of each file kind;
 //   - rules inside one file the schema can't express: file name == name, ports, CIDRs,
-//     who-list entries (ssh, web.access, owners, allow.tunnel), allow.tunnel route only with a service token, health (port; not with web), web.access paths (the root "/" is required; no duplicates once
+//     who-list entries (ssh, web.access, owners, allow.tunnel), allow.tunnel route only with a service token, web.access paths (the root "/" is required; no duplicates once
 //     lowercased and stripped of a trailing slash; no "*", "%" or "//"), reserved ssh-/vpc-
-//     prefixes, monitor hostnames, a profile's user_data file.
+//     prefixes, a profile's user_data file.
 //
 // What it does NOT check (cross-file and account-dependent rules belong to src/checks):
 // profile names exist, references to other droplets, group and service-token names, email
@@ -31,9 +31,7 @@ import type {
   DropletEntry,
   DropletFile,
   EnvName,
-  HealthSpec,
   InfraConfig,
-  MonitorSpec,
   Profile,
   ProfileFile,
   WebSpec,
@@ -465,10 +463,9 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
 
 // ---------- account ----------
 
-type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "external_people" | "oneuptime"> & {
+type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "external_people"> & {
   groups?: Record<string, string[]>;
   external_people?: string[];
-  oneuptime?: Omit<NonNullable<AccountConfig["oneuptime"]>, "probes"> & { probes?: Record<string, string> };
   cloudflare: Omit<AccountConfig["cloudflare"], "guards"> & { guards?: Partial<AccountConfig["cloudflare"]["guards"]> };
   github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string; snapshot_branch?: string };
   ssh_config: { title: string; user?: string };
@@ -488,10 +485,8 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
   const snapshot_branch = raw.github.snapshot_branch ?? DEFAULT_SNAPSHOT_BRANCH;
   const snapshotProblem = snapshotBranchProblem(snapshot_branch, ssh_config_branch);
   if (snapshotProblem) ctx.err(["github", "snapshot_branch"], snapshotProblem, "snapshot-branch");
-  const { oneuptime, ...rest } = raw;
   return {
-    ...rest,
-    ...(oneuptime ? { oneuptime: { ...oneuptime, probes: { ...(oneuptime.probes ?? {}) } } } : {}),
+    ...raw,
     cloudflare: {
       ...cf,
       zones: [...cf.zones].sort(),
@@ -531,7 +526,6 @@ interface RawDroplet {
   frozen?: boolean;
   ssh: string[];
   owners?: string[];
-  health?: { http?: string; tcp?: number };
   web?: {
     origin?: string;
     hostnames?: string[];
@@ -539,7 +533,6 @@ interface RawDroplet {
     health_path?: string;
     health_accept_app_404?: boolean;
   };
-  monitors?: Array<{ type?: "http"; hostname: string; path?: string; accept_app_404?: boolean }>;
   monitoring?: MonitoringInput;
   allow?: {
     droplet?: Array<{ from: string; ports: string[]; note?: string }>;
@@ -642,48 +635,12 @@ function toAllow(raw: RawDroplet["allow"], name: string, ctx: FileCtx): AllowSpe
   return { droplet, tunnel, ip };
 }
 
-/** health: http "<port><path>" or tcp <port> (the schema allows exactly one of them). */
-function toHealth(raw: NonNullable<RawDroplet["health"]>, hasWeb: boolean, ctx: FileCtx): HealthSpec | undefined {
-  if (hasWeb) {
-    ctx.err(
-      ["health"],
-      "health is for droplets without web: a site is monitored on its own name and its hostnames at web.health_path (remove health, or set web.health_path)",
-      "health-with-web",
-    );
-  }
-  if (raw.tcp !== undefined) return { type: "tcp", port: raw.tcp, raw: String(raw.tcp) };
-  const http = raw.http ?? "";
-  const slash = http.indexOf("/");
-  const port = Number(http.slice(0, slash));
-  if (slash < 1 || !Number.isInteger(port) || port < 1 || port > 65535) {
-    ctx.err(["health", "http"], `"${http}": the port must be 1-65535, followed by the path (e.g. 8080/healthz)`);
-    return undefined;
-  }
-  return { type: "http", port, path: http.slice(slash), raw: http };
-}
-
+// `monitors:` is deprecated: the schema still accepts it, and nothing here reads it.
 function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
   const web = raw.web ? toWeb(raw.web, raw.name, ctx) : undefined;
   raw.ssh.forEach((w, i) => value(ctx, ["ssh", i], () => parseWhoEntry(w)));
   // Syntax only; which kinds owners may name (groups and emails) is checked in src/checks.
   raw.owners?.forEach((w, i) => value(ctx, ["owners", i], () => parseWhoEntry(w)));
-  const health = raw.health ? toHealth(raw.health, !!web, ctx) : undefined;
-
-  let monitors: MonitorSpec[] | undefined;
-  if (raw.monitors) {
-    const siteHosts = new Set(web ? [raw.name, ...web.hostnames] : []);
-    monitors = raw.monitors.map((m, i) => {
-      if (!siteHosts.has(m.hostname)) {
-        ctx.err(["monitors", i, "hostname"], web ? `${m.hostname} is not one of this droplet's site hostnames` : "monitors need a web section");
-      }
-      return {
-        type: m.type ?? "http",
-        hostname: m.hostname,
-        ...(m.path !== undefined ? { path: m.path } : {}),
-        ...(m.accept_app_404 !== undefined ? { accept_app_404: m.accept_app_404 } : {}),
-      };
-    });
-  }
 
   return {
     name: raw.name,
@@ -694,9 +651,7 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
     ssh: [...raw.ssh],
     ...(raw.owners ? { owners: [...raw.owners] } : {}),
     ...(web ? { web } : {}),
-    ...(monitors ? { monitors } : {}),
     ...(raw.monitoring !== undefined ? { monitoring: raw.monitoring } : {}),
-    ...(health ? { health } : {}),
     allow: toAllow(raw.allow, raw.name, ctx),
     ...(raw.swarm
       ? { swarm: { cluster: raw.swarm.cluster, role: raw.swarm.role ?? "worker", encrypted_overlay: raw.swarm.encrypted_overlay ?? false } }

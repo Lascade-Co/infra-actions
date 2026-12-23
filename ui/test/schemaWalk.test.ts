@@ -162,9 +162,9 @@ describe("fieldAt", () => {
 });
 
 describe("optionalKeys", () => {
-  it("optionalKeys lists absent properties in order", () => {
+  it("optionalKeys lists absent properties in order, without the deprecated monitors", () => {
     const keys = optionalKeys("droplet", [], ["name", "ssh", "web"]);
-    expect(keys.map((k) => k.key)).toEqual(["description", "profile", "env", "frozen", "owners", "monitors", "health", "allow", "swarm", "firewall", "tunnel", "monitoring"]);
+    expect(keys.map((k) => k.key)).toEqual(["description", "profile", "env", "frozen", "owners", "allow", "swarm", "firewall", "tunnel", "monitoring"]);
     expect(fieldAt("droplet", ["firewall"])).toMatchObject({ kind: "enum", required: false, schema: { enum: ["enforce"] } });
     expect(fieldAt("droplet", ["firewall", "droplet_id"])).toBeUndefined();
     expect(keys.find((k) => k.key === "env")?.description).toMatch(/^Environment/);

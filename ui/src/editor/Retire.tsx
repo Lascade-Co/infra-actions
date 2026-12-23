@@ -1,6 +1,5 @@
 // Retiring a droplet: the tool never deletes one, so this lists what has to happen, in order:
-// the two steps, the other files to change first (one PR each), GitHub's delete link, then the
-// monitors note. The other files come from the tool's own checks run without this file.
+// the two steps, the other files to change first (one PR each), then GitHub's delete link. The other files come from the tool's own checks run without this file.
 import { useMemo } from "preact/hooks";
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
 import type { InfraFiles } from "../../../src/core/loader.js";
@@ -114,8 +113,6 @@ export function Retire({ name, path, files, repo, onBack }: RetireProps) {
           <p class="out-note">The infra repo is not known, so there is no GitHub link.</p>
         )}
       </section>
-
-      <p class="callout info">Its monitors are listed for manual removal after the merge.</p>
     </div>
   );
 }

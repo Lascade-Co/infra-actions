@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accessFor, buildDesired, desiredWeb, pathUnder, resolvePeople, tokenNames, type DesiredWeb } from "../../src/core/desired.js";
+import { buildDesired, pathUnder, resolvePeople, tokenNames } from "../../src/core/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
 import { peopleSetId } from "../../src/core/naming.js";
 import { parseWhoList } from "../../src/core/values.js";
@@ -104,10 +104,6 @@ describe("buildDesired", () => {
     // /healthcheck behind a login is not the public healthcheck: the health path stays "/".
     const c = d.droplets.find((x) => x.name === "c.example.com")!;
     expect(c.web).toMatchObject({ publicHealthcheck: false, healthPath: "/" });
-    expect(b.monitors).toEqual([
-      { type: "http", hostname: "b.example.com", path: "/healthcheck/", acceptApp404: false, role: "origin", title: "b.example.com: origin down" },
-      { type: "http", hostname: "b.example.net", path: "/healthcheck/", acceptApp404: false, role: "brand", title: "b.example.com: b.example.net failed" },
-    ]);
   });
 
   it("keeps an explicit health_path over the /healthcheck/ default", async () => {
@@ -153,18 +149,9 @@ describe("buildDesired", () => {
     });
   });
 
-  it("fills explicit monitors from web and keeps [] as none", async () => {
-    const d = buildDesired(await example(), existing);
-    expect(d.droplets.find((x) => x.name === "tools.example.net")!.monitors).toEqual([
-      { type: "http", hostname: "tools.example.net", path: "/api/health", acceptApp404: true, role: "origin", title: "tools.example.net: origin down" },
-    ]);
-    expect(d.droplets.find((x) => x.name === "db.example.com")!.monitors).toEqual([]);
-    expect(d.droplets.find((x) => x.name === "worker.example.com")!.monitors).toEqual([]);
-  });
-
   it("expands owners into the owner set: groups expanded, lowercased, deduplicated, sorted, with its id", async () => {
     const files = await exampleWith({
-      "droplets/x.example.com.yaml": "name: x.example.com\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\nmonitors: []\n",
+      "droplets/x.example.com.yaml": "name: x.example.com\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\n",
     });
     const d = buildDesired(loadInfraFiles(files).config!, [...existing, observedDroplet("x.example.com", { id: 9 })]);
     const x = d.droplets.find((y) => y.name === "x.example.com")!;
@@ -181,30 +168,6 @@ describe("buildDesired", () => {
     const db = d.droplets.find((y) => y.name === "db.example.com")!;
     expect(db.ownerEmails).toEqual([]);
     expect(db.ownerSetId).toBeUndefined();
-  });
-
-  it("gives a droplet with health one monitor on its private IP, through its region's probe", async () => {
-    const d = buildDesired(await example(), existing);
-    const worker = d.droplets.find((x) => x.name === "worker.example.com")!;
-    expect(worker.monitors).toEqual([]);
-    expect(worker.healthMonitor).toEqual({
-      type: "http",
-      port: 8080,
-      path: "/healthz",
-      region: "nyc1",
-      probeId: "00000000-0000-4000-8000-000000000204",
-      privateIpv4: "10.0.0.13",
-    });
-    expect(d.droplets.find((x) => x.name === "shop.example.com")!.healthMonitor).toBeUndefined();
-
-    // tcp, a region with no probe, and a droplet still to be created (no IP yet).
-    const files = await exampleWith({
-      "droplets/x.example.com.yaml": "name: x.example.com\nssh: [admins]\nowners: [admins]\nhealth: { tcp: 5432 }\n",
-      "droplets/y.example.com.yaml": "name: y.example.com\nprofile: ubuntu-4\nenv: staging\nssh: [admins]\nowners: [admins]\nhealth: { tcp: 22 }\n",
-    });
-    const d2 = buildDesired(loadInfraFiles(files).config!, [...existing, observedDroplet("x.example.com", { id: 9, region: "blr1", privateIpv4: "10.0.0.19" })]);
-    expect(d2.droplets.find((x) => x.name === "x.example.com")!.healthMonitor).toEqual({ type: "tcp", port: 5432, region: "blr1", privateIpv4: "10.0.0.19" });
-    expect(d2.droplets.find((x) => x.name === "y.example.com")!.healthMonitor).toEqual({ type: "tcp", port: 22, region: "blr1" });
   });
 
   it("reports a file with no droplet and no profile, and duplicate droplet names", async () => {
@@ -248,85 +211,5 @@ describe("who-list helpers", () => {
     expect(pathUnder("/administrator", "/admin")).toBe(false);
     expect(pathUnder("/anything", "")).toBe(true);
     expect(pathUnder("", "/admin")).toBe(false);
-  });
-});
-
-describe("accessFor", () => {
-  /** A web section from a droplet file body (after name and ssh). */
-  const webOf = async (body: string): Promise<DesiredWeb> => {
-    const files = await exampleWith({ "droplets/x.example.com.yaml": `name: x.example.com\nssh: [admins]\nweb:\n${body}` });
-    const r = loadInfraFiles(files);
-    expect(r.diagnostics).toEqual([]);
-    return desiredWeb(r.config!.droplets.find((d) => d.file.name === "x.example.com")!.file)!;
-  };
-  const pathOf = (r: ReturnType<typeof accessFor>): string => (r === "404" ? "404" : r.path);
-
-  const open = () =>
-    webOf(
-      [
-        "  hostnames: [x.example.net]",
-        "  access:",
-        "    /: [everyone]",
-        "    /admin: [staff]",
-        "    /admin/hook: [everyone]",
-        "    /api: [token:uptime]",
-        "    /api/public: [everyone]",
-        "    /ops: [staff, token:etl]",
-        "    /healthcheck/: [everyone]",
-        "",
-      ].join("\n"),
-    );
-
-  it("covers a path and everything under it, segment by segment", async () => {
-    const w = await open();
-    expect(pathOf(accessFor(w, "/admin", true))).toBe("/admin");
-    expect(pathOf(accessFor(w, "/admin/", true))).toBe("/admin");
-    expect(pathOf(accessFor(w, "/admin/users/1", true))).toBe("/admin");
-    expect(pathOf(accessFor(w, "/administrator", true))).toBe("/");
-    expect(pathOf(accessFor(w, "/", true))).toBe("/");
-    expect(pathOf(accessFor(w, "/shop/cart", true))).toBe("/");
-  });
-
-  it("compares without case and ignores the query string", async () => {
-    const w = await open();
-    expect(pathOf(accessFor(w, "/ADMIN/Users", true))).toBe("/admin");
-    expect(pathOf(accessFor(w, "/admin?next=/x", true))).toBe("/admin");
-    expect(pathOf(accessFor(w, "/administrator?x=/admin", true))).toBe("/");
-  });
-
-  it("picks the most specific path", async () => {
-    const w = await open();
-    expect(pathOf(accessFor(w, "/api/x", true))).toBe("/api");
-    expect(pathOf(accessFor(w, "/api/public/x", true))).toBe("/api/public");
-    expect(pathOf(accessFor(w, "/admin/hook/1", true))).toBe("/admin/hook");
-    expect(accessFor(w, "/api/x", true)).toMatchObject({ who: [{ kind: "token", name: "uptime" }], needsLogin: false });
-  });
-
-  it('answers "404" on an extra hostname of an open site for a path that needs a login', async () => {
-    const w = await open();
-    expect(accessFor(w, "/admin/users", false)).toBe("404");
-    expect(accessFor(w, "/ops", false)).toBe("404"); // a login among tokens still needs the login page
-    expect(pathOf(accessFor(w, "/", false))).toBe("/");
-    expect(pathOf(accessFor(w, "/api/x", false))).toBe("/api"); // tokens only: no login page
-    expect(pathOf(accessFor(w, "/api/public", false))).toBe("/api/public");
-    // The tunnel's 404 rule for /admin covers everything under it, an open path included
-    // (src/checks warns about it: web-access-under-404); on the droplet's own name Access applies.
-    expect(accessFor(w, "/admin/hook", false)).toBe("404");
-    expect(pathOf(accessFor(w, "/admin/hook", true))).toBe("/admin/hook");
-  });
-
-  it("counts /healthcheck/ open to everyone only on the droplet's own name", async () => {
-    const w = await open();
-    expect(pathOf(accessFor(w, "/healthcheck/", true))).toBe("/healthcheck/");
-    expect(pathOf(accessFor(w, "/healthcheck", true))).toBe("/healthcheck/");
-    expect(pathOf(accessFor(w, "/healthcheck/", false))).toBe("/"); // falls back to its parent
-  });
-
-  it("on a site behind a login, gives extra hostnames the parent rule (never 404)", async () => {
-    const w = await webOf("  hostnames: [x.example.net]\n  access:\n    /: [staff]\n    /admin: [admins]\n    /healthcheck/: [everyone]\n");
-    expect(w.rootOpen).toBe(false);
-    expect(accessFor(w, "/healthcheck/", false)).toMatchObject({ path: "/", who: [{ kind: "staff" }] });
-    expect(pathOf(accessFor(w, "/healthcheck/", true))).toBe("/healthcheck/");
-    expect(pathOf(accessFor(w, "/admin/x", false))).toBe("/admin");
   });
 });

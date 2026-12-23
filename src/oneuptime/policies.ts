@@ -1,7 +1,7 @@
-// Legacy monitors and Critical share one policy per owner set (decisions 27, 30).
-// Opted-in services also need non-repeating Major and Minor policies, with distinct
-// ownership markers. Only owned policies, rules and rule users are reconciled;
-// unused policies are reported, never deleted. Wire shapes live in ./api-people.ts.
+// Each owner set of an opted-in service has three policies: Critical, which repeats
+// (decisions 27, 30), and non-repeating Major and Minor, with distinct ownership markers.
+// Only owned policies, rules and rule users are reconciled; unused policies are reported,
+// never deleted. Wire shapes live in ./api-people.ts.
 
 import { DNS_COMMENT_MARKER } from "../core/constants.js";
 import type { DesiredState } from "../core/desired.js";
@@ -62,7 +62,7 @@ export function policyDescription(setId: string, owners: readonly string[], with
 // ---------- ownership ----------
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** The marker as the description's first word ("managed-by:infra-sync2" is not ours), as monitors. */
+/** The marker as the description's first word ("managed-by:infra-sync2" is not ours). */
 const OWNED_RE = new RegExp(`^${escapeRe(DNS_COMMENT_MARKER)}(?::(major|minor))?(?:\\s+(\\S+))?(?:\\s|$)`);
 const SET_ID_RE = /^[0-9a-f]{12}$/;
 const NAME_RE = /^infra-sync: owners ([0-9a-f]{12})$/;
@@ -82,7 +82,7 @@ export function ownedSetId(description: string | undefined, name: string): strin
 // ---------- observe ----------
 
 export interface OwnedPolicy extends PolicyRow {
-  /** Managed key (legacy set id or a severity variant); "" when none. */
+  /** Managed key (the set id for Critical, or its Major/Minor variant); "" when none. */
   setId: string;
   rules: RuleRow[];
   ruleUsers: RuleUserRow[];
@@ -127,14 +127,14 @@ export function readPolicies(policies: Record<string, unknown>[], rules: Record<
   return { owned, foreignCount };
 }
 
-// ---------- refs (for monitors) ----------
+// ---------- refs ----------
 
 export interface MutableOneUptimeRefs extends OneUptimeRefs {
   /** Records a policy apply just created (applyPolicies calls it). */
   recordPolicy(key: string, policyId: string): void;
 }
 
-/** Legacy monitors keep the first owned policy (by id); coordinator routes reject duplicates. */
+/** policyIdForSet answers the first owned policy (by id); monitoringIds rejects duplicates. */
 export function buildRefs(
   members: MembersObserved, policies: PoliciesObserved,
   severities: readonly NamedSeverity[] = [], alertSeverities: readonly NamedSeverity[] = [],
@@ -223,11 +223,9 @@ export function wantedSets(desired: DesiredState): Map<string, SetWant> {
   const out = new Map<string, SetWant>();
   for (const d of desired.droplets) {
     if (!isMonitored(d) || !d.ownerSetId) continue;
-    const root = d.monitoring?.service === d.name ? d.monitoring : undefined;
-    const setId = root?.ownerSetId ?? d.ownerSetId;
+    const setId = d.monitoring!.ownerSetId;
     const keys = policyKeys(setId);
-    const levels: Severity[] = root ? ["critical", "major", "minor"] : ["critical"];
-    for (const severity of levels) {
+    for (const severity of ["critical", "major", "minor"] as const) {
       const key = keys[severity];
       const s = out.get(key);
       if (s) s.droplets.push(d.name);
@@ -282,7 +280,7 @@ function idsFor(after: PolicyView, users: ReadonlyMap<string, string>, current?:
 }
 
 /**
- * Pure: one policy per managed key (legacy/Critical, Major and Minor). Creates and updates
+ * Pure: one policy per managed key (Critical, Major and Minor of each owner set). Creates and updates
  * owned policies; reports owned policies no droplet needs, owned duplicates and owned policies
  * whose rules were renumbered by hand. Foreign policies never appear. Owners and admins who are
  * no project member yet are left out of the rules (warning); a later apply adds them. Nothing is
@@ -368,10 +366,10 @@ export function planPolicies(desired: DesiredState, observed: PoliciesObserved, 
       report(
         p,
         !setId
-          ? `owned (marker in its description) but carries no owner set id; delete it by hand once no monitor pages it`
+          ? `owned (marker in its description) but carries no owner set id; delete it by hand once nothing pages it`
           : wanted
-            ? `another owned policy already pages this owner set; delete this duplicate by hand once no monitor pages it`
-            : `no monitored droplet has this owner set any more; delete it by hand once no monitor pages it (the tool never deletes policies)`,
+            ? `another owned policy already pages this owner set; delete this duplicate by hand once nothing pages it`
+            : `no monitored service has this owner set any more; delete it by hand once nothing pages it (the tool never deletes policies)`,
       );
     }
   }
@@ -451,7 +449,7 @@ async function reconcile(client: ApiClient, op: PlanOp): Promise<string> {
 /**
  * Creates and updates owned policies in plan order; never deletes a policy. Nothing is written in
  * `mode: observe`. Stops at the first failure (the policies after it are skipped). A created
- * policy is recorded in `refs`, so the monitors planned after it can page it.
+ * policy is recorded in `refs` when given.
  */
 export async function applyPolicies(ctx: RunContext, ops: PlanOp[], opts: { refs?: MutableOneUptimeRefs; client?: ApiClient } = {}): Promise<ApplyResult> {
   const result: ApplyResult = { module: MODULE, applied: [], failed: [], skipped: [] };

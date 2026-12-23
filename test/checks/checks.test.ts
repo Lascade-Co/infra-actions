@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkChange, checkConfig as checkConfigAll, checkDesired } from "../../src/checks/index.js";
+import { checkChange, checkConfig, checkDesired } from "../../src/checks/index.js";
 import { buildDesired } from "../../src/core/desired.js";
 import type { Diagnostic } from "../../src/core/diagnostics.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
@@ -12,11 +12,6 @@ async function config(changes: Record<string, string | null> = {}): Promise<Infr
   if (!r.config) throw new Error(`fixture does not load: ${JSON.stringify(r.diagnostics)}`);
   return r.config;
 }
-
-// Owners and monitored paths (decisions 26, 29) are tested in monitors.test.ts. The example has a
-// oneuptime section, so every site these fixtures add without owners would add an error here.
-const MONITORING = new Set(["owners-missing", "monitor-health-weak"]);
-const checkConfig = (c: InfraConfig): Diagnostic[] => checkConfigAll(c).filter((d) => !MONITORING.has(d.code));
 
 const f = (name: string) => `droplets/${name}.yaml`;
 const codes = (ds: Diagnostic[]) => ds.map((d) => d.code);
@@ -32,7 +27,7 @@ const EXISTING: ObservedDroplet[] = [
 
 describe("checkConfig", () => {
   it("passes the example checkout", async () => {
-    expect(checkConfigAll(await config())).toEqual([]);
+    expect(checkConfig(await config())).toEqual([]);
   });
 
   it("reports a name outside the account zones and flattened-name collisions", async () => {
@@ -257,7 +252,8 @@ describe("checkChange", () => {
     const ds = checkChange(base, head, buildDesired(head, EXISTING.filter((d) => d.name !== "tools.example.net")));
     expect(pick(ds)).toEqual([{ level: "warning", code: "droplet-file-removed", file: f("tools.example.net"), path: undefined, droplet: "tools.example.net" }]);
     expect(ds[0]!.message).toContain("SSH route, private name, site");
-    expect(ds[0]!.message).toContain("OneUptime monitors the tool owns");
+    expect(ds[0]!.message).toContain("Access apps), and its ssh config entry");
+    expect(ds[0]!.message).not.toMatch(/monitor/i);
     expect(ds[0]!.message).not.toContain("by hand");
   });
 
@@ -345,7 +341,7 @@ describe("SSH access (decision 18)", () => {
   });
 
   it("rejects droplet: in owners (owners are people)", async () => {
-    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": "name: app.example.com\nssh: [admins]\nowners: [admins, droplet:shop.example.com]\nmonitors: []\n" }));
+    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": "name: app.example.com\nssh: [admins]\nowners: [admins, droplet:shop.example.com]\n" }));
     expect(pick(ds)).toEqual([{ level: "error", code: "owners-not-person", file: f("app.example.com"), path: "owners[1]", droplet: "app.example.com" }]);
     expect(ds[0]!.message).toContain("droplet:shop.example.com can't own a droplet");
     expect(ds[0]!.message).toContain("token:, ip: or droplet:");

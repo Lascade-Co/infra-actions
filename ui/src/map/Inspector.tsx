@@ -8,7 +8,6 @@ import type { UiData } from "../data";
 import { MonitoringDetails } from "../Monitoring";
 import type { MonitoringView } from "../model/monitoring";
 import {
-  alerts,
   inboundByPort,
   nothingReachesIt,
   outbound,
@@ -59,8 +58,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
   const short = (n: string) => shortName(n, account);
   const files = m.nodes.filter((n) => n.file);
   const nothing = files.filter((n) => nothingReachesIt(m, n.name));
-  const monitored = files.filter((n) => alerts(n.file!, account).checks.length > 0);
-  const noOwners = monitored.filter((n) => !n.file!.owners);
+  const monitored = files.filter((n) => n.file!.monitoring !== undefined);
   const noEnv = files.filter((n) => !n.file!.env);
   const noFile = m.nodes.filter((n) => !n.file);
   const webCount = m.webEdges.filter((e) => e.from !== e.to).length;
@@ -115,11 +113,11 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
               <span>droplet callers via Cloudflare</span>
             </div>
           )}
-          <div class="stat w">
+          <div class="stat">
             <b>
-              {noOwners.length}/{monitored.length}
+              {monitored.length}/{files.length}
             </b>
-            <span>monitored, no one alerted</span>
+            <span>opted in to monitoring</span>
           </div>
           <div class="stat w">
             <b>{noEnv.length}</b>
@@ -139,14 +137,6 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
           <p class="desc">{NOTE}</p>
           {list(nothing, envNote)}
         </div>
-        {noOwners.length > 0 && (
-          <div class="sec">
-            <h3>
-              Monitored, no owners <em>{noOwners.length}</em>
-            </h3>
-            {list(noOwners, envNote)}
-          </div>
-        )}
         {noEnv.length > 0 && (
           <div class="sec">
             <h3>
@@ -164,7 +154,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
   );
 }
 
-const KIND: Record<Caller["kind"], string> = { droplet: "DO", ip: "IP", tunnel: "TN", site: "WEB", ssh: "SSH", swarm: "SW", health: "MON" };
+const KIND: Record<Caller["kind"], string> = { droplet: "DO", ip: "IP", tunnel: "TN", site: "WEB", ssh: "SSH", swarm: "SW" };
 
 function Who({ list, account }: { list: string[]; account: AccountConfig }) {
   return (
@@ -339,7 +329,6 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
   const inbound = inboundByPort(m, node.name);
   const callers = port ? inbound.find(([q]) => q === port)?.[1] : undefined;
   const web = desiredWeb(file);
-  const health = alerts(file, account);
 
   const callerRow = (c: Caller, i: number) => (
     <li key={i}>
@@ -379,7 +368,7 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
     <>
       {nothingReachesIt(m, node.name) && (
         <div class="callout">
-          <b>Nothing reaches it.</b> No site, no health probe, not in a swarm, no inbound rule, and no other droplet or site lists it as a caller. Only SSH reaches it. {NOTE}
+          <b>Nothing reaches it.</b> No site, not in a swarm, no inbound rule, and no other droplet or site lists it as a caller. Only SSH reaches it. {NOTE}
         </div>
       )}
       <div class="sec">
@@ -444,42 +433,12 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
         <Who list={file.ssh} account={account} />
       </div>
       <div class="sec">
-        <h3>Health &amp; alerts</h3>
-        {p.monitoring && <MonitoringDetails view={p.monitoring} />}
-        {health.checks.length ? (
-          <>
-            <dl class="kv">
-              <dt>{p.monitoring ? "legacy checks" : "checks"}</dt>
-              <dd>
-                {health.checks.map((c) => (
-                  <div key={c} class="mono">
-                    {c}
-                  </div>
-                ))}
-              </dd>
-              <dt>{p.monitoring ? "legacy alerts" : "alerts"}</dt>
-              <dd>{health.owners ? <Who list={health.owners} account={account} /> : <span style="color:var(--warn)">nobody: owners not set</span>}</dd>
-            </dl>
-            {!health.owners && (
-              <div class="callout">
-                <b>Owners missing.</b> This droplet has a monitor, so it needs <span class="mono">owners</span> for someone to be alerted. Add a
-                group or email.
-              </div>
-            )}
-          </>
-        ) : p.monitoring ? (
-          <p class="desc">No legacy monitor.</p>
+        <h3>Monitoring</h3>
+        {p.monitoring ? (
+          <MonitoringDetails view={p.monitoring} />
         ) : (
           <p class="desc">
-            {file.web ? (
-              <>
-                Monitors turned off (<span class="mono">monitors: []</span>).
-              </>
-            ) : (
-              <>
-                No site and no <span class="mono">health:</span>, so no monitor.
-              </>
-            )}
+            Not monitored: no <span class="mono">monitoring:</span>.
           </p>
         )}
       </div>

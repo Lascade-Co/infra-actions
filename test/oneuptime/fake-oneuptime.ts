@@ -1,16 +1,11 @@
-// An in-memory OneUptime for B5's tests: the routes, headers and list format of OneUptime's REST
-// API, and a read-back that re-serialises what was written the way the server does (ObjectIDs as
-// { _type, value }, filter values as strings, ids filled in, extra default fields). Fake data only.
+// An in-memory OneUptime for the tests: the routes, headers and list format of OneUptime's REST
+// API for severities, and the project's monitors, which the tool must never read or write (the
+// tests check `calls`). People and policies: fake-policies-members.ts. Fake data only.
 
 import type { FetchFn } from "../../src/core/http.js";
-import { type FakeMonitorRows, withMonitorRows } from "./fake-monitor-rows.js";
 
 export const BASE = "https://status.example.com";
 export const PROJECT_ID = "00000000-0000-4000-8000-000000000201";
-export const POLICY_ID = "00000000-0000-4000-8000-000000000202";
-export const STATUS_OPERATIONAL = "00000000-0000-4000-8000-000000000301";
-export const STATUS_DEGRADED = "00000000-0000-4000-8000-000000000302";
-export const STATUS_OFFLINE = "00000000-0000-4000-8000-000000000303";
 export const SEVERITY_CRITICAL = "00000000-0000-4000-8000-000000000401";
 export const SEVERITY_MINOR = "00000000-0000-4000-8000-000000000402";
 
@@ -34,73 +29,17 @@ export interface FakeOneUptime {
   fetch: FetchFn;
   calls: Call[];
   monitors: Row[];
-  statuses: Row[];
   severities: Row[];
   alertSeverities: Row[];
-  policies: Row[];
-  /** Status to answer for a path (e.g. 403 on the on-call policy list). */
+  /** Status to answer for a path (e.g. 403 on a severity list). */
   failures: Map<string, number>;
 }
 
-let counter = 0;
-const newId = () => `00000000-0000-4000-9000-${String(++counter).padStart(12, "0")}`;
-
-const oid = (v: unknown) => (typeof v === "string" ? { _type: "ObjectID", value: v } : v);
-
-/** What OneUptime stores and returns for a written monitor (roughly MonitorSteps.fromJSON + toJSON). */
-export function reserialise(data: Row): Row {
-  const steps = data["monitorSteps"] as { value: { monitorStepsInstanceArray: Array<{ value: Row }>; defaultMonitorStatusId?: string } } | undefined;
-  if (!steps) return { ...data };
-  return {
-    ...data,
-    monitorSteps: {
-      _type: "MonitorSteps",
-      value: {
-        defaultMonitorStatusId: steps.value.defaultMonitorStatusId,
-        monitorStepsInstanceArray: steps.value.monitorStepsInstanceArray.map((s) => {
-          const crit = (s.value["monitorCriteria"] as { value: { monitorCriteriaInstanceArray: Array<{ value: Row }> } }).value.monitorCriteriaInstanceArray;
-          return {
-            _type: "MonitorStep",
-            value: {
-              ...s.value,
-              requestHeaders: undefined,
-              monitorCriteria: {
-                _type: "MonitorCriteria",
-                value: {
-                  monitorCriteriaInstanceArray: crit.map((c) => ({
-                    _type: "MonitorCriteriaInstance",
-                    value: {
-                      ...c.value,
-                      id: (c.value["id"] as string) || newId(),
-                      isEnabled: true,
-                      filters: (c.value["filters"] as Row[]).map((f) => ({ ...f, ...(f["value"] !== undefined ? { value: String(f["value"]) } : {}) })),
-                      incidents: (c.value["incidents"] as Row[]).map((i) => ({
-                        ...i,
-                        incidentSeverityId: oid(i["incidentSeverityId"]),
-                        onCallPolicyIds: ((i["onCallPolicyIds"] as unknown[]) ?? []).map(oid),
-                      })),
-                    },
-                  })),
-                },
-              },
-            },
-          };
-        }),
-      },
-    },
-  };
-}
-
-export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
+export function fakeOneUptime(): FakeOneUptime {
   const state: FakeOneUptime = {
     fetch: undefined as unknown as FetchFn,
     calls: [],
     monitors: [],
-    statuses: [
-      { _id: STATUS_DEGRADED, name: "Degraded", isOperationalState: false, isOfflineState: false, priority: 2 },
-      { _id: STATUS_OFFLINE, name: "Offline", isOperationalState: false, isOfflineState: true, priority: 3 },
-      { _id: STATUS_OPERATIONAL, name: "Operational", isOperationalState: true, isOfflineState: false, priority: 1 },
-    ],
     severities: [
       { _id: SEVERITY_MINOR, name: "Minor Incident", order: 3 },
       { _id: SEVERITY_CRITICAL, name: "Critical Incident", order: 1 },
@@ -110,7 +49,6 @@ export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
       { _id: { _type: "ObjectID", value: "alert-major" }, name: "mAjOr" },
       { _id: "alert-critical", name: "Critical Alert" },
     ],
-    policies: [{ _id: POLICY_ID, name: "Example on-call" }],
     failures: new Map(),
   };
 
@@ -142,31 +80,9 @@ export function fakeOneUptime(): FakeOneUptime & FakeMonitorRows {
 
     const q = Object.fromEntries(url.searchParams);
     if (method === "POST" && path === "/api/monitor/get-list") return list(state.monitors, q, body?.select);
-    if (method === "POST" && path === "/api/monitor-status/get-list") return list(state.statuses, q, body?.select);
     if (method === "POST" && path === "/api/incident-severity/get-list") return list(state.severities, q, body?.select);
     if (method === "POST" && path === "/api/alert-severity/get-list") return list(state.alertSeverities, q, body?.select);
-    if (method === "POST" && path === "/api/on-call-duty-policy/get-list") return list(state.policies, q, body?.select);
-    if (method === "POST" && path === "/api/monitor") {
-      const row = { _id: newId(), ...reserialise(body.data) };
-      state.monitors.push(row);
-      return json(200, row);
-    }
-    const m = /^\/api\/monitor\/([^/]+)$/.exec(path);
-    if (method === "DELETE" && m) {
-      const i = state.monitors.findIndex((r) => r["_id"] === m[1]);
-      if (i < 0) return json(404, { message: "Monitor not found" });
-      state.monitors.splice(i, 1);
-      return json(200, {});
-    }
-    if (method === "PUT" && m) {
-      const i = state.monitors.findIndex((r) => r["_id"] === m[1]);
-      if (i < 0) return json(404, { message: "Monitor not found" });
-      if ("monitorType" in body.data) return json(400, { message: "monitorType can't be updated" });
-      state.monitors[i] = { ...state.monitors[i], ...reserialise(body.data) };
-      return json(200, {});
-    }
     return json(404, { message: `no route ${method} ${path}` });
   };
-  // Owner-user and probe rows: fake-monitor-rows.ts.
-  return withMonitorRows(state);
+  return state;
 }

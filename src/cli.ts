@@ -8,8 +8,6 @@
 //   infra drift    <infra-dir>              read-only: droplets with no file, hand-made changes
 //   infra export   <out-dir> --worker ... --web-config ...   phase D: the Worker's live state ->
 //                                           account.yaml + droplet files (src/export/run.ts)
-//   infra owners   <infra-dir> [--group <name>] [--out <notes.md>]   F1.2e, one-off: owners: [admins]
-//                                           and monitors: [] where needed (src/export/owners.ts)
 //   infra monitoring-bootstrap <infra-dir> [--dry-run] [--resume]   one-time, by a person on an operator machine,
 //                                           never CI: creates the monitoring Worker, its secrets and
 //                                           the start of Monitoring state (src/monitoring/bootstrap.ts)
@@ -51,7 +49,6 @@ import { runEngine, type EngineOptions } from "./engine.js";
 import { Secrets } from "./core/secrets.js";
 import { renderDetail, renderLogLine, renderSealedLog } from "./output/index.js";
 import { reportPassed } from "./core/report.js";
-import { runOwners } from "./export/owners.js";
 import { runExport } from "./export/run.js";
 import { runBootstrapCli } from "./monitoring/bootstrap.js";
 import { runClearSwitchCli } from "./monitoring/clear-switch-cli.js";
@@ -125,7 +122,6 @@ export interface CliIO {
 /** Returns the exit code: 0 pass, 1 fail, 2 usage. */
 export async function main(argv: readonly string[], io: CliIO): Promise<number> {
   if (argv[0] === "export") return runExport(argv.slice(1), io);
-  if (argv[0] === "owners") return runOwners(argv.slice(1), io);
   if (argv[0] === "monitoring-bootstrap") return runBootstrapCli(argv.slice(1), io);
   if (argv[0] === "monitoring-clear-switch") return runClearSwitchCli(argv.slice(1), io);
   const args = parseArgs(argv);

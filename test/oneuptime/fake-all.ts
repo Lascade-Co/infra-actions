@@ -1,31 +1,26 @@
-// The whole in-memory OneUptime for end-to-end tests: monitors with their owner and probe rows
-// (fake-oneuptime.ts) and members, invites, on-call policies, rules and rule users
-// (fake-policies-members.ts), behind one fetch. People and policy paths go to the second fake
-// (it wins for /on-call-duty-policy/get-list); everything else to the first. Fake data only.
+// The whole in-memory OneUptime for end-to-end tests: severities and monitors (fake-oneuptime.ts)
+// and members, invites, on-call policies, rules and rule users (fake-policies-members.ts), behind
+// one fetch. People and policy paths go to the second fake; everything else to the first. Fake data only.
 
 import { buildDesired } from "../../src/core/desired.js";
 import type { FetchFn } from "../../src/core/http.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
-import { exampleFiles, observedDroplet } from "../helpers.js";
+import { EDGE_PROFILE, exampleFiles, observedDroplet } from "../helpers.js";
 import { fakeOneUptime } from "./fake-oneuptime.js";
 import { fakePeople } from "./fake-policies-members.js";
 
-/** One service, an ownerless linked worker and (by default) no legacy monitors. */
-export async function desiredService(mode: "shadow" | "live" = "shadow", legacy = false) {
+/** One service and an ownerless linked worker. */
+export async function desiredService(mode: "shadow" | "live" = "shadow") {
   const { config, diagnostics } = loadInfraFiles({
     "account.yaml": (await exampleFiles())["account.yaml"]!,
-    "monitoring/web.yaml": `name: web
-checks: { http_unavailable: { enabled: true, severity: critical, duration_minutes: 3 } }
-diagnostics: {}
-incident: { recovery_minutes: 30 }`,
+    "monitoring/web.yaml": EDGE_PROFILE,
     "droplets/shop.example.com.yaml": `name: shop.example.com
 env: prod
 ssh: [admins]
 owners: [shop-team]
 swarm: { cluster: jobs, role: manager }
 web: { access: { '/': [everyone] } }
-monitoring: { profile: web, mode: ${mode} }
-${legacy ? "" : "monitors: []"}`,
+monitoring: { profile: web, mode: ${mode} }`,
     "droplets/worker.example.com.yaml": `name: worker.example.com
 env: prod
 ssh: [admins]
