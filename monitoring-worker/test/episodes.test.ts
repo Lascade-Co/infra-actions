@@ -5,6 +5,7 @@ import { dueTimes, parseCron } from "../src/cron.js";
 import { SETTLE_MINUTES } from "../src/edge.js";
 import { acknowledge, closeOut, dismiss, enroll, initialState, reconcileClosedNote, reduce, retire, sequenceOf, type Effect, type ServiceState } from "../src/episodes.js";
 import { carryRuns } from "../src/runs.js";
+import type { Symptom } from "../src/signals.js";
 import type { ObservationV1, Settings } from "../src/types.js";
 
 const service = "shop.example.test";
@@ -593,9 +594,10 @@ it("a crash and an http_5xx in the same minutes are one incident with one page",
 });
 
 /** A full outage of 10 requests a minute: each fails because its run crashes. `extra`: more minutes with crashes only. */
-const outages = (to: number, down: [from: number, minutes: number][], extra: (m: number) => boolean = () => false) => {
+const outages = (to: number, down: [from: number, minutes: number][], extra: (m: number) => boolean = () => false,
+    crons?: Script["crons"]) => {
   const fails = (m: number) => down.some(([from, n]) => m >= from && m < from + n);
-  const inputs = both(5, to, { crashes: (m) => fails(m) || extra(m) ? 10 : 0 }, (m) => fails(m - 1) ? [0, 10] : [10, 0]);
+  const inputs = both(5, to, { ...(crons ? { crons } : {}), crashes: (m) => fails(m) || extra(m) ? 10 : 0 }, (m) => fails(m - 1) ? [0, 10] : [10, 0]);
   const without = inputs.map((i) => {
     if (i.kind !== "runs") return i;
     const { crashes: _, ...payload } = i.payload;
@@ -624,6 +626,58 @@ it("crashes that go on after the site recovered page", () => {
   const more = pagesOf(crashing.effects).slice(pagesOf(without.effects).length);
   expect(more).toEqual([["10:39", "major", "call"]]);
   expect(crashing.opened()).toHaveLength(1);
+});
+
+it("crashes of an outage don't page again when a person closed its incident before they were known", () => {
+  // Every request of minutes 30 and 31 fails. The site recovers at 10:33, and a person closes at 10:35.
+  const down = (m: number) => m >= 30 && m < 32;
+  const play = (from: number, to: number, crashes: (m: number) => boolean) =>
+    both(from, to, { crashes: (m) => crashes(m) ? 10 : 0 }, (m) => down(m - 1) ? [0, 10] : [10, 0]);
+  for (const [lasting, pages] of [[false, []], [true, [["10:39", "major", "call"]]]] as const) {
+    const crashes = (m: number) => down(m) || lasting && m >= 32;
+    const first = playRuns(play(5, 35, crashes), withSite());
+    expect(first.state).toMatchObject({ recoveredAt: at(33), siteRecoveredAt: at(33) });
+    const closed = dismiss(first.state, { generation: 1, at: at(35.5), confirmed: first.state.sequence }, workerChecks).state;
+    expect(closed).toMatchObject({ lastRecoveryAt: null, siteRecoveredAt: at(33) });
+    // Those that go on after the recovery do page.
+    expect(pagesOf(playRuns(play(36, 60, crashes), closed).effects)).toEqual(pages);
+  }
+});
+
+it("nor when a person closed it during the outage: the muted failure clearing is the recovery", () => {
+  const down = (m: number) => m >= 30 && m < 33;
+  const play = (from: number, to: number) => both(from, to, { crashes: (m) => down(m) ? 10 : 0 }, (m) => down(m - 1) ? [0, 10] : [10, 0]);
+  const first = playRuns(play(5, 34), withSite());
+  const closed = dismiss(first.state, { generation: 1, at: at(34.5), confirmed: first.state.sequence }, workerChecks).state;
+  expect(Object.keys(closed.dismissed)).toEqual(["http_unavailable"]);
+  const r = playRuns(play(35, 60), closed);
+  expect(r.effects).toEqual([]);
+  expect(r.state).toMatchObject({ dismissed: {}, siteRecoveredAt: at(34) });
+});
+
+it("nor when a Minor symptom outlasts the outage", () => {
+  const { crashing, without } = outages(80, [[30, 2]], undefined, (m) => m < 25 ? [FIVE, "0 3 * * *"] : [FIVE]);
+  expect(pagesOf(without.effects)).toEqual([["10:30", "minor", "message"], ["10:32", "major", "call"], ["10:33", "critical", "call"]]);
+  expect(pagesOf(crashing.effects)).toEqual(pagesOf(without.effects));
+});
+
+it("the site's last recovery outlives the incident, a close-out and a retirement; a stored state without it sets no limit", () => {
+  const { crashing: { state } } = outages(80, [[30, 2]]);
+  expect(state).toMatchObject({ peak: null, lastRecoveryAt: null, siteRecoveredAt: at(33) });
+  // A client-error spike says nothing about the site being down.
+  const spike: Symptom = { key: "http_4xx_spike", check: "http_4xx_spike", source: "edge", active: true, severity: "minor", at: at(79),
+    evidence: { hosts: [service], responses: 100, failures: 0, app4xx: 50, minutes: 5, topRoutes: [] } };
+  const spiking: Settings = { ...workerChecks, checks: { ...workerChecks.checks, http_4xx_spike: { enabled: true, severity: "minor" } } };
+  const cleared = playRuns([traffic(79, 10), traffic(80, 10), traffic(81, 10), traffic(82, 10), traffic(83, 10)], { ...state, active: { [spike.key]: spike } }, spiking).state;
+  expect(cleared).toMatchObject({ active: {}, siteRecoveredAt: at(33) });
+
+  const during = playRuns([traffic(81, 0, 10), traffic(82, 0, 10)], state).state;
+  const out = closeOut(during, at(83), workerChecks).state;
+  expect(out).toMatchObject({ peak: "critical", siteRecoveredAt: at(33) });
+  expect(retire(out)).toMatchObject({ peak: null, siteRecoveredAt: at(33) });
+
+  const { siteRecoveredAt: _, ...old } = { ...initialState(engine, "live", true), lastRecoveryAt: at(29) };
+  expect(pagesOf(playRuns(every(5, 24, { crashes: (m) => m >= 15 ? 10 : 0 }), old).effects)).toEqual([["10:21", "major", "call"]]);
 });
 
 it("without hostnames, crashes from before a job recovered still page", () => {

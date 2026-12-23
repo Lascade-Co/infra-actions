@@ -42,6 +42,9 @@ export interface ServiceState extends Sources {
   recoveredAt: number | null;
   /** Unlike the running recovery clock this fence survives a gap or recurrence. */
   lastRecoveryAt: number | null;
+  /** Edge time at which the last serious failure of the site cleared. Unlike the fields of an incident it survives every
+   * closure: a Worker's crashes are known later than that, and older ones belong to that outage. Absent until then. */
+  siteRecoveredAt?: number;
   recoverAfter: number;
   edgeChecks: string[];
   availabilityAfter: number | null;
@@ -456,6 +459,10 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
   }
 }
 
+/** Failing server-side for visitors, also when a person closed the incident. A 4xx spike isn't the site being down. */
+const siteFails = (s: ServiceState) => [...Object.values(s.active), ...Object.values(s.dismissed)]
+  .some((c) => c.source === "edge" && c.check !== "http_4xx_spike");
+
 /** At least one response reached a user, and none of them failed. */
 function answering(input: Extract<ObservationV1, { kind: "edge" }>): boolean {
   const { quality, hosts } = input.payload;
@@ -591,6 +598,8 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   const evidenceAt = input.kind === "edge" ? input.at : s.now;
   update(s, out, settings, signals, pulse?.key, evidenceAt);
   if (pulse) update(s, out, settings, [pulse]);
+  // Before an incident is resolved below, which also drops what never cleared.
+  if (input.kind === "edge" && siteFails(state) && !siteFails(s)) s.siteRecoveredAt = Math.max(s.siteRecoveredAt ?? 0, input.at);
   // Once per episode, also after the recovery: the note is what marks the incident's evidence as partial.
   if (s.peak && s.gap && !s.gapsNoted?.includes(s.gap)) {
     s.gapsNoted = [...s.gapsNoted ?? [], s.gap];
