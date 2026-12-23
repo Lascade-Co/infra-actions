@@ -35,6 +35,30 @@ it("handles short months, leap years and the month's edges", () => {
   expect(next("0 9 LW 7 *", at, 1)).toEqual(["2027-07-30T09:00Z"]); // Saturday the 31st
 });
 
+it("keeps nW and LW on a day that is already a weekday", () => {
+  expect(next("0 9 15W 6 *", at, 2)).toEqual(["2027-06-15T09:00Z", "2028-06-15T09:00Z"]);
+  expect(next("0 9 LW 3 *", at, 2)).toEqual(["2027-03-31T09:00Z", "2028-03-31T09:00Z"]);
+  expect(next("0 9 1W 8 *", at, 1)).toEqual(["2027-08-02T09:00Z"]); // the 1st is a Sunday
+});
+
+it("finds 29 February across 2100, which isn't a leap year", () => {
+  const cron = parseCron("0 0 29 2 *")!;
+  expect(minutes(dueTimes(cron, Date.parse("2096-01-01T00:00Z"), Date.parse("2104-12-31T00:00Z")))).toEqual(["2096-02-29T00:00Z", "2104-02-29T00:00Z"]);
+  // The longest wait there is for two of them: both must be inside the horizon.
+  expect(moreOftenThanHourly(parseCron("0,1 0 29 2 *")!, Date.parse("2096-03-01T00:00Z"))).toBe(true);
+  expect(dueTimes(parseCron("0 0 31 2 *")!, Date.parse(at), Date.parse("2104-12-31T00:00Z"))).toEqual([]);
+});
+
+it("gives nothing for a window that isn't made of finite times", () => {
+  const cron = parseCron("* * * * *")!, t = Date.parse(at);
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    expect(dueTimes(cron, bad, t)).toEqual([]);
+    expect(dueTimes(cron, t, bad)).toEqual([]);
+  }
+  // Never due, so only the window itself can end the search.
+  expect(dueTimes(parseCron("0 0 31 2 *")!, t, Infinity)).toEqual([]);
+});
+
 it("reads weekday names in any case before L and #", () => {
   expect(next("0 9 * * FRI#2", at, 1)).toEqual(["2027-01-08T09:00Z"]);
   expect(next("0 9 * * FriL", at, 1)).toEqual(["2027-01-29T09:00Z"]);
@@ -66,6 +90,8 @@ it.each([
   "0 9 1 * 2", "0 9 */2 * MON", "0 9 L * 6L", "0 9 1-31 * MON", "0 9 */1 * 2",
   // Step from a single value: cron dialects disagree.
   "5/15 * * * *", "0 9 * * MON/2",
+  // A step wider than the field (or the whole-field range) isn't clearly meant.
+  "*/90 * * * *", "*/60 * * * *", "0 */24 * * *", "0 9 */32 * *", "0 9 * */13 *", "0 9 * * */8",
   // Quartz extras, and special forms anywhere but alone in their field.
   "0 9 ? * *", "0 9 * * ?", "0 9 * * L", "0 9 L-3 * *", "0 9 1,L * *", "0 9 1W,15W * *", "0 9 1-5W * *", "0 9 * * 1,6L",
   "0 9 * * MON#1,FRI#1", "0 9 * * 2#0", "0 9 * * 2#6", "0 9 * * #2", "0 9 W * *", "0 9 0W * *", "0 9 32W * *", "0 9 WL * *",

@@ -34,8 +34,8 @@ function field(text: string, min: number, max: number, names: string[] = []): nu
     const from = star ? min : value(first!, min, max, names);
     const to = star ? max : last ? value(last, min, max, names) : from;
     const by = Number(step ?? 1);
-    // A range that wraps around isn't documented.
-    if (from === undefined || to === undefined || from > to || by < 1) return;
+    // A range that wraps around isn't documented, and a step as wide as the field isn't clearly meant.
+    if (from === undefined || to === undefined || from > to || by < 1 || by > max - min) return;
     for (let n = from; n <= to; n += by) found.add(n);
   }
   return [...found].sort((a, b) => a - b);
@@ -94,6 +94,8 @@ export function parseCron(text: string): Cron | undefined {
 /** Due minutes (epoch ms) in (after, through], ascending. At most `limit` (default 2000). */
 export function dueTimes(cron: Cron, after: number, through: number, limit = 2000): number[] {
   const due: number[] = [];
+  // An endless window would never be walked to its end by a schedule that never fires.
+  if (!Number.isFinite(after) || !Number.isFinite(through)) return due;
   // By day, not by minute, so a yearly schedule stays cheap.
   for (let start = Math.floor(after / DAY) * DAY; start <= through && due.length < limit; start += DAY) {
     const at = new Date(start), month = at.getUTCMonth() + 1;
@@ -110,7 +112,8 @@ export function dueTimes(cron: Cron, after: number, through: number, limit = 200
 
 /** The shortest gap among the next 50 due times is under 60 minutes. */
 export function moreOftenThanHourly(cron: Cron, from: number): boolean {
-  // The horizon ends the search for schedules that never fire, such as 31 February.
-  const times = dueTimes(cron, from, from + 50 * 366 * DAY, 50);
+  // The horizon ends the search for schedules that never fire, such as 31 February. Nine years reaches the next
+  // 29 February even across 2100, and two runs under an hour apart show up on the same day.
+  const times = dueTimes(cron, from, from + 9 * 366 * DAY, 50);
   return times.some((time, i) => i > 0 && time - times[i - 1]! < 60 * 60_000);
 }
