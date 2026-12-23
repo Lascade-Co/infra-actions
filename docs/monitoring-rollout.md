@@ -264,7 +264,10 @@ Do not remove `account.monitoring`, or the `infra-monitoring` entry under the Cl
 ones. Remove the opt-ins first and let every removal finish. Otherwise people changes on those SSH apps can be held and
 stale links can be misread.
 
-Traces stay off during the pilot. A node with traces on is held.
+**Traces** need agent 0.2.0 or later; a node with traces on and an older agent is held. Turning them on lets the agent
+accept traces from containers on its own server, on port 4318 of Docker's internal network. It needs no token, and
+nothing outside the server can reach it. The application must also be built on the shared Django image with tracing and
+set `INFRA_AGENT_TRACING=true` and `OTEL_SERVICE_NAME=<service name>`. OneUptime gets failed and slow requests only.
 
 ## Retiring a service from the Worker
 

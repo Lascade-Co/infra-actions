@@ -79,7 +79,12 @@ export function pagingInputs(secrets: Secrets): { missing: string[]; paging?: No
 /** The account file entry naming the Worker's Custom Domain. */
 export const WORKER_ACCOUNT_ENTRY = "account.monitoring.worker";
 export const MALFORMED_CREDENTIALS = "held: Monitoring state is malformed: the node is enrolled but has no valid credential record";
-export const TRACES_HELD = "held: traces are not supported yet (no receiver token): turn diagnostics.traces off for this node";
+export const TRACES_HELD = "held: traces need agent 0.2.0 or later: raise the agent version or turn diagnostics.traces off for this node";
+/** The first agent that accepts traces from containers on its node, without a receiver token. */
+const acceptsTraces = (version: string | undefined) => {
+  const [major = 0, minor = 0] = (version ?? "").split(".").map(Number);
+  return major > 0 || minor >= 2;
+};
 export const MULTIPLE_SERVICES = "held: Monitoring state is malformed: the node is enrolled in more than one service";
 
 /**
@@ -338,7 +343,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       for (const node of found.keys()) if (!(await hasCredentialRecord(s, node))) holds.set(node, MALFORMED_CREDENTIALS);
     }
     for (const d of desired.droplets) {
-      if (d.monitoring?.needsAgent && d.monitoring.settings.diagnostics.traces?.enabled && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
+      const m = d.monitoring;
+      if (m?.needsAgent && m.settings.diagnostics.traces?.enabled && !acceptsTraces(m.version) && !holds.has(d.name)) holds.set(d.name, TRACES_HELD);
     }
     const access = await installerAccessMap(s, [...new Set([...asked, ...found.keys()])], desired, releasingDroplets(desired.droplets, found), holds,
       fresh ? undefined : seams.installerReads?.current());

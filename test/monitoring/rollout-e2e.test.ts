@@ -373,7 +373,7 @@ it("holds every cohort journal after an authenticated no-op follows a sibling sw
       accessClientId: "synthetic-id-not-a-credential", accessClientSecret: "synthetic-secret-not-a-credential",
       enrollment: async () => ({ credentialGeneration: 0, coordinatorOrigin: "https://coordinator.example.test",
         otlpOrigin: "https://otlp.example.test", coordinatorToken: "synthetic-ingest-token-not-a-credential",
-        otlpToken: "synthetic-otlp-token-not-a-credential", receiverToken: "synthetic-receiver-token-not-a-credential" }),
+        otlpToken: "synthetic-otlp-token-not-a-credential" }),
       withVerifiedAgent: async (pin, arch, use) => use(await verify({ repo: AGENT_REPOSITORY,
         tag: `v${pin.version}`, releaseCommit: source, immutable: true, arch, path: binary, bundlePath: bundle }, pin, arch)),
     });
@@ -519,7 +519,7 @@ it("upgrades a committed cohort with fresh credentials whose verifier the Worker
     enrollmentLookups.push([node, credentialGeneration, configHash]);
     const token = tokenOf(node, configHash);
     return { credentialGeneration, coordinatorOrigin: "https://coordinator.example.test", otlpOrigin: "https://otlp.example.test",
-      coordinatorToken: token, otlpToken: `otlp-${token}`, receiverToken: `receiver-${token}` };
+      coordinatorToken: token, otlpToken: `otlp-${token}` };
   };
 
   const folder = await mkdtemp(join(tmpdir(), "rollout-upgrade-e2e-"));
