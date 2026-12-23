@@ -42,6 +42,8 @@ export interface ServiceState extends Sources {
    * that closes after it: earlier minutes covering that outage may still be pending. Absent in old state. */
   settleAfter?: number | null;
   gap: "idle" | "unknown" | null;
+  /** Gap kinds already noted in this episode, so a quiet site's flips don't fill the timeline. Absent in old state. */
+  gapsNoted?: ("idle" | "unknown")[];
   idleSince: number | null;
   ack: Severity | null;
   notifications: { id: string; severity: Severity }[];
@@ -56,7 +58,7 @@ export interface Transition { state: ServiceState; effects: Effect[]; wakeAt: nu
 
 function incident() {
   return { peak: null, active: {}, activeSeverity: null, starts: [], episodeOnset: null, episodeOpen: false, episodePeak: null, flapping: null,
-    recoveredAt: null, lastRecoveryAt: null, recoverAfter: 0, edgeChecks: [], availabilityAfter: null, settleAfter: null, gap: null, idleSince: null, ack: null, notifications: [],
+    recoveredAt: null, lastRecoveryAt: null, recoverAfter: 0, edgeChecks: [], availabilityAfter: null, settleAfter: null, gap: null, gapsNoted: [], idleSince: null, ack: null, notifications: [],
     pending: null, lastLateMinute: null };
 }
 
@@ -334,6 +336,7 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   const beginning = !s.episodeOpen && s.episodeOnset !== onset;
   if (beginning) {
     s.episodePeak = null;
+    s.gapsNoted = [];
     s.episodeOnset = onset;
   }
   // Reopening a deferred episode ages its window without counting a new failure.
@@ -421,8 +424,9 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
   s.activeSeverity = null;
   cancel(s, out);
   const pendingEdge = s.hasWeb && s.settleAfter != null && (s.edge.lastAt ?? -Infinity) <= s.settleAfter;
+  // A gap after the recovery only pauses its clock (see `coverage`).
+  if (remaining.length || pendingEdge) s.recoveredAt = null;
   if (s.gap || remaining.length || pendingEdge) {
-    s.recoveredAt = null;
     if (changes.length) note(s, out, "symptoms", changes);
     return;
   }
@@ -433,6 +437,12 @@ function update(s: ServiceState, out: Effect[], settings: Settings, signals: Sym
     s.recoverAfter = settings.incident.recovery_minutes * MINUTE;
     note(s, out, "recovered", changes);
   }
+}
+
+/** At least one response reached a user, and none of them failed. */
+function answering(input: Extract<ObservationV1, { kind: "edge" }>): boolean {
+  const { quality, hosts } = input.payload;
+  return quality === "complete" && hosts.every((h) => !h.failed) && hosts.some((h) => h.ok + h.app4xx > 0);
 }
 
 function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], previousAt: number | null): void {
@@ -459,8 +469,12 @@ function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], pre
     if (s.availabilityAfter !== null && input.at > s.availabilityAfter && supplied.has("http_unavailable")) s.availabilityAfter = null;
     const missing = input.payload.quality === "unknown" || s.availabilityAfter !== null || s.edgeChecks.some((key) => !supplied.has(key));
     const idle = input.payload.quality === "idle";
-    s.gap = idle ? "idle" : missing ? "unknown" : null;
-    if (previousAt !== input.payload.minute || s.gap) s.recoveredAt = null;
+    // Every symptom already cleared on its own verdict. A minute with too few requests to judge one again
+    // still shows the site answering, so on a quiet site it counts as healthy.
+    const quiet = s.recoveredAt !== null && s.availabilityAfter === null && answering(input);
+    s.gap = idle ? "idle" : missing && !quiet ? "unknown" : null;
+    // Minutes without evidence, skipped ones included, pause the recovery clock: they are neither healthy nor failing.
+    if (s.recoveredAt !== null && previousAt !== null) s.recoveredAt += input.at - previousAt - (s.gap ? 0 : MINUTE);
     if (idle) {
       if (previousAt !== input.payload.minute || s.idleSince === null) s.idleSince = input.payload.minute;
     } else s.idleSince = null;
@@ -469,7 +483,6 @@ function coverage(s: ServiceState, input: ObservationV1, signals: Symptom[], pre
     // If a host signal opened a web incident, wait for the first closed minute.
     if (s.peak && (expiry === null || input.at < expiry)) return;
     s.gap = "unknown";
-    s.recoveredAt = null;
     s.idleSince = null;
   }
   if (s.gap) {
@@ -557,7 +570,11 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   const evidenceAt = input.kind === "edge" ? input.at : s.now;
   update(s, out, settings, signals, pulse?.key, evidenceAt);
   if (pulse) update(s, out, settings, [pulse]);
-  if (s.peak && s.gap && s.gap !== state.gap) note(s, out, s.gap);
+  // After the recovery a gap only delays closing: nothing a responder needs to hear about.
+  if (s.peak && s.gap && s.recoveredAt === null && !s.gapsNoted?.includes(s.gap)) {
+    s.gapsNoted = [...s.gapsNoted ?? [], s.gap];
+    note(s, out, s.gap);
+  }
   if (s.peak && !s.activeSeverity && input.kind === "edge") {
     // No requests can end an uncertain edge incident, but cannot clear a host failure
     // whose announcement was deferred under pressure. Its task watermark survives resolution.
