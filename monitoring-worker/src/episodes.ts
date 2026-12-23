@@ -6,11 +6,15 @@ import {
   recordHeartbeat, rememberAgent, type Sources, type Symptom,
 } from "./signals.js";
 
+/** A page names a few causes; the incident lists them all. */
+const MAX_PAGE_SIGNALS = 3;
+
 type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed" | CloseOutReason;
 type Operation =
   | { kind: "open"; severity: Severity; signals: Symptom[] }
   | { kind: "note"; reason: Reason; severity: Severity | null; peak: Severity; signals: Symptom[] }
-  | { kind: "page"; severity: Severity; callAt: number | null }
+  /** `signals`: what is wrong at this severity, so the message says so without opening the incident. Absent in old state. */
+  | { kind: "page"; severity: Severity; callAt: number | null; signals?: Symptom[] }
   | { kind: "cancel"; notificationId: string }
   | { kind: "resolve"; reason: "healthy" | "recovery_unconfirmed" | CloseOutReason };
 export type Effect = Operation & { id: string; generation: number; service: string; mode: MonitoringMode; at: number };
@@ -372,7 +376,8 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   else if (!resuming || severity !== "major") return;
   if (rank(severity) <= rank(s.ack)) return;
   const callAt = severity === "minor" ? null : severity === "critical" ? s.now : s.now + 15 * MINUTE;
-  const id = emit(s, out, { kind: "page", severity, callAt });
+  const worst = Object.values(s.active).filter((a) => a.severity === severity && !a.uncertain).slice(0, MAX_PAGE_SIGNALS);
+  const id = emit(s, out, { kind: "page", severity, callAt, ...(worst.length ? { signals: worst } : {}) });
   // ACK correlation outlives cancellation, including for one-shot Minor notifications.
   s.notifications = [...s.notifications, { id, severity }].slice(-128);
   if (callAt !== null) s.pending = { id, severity, callAt };
@@ -517,7 +522,7 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
   // One loss ledger serves every node, so keep the longest linked restart window.
   const retain = Math.max(...[settings, ...Object.values(nodes)].map((c) => c.checks.restart_loop?.window_minutes ?? 0));
   if (input.kind === "edge") {
-    signals.push(...edgeSignals(s, input, settings));
+    signals.push(...edgeSignals(s, input, settings, s.active));
     if ((state.edge.lastAt !== null && input.at <= state.edge.lastAt) || input.at < (state.lastRecoveryAt ?? 0)) return result(s);
   }
   if (input.kind === "host" || input.kind === "heartbeat") {

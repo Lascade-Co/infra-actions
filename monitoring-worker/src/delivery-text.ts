@@ -1,6 +1,7 @@
 // Correlation markers and bounded, Markdown-inert text for the OneUptime delivery adapter (src/delivery.ts).
 import type { Effect } from "./episodes.js";
 import type { Symptom } from "./signals.js";
+import type { EdgeDetails } from "./types.js";
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
@@ -32,11 +33,32 @@ const code = (v: unknown, max = 120) => `\`${String(v).replace(/[`\u0000-\u001f\
 const iso = (t: unknown) => typeof t === "number" && Number.isFinite(t) ? new Date(t).toISOString() : "unknown time";
 const MAX_SIGNALS = 12;
 
+/** What the failing requests were: one line per status with its most frequent routes. */
+function detailLines(s: Symptom): string[] {
+  const d = (s.evidence as { details?: EdgeDetails }).details;
+  if (!s.active || !d) return [];
+  const hosts = new Set((s.evidence as { hosts?: readonly string[] }).hosts ?? []);
+  const lines = [...new Set([...d.statuses.map((x) => x.status), ...d.routes.map((r) => r.status)])].slice(0, 6).map((status) => {
+    const total = d.statuses.find((x) => x.status === status)?.count;
+    const routes = d.routes.filter((r) => r.status === status).map((r) => `${code(`${hosts.size > 1 ? r.host : ""}${r.route}`, 160)} ×${r.count}`);
+    return `  - **${status}**${total === undefined ? "" : ` ×${total}`}${routes.length ? `: ${routes.join(", ")}` : ""}`;
+  });
+  if (lines.length) lines.unshift(`  - Most frequent in the last ${d.minutes} min:`);
+  if (d.scan) {
+    lines.push(`  - Not counted: ${d.scan.count} 404s from ${d.scan.clients === 1 ? "one address" : `${d.scan.clients} addresses`} trying many different paths, which looks like a scan`);
+  }
+  return lines;
+}
+
 function evidence(s: Symptom): string {
   const ev = s.evidence as unknown as Record<string, unknown>;
   const parts: string[] = [];
   if (Array.isArray(ev["hosts"])) parts.push(`hosts ${ev["hosts"].slice(0, 5).map((h) => code(h)).join(", ")}`);
-  if (typeof ev["failures"] === "number" && typeof ev["responses"] === "number") {
+  const baseline = ev["baseline"] as { responses: number; app4xx: number } | undefined;
+  if (s.check === "http_4xx_spike" && typeof ev["app4xx"] === "number") {
+    parts.push(`${ev["estimated"] === true ? "about " : ""}${ev["app4xx"]} of ${ev["responses"]} requests got a 4xx over ${typeof ev["minutes"] === "number" ? ev["minutes"] : "?"} min${
+      baseline ? ` (a week earlier: ${baseline.app4xx} of ${baseline.responses})` : ""}`);
+  } else if (typeof ev["failures"] === "number" && typeof ev["responses"] === "number") {
     parts.push(`${ev["estimated"] === true ? "about " : ""}${ev["failures"]}/${ev["responses"]} failed over ${typeof ev["minutes"] === "number" ? ev["minutes"] : "?"} min`);
   }
   if (Array.isArray(ev["topRoutes"]) && ev["topRoutes"].length) {
@@ -51,17 +73,18 @@ function evidence(s: Symptom): string {
 }
 
 function signalLines(signals: Symptom[]): string[] {
-  const lines = signals.slice(0, MAX_SIGNALS).map((s) =>
-    `- ${code(s.check)} ${s.severity}, ${s.source}, ${s.active ? "active" : "cleared"}${s.uncertain ? ", evidence gap" : ""} at ${iso(s.at)}: ${evidence(s)}`);
+  const lines = signals.slice(0, MAX_SIGNALS).flatMap((s) => [
+    `- ${code(s.check)} ${s.severity}, ${s.source}, ${s.active ? "active" : "cleared"}${s.uncertain ? ", evidence gap" : ""} at ${iso(s.at)}: ${evidence(s)}`,
+    ...detailLines(s)]);
   if (signals.length > MAX_SIGNALS) lines.push(`- and ${signals.length - MAX_SIGNALS} more`);
   return lines;
 }
 
-export function incidentTitle(e: Of<"open">): string {
-  const checks = [...new Set(e.signals.map((s) => s.check))];
-  const named = checks.slice(0, 3).join(", ") + (checks.length > 3 ? ` (+${checks.length - 3} more)` : "");
-  return clip(`${e.service}: ${named || `${e.severity} failure`}`, 200);
+function named(signals: readonly Symptom[]): string {
+  const checks = [...new Set(signals.map((s) => s.check))];
+  return checks.slice(0, 3).join(", ") + (checks.length > 3 ? ` (+${checks.length - 3} more)` : "");
 }
+export const incidentTitle = (e: Of<"open">) => clip(`${e.service}: ${named(e.signals) || `${e.severity} failure`}`, 200);
 
 export function incidentDescription(e: Of<"open">, marker: string, generation: string): string {
   return [
@@ -93,10 +116,12 @@ export function noteText(e: Of<"note">, marker: string): string {
   ].join("\n");
 }
 
-export const alertTitle = (e: Of<"page">) => clip(`${e.service}: ${e.severity} failure`, 200);
+export const alertTitle = (e: Of<"page">) =>
+  clip(`${e.service}: ${e.severity} failure${e.signals?.length ? ` (${named(e.signals)})` : ""}`, 200);
 
 export function alertDescription(e: Of<"page">, incidentId: string, tag: string, marker: string): string {
   return [
+    ...(e.signals?.length ? [...signalLines(e.signals), ""] : []),
     `Notification for OneUptime incident ${code(incidentId)} (${code(e.service)}), severity **${e.severity}**. Acknowledge to stop this notification's escalation; the incident timeline holds the evidence.`,
     "",
     `page: ${e.id}`,

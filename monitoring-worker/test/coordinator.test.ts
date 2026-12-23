@@ -597,6 +597,7 @@ it("continues healthy service collection after a peer rejects collection but wit
 it("collects chronologically on cron, pings only on success and persists Retry-After across eviction", async () => {
   let count = 0;
   await runtime({ bindings: fixture([web()]), analytics: async (req) => {
+    if ((await req.clone().text()).includes("EdgeDetails")) return new Response(null, { status: 503 }); // Optional: never counted as a fault.
     if (++count === 2) return new Response(null, { status: 429, headers: { "retry-after": "180" } });
     if (count > 2) return new Response("error", { status: 503 });
     const body = await req.text();

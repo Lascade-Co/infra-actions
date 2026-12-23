@@ -156,7 +156,7 @@ export function ordered(windows: readonly EdgeObservation[]): EdgeObservation[] 
 }
 
 /** Baseline samples only enter inspectEdge history. They can never run the incident clock. */
-export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settings): Symptom[] {
+export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settings, active: Readonly<Record<string, Symptom>> = {}): Symptom[] {
   const { recent, baseline, lastAt } = s.edge;
   const { minute } = input.payload;
   if (input.at !== minute + MINUTE) throw new Error("edge event must close its UTC minute");
@@ -165,8 +165,11 @@ export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settin
   const through = Math.max(input.at, lastAt ?? input.at);
   const history = rememberEdge(new Map(), recent);
   const fresh = lastAt === null || input.at > lastAt;
-  const signals = fresh ? inspectEdge(input, rememberEdge(history, baseline), settings).signals : [];
-  const next = rememberEdge(history, [input]);
+  const ongoing = new Set(Object.keys(active));
+  const signals = fresh ? inspectEdge(input, rememberEdge(history, baseline), settings, ongoing).signals : [];
+  // Details explain the newest minute only; the stored lookback stays within its budget.
+  const { details: _details, ...payload } = input.payload;
+  const next = rememberEdge(history, [{ ...input, payload }]);
   s.edge = { lastAt: through, recent: [...next.values()].filter((w) => w.at > through - length * MINUTE),
     baseline: baseline.filter((w) => w.at > through - WEEK - BASELINE * MINUTE) };
   return signals.map((signal) => ({ ...signal, source: "edge", check: edgeCheck(signal.key) }));
