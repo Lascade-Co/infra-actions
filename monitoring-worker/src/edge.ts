@@ -19,7 +19,7 @@ const MIN_4XX = 10;
 /** A partial 5xx failure must still be going on in this many latest minutes, and is over once their share falls under QUIET
  * of the limit or the whole lookback's under SETTLED of it. Chosen by replaying 44 hours of real traffic: short outages
  * clear within about six minutes, and services failing on and off raised a third of the alerts or fewer. */
-const LATEST = 5;
+export const LATEST = 5;
 const QUIET = 0.5;
 const SETTLED = 0.8;
 /** Cloudflare estimates busy hosts from sampled requests. Asked for this confidence level, it returns the range the true
@@ -230,7 +230,7 @@ function explain(window: EdgeObservation, kind: "4xx" | "5xx", host?: string): P
 /** What a check may conclude. `unsure`: the limit lies inside the range of an estimate, so the minute decides nothing. */
 type Verdict = "yes" | "no" | "unsure";
 
-interface Tally {
+export interface Tally {
   failed: number;
   rest: number;
   app4xx: number;
@@ -266,8 +266,7 @@ function mostlyFailed(series: readonly EdgeObservation[], only?: string): Verdic
 }
 
 /** At least `min` failures making up at least `ratio` of the responses. */
-function failingShare(series: readonly EdgeObservation[], min: number, ratio: number): Verdict {
-  const { failed, rest, spread } = tally(series);
+function failingShare({ failed, rest, spread }: Tally, min: number, ratio: number): Verdict {
   const off = margin(spread.failed);
   if (!spread.failed && !spread.rest) return failed >= min && failed / (failed + rest) >= ratio ? "yes" : "no";
   // failed / (failed + rest) >= ratio, as one sum whose variance is known.
@@ -277,14 +276,29 @@ function failingShare(series: readonly EdgeObservation[], min: number, ratio: nu
 }
 
 /** No failure in these minutes, or none seen and too few possibly unseen ones to matter for the share. */
-function clean(series: readonly EdgeObservation[], ratio: number): boolean {
-  const { failed, rest, unseen } = tally(series);
+function clean({ failed, rest, unseen }: Tally, ratio: number): boolean {
   return !failed && (!unseen || unseen / (rest + unseen) < ratio);
 }
 
 /** Surely fewer than `min` failures or a smaller share than `ratio`. */
-function under(series: readonly EdgeObservation[], min: number, ratio: number): boolean {
-  return tally(series).failed ? failingShare(series, min, ratio) === "no" : clean(series, ratio);
+function under(t: Tally, min: number, ratio: number): boolean {
+  return t.failed ? failingShare(t, min, ratio) === "no" : clean(t, ratio);
+}
+
+/** Whether a share of failures over many minutes is a problem: "on", "off", or nothing to conclude. Server errors and a
+ * Worker's crashes share it. `fails`: something counts as failing in the newest minute. */
+export function partialFailure({ lookback, latest, newest }: { lookback: Tally; latest: Tally; newest: Tally },
+    { errors, ratio }: { errors: number; ratio: number }, ongoing: boolean, fails = newest.failed > 0): "on" | "off" | undefined {
+  if (ongoing) {
+    // Over once the latest minutes are well under the limit, or the whole lookback is. Until then it stays one symptom
+    // instead of coming back after each clean minute.
+    if (under(latest, 1, ratio * QUIET) || under(lookback, errors, ratio * SETTLED)) return "off";
+    return failingShare(latest, 1, ratio * QUIET) === "yes" && failingShare(lookback, errors, ratio * SETTLED) === "yes" ? "on" : undefined;
+  }
+  // Both must be over the limit: old failures and one new one are not a new problem.
+  const verdicts = [failingShare(lookback, errors, ratio), failingShare(latest, errors, ratio)];
+  if (clean(newest, ratio) || verdicts.includes("no") && newest.failed) return "off";
+  return fails && verdicts.every((v) => v === "yes") ? "on" : undefined;
 }
 
 /** At least ten app 4xx responses, making up at least MIN_4XX_SHARE of the traffic, at three times the baseline's rate or
@@ -363,18 +377,14 @@ export function inspectEdge(window: ObservationV1, history: EdgeHistory, setting
     // The outage itself, already reported as one. Left active, this would outlast it and be announced on its own.
     if (serviceWide) off([window]);
     // Nothing can raise it without a complete lookback, so one clean minute is enough.
-    else if (!lookback || !latest) { if (clean([window], ratio)) off([window]); }
-    else if (ongoing.has("http_5xx")) {
-      // Over once the latest minutes are well under the limit, or the whole lookback is. Until then it stays one symptom
-      // instead of coming back after each clean minute.
-      if (under(latest, 1, ratio * QUIET) || under(lookback, errors, ratio * SETTLED)) off(latest);
-      else if (failingShare(latest, 1, ratio * QUIET) === "yes" && failingShare(lookback, errors, ratio * SETTLED) === "yes") on(lookback);
-    } else {
-      // Both must be over the limit: old failures and one new one are not a new problem.
-      const verdicts = [failingShare(lookback, errors, ratio), failingShare(latest, errors, ratio)];
+    else if (!lookback || !latest) { if (clean(tally([window]), ratio)) off([window]); }
+    else {
+      const sustained = ongoing.has("http_5xx");
       const fails = window.payload.hosts.some((h) => h.failed && !isolated.has(h.name));
-      if (clean([window], ratio) || verdicts.includes("no") && tally([window]).failed) off(lookback);
-      else if (fails && verdicts.every((v) => v === "yes")) on(lookback);
+      const verdict = partialFailure({ lookback: tally(lookback), latest: tally(latest), newest: tally([window]) },
+        { errors, ratio }, sustained, fails);
+      if (verdict === "on") on(lookback);
+      else if (verdict === "off") off(sustained ? latest : lookback);
     }
   }
   const client = settings.checks.http_4xx_spike;
