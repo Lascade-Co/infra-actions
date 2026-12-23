@@ -4,8 +4,9 @@ import { dueTimes, parseCron } from "../src/cron.js";
 import { carryRuns, emptyRuns, judgeJobs, type JobEvidence, type RunsState } from "../src/runs.js";
 
 const MINUTE = 60_000, WORKER = "mail-engine", FIVE = "*/5 * * * *", HOURLY = "0 * * * *";
-const time = (clock: string) => Date.parse(`2027-01-01T${clock}${clock.length === 5 ? ":00" : ""}Z`);
-const clock = (at: number) => new Date(at).toISOString().slice(11, 16);
+/** "10:05" and "10:05:48" are on the first day, "02T10:05" on the second. */
+const time = (clock: string) => Date.parse(`2027-01-${clock.includes("T") ? "" : "01T"}${clock}Z`);
+const clock = (at: number) => new Date(at).toISOString().slice(8, 16).replace("01T", "");
 const settings = (checks: Checks = {}): Settings => ({ diagnostics: {}, incident: { recovery_minutes: 30 },
   checks: { scheduled_job: { enabled: true, severity: "major" }, schedule_removed: { enabled: true, severity: "minor" }, ...checks } });
 
@@ -36,6 +37,8 @@ interface Script {
   /** False: the query failed at that minute. */
   records?: (at: number) => boolean;
   canary?: (minute: number) => boolean;
+  /** Cloudflare's data for that minute, ours included, can't be read yet at `at`. */
+  hidden?: (minute: number, at: number) => boolean;
   checks?: Checks;
   state?: RunsState;
   active?: string[];
@@ -47,7 +50,7 @@ function play(cron: string, script: Script) {
   const start = time(script.start ?? "09:00"), end = time(script.end ?? "10:59"), since = time(script.since ?? "08:55");
   const parsed = parseCron(cron);
   const all: (RunRecord & { shown: number })[] = [];
-  for (const due of parsed ? dueTimes(parsed, time("08:00"), end) : []) {
+  for (const due of parsed ? dueTimes(parsed, start - 60 * MINUTE, end) : []) {
     const status = runs[clock(due)] === undefined ? "success" : runs[clock(due)]!;
     if (status !== null) all.push({ cron, at: due + 48_000, status, shown: due + 48_000 + (late[clock(due)] ?? 3) * MINUTE });
   }
@@ -55,12 +58,12 @@ function play(cron: string, script: Script) {
   let state = script.state ?? emptyRuns();
   const active = new Set(script.active), log: string[] = [], evidence: JobEvidence[] = [];
   for (let at = start; at <= end; at += MINUTE) {
-    const from = Math.max(since, Math.min(at, state.through ?? at) - 30 * MINUTE);
+    const from = Math.max(since, Math.min(at, state.through ?? at) - 30 * MINUTE, at - 360 * MINUTE);
     const payload: RunsPayload = { since };
     if (script.records?.(at) ?? true) payload.records = { from,
-      rows: all.filter((r) => r.at >= from && r.shown <= at).map(({ shown: _, ...row }) => row),
+      rows: all.filter((r) => r.at >= from && r.shown <= at && !script.hidden?.(r.at, at)).map(({ shown: _, ...row }) => row),
       canary: Array.from({ length: Math.ceil((at - from) / MINUTE) }, (_, i) => Math.floor(from / MINUTE + i) * MINUTE)
-        .filter((m) => m <= at - 3 * MINUTE && (script.canary?.(m) ?? true)) };
+        .filter((m) => m <= at - 3 * MINUTE && (script.canary?.(m) ?? true) && !script.hidden?.(m, at)) };
     if ((state.readAt === null || at - state.readAt >= 10 * MINUTE) && (script.schedules?.(at) ?? true)) {
       payload.schedules = [{ cron, modifiedAt: time(script.modified?.(at) ?? "00:00") }];
     }
@@ -171,7 +174,7 @@ describe("never missed", () => {
     const { state } = play(HOURLY, { runs: { "10:00": FAILED }, end: "10:10" });
     const next = judge(state, time("10:11"), { since: time("08:55") }, [`scheduled_job:${HOURLY}`]);
     expect(next.signals).toEqual([]);
-    expect(next.state.through).toBe(time("10:10"));
+    expect(next.state).toMatchObject({ through: time("10:07"), at: time("10:11") });
   });
 
   it("rows and canary empty: nothing", () => {
@@ -235,6 +238,12 @@ describe("never missed", () => {
     expect(changed.state.schedules![HOURLY]).toMatchObject({ readable: true, limit: 1, seenAt: time("09:00") });
   });
 
+  it("a failed run at an unexpected time isn't blamed on the job once its schedule changed", () => {
+    const { log, state } = play(HOURLY, { extra: { "10:30:48": FAILED }, modified: (at) => at < time("10:40") ? "00:00" : "10:35" });
+    expect(log).toEqual([]);
+    expect(state.schedules![HOURLY]).toMatchObject({ readable: true, limit: 1 });
+  });
+
   it("missed runs already counted are taken back when the due times prove wrong", () => {
     const { log, state } = play(HOURLY, { ...gone, extra: { "10:12:48": FAILED } });
     expect(log).toEqual(["10:10 raised"]);
@@ -251,6 +260,87 @@ describe("never missed", () => {
       modified: (at) => at < time("10:20") ? "00:00" : "10:15", end: "10:30" });
     expect(started.log).toEqual([]);
     expect(started.state.jobs[cron]!.recent.filter((r) => r.outcome === "failed").map((r) => clock(r.due))).toEqual(["10:05"]);
+  });
+});
+
+describe("data that comes late", () => {
+  const DAILY = "0 3 * * *", night = { start: "02:00", since: "01:55", end: "04:30" };
+  const outage = (minute: number, at: number) => minute >= time("02:50") && minute < time("03:47") && at < time("03:50");
+
+  it("a run that failed while Cloudflare's data was an hour late is still raised", () => {
+    expect(play(DAILY, { ...night, runs: { "03:00": FAILED }, hidden: outage }).log).toEqual(["03:50 raised"]);
+  });
+
+  it("so is one that never started", () => {
+    expect(play(DAILY, { ...night, runs: { "03:00": null }, hidden: outage }).log).toEqual(["03:50 raised"]);
+  });
+
+  it("a run that never started is raised though the schedules were read later than the records", () => {
+    const out = (at: number) => at < time("02:50") || at >= time("04:00");
+    const { log } = play(DAILY, { ...night, runs: { "03:00": null }, records: out, schedules: (at) => out(at) && at !== time("04:00") });
+    expect(log).toEqual(["04:01 raised"]);
+    // Also when that takes longer than the usual look back.
+    const { log: longer } = play(DAILY, { ...night, runs: { "03:00": null }, records: out, end: "05:30",
+      schedules: (at) => at < time("02:50") || at >= time("05:00") });
+    expect(longer).toEqual(["05:00 raised"]);
+  });
+
+  it("a failure is found though the schedules were first read an hour later", () => {
+    expect(play(DAILY, { ...night, runs: { "03:00": FAILED }, schedules: (at) => at >= time("04:00") }).log).toEqual(["04:00 raised"]);
+  });
+
+  it("`through` follows our own newest run, and never goes back", () => {
+    const since = time("08:55"), from = time("09:30"), known = { ...emptyRuns(), schedules: {} };
+    const through = (state: RunsState, canary: number[]) => judge(state, time("10:00"), { since, records: { from, rows: [], canary } }).state.through;
+    expect(through(known, [])).toBe(from);
+    expect(through(known, [time("09:57"), time("09:56")])).toBe(time("09:57"));
+    expect(through({ ...known, through: time("09:50") }, [])).toBe(time("09:50"));
+    expect(through({ ...known, through: time("09:50") }, [time("09:40")])).toBe(time("09:50"));
+    expect(through(emptyRuns(), [time("09:57")])).toBe(from);
+  });
+
+  it("a job whose records proved late waits 25 minutes, until its schedule changes", () => {
+    const daily = "0 10 * * *", late = { "10:00": 15, "02T10:00": 15 }, runs = { "03T10:00": null };
+    const { log, state } = play(daily, { late, runs, end: "03T10:40" });
+    expect(log).toEqual(["10:10 raised", "10:16 cleared", "03T10:25 raised"]);
+    expect(state.schedules![daily]!.late).toBe(true);
+    const changed = play(daily, { late, runs, end: "03T10:40", modified: (at) => at < time("02T12:00") ? "00:00" : "02T11:00" });
+    expect(changed.log).toEqual(["10:10 raised", "10:16 cleared", "03T10:10 raised"]);
+  });
+
+  it("a late record proves it whatever its status", () => {
+    const { log, state } = play(HOURLY, { runs: { "10:00": FAILED }, late: { "10:00": 13 } });
+    expect(log).toEqual(["10:10 raised"]);
+    expect(state.schedules![HOURLY]!.late).toBe(true);
+  });
+
+  it("while a late job's run is awaited, later failures wait for it but a later success counts", () => {
+    // The first late record, at 09:20, is what makes the job wait.
+    const late = { "09:20": 13, "10:05": 18 };
+    expect(play(FIVE, { late, runs: { "10:00": FAILED, "10:10": FAILED } }).log).toEqual([]);
+    expect(play(FIVE, { late: { "09:20": 13 }, runs: { "10:00": FAILED, "10:05": FAILED, "10:10": null } }).log)
+      .toEqual(["10:09 raised", "10:20 cleared"]);
+    // Failures after that success are in a row whatever the awaited run did.
+    expect(play(FIVE, { late: { "09:20": 13 }, runs: { "10:00": null, "10:10": FAILED, "10:15": FAILED }, end: "10:22" }).log).toEqual(["10:19 raised"]);
+  });
+});
+
+describe("two schedules on one Worker, due in the same minute", () => {
+  const since = time("08:55"), at = time("10:12");
+  const schedules = { [HOURLY]: { seenAt: since, modifiedAt: 0, limit: 1 as const, readable: true }, [FIVE]: { seenAt: since, modifiedAt: 0, limit: 2 as const, readable: true } };
+  const state = { ...emptyRuns(), readAt: time("10:10"), schedules };
+  const canary = Array.from({ length: 30 }, (_, i) => time("09:40") + i * MINUTE);
+  const of = (runs: [string, string, string][]) => Object.fromEntries(judge(state, at, { since, records: { from: time("09:52"), canary,
+    rows: runs.map(([cron, due, status]) => ({ cron, at: time(due) + 48_000, status })) } }).signals.map((s) => [s.key.slice("scheduled_job:".length), s.active]));
+
+  it("only the five-minute job fails", () => {
+    expect(of([[FIVE, "09:55", FAILED], [FIVE, "10:00", FAILED], [HOURLY, "10:00", "success"]])).toEqual({ [FIVE]: true, [HOURLY]: false });
+  });
+  it("only the hourly job fails", () => {
+    expect(of([[FIVE, "09:55", "success"], [FIVE, "10:00", "success"], [HOURLY, "10:00", FAILED]])).toEqual({ [FIVE]: false, [HOURLY]: true });
+  });
+  it("only the hourly job never starts", () => {
+    expect(of([[FIVE, "09:55", "success"], [FIVE, "10:00", "success"]])).toEqual({ [FIVE]: false, [HOURLY]: true });
   });
 });
 
@@ -284,7 +374,7 @@ describe("schedules", () => {
     expect(first.signals).toEqual([]);
     const played = play(HOURLY, { runs: { "10:00": FAILED }, end: "10:09" }).state;
     const kept = carryRuns(played);
-    expect(kept).toEqual({ through: null, readAt: null, schedules: played.schedules, jobs: {} });
+    expect(kept).toEqual({ at: null, through: null, readAt: null, schedules: played.schedules, jobs: {} });
     expect(judge(kept, time("10:10"), { since, schedules: [] }).signals).toMatchObject([{ key: "schedule_removed", active: true, evidence: { removed: [HOURLY], added: [] } }]);
   });
 

@@ -9,6 +9,8 @@ import type { Settings } from "./types.js";
 const MINUTE = 60_000;
 /** A run may start this long after it was due. After that it is missed. */
 const LATE = 10 * MINUTE;
+/** The same for a job whose records have proved to come late, probably because it runs long. */
+const LATE_RECORDS = 25 * MINUTE;
 /** Cloudflare may skip runs while a changed schedule spreads. */
 const SPREAD = 15 * MINUTE;
 /** Our own runs must be in the answer for the due minute and this many after it. */
@@ -26,9 +28,13 @@ export interface KnownSchedule {
   limit: 1 | 2;
   /** Missed runs can be judged. */
   readable: boolean;
+  /** A run called missed turned up later: this job's records come late, so it gets more time. */
+  late?: true;
 }
 export interface RunsState {
-  /** When the run records were last read. */
+  /** When this was last judged. */
+  at: number | null;
+  /** Up to where the run records are known to be complete enough. The next reading starts 30 minutes before it. */
   through: number | null;
   /** When the schedules were last read. */
   readAt: number | null;
@@ -38,7 +44,7 @@ export interface RunsState {
 export interface JobEvidence { worker: string; cron: string; failed: number; missed: number; due: number; status?: string }
 export interface ScheduleEvidence { worker: string; removed: string[]; added: string[] }
 
-export const emptyRuns = (): RunsState => ({ through: null, readAt: null, schedules: null, jobs: {} });
+export const emptyRuns = (): RunsState => ({ at: null, through: null, readAt: null, schedules: null, jobs: {} });
 /** What new settings keep: the known schedules, never the outcomes. They are read again at once. */
 export const carryRuns = (s: RunsState): RunsState => ({ ...emptyRuns(), schedules: s.schedules });
 
@@ -66,14 +72,19 @@ function readSchedules(state: RunsState, at: number, entries: readonly ScheduleE
     if (job?.recent.length && parsed && !known?.readable) {
       // These were stored by the minute they ran. By due time from now on, or one run would count twice.
       const due = dueTimes(parsed, job.recent[0]!.due - LATE - 1, at, Infinity);
-      jobs[cron] = { recent: [...byDue(job.recent.map((run) => ({ ...run, due: dueOf(due, run.due) ?? run.due }))).values()] };
+      // One at a time that was never due is dropped: with the lower limit it could page long after it ran.
+      jobs[cron] = { recent: [...byDue(job.recent.flatMap((run) => {
+        const time = dueOf(due, run.due);
+        return time === undefined ? [] : [{ ...run, due: time }];
+      })).values()] };
     }
   }
   return { ...state, readAt: at, schedules, jobs };
 }
 
+/** `unread`: the first due time that only a later reading of the schedules can decide. */
 function judgeJob(cron: string, known: KnownSchedule, job: JobState, at: number, readAt: number | null, since: number,
-    records: Records): { known: KnownSchedule; job: JobState } {
+    records: Records): { known: KnownSchedule; job: JobState; unread?: number } {
   const rows = records.rows.filter((r) => r.cron === cron && r.at >= records.from &&
     // A schedule first seen after its last change may have existed before, and been removed for failing.
     (known.seenAt < known.modifiedAt || r.at >= known.modifiedAt));
@@ -90,20 +101,32 @@ function judgeJob(cron: string, known: KnownSchedule, job: JobState, at: number,
     return time === undefined ? [] : [r.status === "success" ? { due: time, outcome: "ok" } : { due: time, outcome: "failed", status: r.status }];
   }));
   const canary = new Set(records.canary.map(minuteOf));
-  const missed = (d: number) => at - d >= LATE && d - known.seenAt > SPREAD && d - known.modifiedAt > SPREAD &&
-    readAt !== null && readAt >= d && Array.from({ length: CANARY + 1 }, (_, i) => d + i * MINUTE).every((m) => canary.has(m));
+  const late = known.late || job.recent.some((run) => run.outcome === "missed" && seen.has(run.due));
+  const wait = late ? LATE_RECORDS : LATE;
+  const absent = (d: number) => at - d >= wait && d - known.seenAt > SPREAD && d - known.modifiedAt > SPREAD &&
+    Array.from({ length: CANARY + 1 }, (_, i) => d + i * MINUTE).every((m) => canary.has(m));
 
   const runs = byDue(job.recent.filter((run) => run.due > since));
+  let unread: number | undefined, waiting = false;
   for (const d of parsed ? due : [...seen.keys()].sort((a, b) => a - b)) {
     if (d <= since || d < records.from) continue;
     const old = runs.get(d);
     // What was seen once stays seen, also when a later answer leaves it out.
-    const run: Run | undefined = old?.outcome === "ok" ? old : seen.get(d) ?? old ?? (missed(d) ? { due: d, outcome: "missed" } : undefined);
-    if (run) runs.set(d, run);
-    // Its record may still come, and could change what later runs mean.
-    else if (at - d < LATE) break;
+    let run: Run | undefined = old?.outcome === "ok" ? old : seen.get(d) ?? old;
+    if (!run && absent(d)) {
+      if (readAt !== null && readAt >= d) run = { due: d, outcome: "missed" };
+      else unread ??= d;
+    }
+    if (run) {
+      // A failure after a run still awaited may not be in a row with the one before. A success settles it either way.
+      if (waiting && !old && run.outcome !== "ok") continue;
+      if (run.outcome === "ok") waiting = false;
+      runs.set(d, run);
+    } else if (at - d < LATE) break; // Its record may still come, and could change what later runs mean.
+    else if (at - d < wait) waiting = true;
   }
-  return { known, job: { recent: [...runs.values()].sort((a, b) => a.due - b.due).slice(-KEEP) } };
+  return { known: late ? { ...known, late } : known, unread,
+    job: { recent: [...runs.values()].sort((x, y) => x.due - y.due).slice(-KEEP) } };
 }
 
 /** `active`: keys of the symptoms that a removed schedule must clear. Never changes the given state. */
@@ -116,9 +139,9 @@ export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, se
     if (rule?.enabled) signals.push({ key, check, source: "runs", active: on, severity: rule.severity, at, evidence });
   };
 
-  let next = state;
+  let next: RunsState = { ...state, at };
   if (payload.schedules) {
-    next = readSchedules(state, at, payload.schedules);
+    next = readSchedules(next, at, payload.schedules);
     if (state.schedules) {
       const before = Object.keys(state.schedules), after = Object.keys(next.schedules!);
       const removed = before.filter((cron) => !after.includes(cron)), added = after.filter((cron) => !before.includes(cron));
@@ -126,14 +149,19 @@ export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, se
     }
   }
   if (!records) return { state: next, signals };
-  next = { ...next, through: at };
-  if (!next.schedules) return { state: next, signals };
+  const through = next.through ?? records.from;
+  // Without any schedule, nothing in the records could be judged. They are read again once there is one.
+  if (!next.schedules) return { state: { ...next, through }, signals };
 
   const schedules: Record<string, KnownSchedule> = {}, jobs: Record<string, JobState> = {};
+  // Cloudflare can answer without its newest data. Our own newest run shows how far it has arrived.
+  let arrived = Math.max(through, ...records.canary);
   for (const [cron, schedule] of Object.entries(next.schedules)) {
-    const { known, job } = judgeJob(cron, schedule, next.jobs[cron] ?? { recent: [] }, at, next.readAt, since, records);
+    const { known, job, unread } = judgeJob(cron, schedule, next.jobs[cron] ?? { recent: [] }, at, next.readAt, since, records);
     schedules[cron] = known;
     jobs[cron] = job;
+    // Its records must still be there once the schedules are read.
+    if (unread !== undefined) arrived = Math.max(through, Math.min(arrived, unread));
     const last = job.recent.at(-1);
     if (!last) continue;
     const streak = job.recent.slice(job.recent.findLastIndex((run) => run.outcome === "ok") + 1);
@@ -149,5 +177,5 @@ export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, se
     if (cron === undefined || schedules[cron]) continue;
     signal("scheduled_job", key, false, { worker, cron, failed: 0, missed: 0, due: state.jobs[cron]?.recent.at(-1)?.due ?? at });
   }
-  return { state: { ...next, schedules, jobs }, signals };
+  return { state: { ...next, through: arrived, schedules, jobs }, signals };
 }
