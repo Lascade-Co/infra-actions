@@ -581,7 +581,11 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       }
       admitted = true;
       // Ordered canary then bounded batches. Removals run after deploy work.
-      const ordered = [...queue.filter((w) => w.kind === "deploy"), ...queue.filter((w) => w.kind === "remove")];
+      // A service's servers go back to back: its new settings are live only once all of them switched, and an unrelated
+      // server in between only makes that take longer.
+      const deploys = queue.filter((w) => w.kind === "deploy");
+      const ordered = [...[...new Set(deploys.map((w) => w.service))].flatMap((service) => deploys.filter((w) => w.service === service)),
+        ...queue.filter((w) => w.kind === "remove")];
       for (let pos = 0; pos < ordered.length;) {
         const batch = ordered.slice(pos, pos + (pos === 0 ? 1 : BATCH_MAX));
         pos += batch.length;

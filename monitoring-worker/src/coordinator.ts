@@ -352,6 +352,14 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
           receipt.pinWindow = { from: Math.max(0, onset - 5 * MINUTE), to: onset + 2 * MINUTE };
         }
       }
+      const serving = s.active;
+      if (!active && candidate && serving && !serving.closingOut && this.installed(serving.config, deployments) &&
+          input.at >= serving.activatedAt && serving.config.nodes.some((m) => m.node === input.node && m.version)) {
+        // A switched agent beats only the prepared generation until the rest of its service has switched too. It is alive,
+        // so the serving writer must not call it silent: the incident that opens would then refuse the switch.
+        applyTransition(serving, reduce(serving.state, input, root(serving.config).settings, nodeSettings(serving.config), now),
+          AGENT_RESERVE.outbox, history);
+      }
       slot.ids.push({ node: input.node, id: input.id, at: input.at, receipt });
       return receipt;
     }, AGENT_RESERVE.bytes, this.stateLimit()).catch((e: unknown) => {

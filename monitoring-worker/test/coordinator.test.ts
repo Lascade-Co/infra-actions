@@ -251,6 +251,43 @@ it("tracks each node's own silence check, including across root events with sile
   });
 });
 
+it("counts a switched agent's beats in the next generation as alive while the rest of its service is still switching", async () => {
+  // An upgrade restarts one server's agent at a time. The first ones beat only the prepared generation until the last has
+  // switched, which can take longer than the silence limit. That used to raise an incident, which then refused the switch.
+  const old = target("live"), next = target("live", 2);
+  for (const t of [old, next]) {
+    const linked = target("live", t.generation, node).nodes[0]!;
+    t.nodes.push(linked);
+    for (const n of t.nodes) n.settings.checks.agent_silent = { enabled: true, minutes: 2, severity: "major" };
+  }
+  await runtime({ bindings: fixture([old, next]) }, async ({ activate, command, event, control, status, calls }) => {
+    await activate(1, [root, node]);
+    const at = start + min;
+    await control("advance", at);
+    expect((await event(heartbeat(root, 1, at))).status).toBe(200);
+    expect((await event(heartbeat(node, 1, at), key(node))).status).toBe(200);
+    expect((await command("prepare", 2)).status).toBe(200);
+    let now = at;
+    for (let i = 1; i <= 6; i++) {
+      now = at + i * min;
+      await control("advance", now);
+      expect((await event(heartbeat(root, 1, now))).status).toBe(200); // Not switched yet.
+      expect((await event(heartbeat(node, 2, now), key(node, 2))).status).toBe(200); // Switched six minutes ago.
+      await control("alarm", now);
+    }
+    expect(await status()).toMatchObject({ generation: 1, activeSeverity: null, openIncident: false, queued: 0, candidate: { generation: 2 } });
+    expect(calls).toEqual([]);
+    // An agent that beats neither generation is still silent.
+    for (let i = 1; i <= 3; i++) {
+      now += min;
+      await control("advance", now);
+      expect((await event(heartbeat(root, 1, now))).status).toBe(200);
+      await control("alarm", now);
+    }
+    expect(await status()).toMatchObject({ activeSeverity: "major", openIncident: true });
+  });
+});
+
 it("uses root flapping policy for linked host starts", async () => {
   const t = target(), linked = target("shadow", 1, node).nodes[0]!;
   t.nodes[0]!.settings.checks.flapping = { enabled: true, severity: "critical", failures: 2, window_minutes: 10 };
