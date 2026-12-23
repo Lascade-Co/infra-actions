@@ -135,7 +135,7 @@ it("keeps at most 1,000 would-be events per service for 8 days and surfaces evic
 });
 
 it("stays inside its byte budget when every entry is at its widest", () => {
-  const checks = Object.keys(defaults.checks).map((check) => ({ check, active: true }));
+  const checks = [...Object.keys(defaults.checks), "scheduled_job", "worker_crash", "schedule_removed"].map((check) => ({ check, active: true }));
   let store = emptyShadowStore(service, "staging");
   for (let g = 1; g <= SHADOW_LIMIT; g++) {
     const base = at(g * 5);
@@ -152,7 +152,7 @@ it("stays inside its byte budget when every entry is at its widest", () => {
   }
   expect(store.entries).toHaveLength(SHADOW_LIMIT + SHADOW_GAP_LIMIT);
   expect(shadowEvictions(store)).toEqual({ expired: 0, overflow: 0, gapOverflow: 0, orphaned: 0 });
-  expect(store.entries[0]!.checks).toHaveLength(9);
+  expect(store.entries[0]!.checks).toHaveLength(12);
   // Widen every counter to the documented ceiling (below 100,000) and long generation numbers.
   const widest = { ...store, entries: store.entries.map((e, i) => ({ ...e, generation: 9_000_000 + i, pages: 99_999, cancels: 99_999,
     notes: 99_999, late: 99_999 })) };

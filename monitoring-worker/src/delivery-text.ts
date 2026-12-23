@@ -67,8 +67,9 @@ function jobText({ cron, failed, missed, due, status }: JobEvidence, active: boo
 }
 const crashText = (c: CrashEvidence) => `${c.estimated ? "about " : ""}${c.crashes} of ${c.runs} runs crashed over ${c.minutes} min`;
 function scheduleText({ removed, added }: ScheduleEvidence, active: boolean): string {
-  if (!active) return "no other schedule removed since";
   const list = (crons: string[]) => crons.slice(0, 10).map((c) => code(c)).join(", ") + (crons.length > 10 ? ` and ${crons.length - 10} more` : "");
+  // It clears at the next reading, whether the schedule is back or not.
+  if (!active) return `schedule ${list(removed)}: its removal was reported before`;
   return `schedule removed: ${list(removed)}${added.length ? `; added: ${list(added)}` : ""}`;
 }
 

@@ -130,7 +130,7 @@ function judgeJob(cron: string, known: KnownSchedule, job: JobState, at: number,
     job: { recent: [...runs.values()].sort((x, y) => x.due - y.due).slice(-KEEP) } };
 }
 
-/** `active`: keys of the symptoms that a removed schedule must clear. Never changes the given state. */
+/** `active`: keys of the symptoms that a removed schedule, or the next reading of the schedules, must clear. Never changes the given state. */
 export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, settings: Settings, worker: string,
     active: readonly string[]): { state: RunsState; signals: Symptom[] } {
   const { records, since } = payload;
@@ -146,7 +146,12 @@ export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, se
     if (state.schedules) {
       const before = Object.keys(state.schedules), after = Object.keys(next.schedules!);
       const removed = before.filter((cron) => !after.includes(cron)), added = after.filter((cron) => !before.includes(cron));
-      signal("schedule_removed", "schedule_removed", removed.length > 0, { worker, removed, added });
+      // One symptom each. With one for all, a removal found while the last one was still active would go unannounced.
+      for (const cron of removed) signal("schedule_removed", `schedule_removed:${cron}`, true, { worker, removed: [cron], added });
+      for (const key of active) {
+        const cron = key.startsWith("schedule_removed:") ? key.slice("schedule_removed:".length) : undefined;
+        if (cron !== undefined && !removed.includes(cron)) signal("schedule_removed", key, false, { worker, removed: [cron], added: [] });
+      }
     }
   }
   if (!records) return { state: next, signals };

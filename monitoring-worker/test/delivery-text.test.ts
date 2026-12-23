@@ -86,9 +86,9 @@ describe("what a person reads about a Worker", () => {
 
   it("removed schedules", () => {
     expect(says(schedules(["0 3 * * *"], ["0 4 * * *"]))).toBe("schedule removed: `0 3 * * *`; added: `0 4 * * *`");
-    expect(says(schedules(["0 3 * * *", "0 5 * * *"], []))).toBe("schedule removed: `0 3 * * *`, `0 5 * * *`");
-    expect(says(schedules(Array.from({ length: 12 }, (_, i) => `${i} 3 * * *`), []))).toMatch(/`9 3 \* \* \*` and 2 more$/);
-    expect(says(schedules([], ["0 6 * * *"], false))).toBe("no other schedule removed since");
+    expect(says(schedules(["0 3 * * *"], []))).toBe("schedule removed: `0 3 * * *`");
+    expect(says(schedules(["0 3 * * *"], Array.from({ length: 12 }, (_, i) => `${i} 4 * * *`)))).toMatch(/added: `0 4 .*`9 4 \* \* \*` and 2 more$/);
+    expect(says(schedules(["0 3 * * *"], [], false))).toBe("schedule `0 3 * * *`: its removal was reported before");
   });
 
   it("shows the Worker's plain name, and keeps the full one in markers and page ids", async () => {

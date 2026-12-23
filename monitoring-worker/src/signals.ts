@@ -183,7 +183,7 @@ export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settin
 
 /** Judges a Worker's scheduled jobs and crashes. One that goes on is reported again on every call, so when a fence drops
  * its signal, the next call brings it back. Only a removed schedule is reported once. */
-export function runsSignals(s: Sources, input: Runs, settings: Settings, active: Readonly<Record<string, Symptom>>,
+export function runsSignals(s: Sources & { hasWeb: boolean; lastRecoveryAt: number | null }, input: Runs, settings: Settings, active: Readonly<Record<string, Symptom>>,
     dismissed: Readonly<Record<string, Symptom>>): Symptom[] {
   if (workerOf(input.service) === undefined) throw new Error("runs for a service that is not a Worker");
   const worker = displayName(input.service);
@@ -193,7 +193,11 @@ export function runsSignals(s: Sources, input: Runs, settings: Settings, active:
   s.runs = jobs.state;
   // Crashes that a person closed still go on. Judged as new, one minute without a crash would end the mute and page again.
   const ongoing = Object.hasOwn(active, "worker_crash") || Object.hasOwn(dismissed, "worker_crash");
-  return [...jobs.signals, ...judgeCrashes(input.at, input.payload, settings, worker, ongoing)];
+  // Crashes are known minutes after the site's answers. Those from before its last recovery belong to the outage that
+  // ended: raised now, they would page for it again. Without web traffic the recovery may be of an unrelated job.
+  const over = s.hasWeb && !ongoing && (input.payload.crashes?.end ?? Infinity) <= (s.lastRecoveryAt ?? -Infinity);
+  const crashes = judgeCrashes(input.at, input.payload, settings, worker, ongoing).filter((c) => !c.active || !over);
+  return [...jobs.signals, ...crashes];
 }
 
 function edgeCheck(key: string): Symptom["check"] {

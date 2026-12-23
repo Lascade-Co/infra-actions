@@ -363,7 +363,7 @@ describe("schedules", () => {
     const { state } = play(HOURLY, { runs: { "10:00": FAILED }, end: "10:09" });
     const { state: next, signals } = judge(state, time("10:10"), { since, records, schedules: [entry("0 4 * * *")] }, [`scheduled_job:${HOURLY}`]);
     expect(signals).toEqual([
-      { key: "schedule_removed", check: "schedule_removed", source: "runs", active: true, severity: "minor", at: time("10:10"),
+      { key: `schedule_removed:${HOURLY}`, check: "schedule_removed", source: "runs", active: true, severity: "minor", at: time("10:10"),
         evidence: { worker: WORKER, removed: [HOURLY], added: ["0 4 * * *"] } },
       { key: `scheduled_job:${HOURLY}`, check: "scheduled_job", source: "runs", active: false, severity: "major", at: time("10:10"),
         evidence: { worker: WORKER, cron: HOURLY, failed: 0, missed: 0, due: time("10:00") } },
@@ -376,7 +376,21 @@ describe("schedules", () => {
     let { state } = judge(emptyRuns(), time("10:00"), { since, schedules: [entry(HOURLY), entry(FIVE)] });
     ({ state } = judge(state, time("10:10"), { since, schedules: [entry(FIVE)] }));
     expect(judge(state, time("10:11"), { since }).signals).toEqual([]);
-    expect(judge(state, time("10:20"), { since, schedules: [entry(FIVE)] }).signals).toMatchObject([{ key: "schedule_removed", active: false }]);
+    expect(judge(state, time("10:20"), { since, schedules: [entry(FIVE)] }, [`schedule_removed:${HOURLY}`]).signals)
+      .toMatchObject([{ key: `schedule_removed:${HOURLY}`, active: false, evidence: { removed: [HOURLY], added: [] } }]);
+    // Nothing to clear: nothing to say.
+    expect(judge(state, time("10:20"), { since, schedules: [entry(FIVE)] }).signals).toEqual([]);
+  });
+
+  it("each removed schedule is a symptom of its own, and one that is back just clears", () => {
+    let { state } = judge(emptyRuns(), time("10:00"), { since, schedules: [entry(HOURLY), entry(FIVE), entry("0 3 * * *")] });
+    const first = judge(state, time("10:10"), { since, schedules: [entry("0 3 * * *"), entry("0 4 * * *")] });
+    expect(first.signals.map(({ key, active, evidence }) => ({ key, active, evidence }))).toEqual([HOURLY, FIVE].map((cron) => (
+      { key: `schedule_removed:${cron}`, active: true, evidence: { worker: WORKER, removed: [cron], added: ["0 4 * * *"] } })));
+    ({ state } = first);
+    const second = judge(state, time("10:20"), { since, schedules: [entry(HOURLY), entry("0 4 * * *")] }, first.signals.map((s) => s.key));
+    expect(second.signals.map((s) => [s.key, s.active])).toEqual([
+      ["schedule_removed:0 3 * * *", true], [`schedule_removed:${HOURLY}`, false], [`schedule_removed:${FIVE}`, false]]);
   });
 
   it("the first reading ever reports nothing removed; after carryRuns a removal is still noticed", () => {
@@ -385,15 +399,15 @@ describe("schedules", () => {
     const played = play(HOURLY, { runs: { "10:00": FAILED }, end: "10:09" }).state;
     const kept = carryRuns(played);
     expect(kept).toEqual({ at: null, through: null, readAt: null, schedules: played.schedules, jobs: {} });
-    expect(judge(kept, time("10:10"), { since, schedules: [] }).signals).toMatchObject([{ key: "schedule_removed", active: true, evidence: { removed: [HOURLY], added: [] } }]);
+    expect(judge(kept, time("10:10"), { since, schedules: [] }).signals).toMatchObject([{ key: `schedule_removed:${HOURLY}`, active: true, evidence: { removed: [HOURLY], added: [] } }]);
   });
 
   it("a schedule that comes back isn't blamed for failures from before it was removed", () => {
     const rows = [{ cron: HOURLY, at: time("10:00:48"), status: FAILED }];
     let { state } = judge(emptyRuns(), time("10:05"), { since, schedules: [entry(HOURLY)], records: { ...records, rows } });
     ({ state } = judge(state, time("10:10"), { since, schedules: [] }));
-    expect(judge(state, time("10:20"), { since, schedules: [entry(HOURLY, time("10:15"))], records: { ...records, rows } }).signals)
-      .toMatchObject([{ key: "schedule_removed", active: false }]);
+    expect(judge(state, time("10:20"), { since, schedules: [entry(HOURLY, time("10:15"))], records: { ...records, rows } },
+      [`schedule_removed:${HOURLY}`]).signals).toMatchObject([{ key: `schedule_removed:${HOURLY}`, active: false }]);
   });
 
   it("a changed modifiedAt keeps the outcomes", () => {

@@ -592,6 +592,52 @@ it("a crash and an http_5xx in the same minutes are one incident with one page",
   expect(r.effects.filter((e) => e.kind === "resolve")).toMatchObject([{ reason: "healthy" }]);
 });
 
+/** A full outage of 10 requests a minute: each fails because its run crashes. `extra`: more minutes with crashes only. */
+const outages = (to: number, down: [from: number, minutes: number][], extra: (m: number) => boolean = () => false) => {
+  const fails = (m: number) => down.some(([from, n]) => m >= from && m < from + n);
+  const inputs = both(5, to, { crashes: (m) => fails(m) || extra(m) ? 10 : 0 }, (m) => fails(m - 1) ? [0, 10] : [10, 0]);
+  const without = inputs.map((i) => {
+    if (i.kind !== "runs") return i;
+    const { crashes: _, ...payload } = i.payload;
+    return { ...i, payload };
+  });
+  return { crashing: playRuns(inputs, withSite()), without: playRuns(without, withSite()) };
+};
+
+it.each([1, 2, 3, 4, 5])("a full outage of %i minutes gives the same pages as without crash data", (minutes) => {
+  const { crashing, without } = outages(80, [[30, minutes]]);
+  expect(pagesOf(without.effects).length).toBeGreaterThan(0);
+  expect(pagesOf(crashing.effects)).toEqual(pagesOf(without.effects));
+  expect(crashing.opened()).toHaveLength(1);
+  expect(crashing.state).toMatchObject({ peak: null });
+});
+
+it("two outages 15 minutes apart have the same severities as without crash data", () => {
+  const { crashing, without } = outages(100, [[30, 2], [45, 2]]);
+  expect(pagesOf(without.effects).length).toBeGreaterThan(2);
+  expect(pagesOf(crashing.effects)).toEqual(pagesOf(without.effects));
+  expect(crashing.effects.filter((e) => e.kind === "resolve")).toHaveLength(1);
+});
+
+it("crashes that go on after the site recovered page", () => {
+  const { crashing, without } = outages(60, [[30, 2]], (m) => m >= 32 && m < 45);
+  const more = pagesOf(crashing.effects).slice(pagesOf(without.effects).length);
+  expect(more).toEqual([["10:39", "major", "call"]]);
+  expect(crashing.opened()).toHaveLength(1);
+});
+
+it("without hostnames, crashes from before a job recovered still page", () => {
+  const r = playRuns(every(0, 22, { runs: twice, crashes: (m) => m >= 14 ? 10 : 0 }));
+  expect(kinds(r.effects)).toEqual(["10:14 open", "10:14 page", "10:19 cancel", "10:19 note recovered", "10:20 note recurrence", "10:20 page"]);
+});
+
+it("a full outage of 20 minutes is one incident, with no second Major page while it winds down", () => {
+  const { crashing } = outages(110, [[30, 20]]);
+  expect(crashing.opened()).toHaveLength(1);
+  expect(pagesOf(crashing.effects).map(([, severity]) => severity)).toEqual(["major", "critical"]);
+  expect(crashing.effects.filter((e) => e.kind === "resolve")).toMatchObject([{ reason: "healthy" }]);
+});
+
 it("crashes that go on just under the limit stay one symptom", () => {
   const r = playRuns(every(0, 50, { crashes: (m) => m < 15 ? 0 : m < 40 || m % 5 < 2 ? 1 : 0 }));
   expect(pagesOf(r.effects)).toHaveLength(1);
@@ -642,11 +688,41 @@ it("a removed schedule alone opens a Minor incident without a call; during an op
   expect(kinds(during.effects).slice(2)).toEqual(["10:30 note symptoms", "10:40 note symptoms"]);
 });
 
+/** The schedules that the messages name as removed and added, with the time. */
+const removals = (effects: Effect[]) => effects.flatMap((e) => e.kind === "open" || e.kind === "note" ? e.signals.filter((c) => c.active && c.check === "schedule_removed")
+  .map((c) => [time(e.at), e.kind, c.evidence as object]) : []);
+const gone = (removed: string, ...added: string[]) => ({ worker: "mail-engine", removed: [removed], added });
+
+it("schedules removed at two readings in a row are both announced, as are two at once", () => {
+  const row = playRuns(every(0, 45, { crons: (m) => [FIVE, ...m < 15 ? ["0 3 * * *"] : [], ...m < 25 ? ["0 5 * * *"] : []] }));
+  expect(removals(row.effects)).toEqual([["10:20", "open", gone("0 3 * * *")], ["10:30", "note", gone("0 5 * * *")]]);
+  // The second is a note in the open Minor incident, not another message.
+  expect(pagesOf(row.effects)).toEqual([["10:20", "minor", "message"]]);
+  expect(kinds(row.effects).at(-1)).toBe("10:40 note recovered");
+  const once = playRuns(every(0, 25, { crons: (m) => m < 15 ? [FIVE, "0 3 * * *", "0 5 * * *"] : [FIVE] }));
+  expect(removals(once.effects)).toEqual([["10:20", "open", gone("0 3 * * *")], ["10:20", "open", gone("0 5 * * *")]]);
+});
+
+it("a schedule edited twice names the last addition", () => {
+  const r = playRuns(every(0, 45, { crons: (m) => [m < 15 ? "0 3 * * *" : m < 25 ? "0 4 * * *" : "0 5 * * *"] }));
+  expect(removals(r.effects)).toEqual([["10:20", "open", gone("0 3 * * *", "0 4 * * *")], ["10:30", "note", gone("0 4 * * *", "0 5 * * *")]]);
+});
+
+it("a removal after a person closed the first one's incident opens a new Minor incident", () => {
+  const script: Script = { crons: (m) => [FIVE, ...m < 15 ? ["0 3 * * *"] : [], ...m < 25 ? ["0 5 * * *"] : []] };
+  const first = playRuns(every(0, 22, script));
+  const closed = dismiss(first.state, { generation: 1, at: at(22.5), confirmed: first.state.sequence }, workerChecks).state;
+  const r = playRuns(every(23, 35, script), closed);
+  expect(pagesOf(r.effects)).toEqual([["10:30", "minor", "message"]]);
+  expect(r.opened()).toMatchObject([{ generation: 2, severity: "minor", signals: [{ evidence: gone("0 5 * * *") }] }]);
+  expect(r.state.dismissed).toEqual({});
+});
+
 it("a failing job whose schedule is removed stops failing: its call is cancelled and nothing new is sent", () => {
   const r = playRuns(every(0, 32, { crons: (m) => m < 25 ? [FIVE] : ["0 4 * * *"], runs: Object.fromEntries([5, 10, 15, 20, 25].map((m) => [m, FAILED])) }));
   expect(pagesOf(r.effects)).toEqual([["10:14", "major", "call"]]);
   expect(kinds(r.effects).slice(2)).toEqual(["10:30 note symptoms", "10:30 cancel"]);
-  expect(Object.keys(r.state.active)).toEqual(["schedule_removed"]);
+  expect(Object.keys(r.state.active)).toEqual([`schedule_removed:${FIVE}`]);
 });
 
 it("after a person closes the incident, the same failing job stays quiet until it succeeds", () => {
