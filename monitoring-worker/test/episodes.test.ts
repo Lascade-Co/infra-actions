@@ -599,6 +599,21 @@ it("crashes that go on just under the limit stay one symptom", () => {
   expect(r.state.active["worker_crash"]).toMatchObject({ active: true, evidence: { worker: "mail-engine", crashes: 12, runs: 150 } });
 });
 
+it("crashes that a person closed stay quiet through a minute without one, and page again only after they really ended", () => {
+  // One run in ten crashes, except in minute 32. They end at minute 50 and come back at minute 80.
+  const script: Script = { crashes: (m) => m < 15 || m === 32 || (m >= 50 && m < 80) ? 0 : 1 };
+  const first = playRuns(every(0, 32, script));
+  expect(kinds(first.effects)).toEqual(["10:28 open", "10:28 page"]);
+  const closed = dismiss(first.state, { generation: 1, at: at(32.5), confirmed: first.state.sequence }, workerChecks).state;
+  const quiet = playRuns(every(33, 84, script), closed);
+  expect(quiet.effects).toEqual([]);
+  expect(Object.keys(quiet.states.find((s) => s.now === at(54))!.dismissed)).toEqual(["worker_crash"]);
+  expect(quiet.state.dismissed).toEqual({});
+  const again = playRuns(every(85, 100, script), quiet.state);
+  expect(kinds(again.effects)).toEqual(["11:33 open", "11:33 page"]);
+  expect(again.effects[1]).toMatchObject({ severity: "major", generation: 2 });
+});
+
 it("a recovered job cancels its call at once, while the incident waits for the site to answer requests", () => {
   // Nobody visits until 10:35.
   const r = playRuns(both(0, 80, { runs: twice }, (m) => [m >= 35 ? 10 : 0, 0]), withSite());

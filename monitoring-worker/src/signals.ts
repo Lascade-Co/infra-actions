@@ -191,7 +191,9 @@ export function runsSignals(s: Sources, input: Runs, settings: Settings, active:
   const jobs = judgeJobs(s.runs ?? emptyRuns(), input.at, input.payload, settings, worker,
     [...new Set([...Object.keys(active), ...Object.keys(dismissed)])]);
   s.runs = jobs.state;
-  return [...jobs.signals, ...judgeCrashes(input.at, input.payload, settings, worker, Object.hasOwn(active, "worker_crash"))];
+  // Crashes that a person closed still go on. Judged as new, one minute without a crash would end the mute and page again.
+  const ongoing = Object.hasOwn(active, "worker_crash") || Object.hasOwn(dismissed, "worker_crash");
+  return [...jobs.signals, ...judgeCrashes(input.at, input.payload, settings, worker, ongoing)];
 }
 
 function edgeCheck(key: string): Symptom["check"] {
