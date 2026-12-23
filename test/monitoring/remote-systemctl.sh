@@ -131,6 +131,8 @@ case $1 in
       if [ "$2" != --quiet ]; then printf 'active\n'; fi
     else
       if [ "$2" != --quiet ]; then printf 'inactive\n'; fi
+      # As real systemd does: 4 for a unit it does not know, such as one whose file is gone.
+      [ -e "/etc/systemd/system/$unit" ] || exit 4
       exit 3
     fi ;;
   reset-failed)

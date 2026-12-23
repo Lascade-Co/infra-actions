@@ -502,12 +502,16 @@ restore_previous() { # back to the kept pair, then the same readiness check
 # Disable without a kept pair (a broken first installation): stop and disable only the owned
 # units. Binaries, config, credentials, installer state and recordings stay where they are.
 unit_inactive() {
-	# Exit 3 also covers transitional states. Require the exact inactive result.
-	if unit_state=$(systemctl is-active "$1"); then
-		return 1
-	else
-		[ "$?" = 3 ] && [ "$unit_state" = inactive ]
-	fi
+	# Exit 3 also covers transitional states. Require the exact inactive result. Exit 4 is a unit systemd
+	# does not know: the expected answer once its file is gone, and proof of nothing while the file is there.
+	unit_rc=0
+	unit_state=$(systemctl is-active "$1") || unit_rc=$?
+	[ "$unit_state" = inactive ] || return 1
+	case $unit_rc in
+	3) ;;
+	4) ! present "$UNITS/$1" ;;
+	*) return 1 ;;
+	esac
 }
 
 disable_units() {
