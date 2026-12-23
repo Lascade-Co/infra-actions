@@ -32,7 +32,7 @@ import { BOOTSTRAP_FILE, type BootstrapRecord } from "./bootstrap.js";
 import { canonicalJson, configHash } from "./canonical.js";
 import { CLEAR_REFUSED, resetMonitoredService, type ClearOutcome } from "./clear-switch.js";
 import { openCredentialStore, parseCredentialFile, type CoordinatorCredentialStore } from "./credentials.js";
-import { withVerifiedAgent } from "./download.js";
+import { verifiedAgentWith, withVerifiedAgent } from "./download.js";
 import { AGENT_TRANSPORT_AVAILABLE, BASE_UNKNOWN, NO_APPROVED_RUN, notConfigured, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "./index.js";
 import { HEARTBEAT_DEADLINE_MS, HEARTBEAT_POLL_MS, type RemoteStatus } from "./installer.js";
@@ -550,7 +550,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     try {
       remote = (seams.remote ?? createSshRemote)({ targets: sshTargets(desired, session.observed, zoneNames),
         knownHosts: value("MONITORING_KNOWN_HOSTS"), sshKey: value("MONITORING_SSH_KEY"), accessClientId: value("MONITORING_ACCESS_ID"),
-        accessClientSecret: value("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent, enrollment: transportEnrollment(store, serviceOf) });
+        accessClientSecret: value("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent: verifiedAgentWith(env["AGENT_DOWNLOAD_TOKEN"]),
+        ...(ctx.trace ? { trace: ctx.trace } : {}), enrollment: transportEnrollment(store, serviceOf) });
     } catch {
       return hold(APPLIER_HELD.transport);
     }

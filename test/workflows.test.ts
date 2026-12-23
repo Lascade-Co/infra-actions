@@ -136,6 +136,9 @@ describe("apply.yml", () => {
     const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
     for (const n of monitoringSecrets) expect(apply.env?.[n]).toBe(`\${{ secrets.${n} }}`);
     expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+    // The job's own token, whose only permission is contents: read on this public repo.
+    expect(apply.env?.["AGENT_DOWNLOAD_TOKEN"]).toBe("\${{ github.token }}");
+    expect((await workflow("apply.yml")).permissions).toEqual({ contents: "read" });
     // The cloudflared step is conditional on the switch, and reads nothing else.
     for (const s of all.filter((x) => x !== apply)) {
       expect(JSON.stringify(s.name === "Install cloudflared" ? { ...s, if: undefined } : s)).not.toMatch(/MONITORING_/);

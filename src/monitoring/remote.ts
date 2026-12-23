@@ -105,6 +105,8 @@ export interface SshRemoteOptions {
    * not per key forever: a credential revoked during removal is never re-issued, and a reinstall after
    * revocation gets a new token for the same (node, credentialGeneration, configHash) key. */
   enrollment?: (node: string, credentialGeneration: number, configHash: string) => Promise<AgentCredentials | undefined>;
+  /** One line for the sealed log when the agent could not be staged: download.ts's fixed text, never a secret. */
+  trace?: (line: string) => void;
   /** Test seams. */
   runner?: ProcessRunner;
   now?: () => number;
@@ -599,8 +601,9 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
         await withVerifiedAgent(pin, d.release.arch!, async (binary) => {
           result = await transfer(session, d, binary);
         });
-      } catch {
+      } catch (error) {
         // Download, provenance or staging failed; or only its cleanup did, after the transfer.
+        options.trace?.(`agent download for ${node}: ${error instanceof Error ? error.message : "failed"}`);
       }
       return result ?? failure("unverified");
     } finally {
