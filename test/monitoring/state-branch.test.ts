@@ -24,6 +24,8 @@ class FakeGitHub {
   commits = new Map<string, Commit>();
   ref: string | undefined;
   calls: Array<{ method: string; path: string }> = [];
+  /** Requests GitHub counts against the hourly limit: all but a conditional one answered 304. */
+  counted = 0;
   /** Runs before each ref PATCH is handled; may move the ref (another writer). */
   beforePatch?: () => void;
   /** Faults for the next PATCHes, in order. */
@@ -73,6 +75,7 @@ class FakeGitHub {
     expect(u.origin + u.pathname.slice(0, `/repos/${REPO}`.length)).toBe(API);
     const path = u.pathname.slice(`/repos/${REPO}`.length);
     this.calls.push({ method, path });
+    this.counted++;
     if (this.late) {
       const isRef = method === "GET" && path === `/git/ref/heads/${MONITORING_STATE_BRANCH}`;
       if (this.lateAt === "next-patch" ? method === "PATCH" : this.late.reread) {
@@ -90,7 +93,15 @@ class FakeGitHub {
     let m: RegExpMatchArray | null;
 
     if (method === "GET" && path === `/git/ref/heads/${MONITORING_STATE_BRANCH}`) {
-      return this.ref ? json(200, { ref: REF, object: { sha: this.ref, type: "commit" } }) : notFound();
+      if (!this.ref) return notFound();
+      const etag = `W/"${this.ref}"`;
+      if (headers["If-None-Match"] === etag) {
+        this.counted--;
+        return new Response(null, { status: 304, headers: { etag } });
+      }
+      const answer = json(200, { ref: REF, object: { sha: this.ref, type: "commit" } });
+      answer.headers.set("etag", etag);
+      return answer;
     }
     if (method === "GET" && (m = path.match(/^\/git\/commits\/([a-f0-9]{40})$/))) {
       const c = this.commits.get(m[1]!);
@@ -640,5 +651,38 @@ describe("createStateBranch", () => {
     expect((e as StateBranchError).code).toBe("unknown");
     expect((e as Error).message).not.toContain(TOKEN);
     expect(gh.ref).toBeUndefined();
+  });
+});
+
+describe("GitHub calls", () => {
+  // One apply over twenty servers reads the state about two thousand times. At three counted requests a read that
+  // used up the token's hourly limit part way through the run.
+  it("reads an unchanged branch any number of times for the price of the first", async () => {
+    const gh = new FakeGitHub();
+    gh.commitFiles({ "rollout/a.json": '{"v":1,"n":1}\n', "rollout/b.json": '{"v":1,"n":2}\n' });
+    const state = await openStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch, writable: true });
+    await state.read("rollout/a.json");
+    await state.read("rollout/b.json");
+    const before = gh.counted;
+    expect(before).toBe(5); // The ref, commit and tree once, and each file once.
+    for (let i = 0; i < 50; i++) {
+      expect(await state.read("rollout/a.json")).toEqual({ v: 1, n: 1 });
+      expect(await state.list("rollout/")).toEqual(["rollout/a.json", "rollout/b.json"]);
+    }
+    expect(gh.counted).toBe(before);
+  });
+
+  it("still sees another writer's change, and its own, on the very next read", async () => {
+    const gh = new FakeGitHub();
+    gh.commitFiles({ "a.json": '{"v":1,"n":1}\n' });
+    const state = await openStateBranch({ repo: REPO, token: TOKEN, fetch: gh.fetch, writable: true });
+    expect(await state.read("a.json")).toEqual({ v: 1, n: 1 });
+    gh.commitFiles({ "a.json": '{"v":1,"n":2}\n' }, "another run");
+    expect(await state.read("a.json")).toEqual({ v: 1, n: 2 });
+    await state.transaction((tx) => tx.put("a.json", { v: 1, n: 3 }));
+    expect(await state.read("a.json")).toEqual({ v: 1, n: 3 });
+    expect(gh.files()["a.json"]).toBe('{"n":3,"v":1}\n');
+    gh.ref = undefined;
+    await expect(state.read("a.json")).rejects.toMatchObject({ code: "missing" });
   });
 });
