@@ -548,3 +548,98 @@ describe("edge_classifier recent analytics", () => {
     expect(send).not.toHaveBeenCalled();
   });
 });
+
+/** What Cloudflare returns for a count estimated from requests that each stand for `w`: the total and its variance. */
+function sampledRow(name: string, at: number, status: number, weights: readonly number[]): EdgeRow {
+  const count = Math.round(weights.reduce((a, b) => a + b, 0));
+  return { name, minute: at, edgeStatus: status, originStatus: status, count, sampleInterval: count / weights.length,
+    ...(count > weights.length ? { variance: weights.reduce((a, w) => a + w * (w - 1), 0) } : {}) };
+}
+const each = (n: number, w: number) => Array<number>(n).fill(w);
+
+describe("sampled traffic", () => {
+  const now = minute + 60_000 + SETTLE_MINUTES * 60_000;
+  const sampledMinute = (at: number, ok: readonly number[], failed: readonly number[]) =>
+    observe(at, [...(ok.length ? [sampledRow(root, at, 200, ok)] : []), ...(failed.length ? [sampledRow(root, at, 503, failed)] : [])]);
+  const keys = (obs: EdgeObservation, previous: EdgeObservation[] = [], using = settings) =>
+    evaluateEdge(obs, rememberEdge(new Map(), previous), using).map((s) => [s.key, s.active]);
+  const run = (n: number, make: (at: number) => EdgeObservation) => Array.from({ length: n }, (_, i) => make(minute - (n - 1 - i) * 60_000));
+
+  it("keeps a busy host's estimated minute, with how far it may be off", () => {
+    const obs = sampledMinute(minute, [...each(2000, 1), ...each(400, 2)], each(3, 1));
+    expect(obs.payload.quality).toBe("complete");
+    expect(obs.payload.hosts.find((h) => h.name === root)).toMatchObject({ ok: 2800, failed: 3, spread: { ok: 800, app4xx: 0, failed: 0 } });
+    expect(obs.payload.hosts.find((h) => h.name === root)!.spread!.interval).toBeGreaterThan(1.16);
+    expect(validObservation(obs)).toBe(true);
+    // An exact minute is stored exactly as before.
+    expect(traffic(minute, 100, 1).payload.hosts.find((h) => h.name === root)).not.toHaveProperty("spread");
+  });
+
+  it("raises an outage on a sampled host, and clears it once healthy", () => {
+    const down = run(settings.checks.http_unavailable!.duration_minutes, (at) => sampledMinute(at, each(20, 2), each(900, 1.5)));
+    expect(keys(down.at(-1)!, down.slice(0, -1))).toContainEqual(["http_unavailable", true]);
+    const up = sampledMinute(minute + 60_000, each(2000, 1.3), []);
+    expect(keys(up, down)).toEqual(expect.arrayContaining([["http_unavailable", false], ["http_5xx", false]]));
+  });
+
+  it("does not take two recorded errors standing for three as three errors", () => {
+    const using = withChecks({ http_5xx: { enabled: true, severity: "major", window_minutes: 1, min_ratio: 0.0001, min_errors: 3 } });
+    expect(keys(sampledMinute(minute, each(2000, 1.2), [1, 2]), [], using).filter(([k]) => k === "http_5xx")).toEqual([]);
+    // Three exact ones still are.
+    expect(keys(traffic(minute, 2000, 3), [], using)).toContainEqual(["http_5xx", true]);
+    // As are more than enough estimated ones.
+    expect(keys(sampledMinute(minute, each(2000, 1.2), each(40, 2)), [], using)).toContainEqual(["http_5xx", true]);
+  });
+
+  it("decides nothing when the limit lies inside the range, neither raising nor clearing", () => {
+    // About half failed, each recorded request standing for 20.
+    const obs = sampledMinute(minute, each(10, 20), each(11, 20));
+    expect(keys(obs, run(4, (at) => sampledMinute(at - 60_000, each(10, 20), each(11, 20)))).filter(([k]) => k === "http_unavailable")).toEqual([]);
+  });
+
+  it("does not call a heavily sampled minute clean just because no error was recorded", () => {
+    const using = withChecks({ http_5xx: { enabled: true, severity: "major", window_minutes: 1, min_ratio: 0.05, min_errors: 3 } });
+    expect(keys(sampledMinute(minute, each(5, 50), []), [], using).filter(([k]) => k === "http_5xx")).toEqual([]);
+    expect(keys(sampledMinute(minute, each(5000, 50), []), [], using)).toContainEqual(["http_5xx", false]);
+  });
+
+  it("asks for the range, and keeps a sampled minute without one unknown", async () => {
+    const { send, calls } = analytics([row(root, minute, 200, 100)]);
+    await collectEdge([target], now, send, { baseline: false });
+    expect(calls[0]!.request.query).toContain("confidence(level: 0.95) { count { upper } }");
+  });
+
+  it("reads Cloudflare's range into a variance", async () => {
+    // As returned live: 37 requests estimated from 34 recorded ones, at most 41.80 with 95% confidence.
+    const { send } = analytics([{ ...row(root, minute, 200, 37), sampleInterval: 37 / 34 }], (viewer) => {
+      const [zone] = viewer["z0"] as [{ httpRequestsAdaptiveGroups: Record<string, unknown>[] }];
+      for (const g of zone.httpRequestsAdaptiveGroups) g["confidence"] = { count: { upper: 41.800911676355305 } };
+    });
+    const result = await collectEdge([target], now, send, { baseline: false });
+    expect(result.issues).toEqual([]);
+    expect(result.sampled).toBeUndefined();
+    expect(result.recent.at(-1)!.payload.quality).toBe("complete");
+    expect(result.recent.at(-1)!.payload.hosts.find((h) => h.name === root)).toMatchObject({ ok: 37, spread: { ok: 6, failed: 0, interval: 1.09 } });
+  });
+
+  it("rarely raises on healthy traffic and reliably on a real rise, whatever the sampling (simulated)", () => {
+    let seed = 7;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const using = withChecks({ http_5xx: { enabled: true, severity: "major", window_minutes: 1, min_ratio: 0.05, min_errors: 3 } });
+    /** Each true request is recorded with probability 1/w and then stands for w. */
+    const thin = (n: number, w: number) => { let k = 0; for (let i = 0; i < n; i++) if (random() < 1 / w) k++; return each(k, w); };
+    const raised = (total: number, share: number, w: number) => {
+      let hits = 0;
+      for (let i = 0; i < 300; i++) {
+        const failed = Math.round(total * share);
+        if (keys(sampledMinute(minute, thin(total - failed, w), thin(failed, w)), [], using).some(([k, on]) => k === "http_5xx" && on)) hits++;
+      }
+      return hits / 300;
+    };
+    for (const w of [2, 5, 10]) {
+      expect(raised(2000, 0.02, w), `2% errors, 1 in ${w} recorded`).toBeLessThan(0.01);
+      expect(raised(2000, 0.05, w), `exactly at the limit, 1 in ${w} recorded`).toBeLessThan(0.06);
+      expect(raised(2000, 0.2, w), `20% errors, 1 in ${w} recorded`).toBeGreaterThan(0.99);
+    }
+  });
+});

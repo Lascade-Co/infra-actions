@@ -37,7 +37,7 @@ function evidence(s: Symptom): string {
   const parts: string[] = [];
   if (Array.isArray(ev["hosts"])) parts.push(`hosts ${ev["hosts"].slice(0, 5).map((h) => code(h)).join(", ")}`);
   if (typeof ev["failures"] === "number" && typeof ev["responses"] === "number") {
-    parts.push(`${ev["failures"]}/${ev["responses"]} failed over ${typeof ev["minutes"] === "number" ? ev["minutes"] : "?"} min`);
+    parts.push(`${ev["estimated"] === true ? "about " : ""}${ev["failures"]}/${ev["responses"]} failed over ${typeof ev["minutes"] === "number" ? ev["minutes"] : "?"} min`);
   }
   if (Array.isArray(ev["topRoutes"]) && ev["topRoutes"].length) {
     parts.push(`routes ${ev["topRoutes"].slice(0, 3).map((r: { route?: unknown; failed?: unknown }) => `${code(r?.route)} ×${Number(r?.failed) || 0}`).join(", ")}`);

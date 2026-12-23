@@ -98,7 +98,12 @@ export interface EdgeHost {
   aborted: number;
   failed: number;
   topRoutes: Array<{ route: string; failed: number }>;
+  /** Only when Cloudflare estimated this host's minute from sampled requests; absent, every count is exact. */
+  spread?: EdgeSpread;
 }
+/** How far sampled counts may be off: a variance per count (they add up across hosts and minutes), and the average
+ * number of requests one recorded request stands for. */
+export interface EdgeSpread { ok: number; app4xx: number; failed: number; interval: number }
 export interface EdgePayload {
   minute: number;
   quality: "complete" | "idle" | "unknown";

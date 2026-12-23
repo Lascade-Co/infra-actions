@@ -27,6 +27,8 @@ export interface EdgeRow {
   originStatus: number;
   count: number;
   sampleInterval: number;
+  /** A sampled count's variance, from Cloudflare's confidence range. Absent on an exact row, or when it gave no usable range. */
+  variance?: number;
   requestSource?: string;
   userAgent?: string;
   path?: string;
@@ -44,6 +46,8 @@ export interface SanitisedSummary {
   app4xx: number;
   minutes: number;
   topRoutes: EdgeHost["topRoutes"];
+  /** Some counts are Cloudflare's estimates from sampled requests. */
+  estimated?: true;
   baseline?: { responses: number; app4xx: number };
 }
 
@@ -75,7 +79,7 @@ export interface EdgeCollection {
   baseline: EdgeObservation[];
   /** Distinct redacted reasons only. Failure-path diagnostics never invalidate otherwise complete totals. */
   issues: EdgeIssue[];
-  /** Service roots whose totals had extrapolated (sampled) rows. Attributes the `sampled` data-quality reason. */
+  /** Service roots whose totals had sampled rows with no usable confidence range. Attributes the `sampled` data-quality reason. */
   readonly sampled?: readonly string[];
   readonly retryAfterMs?: number;
 }
