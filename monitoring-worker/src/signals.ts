@@ -1,4 +1,5 @@
 import { inspectEdge, rememberEdge } from "./edge.js";
+import type { JobEvidence, RunsState, ScheduleEvidence } from "./runs.js";
 import type { EdgeObservation, ObservationV1, SanitisedSummary, Settings, Severity } from "./types.js";
 
 export const MINUTE = 60_000;
@@ -12,11 +13,11 @@ type Heartbeat = Extract<ObservationV1, { kind: "heartbeat" }>;
 export interface Symptom {
   key: string;
   check: keyof Settings["checks"];
-  source: "edge" | "host" | "heartbeat";
+  source: "edge" | "host" | "heartbeat" | "runs";
   active: boolean;
   severity: Severity;
   at: number;
-  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number };
+  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number } | JobEvidence | ScheduleEvidence;
   /** Retain the last known failure during an evidence gap, without paging on it. */
   uncertain?: boolean;
   /** Capacity prevented announcing this failure. Only a fresh verdict for this key can page or clear it. */
@@ -35,6 +36,8 @@ export interface Sources {
   hostTimes: Record<string, number>;
   losses: { task: string; at: number }[];
   seen: { node: string; id: string; at: number }[];
+  /** Only for a Worker's service. Absent on a server's, and in old state. */
+  runs?: RunsState;
 }
 
 export function emptySources(): Sources {
