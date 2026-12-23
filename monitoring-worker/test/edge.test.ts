@@ -266,7 +266,7 @@ describe("edge_classifier", () => {
     const [exact, ...exactPrior] = buckets(0, 28, 12) as [EdgeObservation, ...EdgeObservation[]];
     expect(active(exact, [...exactPrior, ...buckets(week, 36, 4)])).toEqual(["http_4xx_spike"]);
     expect(active(exact, [...exactPrior, ...buckets(week, 35, 5)])).toEqual([]);
-    const lowVolume = traffic(minute, 19, 10);
+    const lowVolume = traffic(minute, 19, 0, 10);
     expect(inspectEdge(lowVolume, rememberEdge(new Map(), [...prior, ...baseline]), settings).diagnostics)
       .toEqual([{ check: "http_4xx_spike", reason: "low_volume" }]);
     expect(inspectEdge(current, rememberEdge(new Map(), prior), settings).diagnostics)
@@ -276,6 +276,22 @@ describe("edge_classifier", () => {
     expect(active(current, prior)).toEqual([]);
     expect(evaluateEdge(traffic(minute, 30, 0), rememberEdge(new Map(), [...prior, ...baseline]), settings))
       .toContainEqual(expect.objectContaining({ key: "http_4xx_spike", active: false }));
+  });
+
+  it("clears a 4xx spike once too few are left, however quiet the site or incomplete last week's data", () => {
+    const quiet = (app4xx: number, ok = 5) => Array.from({ length: 5 }, (_, i) => traffic(minute - i * min, i ? 0 : ok, 0, i ? 0 : app4xx));
+    const verdict = ([now, ...prior]: EdgeObservation[], baseline: EdgeObservation[] = []) =>
+      evaluateEdge(now!, rememberEdge(new Map(), [...prior, ...baseline]), settings).find((s) => s.key === "http_4xx_spike")?.active;
+    const lastWeek = Array.from({ length: 5 }, (_, i) => traffic(minute - week - i * min, i ? 0 : 5, 0));
+    // A spike needs ten. Fewer is an all-clear, also on a site that never sees thirty requests in five minutes.
+    expect(verdict(quiet(0), lastWeek)).toBe(false);
+    expect(verdict(quiet(9), lastWeek)).toBe(false);
+    expect(verdict(quiet(9))).toBe(false);
+    // Ten or more still needs a comparison, so it decides nothing here.
+    expect(verdict(quiet(10), lastWeek)).toBeUndefined();
+    expect(verdict(quiet(10))).toBeUndefined();
+    // Neither does an incomplete current window.
+    expect(verdict(quiet(0).slice(0, 3), lastWeek)).toBeUndefined();
   });
 
   it("ignores a 4xx rise that is a small share of a busy site's traffic", () => {

@@ -104,6 +104,8 @@ class FakeWorker {
   statusFails = false;
   prepareStatus?: number;
   rejectActivation = false;
+  /** The live writer has an open incident: it says so in its status and refuses any activation. */
+  openIncident = false;
   /** Activations answered 409 "closing-out" while the live writer drains its open incidents. */
   closingOut = 0;
   /** Per service: revokes answered 409 "closing-out" while its retired live writer drains its open incident. */
@@ -210,7 +212,7 @@ class FakeWorker {
         highWater: slot.highWater, installed: matches(slot.active) && matches(slot.candidate?.entry),
         activeHash: slot.active ? this.installed.get(slot.active) : null,
         candidate: slot.candidate ? { generation: slot.candidate.entry.generation, preparedAt: slot.candidate.preparedAt,
-          hash: this.installed.get(slot.candidate.entry), heartbeats: slot.candidate.heartbeats } : null };
+          hash: this.installed.get(slot.candidate.entry), heartbeats: slot.candidate.heartbeats } : null, openIncident: this.openIncident };
       this.statusChange?.(status);
       this.afterRead?.();
       return reply(200, status);
@@ -261,7 +263,7 @@ class FakeWorker {
           c.heartbeats[n.node]!.version === n.version && c.heartbeats[n.node]!.configHash === n.configHash);
         if (!ready) return reply(409);
         this.beforeActivation?.();
-        if (this.rejectActivation) return reply(409);
+        if (this.rejectActivation || this.openIncident) return reply(409);
         if (this.closingOut > 0) { this.closingOut--; return reply(409, { ok: false, reason: "closing-out" }); }
         const commit = () => { slot.previous = slot.active; slot.active = c.entry; delete slot.candidate; };
         if (this.delayActivation) { this.finishActivation = commit; throw Error("timeout while PUT in flight"); }
@@ -1315,6 +1317,43 @@ describe("deployment recovery", () => {
     expect(fake.pending.get(blog)).toEqual(replacement);
     expect(fake.events).toEqual([]);
     expect(puts()).toEqual([]);
+  });
+
+  describe("a change to the service's settings only", () => {
+    const edited = () => { const edit = build(desiredOf(infra("shadow")), 2); edit.services[1]!.hosts.pop(); return edit; };
+    /** Every agent beats its unchanged pair into the prepared generation. */
+    const beats = (nodes: string[]) => {
+      const candidate = fake.slot(shop).candidate!.entry;
+      for (const node of nodes) {
+        const n = candidate.nodes.find((x) => x.node === node)!;
+        expect(fake.beat(shop, node, 2, { version: n.version!, configHash: n.configHash }, fake.now, digestOf(shop, node, 1))).toBe(true);
+      }
+    };
+
+    it("waits for the agents to check in, and goes live in the same run", async () => {
+      fake.seed(old());
+      const slept: number[] = [];
+      const result = await deploy(edited(), { waitForSettings: true, sleep: async (ms) => { slept.push(ms); fake.now += ms; if (slept.length === 2) beats([shop, worker]); } });
+      expect(result.services.get(shop)).toMatchObject({ generation: 2, state: "activated", cohort: [] });
+      expect(slept).toHaveLength(2);
+    });
+
+    it("names the agents that did not check in, after a bounded wait", async () => {
+      fake.seed(old());
+      const slept: number[] = [], cap = Math.ceil(HEARTBEAT_DEADLINE_MS / HEARTBEAT_POLL_MS);
+      const result = await deploy(edited(), { waitForSettings: true, sleep: async (ms) => { if (slept.push(ms) > cap) throw new Error("unbounded wait"); fake.now += ms; beats([shop]); } });
+      expect(result).toMatchObject({ outcome: "deployed" });
+      expect(result.services.get(shop)).toMatchObject({ generation: 2, state: "prepared", waiting: { nodes: [worker] } });
+    });
+
+    it("says when the service's open incident is what refuses it, and leaves nothing pending", async () => {
+      fake.seed(old());
+      fake.openIncident = true;
+      const result = await deploy(edited(), { waitForSettings: true, sleep: async (ms) => { fake.now += ms; beats([shop, worker]); } });
+      expect(result).toMatchObject({ outcome: "deployed" }); // Contained: the other services of the run go ahead.
+      expect(result.services.get(shop)).toMatchObject({ state: "prepared", waiting: "open-incident" });
+      expect(fake.pending.size).toBe(0);
+    });
   });
 
   it("retains the exact shared proofs on an edge-only edit and validates the chunked upload", async () => {

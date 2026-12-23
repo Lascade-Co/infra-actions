@@ -120,6 +120,9 @@ export interface DeployDeps {
    * Default: this deployer's own. */
   propagation?: Propagation;
   log?: (event: DeployEvent, counts?: Record<string, number>) => void;
+  /** Wait for the agents' next beats when only a service's settings changed, so it goes live in this run. Off for a
+   * removal's own passes, which wait for their generation themselves. */
+  waitForSettings?: boolean;
 }
 
 /** During activation-pending neither the Worker nor its agents can safely be compensated. */
@@ -136,6 +139,9 @@ export interface ServiceRollout {
   /** Why a contained service failed in a pass that otherwise went ahead: its resend was definitely refused
    * (activation-refused), or its retirement's live writer was still closing out its incident (closing-out). */
   failure?: DeployFailure;
+  /** What the next run is waiting for, when the activation did not happen: an open incident of the serving writer, or
+   * a fresh heartbeat from these agents. */
+  waiting?: "open-incident" | { nodes: string[] };
   /** Only changed agents need an installer switch. Every versioned node still needs a fresh candidate heartbeat. */
   cohort: string[];
   heldOut: string[];
@@ -203,6 +209,8 @@ interface Status {
   highWater: number;
   activeHash: string | null;
   candidate: { generation: number; hash: string; preparedAt: number; heartbeats: Record<string, Beat> } | null;
+  /** The live writer has an open incident, so it refuses any activation until that closes. Absent from an older Worker. */
+  openIncident?: boolean;
 }
 export function parseStatus(x: unknown): Status | undefined {
   if (!object(x) || x.installed !== true || !integer(x.highWater)) return;
@@ -768,6 +776,7 @@ class Deployment {
         }
       }
       change.rollout.state = "activation-pending";
+      if (code === 409 && after?.openIncident) change.rollout.waiting = "open-incident";
       return "activation-pending";
     }
     change.rollout.state = "activated";
@@ -792,7 +801,8 @@ class Deployment {
       });
       const stale = (s: NonNullable<Status["candidate"]>) =>
         entry.nodes.filter((n) => n.version && !fresh(n, s, this.deps.now(), proofs.get(n.node))).map((n) => n.node);
-      // The cohort's own members proved their beat before this call. A member left unchanged beats on its own interval and
+      // The cohort's own members proved their beat before this call. A member left unchanged, which is every agent when
+      // only the service's settings changed, beats on its own interval and
       // may not have beaten since the candidate was prepared: wait for it, bounded by HEARTBEAT_DEADLINE_MS (the bound apply
       // gives any agent's beat) from the preparation and from the start of the wait, polling at the heartbeat pace.
       // An unchanged member with no beat since the preparation, or only an old one, can be fixed by waiting. So can any
@@ -808,7 +818,7 @@ class Deployment {
         return !!beat && requestedFeatures(n.settings.diagnostics, beat.features);
       };
       const prepared = c;
-      if (rollout.cohort.length && stale(prepared).length &&
+      if ((rollout.cohort.length || this.deps.waitForSettings) && stale(prepared).length &&
           stale(prepared).every((node) => starting(prepared, node) || (!rollout.cohort.includes(node) && late(prepared, node)))) {
         const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
         const start = this.deps.now();
@@ -827,6 +837,7 @@ class Deployment {
       }
       if (stale(c).length) {
         if (rollout.cohort.length) fail("heartbeat");
+        rollout.waiting = { nodes: stale(c) };
         return; // Unchanged agents can mirror fresh beats; retry on the next reconciliation.
       }
       const intent: PendingActivation = { service, generation, hash: c.hash, previous, previousHash: before.activeHash,
@@ -856,6 +867,11 @@ class Deployment {
           await this.deps.journal.clear(intent).catch(() => fail("activation-pending"));
           delete change.intent;
           rollout.state = "prepared";
+          if (after.openIncident) {
+            rollout.waiting = "open-incident";
+            // No installer waits on it, and nothing is left half done: only this service's row fails, not the pass.
+            if (!rollout.cohort.length) return;
+          }
           fail("activation-refused");
         }
         fail("activation-pending");

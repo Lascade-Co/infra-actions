@@ -85,6 +85,8 @@ export interface ServiceStatus {
   heartbeats: Beats;
   candidate: { generation: number; hash: string; preparedAt: number; heartbeats: Beats } | null;
   incidentGeneration: number;
+  /** A live writer with an open incident or work still to send. It keeps its settings until that is over. */
+  openIncident: boolean;
   activeSeverity: Severity | null;
   pendingSeverity: Severity | null;
   recoveredAt: number | null;

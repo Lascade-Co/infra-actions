@@ -80,7 +80,7 @@ it("keeps the threshold history and clears a symptom once its failures have left
   expect(stale.effects.some((e) => e.kind === "page")).toBe(false);
 });
 
-it("uses last-week evidence only as a baseline and refuses recovery on an incomplete comparison", () => {
+it("uses last-week evidence only as a baseline, and recovers without it once the rise has left the window", () => {
   const week = 7 * 24 * 60;
   const using = check({ http_4xx_spike: settings.checks.http_4xx_spike });
   const baseline = seq(-week, 4 - week, healthy);
@@ -88,11 +88,13 @@ it("uses last-week evidence only as a baseline and refuses recovery on an incomp
   const spike = reduceEdgeBatch(initialState(service), { baseline, recent }, using);
   expect(spike.state.starts).toEqual([]); // Minor: no start for the flapping count.
   expect(spike.state.activeSeverity).toBe("minor");
-  const incomplete = run([...seq(5, 36, healthy), tick(36)], using, spike.state);
-  expect(incomplete.state.recoveredAt).toBeNull();
-  expect(incomplete.effects.some((e) => e.kind === "resolve")).toBe(false);
-  const valid = reduceEdgeBatch(incomplete.state, { baseline: seq(33 - week, 37 - week, healthy), recent: [healthy(37)] }, using);
-  expect(valid.state.recoveredAt).toBe(at(37));
+  // The ten are still in the five-minute window until minute 9, and there is nothing to compare them with.
+  expect(run(seq(5, 8, healthy), using, spike.state).state.recoveredAt).toBeNull();
+  const recovered = run([...seq(5, 36, healthy), tick(36)], using, spike.state);
+  expect(recovered.state.recoveredAt).toBe(at(9));
+  expect(recovered.effects.some((e) => e.kind === "resolve")).toBe(false);
+  const valid = reduceEdgeBatch(recovered.state, { baseline: seq(33 - week, 37 - week, healthy), recent: [healthy(37)] }, using);
+  expect(valid.state.recoveredAt).toBe(at(9));
   expect(valid.state.edge.recent.length).toBeLessThanOrEqual(5);
   expect(valid.state.edge.baseline.length).toBeLessThanOrEqual(5);
 });

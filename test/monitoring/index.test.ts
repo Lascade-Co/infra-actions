@@ -5,7 +5,7 @@ import type { DesiredState } from "../../src/core/desired.js";
 import type { PlanOp, RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import type { AgentApplyDeps } from "../../src/monitoring/apply-agents.js";
-import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, RESTORED, RETIRE_FAILED, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
+import { AgentTransportDisabledError, createMonitoringProvider, NO_OP, NOT_DUE, OPEN_INCIDENT, RESTORED, RETIRE_FAILED, planUnavailable, type ApplierRun, type BuiltApplier, type MonitoringDeps,
   type MonitoringInventory } from "../../src/monitoring/index.js";
 import { AGENT_GUARD_REASON, PENDING_DUE, RETIRE_CLOSING_OUT, SWITCHED_DUE, TRANSPORT_CLOSED_HOLD, type AgentDue, type AgentGate, type AgentRecordWork } from "../../src/monitoring/plan.js";
 import { StateBranchError } from "../../src/monitoring/state-branch.js";
@@ -68,7 +68,8 @@ describe("the applier-only work: trigger ops (U3)", () => {
   const W = "worker-1.example.com";
   const due = { worker: new Map([[shop, worker]]), records: new Map() };
   const gate = (d: AgentDue = due): AgentGate => ({ ...open([]), due: d });
-  const pass = (outcome: string, services: [string, { state: string; reason?: string; failure?: string }][] = [], reason?: string) =>
+  type Row = { state: string; reason?: string; failure?: string; waiting?: "open-incident" | { nodes: string[] } };
+  const pass = (outcome: string, services: [string, Row][] = [], reason?: string) =>
     ({ outcome, services: new Map(services), ...(reason ? { reason } : {}) });
   /** The applier's trigger state: what is due, what is held, and the journal as the run left it. */
   const triggers = (keys: string[], o: { held?: [string, string][]; pending?: string[]; agents?: [string, { tombstone?: boolean }][]; unreadable?: true } = {}) => ({
@@ -110,7 +111,17 @@ describe("the applier-only work: trigger ops (U3)", () => {
     ["the Worker refused the service", pass("deployed", [[shop, { state: "refused", reason: "routing" }]]), [], ["failed", "the Worker refused this service (routing)"]],
     ["the Worker held the service", pass("deployed", [[shop, { state: "refused", reason: "held" }]]), [], ["skipped", "held: the Worker pass held this service"]],
     ["the generation was prepared, not activated", pass("deployed", [[shop, { state: "prepared" }]]), [],
-      ["failed", "the Worker prepared the new generation but did not activate it (an agent's heartbeat was not fresh): re-run apply"]],
+      ["failed", "not live yet: the Worker prepared the new settings but did not switch to them. Run apply again"]],
+    ["another merge overtook the run", pass("refused", [[shop, { state: "activation-pending" }]], "stale-approval"), [shop],
+      ["failed", "stopped: another pull request was merged while this apply ran, so its plan is out of date. " +
+        "The apply of that merge does the rest: nothing to do unless that one fails too"]],
+    ["an agent did not check in", pass("deployed", [[shop, { state: "prepared", waiting: { nodes: ["a.example.com", "b.example.com"] } }]]), [],
+      ["failed", "not live yet: no fresh heartbeat from a.example.com, b.example.com, and the new settings need one. Check the agent there " +
+        "(systemctl status infra-agent), then run apply again. The previous settings stay active until then"]],
+    ["an open incident refused a first activation", pass("failed", [[shop, { state: "prepared", waiting: "open-incident" }]], "activation-refused"), [],
+      ["failed", OPEN_INCIDENT]],
+    ["an open incident keeps an earlier activation pending", pass("deployed", [[shop, { state: "activation-pending", waiting: "open-incident" }]]), [shop],
+      ["failed", OPEN_INCIDENT]],
     ["the journal still has its activation pending", pass("unchanged", [[shop, { state: "activated" }]]), [shop],
       ["failed", `activation pending: still unresolved after this run (activated); see the runbook's "If an agent rollout stops midway"`]],
     ["the pass stopped on a pending activation", pass("failed", [], "activation-pending"), [shop],
