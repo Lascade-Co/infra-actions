@@ -1,6 +1,6 @@
 # infra-actions
 
-The tool that keeps Lascade's droplets, their Cloudflare side, monitors and ssh config in step with the
+The tool that keeps Lascade's droplets, their Cloudflare side, monitoring and ssh config in step with the
 files in the private `infra` repo, plus the staff-only Infra UI that edits those files and maps them.
 
 ## Language
@@ -27,7 +27,7 @@ Who may reach one port of a droplet through Cloudflare, as a **Who-list**. Peopl
 _Avoid_: tunnel route (that is only the token path)
 
 **Owners**:
-The people alerted when a droplet's monitors fail: groups and emails from a droplet file's `owners`.
+The people paged for a droplet's opted-in monitoring service: groups and emails from a droplet file's `owners`.
 _Avoid_: notified, on-call, contacts
 
 **Taken hostname**:

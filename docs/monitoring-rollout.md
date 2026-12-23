@@ -1,8 +1,8 @@
 # Monitoring rollout runbook
 
-This runbook describes how one service moves from shadow monitoring to live paging, how to undo that, and how the old
-uptime monitors are finally retired. It is for the person running the rollout and for the reviewers of each per-service
-pull request.
+This runbook describes how one service moves from shadow monitoring to live paging, and how to undo that. The old
+OneUptime health-check monitors are gone: a service that is not live here has no paging at all. It is for the person
+running the rollout and for the reviewers of each per-service pull request.
 
 **Agent changes wait for a switch.** The repository variable `MONITORING_AGENTS_ENABLED` is the switch, and it takes
 effect in this build. Once the one-time bootstrap has run (see "Worker bootstrap") and the switch is exactly `true`,
@@ -90,8 +90,8 @@ service-level evidence and blocker details private.
 - Telemetry drops and uncertain data were within their reviewed limits. Record the measurements and limits as fractions
   from 0 to 1. The uncertainty limit also applies to each service independently.
 - Real paging and acknowledgement worked in an approved isolated test, as described under "External actions".
-- An actual rollback worked: the previous agent and its matching config were restored, legacy paging was back, and the
-  service was in shadow again. Neither an install test nor a paging test substitutes for this exercise.
+- An actual rollback worked: the previous agent and its matching config were restored, and the service was in shadow
+  again. Neither an install test nor a paging test substitutes for this exercise.
 - The node checks listed under "Pilot" were all done.
 - Keep publication and privacy evidence separate: record the approved, published and verifiable agent release, and
   independently verify the Worker trace privacy controls on the candidate build. The installer must have an exercised
@@ -474,8 +474,8 @@ Before counting the installer as proven, exercise two recovery cases on separate
   cloud-init completes or is repaired. Check the expected release and config on a fresh heartbeat after the retry. Do not
   skip cloud-init or host identity checks to make the test pass.
 
-Review each service for at least 7 days, with its own owners looking at its own differences. During all of shadow, leave the
-existing uptime monitors and whoever owns them exactly as they are. They remain the only thing that pages. Gather the
+Review each service for at least 7 days, with its own owners looking at the incidents shadow recorded and at any outage
+it missed. Nothing pages for a service in shadow, so its owners watch it themselves until it goes live. Gather the
 per-service evidence and the pilot-wide measurements, then run the gate.
 
 ## Cutover
@@ -512,21 +512,18 @@ publication, privacy, rollback and the live paging tests all passed. An approval
    The description links the sign-off and the gate result, and lists every access grant the change adds, including
    indirect ones. A shared profile edit changes every node that uses the profile, so keep profile edits out of this
    pull request.
-2. Before merging, agree who owns paging during the changeover. For each symptom exactly one system pages, so the old
-   monitors and the new coordinator never both notify about the same problem. Write down in the pull request which
-   system owns each symptom and how the other is kept from paging for it. Live routing starts when the merge is applied.
-3. Keep the old checks running through a full healthy observation window, as a reference and as the way back.
-4. Only after that window, retire the matching old monitors. The tool never deletes a OneUptime monitor: at retirement
-   its legacy monitor operations must be report-only and must not recreate anything, which you should check before
-   relying on it. Write down each monitor's ID so someone can disable or remove it by hand.
-5. Start the next service only once this one is healthy, with its own pull request.
+2. Before merging, check that no hand-made OneUptime monitor pages for the same service, so one problem never notifies
+   twice. Live routing starts when the merge is applied.
+3. Watch the service through a full healthy observation window. There is no older monitor to compare with or fall back
+   on: to stop paging, put the service back in shadow (see "Rollback").
+4. Start the next service only once this one is healthy, with its own pull request.
 
 ## If an agent rollout stops midway
 
 **Do not retry or roll back an uncertain switch.** Keep both generations of configuration and their corresponding
 credentials until you have reconciled both the serving Worker slot and the service's cohort journal. A serving-slot
-readback alone is not enough. Never undo an emergency access revocation. Keep legacy monitoring available while the
-rollout is on hold.
+readback alone is not enough. Never undo an emergency access revocation. If the
+service is not live yet, nothing pages for it while the rollout is on hold.
 
 | Apply message | What happens next |
 |---|---|
@@ -669,9 +666,8 @@ For a **completed** cutover, undo the change in this order:
    the Worker reads it back and each agent sends a fresh heartbeat (see "If an agent rollout stops midway"). Until then,
    push no other change to that service's monitoring: a commit that wants a different config holds the resend, and its
    row says so. Acknowledge the incident in OneUptime meanwhile so the calls stop.
-2. Then restore or re-enable the service's old monitor and confirm it pages again. Do these two steps back to back, with
-   someone watching the service by hand in between, because for a short time nothing is paging. Setting shadow first is
-   deliberate: it guarantees the two systems never page for the same symptom.
+2. The service now has no paging: shadow pages nobody, and there is no older monitor to restore. Tell its owners, and
+   have them watch it by hand until it is live again.
 
 **The action itself: roll forward, never back.** Once any activation has been journaled by this version of the action,
 do not move the infra repo's pin of the action back to an older one. Journal rows now record each slot's content (and,
@@ -685,10 +681,16 @@ Hosts and the Worker should keep their clocks in sync (NTP). Times up to 60 seco
 the receiving clock; anything further ahead is refused, as is a stale proof.
 
 Silence from the agent or the Worker is not evidence that a service is healthy. If reports stop, treat the service as
-unknown and keep or restore the old paging until reports come back.
+unknown and watch it by hand until reports come back.
 
-## Retiring the old schema
+## The old schema
 
-Drop support for the old `monitors` and `health` settings in a change of its own, reviewed on its own, once every
-site has migrated and its old monitors are disabled. Keep the `/healthcheck/` endpoint when you do: CI's post-deploy
-check and Docker health checks still call it.
+The tool no longer lists, creates, changes, deletes or reports any OneUptime monitor, so a person deletes the ones it
+made before by hand and nothing recreates them. The one monitor it can still create is the Worker's heartbeat monitor,
+once, in `monitoring-bootstrap`: never delete that one.
+
+- **`monitors:`** in a droplet file is still accepted and ignored. Remove it from the files, then drop it from the
+  schema in a change of its own.
+- **`health:`** and `account.yaml` `oneuptime.probes` are gone; a file that has them fails to load.
+
+Keep the `/healthcheck/` endpoint: CI's post-deploy check and Docker health checks still call it.
