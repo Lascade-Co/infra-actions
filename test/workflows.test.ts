@@ -127,6 +127,9 @@ const monitoringSecrets = [
   "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS",
   "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_WORKER_TOKEN",
   "MONITORING_OPERATOR_TOKEN", "MONITORING_OPERATOR_READ_TOKEN",
+  // The Worker's own login to OneUptime, kept apart from CI's ONEUPTIME_API_KEY.
+  "MONITORING_PAGING_ORIGIN", "MONITORING_PAGING_PROJECT_ID", "MONITORING_PAGING_VERSION", "MONITORING_PAGING_API_KEY",
+  "MONITORING_PAGING_ACCESS_ID", "MONITORING_PAGING_ACCESS_SECRET",
 ];
 
 describe("apply.yml", () => {
@@ -298,7 +301,7 @@ describe("check.yml", () => {
     // The script lives in this repo's checkout, so the step must run after it.
     expect(i).toBeGreaterThan(all.findIndex((s) => s.uses?.startsWith("actions/checkout@")));
     expect(i).toBeLessThan(all.findIndex((s) => s.id === "head"));
-    expect(all[i]!.env).toEqual({ GH_TOKEN: "\${{ secrets.INFRA_GH_TOKEN }}", PR: "\${{ steps.in.outputs.pr }}" });
+    expect(all[i]!.env).toEqual({ GH_TOKEN: "\${{ steps.infra.outputs.token }}", PR: "\${{ steps.in.outputs.pr }}" });
     expect(all[i]!.run).toContain('"$PR"');
   });
 
@@ -339,5 +342,33 @@ describe("--sealed-log", () => {
       }
     }
     expect((await steps("apply.yml")).find((s) => s.name === "Apply")!.run).toContain("--sealed-log");
+  });
+});
+
+describe("the infra token", () => {
+  // Each workflow mints its own short-lived App token: a person's token shares that person's API limit with
+  // everything else they run, and an exhausted limit once stopped an apply part way.
+  it.each([
+    ["apply.yml", { contents: "write" }, "The commit must be the head of infra's main"],
+    ["check.yml", { contents: "read", "pull-requests": "write", statuses: "write" }, "The base branch must not be apply-owned"],
+    ["drift.yml", { contents: "write" }, "Fetch infra's main"],
+  ] as const)("%s mints an App token for the infra repo alone, with only what it needs, right before its first use", async (file, permissions, first) => {
+    const text = await readFile(fileURLToPath(new URL(`../.github/workflows/${file}`, import.meta.url)), "utf8");
+    expect(text).not.toContain("secrets.INFRA_GH_TOKEN");
+    const all = await steps(file);
+    const i = all.findIndex((s) => s.id === "infra"), mint = all[i]!;
+    expect(mint.uses).toMatch(/^actions\/create-github-app-token@[0-9a-f]{40}$/);
+    expect(mint.with).toEqual({
+      "client-id": "\${{ secrets.INFRA_APP_CLIENT_ID }}", "private-key": "\${{ secrets.INFRA_APP_PRIVATE_KEY }}", owner: "Lascade-Co", repositories: "infra",
+      ...Object.fromEntries(Object.entries(permissions).map(([k, v]) => [`permission-${k}`, v])),
+    });
+    expect([mint.if, mint["continue-on-error"], mint.env]).toEqual([undefined, undefined, undefined]);
+    expect(all[i + 1]!.name).toBe(first);
+    expect(all.findIndex((s) => JSON.stringify(s).includes("steps.infra.outputs"))).toBe(i + 1);
+  });
+
+  it("finds its earlier plan comment by the App's bot account", async () => {
+    const comment = (await steps("check.yml")).find((s) => s.name === "Plan comment")!;
+    expect(comment.env?.["COMMENT_AUTHOR"]).toBe("\${{ steps.infra.outputs.app-slug }}[bot]");
   });
 });

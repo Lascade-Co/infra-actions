@@ -91,7 +91,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules (permissions below) |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
-| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch; its expiry is in the drift report |
+| `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch. Not a stored secret: each workflow mints a short-lived token of the infra GitHub App (secrets `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY`), limited to the `infra` repo. The App needs Contents, Pull requests and Commit statuses, read and write |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites and on-call policies (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
 | `MONITORING_CREDENTIAL_KEY`, `MONITORING_OTLP_TOKEN`, `MONITORING_OPERATOR_TOKEN`, `MONITORING_OPERATOR_READ_TOKEN` | apply (monitoring) | created by the one-time bootstrap: the key that derives node tokens, the agents' telemetry key, and write and read access to the Worker's operator API |

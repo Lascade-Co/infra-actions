@@ -49,19 +49,24 @@ export interface CapabilityRecord {
   alert: Record<AlertCapability, Capability>;
 }
 
-/** The record as of 2026-12-18. Flip an entry only in a reviewed change, after the live test on the pinned version. */
+/**
+ * Proven on 2026-12-23 on OneUptime 18.0.0, with this adapter, a key holding only the documented permissions, and real
+ * messages and phone calls to one consenting person (docs/paging-compatibility.md, "What was proven"). Nothing reads
+ * the installed version: whoever upgrades OneUptime sets ONEUPTIME_VERSION to the new one, which refuses live delivery
+ * until the proof is repeated and verifiedVersion changes in a reviewed change.
+ */
 export const CAPABILITIES: CapabilityRecord = {
-  verifiedVersion: null,
+  verifiedVersion: "18.0.0",
   timeline: {
-    privateCreate: { status: "upstream-source", note: "POST /api/incident {title, description, incidentSeverityId, declaredAt} without onCallDutyPolicies, monitors, labels or owners. Unproven: such an incident notifies nobody and gets its created state server-side." },
-    noSubscriberNotice: { status: "upstream-source", note: "isVisibleOnStatusPage=false, shouldStatusPageSubscribersBeNotifiedOnIncidentCreated=false, no statusPages; resolution sends shouldStatusPageSubscribersBeNotified=false. Unproven: nothing is published or emailed." },
-    internalNote: { status: "upstream-source", note: "POST /api/incident-internal-note {incidentId, note}. Never a public note. Unproven: it notifies nobody." },
-    severityChange: { status: "upstream-source", note: "PUT /api/incident/<id> {incidentSeverityId}, raised to the peak only. Unproven: this neither notifies anyone nor changes the ACK interval." },
-    incidentAckEvidence: { status: "unverified", note: "The current ACK has a unique open incident-state-timeline interval. Its immutable startsAt and alerts' createdAt must use a common ordered server clock; a later sync must not apply that ACK to a newer page." },
-    alertStateHistory: { status: "unverified", note: "Alert state intervals must be complete and ordered on the incident ACK clock, including after resolution. A lost cleanup response must not erase evidence of which ladders were still open at the ACK." },
-    humanClosureRead: { status: "upstream-source", note: "currentIncidentStateId compared with /api/incident-state isResolvedState and isAcknowledgedState rows; a reliable empty _id read is a deletion. Unproven on the installed build." },
-    resolve: { status: "upstream-source", note: "POST /api/incident-state-timeline {incidentId, incidentStateId: the single resolved state}." },
-    correlatedLookup: { status: "unverified", note: "get-list query {description|note: {_type: \"Search\", value: marker}} assumed to be a case-insensitive substring filter with an exact count. An ignored filter is detected (rows without the marker, or count > rows) and held; an exact-match or silently empty Search would make absence look certain." },
+    privateCreate: { status: "verified", note: "An incident created without a policy, monitors, labels or owners notified nobody (no page, call or email) and got its created state from the server." },
+    noSubscriberNotice: { status: "verified", note: "isVisibleOnStatusPage=false and shouldStatusPageSubscribersBeNotifiedOnIncidentCreated=false stored as sent; subscriber notification recorded as skipped." },
+    internalNote: { status: "verified", note: "The note is internal and notified nobody. A repeated delivery left exactly one note." },
+    severityChange: { status: "verified", note: "The peak raised the incident from Major to Critical. It notified nobody and left the later ACK interval usable." },
+    incidentAckEvidence: { status: "verified", note: "A person's ACK produced one open interval whose startsAt compares with the alerts' createdAt on the same server clock." },
+    alertStateHistory: { status: "verified", note: "With no memory of earlier calls, the adapter still derived the ACK's Major coverage from history after that alert was resolved. Read budget on a very long incident not measured; an overrun holds." },
+    humanClosureRead: { status: "verified", note: "A person's resolution and a person's deletion of the incident both read back as closed, and owned alerts were settled." },
+    resolve: { status: "verified", note: "One state-timeline row to the resolved state resolved the incident. A repeat wrote nothing." },
+    correlatedLookup: { status: "verified", note: "Search is a case-insensitive substring filter with an exact count. Every repeated create found the first one." },
   },
   incident: {
     pageOnCreate: { status: "upstream-source", note: "onCallDutyPolicies on create. Unused: the incident carries no policy." },
@@ -72,16 +77,16 @@ export const CAPABILITIES: CapabilityRecord = {
     ownsDelayedCall: { status: "unverified", note: "Major's +15 call from each person's incident-severity rule." },
   },
   alert: {
-    pageOnCreate: { status: "upstream-source", note: "POST /api/alert {alertSeverityId, onCallDutyPolicies: [{_id}]} assumed to execute the policy at once." },
-    ackRead: { status: "unverified", note: "The Telegram/Access acknowledge link assumed to move the alert into an isAcknowledgedState state; only that state counts as ACK, with the alert's own severity." },
-    cancelOnRecovery: { status: "unverified", note: "POST /api/alert-state-timeline to the resolved state assumed to stop the policy and any pending person-rule call." },
-    promotionPaging: { status: "unverified", note: "A new Critical alert on an incident whose earlier Major alert was resolved assumed to page at once." },
-    resolutionStopsLadder: { status: "unverified", note: "Coordinator assumption (T6 fix 1): a confirmed resolved receipt fences the generation and drops queued cancels. The adapter resolves every owned open alert before reporting resolved, so this needs cancelOnRecovery." },
-    ownsDelayedCall: { status: "unverified", note: "Major's call at +15 comes from each person's alert-severity notification rules; the Worker never schedules it. Those rules must exist for alert severities." },
-    link: { status: "upstream-source", note: "POST /api/incident-alert {incidentId, alertId} (IncidentAlert model upstream; may not exist in the installed build). A page is confirmed once its alert exists; a failed link is repaired later." },
-    noGrouping: { status: "unverified", note: "No alert grouping, alert-episode or alert-to-incident rule may group these alerts, suppress their pages or open a second incident." },
-    incidentAckStopsLadder: { status: "unverified", note: "A person acknowledging the incident, not the alert, must stop the Major alert's +15 call. The adapter resolves the owned unacknowledged alerts that preceded the ACK on the next effect or coordinator sync; unproven whether OneUptime itself stops the alert sooner. Residual window: an incident ACK in roughly the last minute before +15." },
-    incidentResolutionStopsLadder: { status: "unverified", note: "A person resolving the incident with no further effect must stop the alert's +15 call. The adapter resolves every owned alert on the next effect or coordinator sync; same residual window." },
+    pageOnCreate: { status: "verified", note: "Creating the alert ran its policy within a second." },
+    ackRead: { status: "verified", note: "The Telegram acknowledge link moved the alert to an isAcknowledgedState state and ended its ladder. The adapter read an acknowledged alert back with its severity and page." },
+    cancelOnRecovery: { status: "verified", note: "Resolving an alert ended its ladder: its pending call was never placed, while an untouched control alert called on time." },
+    promotionPaging: { status: "verified", note: "A Critical alert messaged and called at once on an incident whose earlier Major alert was acknowledged and resolved." },
+    resolutionStopsLadder: { status: "verified", note: "The adapter resolves every owned open alert before it reports resolved; see cancelOnRecovery." },
+    ownsDelayedCall: { status: "verified", note: "OneUptime placed the call itself, at the delay in the person's alert-severity rule. Each person must set those rules." },
+    link: { status: "verified", note: "POST /api/incident-alert exists. Each alert was linked once." },
+    noGrouping: { status: "verified", note: "The project has no grouping, on-call or owner rules for alerts or incidents, and no episode was created. A rule added later is not detected." },
+    incidentAckStopsLadder: { status: "verified", note: "OneUptime alone does not stop the alert. The adapter's sync does, on its next run (about a minute). Residual window: an incident ACK in roughly the last minute before the call." },
+    incidentResolutionStopsLadder: { status: "verified", note: "OneUptime alone does not stop the alert. The adapter's sync does, on its next run; same residual window." },
   },
 };
 

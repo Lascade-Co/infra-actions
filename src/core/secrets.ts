@@ -20,6 +20,13 @@ export const SECRET_NAMES = [
   "MONITORING_WORKER_TOKEN",
   "MONITORING_OPERATOR_TOKEN",
   "MONITORING_OPERATOR_READ_TOKEN",
+  // Optional: the monitoring Worker's own OneUptime login (src/monitoring/production.ts PAGING_ENV).
+  "MONITORING_PAGING_ORIGIN",
+  "MONITORING_PAGING_PROJECT_ID",
+  "MONITORING_PAGING_VERSION",
+  "MONITORING_PAGING_API_KEY",
+  "MONITORING_PAGING_ACCESS_ID",
+  "MONITORING_PAGING_ACCESS_SECRET",
   // The job's own GitHub token, only to read the public agent release (src/monitoring/download.ts).
   "AGENT_DOWNLOAD_TOKEN",
   // Optional Drift-only operator reader; not wired into any workflow here.

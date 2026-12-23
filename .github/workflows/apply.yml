@@ -127,23 +127,36 @@ jobs:
             echo "::warning::cloudflared could not be installed: every agent change is held in this run. Everything else applies."
           fi
 
+      # A short-lived token of the infra GitHub App, for the infra repo alone. The App has its own API limit and
+      # belongs to nobody, so a person's usage or departure can't stop a run. Apply writes the ssh-config, snapshot
+      # and monitoring-state branches.
+      - name: Mint the infra token
+        id: infra
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.INFRA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.INFRA_APP_PRIVATE_KEY }}
+          owner: Lascade-Co
+          repositories: infra
+          permission-contents: write
+
       - name: The commit must be the head of infra's main
         env:
-          GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          GH_TOKEN: ${{ steps.infra.outputs.token }}
           SHA: ${{ steps.in.outputs.sha }}
         run: .github/scripts/infra-main-head.sh "$SHA"
 
       - name: Fetch the commit
         id: fetch
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           SHA: ${{ steps.in.outputs.sha }}
         run: .github/scripts/fetch-infra.sh "$RUNNER_TEMP/infra-head" "$SHA" "$SHA"
 
       - name: Fetch the base
         if: ${{ steps.in.outputs.before != '' }}
         env:
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           BEFORE: ${{ steps.in.outputs.before }}
         run: .github/scripts/fetch-infra.sh "$RUNNER_TEMP/infra-base" "$BEFORE" "$BEFORE"
 
@@ -168,7 +181,7 @@ jobs:
       # Again, right before the first write: main may have moved while this run waited or built.
       - name: Still the head of infra's main
         env:
-          GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          GH_TOKEN: ${{ steps.infra.outputs.token }}
           SHA: ${{ steps.in.outputs.sha }}
         run: .github/scripts/infra-main-head.sh "$SHA"
 
@@ -179,7 +192,7 @@ jobs:
           HAS_BASE: ${{ steps.in.outputs.before != '' }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
-          INFRA_GH_TOKEN: ${{ secrets.INFRA_GH_TOKEN }}
+          INFRA_GH_TOKEN: ${{ steps.infra.outputs.token }}
           ONEUPTIME_API_KEY: ${{ secrets.ONEUPTIME_API_KEY }}
           ONEUP_ACCESS_CLIENT_ID: ${{ secrets.ONEUP_ACCESS_CLIENT_ID }}
           ONEUP_ACCESS_CLIENT_SECRET: ${{ secrets.ONEUP_ACCESS_CLIENT_SECRET }}
@@ -193,6 +206,13 @@ jobs:
           MONITORING_WORKER_TOKEN: ${{ secrets.MONITORING_WORKER_TOKEN }}
           MONITORING_OPERATOR_TOKEN: ${{ secrets.MONITORING_OPERATOR_TOKEN }}
           MONITORING_OPERATOR_READ_TOKEN: ${{ secrets.MONITORING_OPERATOR_READ_TOKEN }}
+          # The monitoring Worker's own login to OneUptime, for live paging (all six or none).
+          MONITORING_PAGING_ORIGIN: ${{ secrets.MONITORING_PAGING_ORIGIN }}
+          MONITORING_PAGING_PROJECT_ID: ${{ secrets.MONITORING_PAGING_PROJECT_ID }}
+          MONITORING_PAGING_VERSION: ${{ secrets.MONITORING_PAGING_VERSION }}
+          MONITORING_PAGING_API_KEY: ${{ secrets.MONITORING_PAGING_API_KEY }}
+          MONITORING_PAGING_ACCESS_ID: ${{ secrets.MONITORING_PAGING_ACCESS_ID }}
+          MONITORING_PAGING_ACCESS_SECRET: ${{ secrets.MONITORING_PAGING_ACCESS_SECRET }}
           MONITORING_AGENTS_ENABLED: ${{ vars.MONITORING_AGENTS_ENABLED }}
           # This job's own token (contents: read), to read the public agent release without the anonymous rate limit.
           AGENT_DOWNLOAD_TOKEN: ${{ github.token }}

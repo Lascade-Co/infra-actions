@@ -4,7 +4,7 @@ export const MAX_WORKER_BINDINGS = 64;
 /** Secrets every deployed version keeps across uploads. Values are never read back. */
 export const WORKER_FIXED_SECRETS = ["OPERATOR_READ_SHA256", "OPERATOR_WRITE_SHA256", "ANALYTICS_TOKEN", "WORKER_HEARTBEAT_URL",
   "WORKER_HEARTBEAT_ORIGIN", "WORKER_HEARTBEAT_SECRET"] as const;
-/** Private OneUptime inputs a privately bootstrapped version carries for live delivery. */
+/** Private OneUptime inputs a version carries for live delivery. Apply sets them when the run has them. */
 export const WORKER_PAGING_SECRETS = ["ONEUPTIME_ORIGIN", "ONEUPTIME_PROJECT_ID", "ONEUPTIME_VERSION", "ONEUPTIME_API_KEY",
   "ONEUPTIME_ACCESS_CLIENT_ID", "ONEUPTIME_ACCESS_CLIENT_SECRET"] as const;
 /**

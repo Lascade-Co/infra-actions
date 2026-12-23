@@ -270,7 +270,8 @@ describe("observeSshConfig", () => {
     const { fetch } = fakeFetch([]);
     const p = createSshConfigProvider(await ctxWith(fetch));
     expect(p.credentials!({ tokenExpiresAt: "2026-12-01T10:00:00.000Z" })).toEqual([{ name: "INFRA_GH_TOKEN", expiresAt: "2026-12-01T10:00:00.000Z" }]);
-    expect(p.credentials!({})).toEqual([{ name: "INFRA_GH_TOKEN" }]);
+    // An App's token has no expiry to renew: it is minted for each run.
+    expect(p.credentials!({})).toEqual([]);
   });
 });
 

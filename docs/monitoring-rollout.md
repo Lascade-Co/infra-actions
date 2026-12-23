@@ -167,8 +167,10 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
 The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
 secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,
 `WORKER_HEARTBEAT_ORIGIN` and `WORKER_HEARTBEAT_SECRET`. Later versions inherit these secrets by name; the uploader
-cannot set or read secret values, so it refuses a serving version that lacks any of them. Live paging also needs the six
-`ONEUPTIME_*` secrets on the serving version. An upload keeps 13 of the Worker's 64 binding slots for these twelve
+cannot read secret values, so it refuses a serving version that lacks any of them. Live paging also needs the Worker's own
+OneUptime login: the six `MONITORING_PAGING_*` secrets of the `production` environment, all or none. Apply sets them on
+every version it uploads, as the Worker's `ONEUPTIME_*` secrets, so a changed value takes effect with the next upload. Never
+add or change a Worker secret in the Cloudflare dashboard: that makes a version apply doesn't know, and every later upload is refused. An upload keeps 13 of the Worker's 64 binding slots for these twelve
 secrets and the namespace, so payload chunks may use at most 51. The Worker serves only on the hostname recorded in
 `account.yaml` `monitoring.worker.hostname`.
 
@@ -185,7 +187,8 @@ the Infisical `/monitoring` folder. A value never appears in a pull request, a l
 | `MONITORING_OPERATOR_READ_TOKEN` | Bootstrap generates it. Read access. The deployer needs both operator tokens. |
 | `MONITORING_WORKER_TOKEN` | A person creates it in the Cloudflare dashboard (Workers Scripts edit only). |
 | `MONITORING_SSH_KEY` | The existing `ci-deploy-permanent` Deployment key. Its private half is stored in Infisical `prod` under `/monitoring`, next to the other monitoring values, and is synced to this repository's secrets. |
-| `INFRA_GH_TOKEN` | Already exists. Apply also uses it to read and write the `monitoring-state` branch. |
+| `MONITORING_PAGING_ORIGIN`, `_PROJECT_ID`, `_VERSION`, `_API_KEY`, `_ACCESS_ID`, `_ACCESS_SECRET` | The Worker's own OneUptime login, needed once a service is live. A restricted key, not CI's `ONEUPTIME_API_KEY`. After a OneUptime upgrade, change `_VERSION` too. |
+| `INFRA_APP_CLIENT_ID`, `INFRA_APP_PRIVATE_KEY` | The infra GitHub App. Apply mints a short-lived `INFRA_GH_TOKEN` from them, and also uses it to read and write the `monitoring-state` branch. |
 | `MONITORING_KNOWN_HOSTS` | A person records each node's host key from a channel already trusted, such as the DigitalOcean web console, and stores it in Infisical `prod` under `/monitoring`. Never take it from the connection itself. |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | A person copies them from the `infra-monitoring` Cloudflare service token. |
 

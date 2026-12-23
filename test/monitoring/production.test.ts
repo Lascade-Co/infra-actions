@@ -21,7 +21,7 @@ import type { ActivationJournal, DeployResult, PendingActivation } from "../../s
 import type { ServiceConfig } from "../../src/monitoring/worker-contract.js";
 import {
   activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, recordRetirement, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
-  MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, operatorHeartbeat, productionRecheck, retiringServices, rolloutServices, sameChanges,
+  MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, PAGING_ENV, operatorHeartbeat, pagingInputs, productionRecheck, retiringServices, rolloutServices, sameChanges,
   NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
@@ -1037,6 +1037,18 @@ describe("production monitoring deps: wiring", () => {
     };
     const apply = wf.jobs["apply"]!.steps.find((s) => s.name === "Apply" && s.id === "apply")!;
     for (const name of MONITORING_ENV) expect(apply.env?.[name]).toBe(`\${{ secrets.${name} }}`);
+  });
+
+  it("passes the Worker's paging login only when all six values are set, and names the rest when some are", async () => {
+    const names = Object.values(PAGING_ENV), full = Object.fromEntries(names.map((n) => [n, `synthetic-${n}`]));
+    expect(pagingInputs(new Secrets({}))).toEqual({ missing: [] });
+    expect(pagingInputs(new Secrets(Object.fromEntries(names.map((n) => [n, ""]))))).toEqual({ missing: [] }); // An unset GitHub secret is an empty string.
+    expect(pagingInputs(new Secrets(full))).toEqual({ missing: [], paging: Object.fromEntries(Object.entries(PAGING_ENV).map(([k, n]) => [k, full[n]])) });
+    expect(pagingInputs(new Secrets({ ...full, MONITORING_PAGING_API_KEY: "" }))).toEqual({ missing: ["MONITORING_PAGING_API_KEY"] });
+    // CI's own OneUptime key is never taken for the Worker's.
+    expect(pagingInputs(new Secrets({ ONEUPTIME_API_KEY: "synthetic-ci-key" }))).toEqual({ missing: [] });
+    const secrets = new Secrets(full);
+    for (const n of names) expect(secrets.redact(`near ${full[n]}!`)).toBe("near ***!");
   });
 
   it("the state branch name has one home", () => {
