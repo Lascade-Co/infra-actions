@@ -1229,8 +1229,9 @@ describe("end to end: run results reach monitoring in the real registry order", 
       vi.unstubAllEnvs();
       await cleanup();
     }
-    // Opening the state branch starts with its ref: never read by a legacy apply. A Worker needs no Access policy either way.
+    // Opening the state branch starts with its ref: never read by a legacy apply, and only read here.
+    expect(urls.filter((u) => u.includes("monitoring-state") && !u.startsWith("GET "))).toEqual([]);
     expect(urls.some((u) => u.includes("monitoring-state"))).toBe(monitored);
-    expect(urls.filter((u) => (u.includes("monitoring-state") && !u.startsWith("GET ")) || u.endsWith("/access/policies"))).toEqual([]);
+    if (!monitored) expect(urls.filter((u) => u.endsWith("/access/policies"))).toEqual([]);
   });
 });

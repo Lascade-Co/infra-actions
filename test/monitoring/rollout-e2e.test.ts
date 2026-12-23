@@ -2866,6 +2866,10 @@ describe("the production applier", () => {
         expect(workerEvents(h)).toEqual(["worker upload", "worker promote"]);
         expect(h.serving().config.services.map((x) => [x.service, x.generation])).toEqual([[MAIL, 1], [OTHER, 2]]);
         expect(await c.status(MAIL)).toMatchObject({ generation: 1 });
+        // Unfrozen by a commit that changes nothing else, the held change goes live.
+        const freed = await h.planApply(sha3, both(changed, changed), both({ ...changed, frozen: true }, changed));
+        expect(freed.result!.applied.map((x) => [x.key, x.reason])).toEqual([[MAIL, DUE.differs]]);
+        expect(await c.status(MAIL)).toMatchObject({ generation: 2, candidate: null });
       }));
 
       it("a Worker service and an agent service change in one apply, and neither holds the other", () => live(async (h, c) => {
