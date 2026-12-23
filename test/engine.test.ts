@@ -221,6 +221,67 @@ describe("engine: apply", () => {
     expect(reportPassed(report)).toBe(false);
   });
 
+  describe("a failed monitoring apply", () => {
+    const op = (module: "monitoring" | "workers" | "sshconfig", key: string): PlanOp => ({
+      module, provider: "cloudflare", kind: "access-app", key, action: "create", before: null, after: {}, reason: "test",
+    });
+    /** The fakes, then the given modules in order, each with one change. */
+    const withModules = async (order: Array<"monitoring" | "workers">, fails: Partial<Record<string, Error | "op">>) => {
+      const f = fakeModules({ droplets: EXISTING });
+      const applied: string[] = [];
+      const report = await runEngine({
+        mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch,
+        modules: (ctx) => {
+          const m = f.modules(ctx);
+          const extra = order.map((module): Provider<unknown> => ({
+            module,
+            observe: async () => ({}),
+            diff: () => ({ module, ops: [op(module, `${module}-change`)], unchanged: 0, diagnostics: [] }),
+            apply: async (ops) => {
+              applied.push(module);
+              const fail = fails[module];
+              if (fail instanceof Error) throw fail;
+              return fail ? { module, applied: [], failed: [{ op: ops[0]!, error: "HTTP 500" }], skipped: [] } : { module, applied: ops, failed: [], skipped: [] };
+            },
+          }));
+          return { ...m, providers: [...m.providers, ...extra] };
+        },
+        now: () => new Date("2026-11-19T00:00:00Z"),
+        sleep: async () => {},
+      });
+      return { report, applied };
+    };
+    const REASON = "applying monitoring failed; after it, only workers (which doesn't depend on it) was tried";
+
+    it.each([["an op fails", "op" as const], ["the module throws", new Error("HTTP 503")]])("still applies workers when %s, and the run fails", async (_n, fail) => {
+      const { report, applied } = await withModules(["monitoring", "workers"], { monitoring: fail });
+      expect(applied).toEqual(["monitoring", "workers"]);
+      expect(report.applied.find((a) => a.module === "workers")!.applied).toHaveLength(1);
+      expect(report.stages.filter((s) => s.stage === "apply")).toEqual([{ stage: "apply", status: "skipped", error: REASON }]);
+      expect(report.stages.find((s) => s.stage === "apply workers")).toMatchObject({ status: "ok" });
+      expect(reportPassed(report)).toBe(false);
+      const md = renderApplySummary(report);
+      expect(md).toContain("workers-change");
+      expect(md.split("\n")[0]).toBe("## infra apply: ❌ stopped part-way");
+      // A module that threw keeps its planned changes on the "not applied" list; an applied Worker change is never on it.
+      const notApplied = md.split("### Planned, not applied")[1] ?? "";
+      expect(notApplied).not.toContain("workers-change");
+      if (fail instanceof Error) expect(notApplied).toContain("monitoring-change");
+    });
+
+    it("reports one stop when workers fails too", async () => {
+      const { report, applied } = await withModules(["monitoring", "workers"], { monitoring: "op", workers: "op" });
+      expect(applied).toEqual(["monitoring", "workers"]);
+      expect(report.stages.filter((s) => s.stage === "apply").map((s) => s.error)).toEqual([REASON]);
+      expect(report.applied.flatMap((a) => a.failed.map((x) => x.op.key))).toEqual(["monitoring-change", "workers-change"]);
+    });
+
+    it("a failed workers apply lets nothing after it through", async () => {
+      const { applied } = await withModules(["workers", "monitoring"], { workers: "op" });
+      expect(applied).toEqual(["workers"]);
+    });
+  });
+
   it("stops after creating droplets when the plan made again has an error", async () => {
     const { report, calls } = await run("apply", {
       desiredDiagnostics: (n) => (n === 1 ? [] : [{ level: "error", code: "swarm-region", message: "new member landed in another region" }]),

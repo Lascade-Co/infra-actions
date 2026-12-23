@@ -36,7 +36,8 @@ export interface Modules {
    * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (on-call
    * policies, before monitoring pages them), sshconfig, monitoring (agent changes, held
    * unless MONITORING_AGENTS_ENABLED is "true"; its apply builds the agent applier for the planned changes only),
-   * workers (last: nothing waits for it, so a Worker change that fails stops none of the others).
+   * workers (last: nothing waits for it, so a Worker change that fails stops none of the others;
+   * still applied when monitoring failed, see INDEPENDENT_OF in engine.ts).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
