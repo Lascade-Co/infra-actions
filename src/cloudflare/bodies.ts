@@ -24,6 +24,7 @@ import {
   WEB_ADMIN_APP_PREFIX,
   WEB_APP_PREFIX,
   WEB_EXCEPTION_APP_PREFIX,
+  WORKER_APP_PREFIX,
 } from "../core/constants.js";
 import type { EnvName, Who } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
@@ -54,14 +55,17 @@ export function webAppKind(name: string | undefined): WebAppKind | undefined {
 export const isOwnedWebApp = (a: AccessApp) => a.type === "self_hosted" && webAppKind(a.name) !== undefined;
 /** The tool's allow.tunnel route apps: "infra-sync: tunnel <H>". */
 export const isOwnedRouteApp = (a: AccessApp) => a.type === "self_hosted" && (a.name ?? "").startsWith(TUNNEL_APP_PREFIX);
-/** The tool's ssh- apps (not the infrastructure app, not healthcheck, site or tunnel-route apps). */
+/** The workers module's Access apps for Cloudflare Workers: "infra-sync: worker …". */
+export const isOwnedWorkerApp = (a: AccessApp) => a.type === "self_hosted" && (a.name ?? "").startsWith(WORKER_APP_PREFIX);
+/** The tool's ssh- apps (not the infrastructure app, not healthcheck, site, tunnel-route or Cloudflare Workers apps). */
 export const isOwnedApp = (a: AccessApp) =>
   (a.name ?? "").startsWith(NAME_PREFIX) &&
   a.type === "self_hosted" &&
   a.name !== LEGACY_INFRA_APP_NAME &&
   !isOwnedHealthApp(a) &&
   !isOwnedWebApp(a) &&
-  !isOwnedRouteApp(a);
+  !isOwnedRouteApp(a) &&
+  !isOwnedWorkerApp(a);
 export const isOwnedTarget = (t: InfraTarget) => t.tags?.[TARGET_TAG_KEY] === TARGET_TAG_VALUE;
 export const isOwnedDns = (r: DnsRecord) => (r.comment ?? "").startsWith(DNS_COMMENT_MARKER);
 export const isOwnedVpcDns = (r: DnsRecord) => isOwnedDns(r) && lc(r.name).startsWith(VPC_PREFIX);
