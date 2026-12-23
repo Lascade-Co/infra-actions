@@ -171,7 +171,7 @@
       }
     },
     "flappingCheck": {
-      "description": "Repeated failure starts separated by recovery.",
+      "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor.",
       "type": "object",
       "additionalProperties": false,
       "required": ["enabled", "severity", "failures", "window_minutes"],
@@ -190,12 +190,12 @@
         "http_unavailable": {"$ref": "#/definitions/unavailableCheck", "description": "Service-wide HTTP unavailability."},
         "http_5xx": {"$ref": "#/definitions/http5xxCheck", "description": "Increased HTTP 5xx failures."},
         "brand_unreachable": {"$ref": "#/definitions/basicCheck", "description": "One hostname failing while the service is healthy elsewhere."},
-        "http_4xx_spike": {"$ref": "#/definitions/basicCheck", "description": "A spike in application 4xx, excluding blocks and rate limits."},
+        "http_4xx_spike": {"$ref": "#/definitions/basicCheck", "description": "A spike in application 4xx, excluding blocks and rate limits: at least 10 in five minutes, at least 5% of the traffic, and at least 3 times the rate of the same time last week."},
         "container_restart": {"$ref": "#/definitions/basicCheck", "description": "An unplanned restart or failed task."},
         "restart_loop": {"$ref": "#/definitions/restartLoopCheck", "description": "Repeated failed tasks."},
         "memory_high": {"$ref": "#/definitions/basicCheck", "description": "High memory on the host or an approved workload."},
         "agent_silent": {"$ref": "#/definitions/agentSilentCheck", "description": "Missing heartbeat from a confirmed agent."},
-        "flapping": {"$ref": "#/definitions/flappingCheck", "description": "Repeated failure starts separated by recovery."}
+        "flapping": {"$ref": "#/definitions/flappingCheck", "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor."}
       }
     },
     "checksOverride": {
@@ -211,13 +211,13 @@
         },
         "http_4xx_spike": {
           "$ref": "#/definitions/basicCheckOverride",
-          "description": "A spike in application 4xx, excluding blocks and rate limits."
+          "description": "A spike in application 4xx, excluding blocks and rate limits: at least 10 in five minutes, at least 5% of the traffic, and at least 3 times the rate of the same time last week."
         },
         "container_restart": {"$ref": "#/definitions/basicCheckOverride", "description": "An unplanned restart or failed task."},
         "restart_loop": {"$ref": "#/definitions/restartLoopCheckOverride", "description": "Repeated failed tasks."},
         "memory_high": {"$ref": "#/definitions/basicCheckOverride", "description": "High memory on the host or an approved workload."},
         "agent_silent": {"$ref": "#/definitions/agentSilentCheckOverride", "description": "Missing heartbeat from a confirmed agent."},
-        "flapping": {"$ref": "#/definitions/flappingCheckOverride", "description": "Repeated failure starts separated by recovery."}
+        "flapping": {"$ref": "#/definitions/flappingCheckOverride", "description": "Repeated failure starts separated by recovery. Only failures that reached Major count and escalate; a repeated Minor problem stays Minor."}
       }
     },
     "tracesOverride": {
