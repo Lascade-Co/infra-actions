@@ -95,7 +95,7 @@ describe("schemas", () => {
     expect(keysOf(payloads.heartbeat)).toEqual(["bootId", "configHash", "features", "recordingBytes", "telemetryDrops", "version"]);
     expect(keysOf(payloads.host)).toEqual(["active", "cpuPct", "exitCode", "memoryPct", "oom", "release", "route", "signal", "taskId", "traceIds", "workload"]);
     expect(keysOf(payloads.edge)).toEqual(["hosts", "minute", "quality"]);
-    expect(keysOf(payloads.edgeHost)).toEqual(["aborted", "app4xx", "blocked", "failed", "name", "ok", "rateLimited", "topRoutes"]);
+    expect(keysOf(payloads.edgeHost)).toEqual(["aborted", "app4xx", "blocked", "failed", "name", "ok", "rateLimited", "spread", "topRoutes"]);
     expect(keysOf(payloads.tick)).toEqual(["deadline", "generation"]);
   });
 

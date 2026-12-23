@@ -6,6 +6,7 @@ import type { FetchFn } from "../../src/core/http.js";
 import {
   decodeWorkerBinding, encodeWorkerBindings, MAX_WORKER_BINDINGS, WORKER_PAGING_SECRETS, WORKER_RESERVED_BINDINGS,
 } from "../../src/monitoring/worker-bindings.js";
+import { createPropagation, PROPAGATION_POLL_MS, PROPAGATION_WAIT_MS } from "../../src/monitoring/worker-propagation.js";
 import { createWorkerUploader, workerManifestCommitment, type WorkerUploaderDeps, type WorkerVersionManifest } from "../../src/monitoring/worker-uploader.js";
 
 const auth = (await import(fileURLToPath(new URL("../../monitoring-worker/src/auth.ts", import.meta.url)))) as {
@@ -61,10 +62,10 @@ function harness() {
     { name: "MONITORING_CONFIG", type: "plain_text", text: empty }, { name: "MONITORING_VERIFIERS", type: "secret_text" },
     ...fixedSecrets.map((name) => ({ name, type: "secret_text" })),
   ], workerManifestCommitment(bootstrap))]]);
-  let serving = allocation(old);
+  let serving = allocation(old), before = serving;
   const requests: string[] = [];
   const state = {
-    previews: false, lostPromotion: false, ignorePromotion: false, journalFailure: false, redirect: false, lostUpload: false,
+    previews: false, lostPromotion: false, ignorePromotion: false, journalFailure: false, redirect: false, lostUpload: false, staleReads: 0, bodies: [] as unknown[],
     upload: undefined as { bindings: Binding[]; main_module: string; annotations: { "workers/message": string } } | undefined,
     part: undefined as File | undefined,
     allocations: () => serving,
@@ -80,6 +81,8 @@ function harness() {
         return ok({ id: "monitoring-worker", subdomain: { enabled: false, previews_enabled: state.previews } });
       case `GET ${scripts}/deployments`:
         if (state.redirect) return new Response("private-error-data", { status: 302, headers: { location: "https://never.example.org/" } });
+        // The list lags the last POST for this many reads.
+        if (state.bodies.length && state.staleReads > 0) { state.staleReads--; return ok({ deployments: [{ versions: before }] }); }
         return ok({ deployments: [{ versions: serving }, { versions: allocation(old) }] });
       case `GET ${scripts}/versions/${old}`:
       case `GET ${scripts}/versions/${next}`:
@@ -95,17 +98,28 @@ function harness() {
         if (state.lostUpload) throw Error("private-error-data");
         return ok({ id: next, metadata: { has_preview: false } });
       }
+      case `POST ${scripts}/deployments?force=true`:
       case `POST ${scripts}/deployments`: {
+        // Cloudflare refuses (10220) to return to a version whose secrets changed since, unless forced.
+        if (String(init.body).includes(old) && !req.endsWith("?force=true")) {
+          return Response.json({ success: false, errors: [{ code: 10220, message: "secrets have changed" }], messages: [], result: null }, { status: 400 });
+        }
         if (new Headers(init.headers).get("content-type") !== "application/json") throw Error("not JSON");
         const payload = JSON.parse(String(init.body));
+        state.bodies.push(payload);
+        before = serving;
         if (!state.ignorePromotion) serving = payload.versions;
         if (state.lostPromotion) throw Error("private-error-data");
-        return ok(payload);
+        // Never an echo of the request: the first live promotion landed, and its reply did not repeat it as documented.
+        return ok({ id: "00000000-0000-4000-8000-0000000000dd" });
       }
       default: throw Error("fake refused unexpected request");
     }
   };
+  const slept: number[] = [];
+  let clock = 0;
   const deps: WorkerUploaderDeps = {
+    propagation: createPropagation(() => clock, async (ms) => { slept.push(ms); clock += ms; }),
     mode: "apply", accountId, namespaceId, apiToken, fetch, operatorDigests,
     bundle: { source, module, sha256: hash(module), bindingFormat: "chunks-v1" },
     journal: {
@@ -122,7 +136,7 @@ function harness() {
       return true;
     },
   };
-  return { state, requests, records, versions, deps, writes: () => requests.filter((r) => r.startsWith("POST ")) };
+  return { state, requests, records, versions, deps, slept, writes: () => requests.filter((r) => r.startsWith("POST ")) };
 }
 
 async function ready(h: ReturnType<typeof harness>) {
@@ -155,7 +169,7 @@ describe("approved Worker version transport", () => {
     await expect(uploader.staged(next)).rejects.toThrow("Monitoring Worker uploader");
     await uploader.promote(old, next);
     expect(h.state.allocations()).toEqual(allocation(old));
-    expect(h.writes()).toEqual([`POST ${scripts}/versions?bindings_inherit=strict`, `POST ${scripts}/deployments`, `POST ${scripts}/deployments`]);
+    expect(h.writes()).toEqual([`POST ${scripts}/versions?bindings_inherit=strict`, `POST ${scripts}/deployments`, `POST ${scripts}/deployments?force=true`]);
   });
 
   it.each(["wrong namespace", "migration", "split", "wrong source", "broken pin", "missing journal", "preview", "unknown binding", "redirect", "compatibility flag"])(
@@ -278,6 +292,48 @@ describe("approved Worker version transport", () => {
     await expect(uploader.promote(next, old)).rejects.toThrow("Monitoring Worker uploader");
     expect(h.writes()).toHaveLength(1);
     expect(h.state.allocations()).toEqual(allocation(old));
+  });
+
+  it("makes every deployment, a rollback too, update active Durable Objects at once", async () => {
+    const h = harness(), uploader = await ready(h);
+    await uploader.upload(candidate());
+    await uploader.promote(next, old);
+    await uploader.promote(old, next);
+    expect(h.state.bodies).toEqual([next, old].map((id) => ({ strategy: "percentage", versions: allocation(id), code_update_strategy: { mode: "immediate" } })));
+    // Only the way back is forced: a new version is never pushed past Cloudflare's own checks.
+    expect(h.requests.filter((r) => r.startsWith("POST") && r.includes("/deployments"))).toEqual([`POST ${scripts}/deployments`, `POST ${scripts}/deployments?force=true`]);
+    expect(h.slept).toEqual([]); // Read back at once: nothing to wait for.
+  });
+
+  it("reads a stale deployments list again after a confirmed promotion, and never sends the promotion twice", async () => {
+    const h = harness(), uploader = await ready(h);
+    await uploader.upload(candidate());
+    h.state.staleReads = 3;
+    await uploader.promote(next, old);
+    expect(h.slept).toEqual([PROPAGATION_POLL_MS, PROPAGATION_POLL_MS, PROPAGATION_POLL_MS]);
+    expect(h.state.bodies).toHaveLength(1);
+  });
+
+  it("fails a promotion the list never shows, within the bound; a third version fails at once", async () => {
+    const h = harness(), uploader = await ready(h);
+    await uploader.upload(candidate());
+    h.state.staleReads = Number.POSITIVE_INFINITY;
+    await expect(uploader.promote(next, old)).rejects.toThrow(/^Monitoring Worker uploader: promotion$/);
+    expect(h.slept.reduce((a, b) => a + b, 0)).toBe(PROPAGATION_WAIT_MS);
+    expect(h.state.bodies).toHaveLength(1);
+
+    const third = harness(), other = await ready(third);
+    await other.upload(candidate());
+    const { fetch } = third.deps;
+    const wrapped = createWorkerUploader({ ...third.deps, fetch: async (url, init) => {
+      if (third.state.bodies.length) third.state.setServing(allocation("00000000-0000-4000-8000-000000000003"));
+      return fetch(url, init);
+    } });
+    third.records.delete(next);
+    expect(await wrapped.compatible(source, old)).toBe(true);
+    await wrapped.upload(candidate());
+    await expect(wrapped.promote(next, old)).rejects.toThrow(/^Monitoring Worker uploader: promotion$/);
+    expect(third.slept).toEqual([]);
   });
 
   it("never re-sends an uncertain promotion while traffic still looks unchanged", async () => {

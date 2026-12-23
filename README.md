@@ -23,6 +23,7 @@ Because this repo is public:
 - It contains no real hostnames, IPs, account ids or droplet names.
 - Examples and test fixtures use `example.com`/`example.net`, RFC 5737 addresses (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`), `10.0.0.x` and placeholder UUIDs.
 - The CLI prints one line of counts and PASS/FAIL. Everything with names goes to a file, and only to a path given on the command line (`--out`, `--json`). The workflow posts the `--out` file as a comment on the private `infra` pull request. These files are never uploaded as artifacts, cached or written to the job summary (decision 7).
+- `apply.yml` also passes `--sealed-log`: errors, failed and held rows with their reasons, and each write or failed API request (method, path, status and the API's own error; never a body or a credential). It is printed only into that step's sealed log, which staff read at `https://ci.lascade.com/?repo=infra-actions`. Never use the option in a step whose shell isn't `seal-bash` or `seal-bash-e`.
 - Secrets come only from environment variables (below), and are never printed or written to files.
 
 ## How it works

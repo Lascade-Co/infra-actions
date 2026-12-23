@@ -162,6 +162,8 @@ export interface RunContext {
   now: () => Date;
   /** Waits; injectable so tests don't sleep. */
   sleep: (ms: number) => Promise<void>;
+  /** Diagnostic lines for the sealed log (cli.ts --sealed-log); absent otherwise. Never a credential. */
+  trace?: (line: string) => void;
   /**
    * The offline monitoring preview of this run against its base checkout (previewMonitoring), or
    * undefined when there is no base or the preview failed. Reviewed intent only, never a grant.

@@ -21,17 +21,28 @@ const MAX_TAG_HOPS = 4;
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 const ELF64_HEADER_BYTES = 64;
 
-/** Test seam for HTTP only. The production client sends no credentials and never auto-follows redirects. */
+/** Test seam for HTTP only. The production client never auto-follows redirects, and sends at most the job's own GitHub
+ * token, to api.github.com alone. */
 export type GitHubGet = (url: URL, options: { accept: string; signal: AbortSignal }) => Promise<{
   status: number | undefined;
   location?: string;
   body: Readable;
 }>;
 
-const getGitHub: GitHubGet = (url, { accept, signal }) => new Promise((resolve, reject) => {
+/** The request headers: `token` only for api.github.com, never the CDN hop. Anonymous requests share 60 an hour with
+ * every other job behind the runner's address, so an install could be refused for no fault of its own. */
+export function gitHubHeaders(url: URL, accept: string, token?: string): Record<string, string> {
   const headers: Record<string, string> = { Accept: accept, "User-Agent": "infra-agent-staging" };
-  if (url.origin === "https://api.github.com") headers["X-GitHub-Api-Version"] = "2022-11-28";
-  // No gh config, proxy agent, redirect machinery, cookies, or auth (including on the CDN hop).
+  if (url.origin === "https://api.github.com") {
+    headers["X-GitHub-Api-Version"] = "2022-11-28";
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+const gitHubGet = (token?: string): GitHubGet => (url, { accept, signal }) => new Promise((resolve, reject) => {
+  const headers = gitHubHeaders(url, accept, token);
+  // No gh config, proxy agent, redirect machinery or cookies.
   httpsGet(url, { agent: false, rejectUnauthorized: true, signal, headers }, (body) => {
     resolve({ status: body.statusCode, location: body.headers.location, body });
   }).once("error", reject);
@@ -58,10 +69,16 @@ function reviewedPin(manifest: ReleaseManifest, arch: AgentArch) {
   return { pin, tag: `v${version}`, digest };
 }
 
+class GitHubStatusError extends Error {
+  constructor(status: number | undefined) { super(`GitHub answered ${status ?? "without a status"}`); }
+}
+/** `text`, with the status when GitHub answered with one. */
+const because = (text: string, error: unknown) => new Error(error instanceof GitHubStatusError ? `${text} (${error.message})` : text);
+
 async function json(get: GitHubGet, url: string, signal: AbortSignal): Promise<Record<string, unknown>> {
   const { status, body } = await get(new URL(url), { accept: JSON_ACCEPT, signal });
   try {
-    if (status !== 200) throw new Error("Unexpected GitHub status");
+    if (status !== 200) throw new GitHubStatusError(status);
     const data = Buffer.allocUnsafe(MAX_METADATA_BYTES);
     let size = 0;
     for await (const chunk of addAbortSignal(signal, body) as AsyncIterable<Buffer>) {
@@ -94,8 +111,8 @@ function selectAsset(assets: Array<Record<string, unknown> | null>, name: string
 }
 
 async function releaseAssets(get: GitHubGet, tag: string, arch: AgentArch, digest: string, signal: AbortSignal) {
-  const release = await json(get, `${API}/releases/tags/${tag}`, signal).catch(() => {
-    throw new Error("Cannot read upstream agent release");
+  const release = await json(get, `${API}/releases/tags/${tag}`, signal).catch((error: unknown) => {
+    throw because("Cannot read upstream agent release", error);
   });
   if (release.tag_name !== tag || release.immutable !== true || release.draft !== false || release.prerelease !== false) {
     throw new Error("Expected the exact stable, immutable upstream agent release");
@@ -130,8 +147,8 @@ async function peelCommit(get: GitHubGet, tag: string, signal: AbortSignal): Pro
       target = gitObject(annotated.object);
     }
     return target.sha;
-  } catch {
-    throw new Error("Cannot resolve the exact agent tag to a commit");
+  } catch (error) {
+    throw because("Cannot resolve the exact agent tag to a commit", error);
   }
 }
 
@@ -156,7 +173,7 @@ async function downloadAsset(get: GitHubGet, { id, size, sha256 }: ReleaseAsset,
   }
   if (response.status !== 200) {
     response.body.destroy();
-    throw new Error("Cannot download agent release asset");
+    throw because("Cannot download agent release asset", new GitHubStatusError(response.status));
   }
   let bytes = 0;
   const hash = createHash("sha256");
@@ -221,4 +238,6 @@ export function createAgentDownloader(get: GitHubGet) {
 }
 
 /** Use the verified path only until the callback settles; recheck SHA-256 on the target before switching. */
-export const withVerifiedAgent = createAgentDownloader(getGitHub);
+export const withVerifiedAgent = createAgentDownloader(gitHubGet());
+/** The same, with the job's own GitHub token for api.github.com. */
+export const verifiedAgentWith = (token: string | undefined) => token ? createAgentDownloader(gitHubGet(token)) : withVerifiedAgent;

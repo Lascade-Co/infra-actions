@@ -21,6 +21,8 @@ export const SECRET_NAMES = [
   "MONITORING_WORKER_TOKEN",
   "MONITORING_OPERATOR_TOKEN",
   "MONITORING_OPERATOR_READ_TOKEN",
+  // The job's own GitHub token, only to read the public agent release (src/monitoring/download.ts).
+  "AGENT_DOWNLOAD_TOKEN",
   // Optional Drift-only operator reader; not wired into any workflow here.
   "MONITORING_DRIFT_ORIGIN",
   "MONITORING_DRIFT_READ_TOKEN",

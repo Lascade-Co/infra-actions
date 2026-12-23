@@ -4,7 +4,7 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, expect, test, vi } from "vitest";
-import { createAgentDownloader, withVerifiedAgent, type GitHubGet } from "../../src/monitoring/download.js";
+import { createAgentDownloader, verifiedAgentWith, withVerifiedAgent, type GitHubGet } from "../../src/monitoring/download.js";
 import type { AgentArch, ReleaseManifest } from "../../src/monitoring/types.js";
 import { tempDir } from "../helpers.js";
 
@@ -150,6 +150,29 @@ it("follows the approved redirect with Node 22.0 URL support and credential-free
     expect(options.headers).not.toHaveProperty("Cookie");
   }
   expect(await readdir(tmp)).toEqual([]);
+});
+
+it("sends the job's token to api.github.com only, never to the download host", async () => {
+  const f = fixture();
+  f.replies[f.refUrl] = () => json({ ref, object: { type: "commit", sha: commit } });
+  get.mockImplementation((url: URL, _options, done) => {
+    const reply = f.replies[url.href]!();
+    done(Object.assign(reply.body, { statusCode: reply.status, headers: { location: reply.location } }));
+    return { once: vi.fn() };
+  });
+  await expect(verifiedAgentWith("synthetic-job-token")(manifest, "linux-amd64", async () => true)).resolves.toBe(true);
+  const sent = get.mock.calls.map(([url, options]) => [url.origin, options.headers.Authorization] as const);
+  expect(new Set(sent.map(([origin]) => origin)).size).toBe(2);
+  for (const [origin, authorization] of sent) expect(authorization).toBe(origin === "https://api.github.com" ? "Bearer synthetic-job-token" : undefined);
+  expect(verifiedAgentWith(undefined)).toBe(withVerifiedAgent);
+});
+
+it("names GitHub's status when the release cannot be read, as when the anonymous limit is used up", async () => {
+  get.mockImplementation((_url: URL, _options, done) => {
+    done(Object.assign(json({ message: "private detail" }).body, { statusCode: 403, headers: {} }));
+    return { once: vi.fn() };
+  });
+  await expect(withVerifiedAgent(manifest, "linux-amd64", async () => true)).rejects.toThrow(/^Cannot read upstream agent release \(GitHub answered 403\)$/);
 });
 
 it("does not use unreviewed inputs to make a request", async ({ tmp }) => {
@@ -321,7 +344,7 @@ it("sanitizes errors on the bundle asset and removes the already staged binary",
   ]) {
     const f = fixture();
     f.replies[bundleCdnUrl] = response;
-    await expect(f.stage(manifest, "linux-amd64", use)).rejects.toThrow(/^Cannot download agent release asset$/);
+    await expect(f.stage(manifest, "linux-amd64", use)).rejects.toThrow(/^Cannot download agent release asset(?: \(GitHub answered \d{3}\))?$/);
     expect(f.request.mock.calls.at(-1)![0].href).toBe(bundleCdnUrl);
     expect(await readdir(tmp)).toEqual([]);
   }

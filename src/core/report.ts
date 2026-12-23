@@ -65,6 +65,8 @@ export interface RunReport {
   monitoring?: MonitoringDelta[];
   /** Set when account.yaml has a oneuptime section. */
   oneuptime?: OneUptimeRunInfo;
+  /** The run's diagnostic lines (--sealed-log only). For the sealed log, never a comment or Telegram. */
+  trace?: string[];
 }
 
 export interface OneUptimeRunInfo {

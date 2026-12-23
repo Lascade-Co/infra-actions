@@ -38,6 +38,7 @@ import { introducedHostnames } from "./checks/index.js";
 import { buildDesired, type DesiredState } from "./core/desired.js";
 import { hasBlockingErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
+import { traceFetch } from "./core/trace.js";
 import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
@@ -45,6 +46,7 @@ import { isChange, RunResults, type ModulePlan, type PlanOp, type Provider, type
 import { newReport, PublicCodeError, reportUnblocked, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
+import { monitoringWorkerOrigin } from "./monitoring/resolve.js";
 import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { buildSnapshot } from "./snapshot/index.js";
@@ -62,6 +64,8 @@ export interface EngineOptions {
   infraCommit?: string;
   env: Record<string, string | undefined>;
   fetch: FetchFn;
+  /** Keep the run's diagnostic lines in the report (RunReport.trace), for the sealed log. */
+  trace?: boolean;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   /** Injectable for tests; defaults to the registry. results: the run's results writer (apply only). */
@@ -284,11 +288,16 @@ interface Planned {
   plan?: ModulePlan;
 }
 
+/** Trace lines kept per run. */
+const MAX_TRACE = 5000;
+
 export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   const now = opts.now ?? (() => new Date());
   const secrets = new Secrets(opts.env);
   const report = newReport(opts.mode, now(), opts.infraCommit);
   const stages = new Stages(report, secrets);
+  const lines: string[] | undefined = opts.trace ? (report.trace = []) : undefined;
+  const trace = lines && ((line: string) => { if (lines.length < MAX_TRACE) lines.push(secrets.redact(line)); });
   const finish = () => {
     report.finishedAt = now().toISOString();
     return report;
@@ -333,13 +342,15 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     mode,
     account: config.account,
     secrets,
-    fetch: guardOneUptimeFetch(opts.fetch, config.account.oneuptime?.url, () => ouWindow, {
+    fetch: guardOneUptimeFetch(trace ? traceFetch(opts.fetch, trace, now, monitoringWorkerOrigin(config.account)) : opts.fetch,
+      config.account.oneuptime?.url, () => ouWindow, {
       trustedOrigin: () => ouTrusted,
       secretValues: ONEUPTIME_SECRET_ENV.map((k) => opts.env[k] ?? ""),
     }),
     allowWrites: mode === "apply",
     now,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
+    ...(trace ? { trace } : {}),
     // Reviewed intent only exists against a loaded base whose preview ran (step 2 below).
     monitoringReview: () => (base && report.monitoring) || undefined,
     // Filled only by the providers that verified something in their own apply (core/plan.ts).

@@ -136,6 +136,9 @@ describe("apply.yml", () => {
     const apply = all.find((s) => s.name === "Apply" && s.id === "apply")!;
     for (const n of monitoringSecrets) expect(apply.env?.[n]).toBe(`\${{ secrets.${n} }}`);
     expect(apply.env?.["MONITORING_AGENTS_ENABLED"]).toBe("\${{ vars.MONITORING_AGENTS_ENABLED }}");
+    // The job's own token, whose only permission is contents: read on this public repo.
+    expect(apply.env?.["AGENT_DOWNLOAD_TOKEN"]).toBe("\${{ github.token }}");
+    expect((await workflow("apply.yml")).permissions).toEqual({ contents: "read" });
     // The cloudflared step is conditional on the switch, and reads nothing else.
     for (const s of all.filter((x) => x !== apply)) {
       expect(JSON.stringify(s.name === "Install cloudflared" ? { ...s, if: undefined } : s)).not.toMatch(/MONITORING_/);
@@ -336,5 +339,20 @@ describe("ui-deploy-hook.sh", () => {
     expect(text).toContain("--max-time");
     expect(text).toContain('"$UI_DEPLOY_HOOK" 2>/dev/null');
     expect(text).toMatch(/could not be requested\."\n\s*fi\nexit 0/);
+  });
+});
+
+describe("--sealed-log", () => {
+  it("is used only by apply's Apply step, whose shell seals its output", async () => {
+    for (const file of ["apply.yml", "check.yml", "drift.yml", "test.yml"]) {
+      const wf = await workflow(file);
+      for (const job of Object.values(wf.jobs)) {
+        for (const step of job.steps.filter((s) => s.run?.includes("--sealed-log"))) {
+          expect([file, step.name]).toEqual(["apply.yml", "Apply"]);
+          expect(step.shell ?? job.defaults?.run?.shell ?? wf.defaults?.run?.shell).toMatch(/^seal-bash(?:-e)? \{0\}$/);
+        }
+      }
+    }
+    expect((await steps("apply.yml")).find((s) => s.name === "Apply")!.run).toContain("--sealed-log");
   });
 });
