@@ -332,12 +332,19 @@ in the plan says "cleanup pending: the service's retirement has not landed: the 
 publishes the service again, that its stalled retirement is being withdrawn). The next apply resumes them once the
 retirement lands or is withdrawn.
 
-A hostname moved in one commit from a retiring edge-only service to another service fails the run's main Worker pass,
-which runs first: the retiring service still serves the name, and one Worker version cannot give a name to two
-services. That fails every other change of the main pass in that run too: every other service's Worker change, and
-every agent install or upgrade in that run (their generations are never prepared). The retirement's own pass still
-runs after it, and once the retirement has landed the next apply deploys the move and the agent changes. To avoid the
-failed run, retire the service in one pull request and move the hostname in a later one.
+A hostname moved in one commit from one monitored service to another waits, once a Cloudflare Worker's service is or was
+monitored: one Worker version cannot give a name to two services, and the old owner serves it until its own change or
+retirement lands. Only the service that takes the name is left out of that apply, and its agents' installs with it. Its
+row says "held: ... is still published for ...; deployed by the next apply", and every other change goes ahead. The next
+apply deploys it. In a chain (C takes a name from B, which takes one from A) each link takes one more apply. The pull
+request warns about such a move, and refuses two services that take names from each other: split that change. Two rows
+need a person: one that says the old owner "was never activated" (deploy that service once without the name; the
+`monitoring-clear-switch` command resets only its journal), and one that says the journal doesn't show what the service runs now (change something else in its monitoring).
+
+With no Worker's service ever monitored, such a move still fails the run's main Worker pass, which runs first, and with
+it every other service's Worker change and every agent install or upgrade in that run. Once the old owner's retirement
+has landed, the next apply deploys the move and the agent changes. To avoid the failed run, retire the service in one
+pull request and move the hostname in a later one.
 
 **A close-out that cannot drain.** A live service's retirement lands only once its writer has sent the close-out
 (cancel, note, resolve). Three cases keep that from happening, run after run:

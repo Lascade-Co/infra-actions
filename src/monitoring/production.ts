@@ -712,10 +712,24 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (withWorkers(roster)) {
       const waiting = waitingClaims({ proposal, serving, active: new Map([...slots].map(([svc, x]) => [svc, x.active])), receipts });
       for (const [service, { name, owner }] of waiting) {
+        // The next plan finds the claim by the content of the slot committed last. A journal from before that was recorded
+        // gets it now, from exactly the slot it committed. A service never committed, or with an agent change, is due anyway.
+        const receipt = receipts.get(service);
+        let found = receipt === undefined || intent.ops.some((op) => serviceOfOp(op) === service);
+        if (!found) {
+          const active = serving?.config.services.find((x) => x.service === service && x.generation === slots.get(service)?.active);
+          found = !!serving && !!active && slotHash(serving, active) === receipt &&
+            await session.recordContent({ service, hash: receipt!, content: serviceContent(active) }) === "recorded";
+        }
+        // Prepared by a run that stopped there, and gone from head: with no receipt nothing plans its retirement.
+        const stranded = slots.get(owner)?.active === null && !receipts.has(owner) && !config.services.some((x) => x.service === owner) &&
+          !retiring.has(owner);
         const why = waiting.has(owner) ? "waits too" : intent.heldServices.has(owner) || retireHeld.has(owner) ? "is held" : undefined;
         const who = displayName(owner);
         const reason = `held: ${name} is still published for ${who}` +
-          (why ? `, which ${why}; deployed by a later apply, once ${who} has let go of it` : "; deployed by the next apply");
+          (!found ? `; the journal doesn't show what ${displayName(service)} runs now, so no later apply finds this by itself: change something else in its monitoring after this apply`
+            : why ? `, which ${why}; deployed by a later apply, once ${who} has let go of it`
+            : stranded ? `, which was never activated, so nothing retires it: clear or deploy ${who} first` : "; deployed by the next apply");
         heldTriggers.set(`monitoring-worker:${service}`, reason);
         leaveOut(service, reason);
       }

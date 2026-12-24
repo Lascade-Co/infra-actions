@@ -3047,6 +3047,65 @@ describe("the production applier", () => {
           await settled(h, after);
         }));
 
+        /** The journal as a run wrote it before the content was recorded. */
+        const older = async (h: Awaited<ReturnType<typeof harness>>, over: object = {}) => {
+          const path = `rollout/${shop}.json`, j = JSON.parse(h.state.files.get(path)!);
+          expect(j.committed.content).toMatch(/^[a-f0-9]{64}$/);
+          const { content, ...rest } = j.committed;
+          h.state.files.set(path, JSON.stringify({ ...j, committed: { ...rest, ...over } }));
+          return content as string;
+        };
+
+        it.each([["without", edgeOnly], ["with", head]] as const)("a claim over a journal that never recorded the content (a droplet %s an agent) still goes live", (_, build) => live(async (h, c) => {
+          const before = withWorkers(hosting(build()), { [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          const content = await older(h);
+          const after = withWorkers(hosting(build(), brand), { [mail]: {} });
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [MAIL], failed: [], skipped: [[shop, waits(brand, mail)]] });
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1, content } });
+          const next = await h.planApply(sha2, after, after);
+          expect(rows(next.ready)).toEqual([[shop, "update", DUE.differs]]);
+          expect(outcome(next)).toEqual({ applied: [shop], failed: [], skipped: [] });
+          expect((await served(h, c))[shop]).toEqual([shop, brand]);
+          await settled(h, after);
+        }));
+
+        it("records no content for a slot the journal didn't commit: the row says the service needs a change of its own", () => live(async (h) => {
+          const before = withWorkers(hosting(edgeOnly()), { [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          await older(h, { hash: "0".repeat(64) });
+          const r = outcome(await h.planApply(sha2, withWorkers(hosting(edgeOnly(), brand), { [mail]: {} }), before));
+          expect(r).toEqual({ applied: [MAIL], failed: [], skipped: [[shop,
+            `held: ${brand} is still published for ${mail}; the journal doesn't show what ${shop} runs now, so no later apply finds this by itself: change something else in its monitoring after this apply`]] });
+          expect((await journalOf(h))!.committed).not.toHaveProperty("content");
+        }));
+
+        it("touches no journal but that of a service that waited", () => live(async (h) => {
+          const before = withWorkers(hosting(edgeOnly()), { [mail]: { hostnames: [brand] }, [other]: {} });
+          await add(h, before);
+          await older(h);
+          const after = withWorkers(hosting(edgeOnly()), { [mail]: {}, [other]: { hostnames: [brand] } });
+          expect(outcome(await h.planApply(sha2, after, before)).skipped).toEqual([[OTHER, waits(brand, mail)]]);
+          expect((await journalOf(h))!.committed).not.toHaveProperty("content");
+        }));
+
+        it("a Worker renamed before its first deployment was activated: the row says the old name must be cleared or deployed", () => live(async (h, c) => {
+          h.control.dieAt = "prepare";
+          await h.planApply(sha, jobs({ [mail]: { hostnames: [brand] } }), none());
+          h.control.dieAt = "";
+          h.control.dead = false;
+          const after = jobs({ [other]: { hostnames: [brand] } });
+          const reason = `held: ${brand} is still published for ${mail}, which was never activated, so nothing retires it: clear or deploy ${mail} first`;
+          for (const base of [jobs({ [mail]: { hostnames: [brand] } }), after]) {
+            expect(outcome(await h.planApply(sha2, after, base))).toEqual({ applied: [], failed: [], skipped: [[OTHER, reason]] });
+          }
+          // Deployed without the name, it lets go of it.
+          const deploy = jobs({ [mail]: {}, [other]: { hostnames: [brand] } });
+          expect(outcome(await h.planApply(sha2, deploy, after))).toEqual({ applied: [MAIL], failed: [], skipped: [[OTHER, waits(brand, mail)]] });
+          expect(outcome(await h.planApply(sha2, deploy, deploy))).toEqual({ applied: [OTHER], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [], [OTHER]: [brand] });
+        }));
+
         it("a renamed Worker: the old name retires, then the new one deploys", () => live(async (h, c) => {
           const before = jobs({ [mail]: { hostnames: [brand] } });
           await add(h, before);

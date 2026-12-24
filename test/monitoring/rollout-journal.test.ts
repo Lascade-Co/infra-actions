@@ -991,3 +991,18 @@ describe("service rollout journal", () => {
     expect(storage.db.prepare("SELECT COUNT(*) AS n FROM kv").get()?.n).toBe(0);
   });
 });
+
+it("records the content of the committed slot only where the journal has none, and only for that exact slot", async () => {
+  const db = local(), session = await committed(db), content = "e".repeat(64);
+  expect(session.committedContent.size).toBe(0);
+  expect(await session.recordContent({ service, hash: next.hash, content })).toBe("not-recorded");
+  expect(await session.recordContent({ service, hash: activation.hash, content: "not a digest" })).toBe("unknown");
+  expect(await session.recordContent({ service: retired, hash: activation.hash, content })).toBe("unknown");
+  expect((await open(db)).committedContent.size).toBe(0);
+  expect(await session.recordContent({ service, hash: activation.hash, content })).toBe("recorded");
+  // Never replaced: an activation recorded its own.
+  expect(await session.recordContent({ service, hash: activation.hash, content: "f".repeat(64) })).toBe("recorded");
+  const again = await open(db);
+  expect([...again.committedContent]).toEqual([[service, content]]);
+  expect([...again.committed]).toEqual([[service, activation.hash]]);
+});

@@ -43,7 +43,7 @@ type Resolved = Pick<ReturnType<typeof resolveMonitoring>, "nodes" | "workers">;
 
 /**
  * Hostnames that go from one monitored service to another. The monitoring Worker holds the old owner's until its change is
- * live, so the new owner's starts one apply later (production.ts waitingClaims); in a circle none could ever start. Only
+ * live, so the new owner's starts an apply later, one more for each link of a chain (production.ts waitingClaims); in a circle none could ever start. Only
  * once a Worker is monitored: between droplets alone, nothing waits.
  */
 function hostnameMoves(head: InfraConfig, before: Resolved, after: Resolved): Diagnostic[] {
@@ -66,6 +66,6 @@ function hostnameMoves(head: InfraConfig, before: Resolved, after: Resolved): Di
     const mine = displayName(to), theirs = displayName(from), one = names.length === 1;
     return reaches(from, to)
       ? { level: "error", code: "hostname-swap", ...files.get(to), message: `${mine} takes a hostname from ${theirs} while giving one up in the same change, in a circle, so none of them could go first: split it, and first remove one of the hostnames from its old owner` }
-      : { level: "warning", code: "hostname-moves", ...files.get(to), message: `${names.join(", ")} ${one ? "moves" : "move"} here from ${theirs}: ${mine}'s monitoring takes ${one ? "it" : "them"} over with the apply after this one, once ${theirs} has let go of ${one ? "it" : "them"}` };
+      : { level: "warning", code: "hostname-moves", ...files.get(to), message: `${names.join(", ")} ${one ? "moves" : "move"} here from ${theirs}: ${mine}'s monitoring takes ${one ? "it" : "them"} over once ${theirs} has let go of ${one ? "it" : "them"}, with the apply after this one at the earliest` };
   }));
 }

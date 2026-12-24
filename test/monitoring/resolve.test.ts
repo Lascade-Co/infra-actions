@@ -586,7 +586,7 @@ describe("Worker files", () => {
 
     it("is a warning: the new owner's monitoring starts one apply later", () => {
       expect(moves(two(["www.example.com"], []), two([], ["www.example.com"]))).toEqual([["warning", "hostname-moves", "workers/site-web.yaml",
-        "www.example.com moves here from mail-engine: site-web's monitoring takes it over with the apply after this one, once mail-engine has let go of it"]]);
+        "www.example.com moves here from mail-engine: site-web's monitoring takes it over once mail-engine has let go of it, with the apply after this one at the earliest"]]);
       expect(moves(two(["www.example.com"], []), two(["www.example.com"], []))).toEqual([]);
       // A droplet's service gives one up; the same between two droplets says nothing while no Worker is monitored.
       const droplet = withWorker({ hostnames: [] });
