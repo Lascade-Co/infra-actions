@@ -456,13 +456,16 @@ diagnostics: {}
 - **How many failures.** A job that runs more often than hourly needs 2 failed runs in a row, any other job 1. `failures` under `scheduled_job` sets the number for every job of the Worker. A run fails when Cloudflare records any status but success.
 - **Missed runs.** A run not started 10 minutes after it was due is missed, and counts as failed. A job whose run records have once come late gets 25 minutes. When the tool can't be sure (records unread or late, a schedule changed in the last 15 minutes), the run counts as neither.
 - **Schedules the tool can't read** (for example one that restricts both the day of the month and the weekday) are never judged as missed, and need 2 failures in a row unless `failures` says otherwise. The drift report counts them.
-- **Crashes** are runs that Cloudflare counts as errors, such as an uncaught exception. A visitor who leaves early is not one, and previews don't count. Scheduled runs aren't counted here: they are `scheduled_job`'s. Crashes are judged about 5 minutes late, and only once a full window has passed since the Worker's current settings went live.
+- **Crashes** are runs that Cloudflare counts as errors, such as an uncaught exception. A visitor who leaves early is not one, and previews don't count. Scheduled runs aren't counted here: they are `scheduled_job`'s. Crashes are judged about 5 minutes late, and only once a full window has passed since the Worker's current settings went live. `window_minutes` of `worker_crash` is at most 60.
 
 All problems of one Worker share one incident, so a crash that also shows as a 5xx pages once. It closes once every problem has been clear for `recovery_minutes`; a Worker with hostnames also waits for its site to answer real requests. A Major problem that starts 3 times in 30 minutes becomes Critical (`flapping`). A removed schedule is Minor: whether it calls anyone depends on the owner's OneUptime rule for Minor.
+
+**Closing an incident by hand** keeps the same failing job quiet until it has succeeded once. For a daily job that can hide days of failures. So acknowledge the alert, which stops its calls, and close the incident only once the job has succeeded.
 
 **When changes take effect.**
 
 - While a live Worker has an open incident, a change to its monitoring settings or hostnames doesn't go live: the apply says "not live yet: this service has an open incident". Run apply again once it closes. `mode: shadow`, or removing `monitoring:`, closes the incident first.
+- After a settings change, each job continues from its last decided run, at most 30 minutes back, and its count of failures starts again.
 - A hostname that moves to a Worker from another monitored service, as when a Worker with hostnames is renamed, leaves the new owner's monitoring waiting until the next apply at the earliest. See "Retiring a service" in the [rollout runbook](docs/monitoring-rollout.md#retiring-a-service-from-the-worker).
 - A Worker's service deploys only while `MONITORING_AGENTS_ENABLED` is `true`. With it off, the plan has no row for the Worker, only the monitoring preview.
 
