@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { fixture, hash, heartbeatOrigin, heartbeatPathToken, heartbeatSecret, heartbeatUrl, min, read, runtime, start, target, write } from "./runtime.js";
+import { Response } from "miniflare";
+import { accountApi, engine, fixture, hash, heartbeatOrigin, heartbeatPathToken, heartbeatSecret, heartbeatUrl, min, read, runtime, start, target, web, worker, write } from "./runtime.js";
 
 const tick = start + min;
 
@@ -124,6 +125,99 @@ describe("Worker heartbeat before the first activation", () => {
     await runtime({ bindings: fixture([]) }, async (c) => {
       await c.control("cron", tick);
       expect(c.heartbeatResponses).toEqual([]);
+    });
+  });
+});
+
+describe("with a Worker's service", () => {
+  const settled = start + 4 * min; // The cron that judges the first two minutes of traffic.
+  /** One minute of 503 for every zone query, and the Worker's runs from `api`. */
+  const both = (api: ReturnType<typeof accountApi>) => async (req: Parameters<typeof api.analytics>[0]) => {
+    const body = await req.clone().text();
+    if (body.includes("workersInvocations")) return api.analytics(req);
+    if (body.includes("EdgeDetails")) return new Response(null, { status: 503 });
+    return Response.json({ data: { viewer: { z0: [{ httpRequestsAdaptiveGroups: [{ count: 20, avg: { sampleInterval: 1 }, dimensions: {
+      clientRequestHTTPHost: target().service, datetimeMinute: new Date(start + min).toISOString(), edgeResponseStatus: 503, originResponseStatus: 503 } }] }] } } });
+  };
+
+  it("a failed runs read withholds the heartbeat, and a droplet service's traffic is still recorded and judged", async () => {
+    const api = accountApi({ now: settled });
+    api.runs = () => new Response("private text", { status: 500 });
+    await runtime({ bindings: fixture([web(), worker()]), analytics: both(api), schedules: (name) => api.schedules(name) }, async (c) => {
+      await c.activate();
+      await c.activateWorker();
+      await c.control("cron", settled);
+      expect(c.heartbeatResponses).toEqual([]);
+      expect(await c.status()).toMatchObject({ lastProcessedMinute: start + min, activeSeverity: "critical", runs: null, pipeline: { healthy: true, issues: [] } });
+      expect(await c.status(engine)).toMatchObject({ pipeline: { healthy: false, issues: ["runs"] }, runs: { through: null, readAt: settled } });
+      api.runs = undefined;
+      await c.control("cron", settled + min);
+      expect(c.heartbeatResponses).toEqual([204]);
+    });
+  });
+
+  it("a droplet service doesn't wait for the runs", async () => {
+    const api = accountApi({ now: settled }), release = Promise.withResolvers<void>();
+    api.runs = async () => { await release.promise; return new Response(null, { status: 500 }); };
+    await runtime({ bindings: fixture([web(), worker()]), analytics: both(api), schedules: (name) => api.schedules(name) }, async (c) => {
+      await c.activate();
+      await c.activateWorker();
+      const pending = c.control("cron", settled);
+      try {
+        await expect.poll(async () => (await c.status()).lastProcessedMinute, { timeout: 3000 }).toBe(start + min);
+        expect((await c.status(engine)).pipeline).toBeNull();
+      } finally { release.resolve(); await pending; }
+      expect((await c.status(engine)).pipeline).toMatchObject({ healthy: false });
+    });
+  });
+
+  it("asks for no runs in a minute in which the traffic was rate limited", async () => {
+    const api = accountApi({ now: settled });
+    await runtime({ bindings: fixture([web(), worker()]), schedules: (name) => api.schedules(name),
+      analytics: async (req) => (await req.clone().text()).includes("workersInvocations") ? api.analytics(req) : new Response(null, { status: 429 }) }, async (c) => {
+      await c.activate();
+      await c.activateWorker();
+      await c.control("cron", settled);
+      expect(api.asked).toEqual([]);
+      expect((await c.status(engine)).pipeline).toMatchObject({ healthy: false, issues: ["rate_limited"] });
+      expect(c.heartbeatResponses).toEqual([]);
+    });
+  });
+
+  it("worker_missing doesn't withhold the heartbeat", async () => {
+    const api = accountApi({ now: tick });
+    api.refused = () => new Response(null, { status: 404 });
+    await runtime({ bindings: fixture([worker()]), analytics: api.analytics, schedules: (name) => api.schedules(name) }, async (c) => {
+      await c.activateWorker();
+      await c.control("cron", tick);
+      expect(c.heartbeatResponses).toEqual([204]);
+      expect(await c.status(engine)).toMatchObject({ pipeline: { healthy: true, issues: ["worker_missing"] }, runs: { readAt: null } });
+    });
+  });
+
+  // Any other request fails the harness.
+  it("no Worker services: no account query and no schedule read is sent", async () => {
+    const queries: string[] = [];
+    await runtime({ bindings: fixture([web()]), analytics: async (req) => {
+      queries.push(await req.text());
+      return Response.json({ data: { viewer: { z0: [{ httpRequestsAdaptiveGroups: [] }] } } });
+    } }, async (c) => {
+      await c.activate();
+      await c.control("cron", settled);
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toContain("query EdgeTotals");
+      expect(c.heartbeatResponses).toEqual([204]);
+    });
+  });
+
+  it("nor for a Worker service whose three checks are off", async () => {
+    const t = worker();
+    t.nodes[0]!.settings.checks = {};
+    await runtime({ bindings: fixture([t]) }, async (c) => {
+      await c.activateWorker();
+      await c.control("cron", tick);
+      expect(c.heartbeatResponses).toEqual([204]);
+      expect((await c.status(engine)).pipeline).toMatchObject({ healthy: true });
     });
   });
 });

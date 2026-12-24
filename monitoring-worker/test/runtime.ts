@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, Response, type Request } from "miniflare";
 import { expect } from "vitest";
+import { workerOf } from "../../src/monitoring/worker-contract.js";
+import { dueTimes, parseCron } from "../src/cron.js";
 import type { ProviderContext } from "../src/coordinator.js";
 import type { SyncTarget } from "../src/delivery.js";
 import type { Effect } from "../src/episodes.js";
@@ -50,10 +52,68 @@ export function web(t = target()) {
   checks.brand_unreachable = { enabled: true, severity: "major" };
   return t;
 }
+export const engine = "mail-engine.worker.internal", account = "c".repeat(32);
+/** A Worker's service without hostnames: no agent, so no proof is needed to activate it. */
+export function worker(mode: "shadow" | "live" = "shadow", generation = 1, service = engine): ServiceConfig {
+  const t = target(mode, generation, service), n = t.nodes[0]!;
+  delete n.version;
+  n.workloads = [];
+  n.settings = { incident: { recovery_minutes: 30 }, diagnostics: {}, checks: { scheduled_job: { enabled: true, severity: "major" },
+    schedule_removed: { enabled: true, severity: "minor" }, worker_crash: { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } } };
+  return t;
+}
+/** Cloudflare's account API, where every Worker has the same schedules. Change its fields between crons. Records show up 3 minutes after a run, unless `lag` says otherwise. */
+export function accountApi(clock: { now: number }) {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const api = {
+    crons: ["*/5 * * * *"], modified: start - 600 * min,
+    /** Minutes until the record of a job shows up. Our own runs' always take 3. */
+    lag: 3,
+    /** The status of the run due at that minute, counted from `start`. Null: it never started. */
+    status: (_minute: number, _cron: string): string | null => "success",
+    /** Of 10 runs in that minute, how many crashed. */
+    crashes: (_minute: number) => 0,
+    /** Answers in place of the real one. */
+    runs: undefined as (() => Response | Promise<Response>) | undefined,
+    refused: undefined as (() => Response) | undefined,
+    /** Workers that were deleted. */
+    gone: new Set<string>(),
+    /** What was asked, in order. */
+    asked: [] as string[],
+    from: [] as number[],
+    async analytics(req: Request): Promise<Response> {
+      const { query, variables } = await req.json() as { query: string; variables: { account: string; workers: string[]; from: string; to: string } };
+      expect(variables.account).toBe(account);
+      const from = Date.parse(variables.from), to = Date.parse(variables.to), answer = (data: object) => Response.json({ data: { viewer: { accounts: [data] } } });
+      if (query.includes("workersInvocationsScheduled")) {
+        api.asked.push("runs"); api.from.push(from);
+        if (api.runs) return api.runs();
+        const until = Math.min(to, clock.now - 3 * min + 1);
+        const row = (scriptName: string, cron: string, due: number, status: string) => ({ scriptName, cron, scheduledDatetime: iso(due + 20_000), status });
+        return answer({ workersInvocationsScheduled: [...dueTimes(parseCron("* * * * *")!, from - 1, until).map((due) => row("monitoring-worker", "* * * * *", due, "success")),
+          ...variables.workers.filter((w) => w !== "monitoring-worker" && !api.gone.has(w)).flatMap((w) => api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, Math.min(to, clock.now - api.lag * min + 1)) : []).flatMap((due) => {
+            const status = api.status((due - start) / min, cron);
+            return status === null ? [] : [row(w, cron, due, status)];
+          })))] });
+      }
+      api.asked.push("crashes");
+      return answer({ workersInvocationsAdaptive: dueTimes(parseCron("* * * * *")!, from - 1, to - 1).map((minute) => ({
+        sum: { requests: 10, errors: api.crashes((minute - start) / min) }, avg: { sampleInterval: 1 }, confidence: null,
+        dimensions: { scriptName: "mail-engine", datetimeMinute: iso(minute) } })) });
+    },
+    schedules(name: string): Response {
+      api.asked.push(`schedules of ${name}`);
+      if (api.gone.has(name) && !api.refused) return new Response(null, { status: 404 });
+      return api.refused?.() ?? Response.json({ success: true, result: { schedules: api.crons.map((cron) => ({ cron, created_on: iso(api.modified), modified_on: iso(api.modified) })) } });
+    },
+  };
+  return api;
+}
 export const confirmed = { disposition: "confirmed", incidentId: "incident-1", resolved: false };
 export function fixture(services = [target()]) {
   return {
-    MONITORING_CONFIG: JSON.stringify({ v: 1, services, tombstones: [{ service: root, generation: 9 }] }),
+    MONITORING_CONFIG: JSON.stringify({ v: 1, services, tombstones: [{ service: root, generation: 9 }],
+      ...(services.some((s) => workerOf(s.service)) ? { account } : {}) }),
     MONITORING_VERIFIERS: JSON.stringify(services.flatMap(({ service, nodes, generation }) => nodes.filter((n) => n.version).map(({ node }) =>
       ({ service, generation, node, sha256: hash(key(node, generation)) })))),
     OPERATOR_READ_SHA256: hash(read), OPERATOR_WRITE_SHA256: hash(write), ANALYTICS_TOKEN: hash("analytics"),
@@ -78,6 +138,7 @@ export class Coordinator extends Real {
   stateLimit() { return this.testLimit ?? super.stateLimit(); }
   async limit(bytes) { this.testLimit = bytes; }
   async size() { return new TextEncoder().encode(JSON.stringify(await this.ctx.storage.get('snapshot-v1'))).length; }
+  async state() { return { signals: Object.keys((await this.ctx.storage.get('snapshot-v1')).active.state.active) }; }
   async retained() {
     const histories = await this.ctx.storage.list({ prefix: 'shadow-v1:' });
     return [...histories.values()].reduce((sum, row) => sum + row.store.entries.length, 0);
@@ -123,6 +184,7 @@ export default {
     if (action === 'advance') { await stub.advance(at); return Response.json(true); }
     if (action === 'mismatch') { await stub.mismatch(data[0]); return Response.json(true); }
     if (action === 'size') return Response.json(await stub.size());
+    if (action === 'state') return Response.json(await stub.state());
     if (action === 'retained') return Response.json(await stub.retained());
     if (action === 'limit') { await stub.limit(data[0]); return Response.json(true); }
     return Response.json(action === 'alarm' ? await stub.fire(at) : await stub.nextWake());
@@ -133,6 +195,8 @@ interface Options {
   bindings?: Record<string, string>;
   provider?: (request: { effect?: Effect; key?: string; sync?: SyncTarget; lookupBeforePage?: boolean; mutation?: boolean; context: ProviderContext }) => Promise<unknown>;
   analytics?: (req: Request) => Promise<Response>;
+  /** The schedules endpoint of a Worker. Without it, reading schedules is an unexpected request. */
+  schedules?: (worker: string) => Response | Promise<Response>;
   heartbeatRedirect?: "same_origin" | "other_origin";
   unavailable?: boolean;
   /** Test-only fault injection for one named coordinator's collection RPC. */
@@ -177,6 +241,8 @@ export async function runtime(options: Options, test: (r: ReturnType<typeof clie
         }
         if (req.url === "https://api.cloudflare.com/client/v4/graphql" && options.analytics && req.method === "POST" &&
             req.headers.get("Authorization") === `Bearer ${bindings.ANALYTICS_TOKEN}`) return options.analytics(req);
+        const name = new RegExp(`^https://api\\.cloudflare\\.com/client/v4/accounts/${account}/workers/scripts/([^/?]+)/schedules$`).exec(req.url)?.[1];
+        if (name && options.schedules && req.method === "GET" && req.headers.get("Authorization") === `Bearer ${bindings.ANALYTICS_TOKEN}`) return options.schedules(name);
         if (req.url === heartbeatUrl) {
           if (req.method !== "GET" || req.headers.get("X-Lascade-Heartbeat-Secret") !== heartbeatSecret) {
             heartbeatResponses.push(403);
@@ -227,6 +293,11 @@ function client(mf: Miniflare, calls: Effect[], lookups: string[], heartbeatResp
     for (const n of names) expect((await event(heartbeat(n, generation, at), key(n, generation))).status).toBe(200);
     expect((await command("activate", generation, root, switches(generation, names, at))).status).toBe(200);
   }
-  const evict = () => mf.unsafeEvictDurableObject("monitor", "Coordinator", { name: root });
-  return { calls, lookups, heartbeatResponses, mf, send, event, command, status, control, prepare, activate, evict };
+  /** Prepare and activate a Worker's service. */
+  async function activateWorker(generation = 1, at = start, service = engine) {
+    await prepare(generation, at, service);
+    expect((await command("activate", generation, service)).status).toBe(200);
+  }
+  const evict = (name = root) => mf.unsafeEvictDurableObject("monitor", "Coordinator", { name });
+  return { calls, lookups, heartbeatResponses, mf, send, event, command, status, control, prepare, activate, activateWorker, evict };
 }

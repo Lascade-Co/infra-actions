@@ -77,6 +77,10 @@ describe("schemas", () => {
     expect(keysOf(defs.workerBlock)).toEqual(["checks", "incident", "mode", "profile"]);
     expect(keysOf(defs.scheduledJobCheck)).toEqual(["enabled", "failures", "severity"]);
     expect(keysOf(defs.crashCheck)).toEqual(["enabled", "min_errors", "min_ratio", "severity", "window_minutes"]);
+    // One request reads every Worker's crashes, so the window is short in both a file's own settings and a profile.
+    for (const def of [defs.crashCheck, defs.crashCheckOverride]) {
+      expect((def as { properties: object }).properties).toMatchObject({ window_minutes: { minimum: 1, maximum: 60 } });
+    }
     expect(keysOf(defs.diagnostics)).toEqual(["container_logs", "docker_events", "gunicorn_logs", "host_metrics", "local_recording", "traces"]);
     expect(keysOf(defs.traces)).toEqual(["enabled", "slow_request_seconds"]);
     expect(keysOf(defs.localRecording)).toEqual(["enabled", "max_mb"]);
@@ -136,9 +140,9 @@ describe("schemas", () => {
     const worker = (monitoring: unknown) => validate("worker", { name: "mail-engine", owners: ["admins"], monitoring });
     expect(worker("worker")).toEqual([]);
     expect(worker({ profile: "worker", mode: "shadow", checks: { scheduled_job: { severity: "critical", failures: 1 } }, incident: { recovery_minutes: 10 } })).toEqual([]);
-    expect(worker({ checks: { scheduled_job: { failures: 10 }, worker_crash: { min_errors: 3 }, schedule_removed: { enabled: false } } })).toEqual([]);
+    expect(worker({ checks: { scheduled_job: { failures: 10 }, worker_crash: { min_errors: 3, window_minutes: 60 }, schedule_removed: { enabled: false } } })).toEqual([]);
     for (const bad of [{ workloads: ["a/b"] }, { service: "shop.example.com" }, { agent: { version: "1.2.3" } }, { diagnostics: {} },
-      { checks: { scheduled_job: { failures: 0 } } }, { checks: { scheduled_job: { failures: 11 } } }]) {
+      { checks: { scheduled_job: { failures: 0 } } }, { checks: { scheduled_job: { failures: 11 } } }, { checks: { worker_crash: { window_minutes: 61 } } }]) {
       const issues = worker({ profile: "worker", ...bad });
       expect(issues.length, JSON.stringify(bad)).toBeGreaterThan(0);
       for (const issue of issues) expect(issue.path, JSON.stringify(bad)).toMatch(/^monitoring/);

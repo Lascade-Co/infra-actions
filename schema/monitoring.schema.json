@@ -210,7 +210,7 @@
       "properties": {
         "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
         "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
-        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Lookback window in minutes."},
+        "window_minutes": {"description": "Lookback window in minutes, from 1 to 60. All Workers' crashes are read in one request, which a longer window would fill.", "type": "integer", "minimum": 1, "maximum": 60},
         "min_ratio": {
           "description": "Minimum crashed fraction of runs, greater than zero and at most one.",
           "type": "number",
@@ -228,7 +228,7 @@
       "properties": {
         "enabled": {"description": "Whether to enable this check.", "type": "boolean"},
         "severity": {"$ref": "#/definitions/severity", "description": "Severity raised by this check."},
-        "window_minutes": {"$ref": "#/definitions/minutes", "description": "Lookback window in minutes."},
+        "window_minutes": {"description": "Lookback window in minutes, from 1 to 60. All Workers' crashes are read in one request, which a longer window would fill.", "type": "integer", "minimum": 1, "maximum": 60},
         "min_ratio": {
           "description": "Minimum crashed fraction of runs, greater than zero and at most one.",
           "type": "number",
