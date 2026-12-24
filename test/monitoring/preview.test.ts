@@ -6,7 +6,7 @@ import { peopleSetId } from "../../src/core/naming.js";
 import { reportPassed } from "../../src/core/report.js";
 import { runEngine } from "../../src/engine.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
-import { PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderLogLine, renderPrComment, renderSealedLog, renderTelegram } from "../../src/output/index.js";
+import { PR_COMMENT_MAX, renderApplySummary, renderBasicDetail, renderDriftReport, renderLogLine, renderPrComment, renderSealedLog, renderTelegram } from "../../src/output/index.js";
 import { fakeModules } from "../fakes.js";
 import { exampleFiles } from "../helpers.js";
 import { cleanReport, op } from "../output/fixtures.js";
@@ -344,7 +344,7 @@ describe("monitoring preview", () => {
       const row = op({ provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "update", before: null, after: null, reason: "deploy", worker: "mail-engine" });
       const r = { ...report(withWorker(), withWorker()), plans: [{ module: "monitoring" as const, ops: [row], unchanged: 0, diagnostics: [] }] };
       const applied = { ...r, mode: "apply" as const, applied: [{ module: "monitoring" as const, applied: [], failed: [{ op: row, error: "no" }], skipped: [] }] };
-      for (const text of [renderPrComment(r), renderApplySummary(applied), renderTelegram(applied).join("\n"), renderSealedLog(applied).join("\n")]) {
+      for (const text of [renderPrComment(r), renderApplySummary(applied), renderTelegram(applied).join("\n"), renderSealedLog(applied).join("\n"), renderBasicDetail(applied)]) {
         expect(text).toContain("mail-engine");
         expect(text).not.toContain("worker.internal");
       }

@@ -91,7 +91,7 @@ export function renderBasicDetail(r: RunReport): string {
   }
   for (const a of r.applied) {
     out.push("", `## applied ${a.module}: ${a.applied.length} done, ${a.failed.length} failed, ${a.skipped.length} skipped`);
-    for (const f of a.failed) out.push(`- FAILED ${f.op.kind} \`${f.op.key}\`: ${f.error}`);
+    for (const f of a.failed) out.push(`- FAILED ${f.op.kind} \`${opName(f.op)}\`: ${f.error}`);
   }
   if (r.unmanaged.length) out.push("", "## Droplets with no file", "", ...r.unmanaged.map((d) => `- ${d.name} (${d.region}, id ${d.id})`));
   if (r.credentials.length) out.push("", "## Credentials", "", ...r.credentials.map((x) => `- ${x.name}: expires ${x.expiresAt ?? "unknown"}`));

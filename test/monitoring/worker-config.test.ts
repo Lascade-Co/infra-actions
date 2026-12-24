@@ -187,10 +187,11 @@ describe("workerConfig", () => {
   it("publishes a Worker service with account, one node without a version, and its hosts with zone tags", () => {
     const config = workerConfig(desiredOf(withWorker()), verified, withMail());
     expect(config.account).toBe(accountId);
-    const configHashOf = configHash({ v: 1, mode: "live", service: mail, node: mail, credentialGeneration: 0, workloads: [], settings: { checks: jobs.checks, diagnostics: {}, incident: jobs.incident } } as ConfigHashInput);
+    const published = config.services.find((s) => s.service === mail)!.nodes[0]!.configHash;
+    expect(published).toMatch(/^[a-f0-9]{64}$/);
     expect(config.services.find((s) => s.service === mail)).toEqual({
       service: mail, generation: 3, mode: "live", routing,
-      nodes: [{ node: mail, configHash: configHashOf, workloads: [], settings: { checks: jobs.checks, diagnostics: {}, incident: jobs.incident } }],
+      nodes: [{ node: mail, configHash: published, workloads: [], settings: { checks: jobs.checks, diagnostics: {}, incident: jobs.incident } }],
       hosts: [{ name: "mail.eu.example.com", zoneTag: zone.eu }, { name: "www.example.org", zoneTag: zone.org }],
     });
     expect(trusted(config).names).toContain(mail);
@@ -205,6 +206,15 @@ describe("workerConfig", () => {
     const config = workerConfig(desiredOf(input), verified, inputs());
     expect(config).not.toHaveProperty("account");
     expect(createHash("sha256").update(workerConfigJson(config)).digest("hex")).toBe("f10228d4d41e01de0e1ba29ee06053b633255b43abfad56c858cf2a73d661ee4");
+  });
+
+  it("a Worker's hash covers its owners, a droplet's never does", () => {
+    const other = (c: InfraConfig) => { c.account.groups.others = ["other@example.com"]; return c; };
+    const content = (c: InfraConfig, service: string) => { const r = resolveMonitoring(c); return desiredEdgeContent(service, [...r.nodes.values(), ...r.workers.values()]); };
+    expect(content(other(withWorker({ owners: ["others"] })), mail)).not.toBe(content(other(withWorker()), mail));
+    const moved = other(withWorker());
+    moved.droplets.find((d) => d.file.name === blog)!.file.owners = ["others"];
+    expect(content(moved, blog)).toBe(content(infra(), blog));
   });
 
   it("names the Worker's file, and no droplet, when its service can't be built", () => {

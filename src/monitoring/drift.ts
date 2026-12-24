@@ -471,7 +471,7 @@ export function monitoringDriftLines(r: MonitoringDrift | undefined): string[] {
       `Missing heartbeats: ${r.missingHeartbeats}; stale heartbeats: ${r.staleHeartbeats}; pending enrollments: ${r.pendingEnrollment}`,
       `Missing required host metrics: ${r.missingHostMetrics}; unexpected feature reports: ${r.unexpectedFeatureReports}; optional inputs not recently observed: ${r.optionalInputsUnobserved}`,
       `Prepared cohorts: ${r.prepared}; retained cohorts without config: ${r.retained}; cron gaps: ${r.cronGaps}; pipeline gaps: ${r.pipelineGaps}`,
-      ...(r.unreadableSchedules || r.runGaps ? [`Worker schedules that can't be read: ${r.unreadableSchedules}; services whose scheduled-job checks are behind: ${r.runGaps}`] : []),
+      ...(r.unreadableSchedules || r.runGaps ? [`Worker schedules that can't be read: ${r.unreadableSchedules}; services whose Worker checks are behind: ${r.runGaps}`] : []),
       `Queued effects: ${r.queued}; suspended cohorts: ${r.suspended}; skipped reopens: ${r.skippedReopens}`,
     ] : []),
     ...(r.closingOut ? [`Closing out live incidents before a switch to shadow: ${r.closingOut.services} service(s), the longest for ` +

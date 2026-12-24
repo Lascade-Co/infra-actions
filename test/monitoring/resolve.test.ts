@@ -576,6 +576,33 @@ describe("Worker files", () => {
     expect(checkChange(base, head).map((d) => d.code)).toEqual(["monitoring-audience"]);
   });
 
+  describe("a hostname that moves between monitored services", () => {
+    const two = (mine: string[], theirs: string[] | undefined) => {
+      const c = withWorker({ hostnames: mine });
+      if (theirs) c.workers.push({ source: "workers/site-web.yaml", file: { ...structuredClone(c.workers[0]!.file), name: "site-web", hostnames: theirs } });
+      return c;
+    };
+    const moves = (base: InfraConfig, next: InfraConfig) => checkChange(base, next).filter((d) => d.code.startsWith("hostname-")).map((d) => [d.level, d.code, d.file, d.message]);
+
+    it("is a warning: the new owner's monitoring starts one apply later", () => {
+      expect(moves(two(["www.example.com"], []), two([], ["www.example.com"]))).toEqual([["warning", "hostname-moves", "workers/site-web.yaml",
+        "www.example.com moves here from mail-engine: site-web's monitoring takes it over with the apply after this one, once mail-engine has let go of it"]]);
+      expect(moves(two(["www.example.com"], []), two(["www.example.com"], []))).toEqual([]);
+      // A droplet's service gives one up; the same between two droplets says nothing while no Worker is monitored.
+      const droplet = withWorker({ hostnames: [] });
+      root(droplet).monitoring = "web";
+      expect(moves(droplet, withWorker({ hostnames: ["brand.example.com"] })).map((d) => d.slice(0, 3))).toEqual([["warning", "hostname-moves", source]]);
+    });
+
+    it("both ways at once is an error: neither could go first", () => {
+      const message = (from: string, to: string) => `${to} takes a hostname from ${from} while giving one up in the same change, in a circle, so none of them could go first: split it, and first remove one of the hostnames from its old owner`;
+      expect(moves(two(["www.example.com"], ["example.net"]), two(["example.net"], ["www.example.com"]))).toEqual([
+        ["error", "hostname-swap", source, message("site-web", "mail-engine")], ["error", "hostname-swap", "workers/site-web.yaml", message("mail-engine", "site-web")]]);
+      // One that retires lets go of its names whatever it is waited on for.
+      expect(moves(two(["www.example.com"], ["example.net"]), two(["example.net"], undefined)).map((d) => d[1])).toEqual(["hostname-moves"]);
+    });
+  });
+
   it("joins the desired state apart from the droplets, which monitoredMembers lists first", () => {
     const c = withWorker({ frozen: true });
     root(c).monitoring = "web";

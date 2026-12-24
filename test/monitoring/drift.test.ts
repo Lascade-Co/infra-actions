@@ -408,7 +408,7 @@ it("drift reports a schedule that can't be read, and stale runs, by count", asyn
   expect(drift).toMatchObject({ services: 1, statusAvailable: 1, unreadableSchedules: 2, runGaps: 1, pipelineGaps: 0, modeMismatches: 0, unknownAgents: 0 });
   expect(monitoringDriftNeedsAttention(drift)).toBe(true);
   const lines = monitoringDriftLines(drift);
-  expect(lines).toContain("Worker schedules that can't be read: 2; services whose scheduled-job checks are behind: 1");
+  expect(lines).toContain("Worker schedules that can't be read: 2; services whose Worker checks are behind: 1");
   // Late records, unreadable schedules and a Worker that is gone all look like this: the text claims none of them.
   expect(lines.join("\n")).not.toMatch(/mail-engine|run records|missing run/i);
 });
@@ -422,7 +422,7 @@ it.each([
   const drift = await runsDrift(runs);
   expect(drift).toMatchObject({ statusAvailable: 1, runGaps, unreadableSchedules: 0 });
   expect(monitoringDriftNeedsAttention(drift)).toBe(runGaps > 0);
-  expect(monitoringDriftLines(drift).some((l) => l.includes("scheduled-job checks"))).toBe(runGaps > 0);
+  expect(monitoringDriftLines(drift).some((l) => l.includes("Worker checks"))).toBe(runGaps > 0);
 });
 
 it("counts neither for a Worker with its three Worker checks off, nor before its first activation", async () => {

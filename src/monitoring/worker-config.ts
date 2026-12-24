@@ -78,10 +78,12 @@ export function withAccount({ services, tombstones }: WorkerConfigV1, account: s
   return { v: 1, ...(account !== undefined && services.some((s) => workerOf(s.service) !== undefined) ? { account } : {}), services, tombstones };
 }
 
-/** A node's configHash as its Worker entry carries it (and its agent checks it). */
+/** A node's configHash as its Worker entry carries it (and its agent checks it). A Worker's covers its owners too: nothing
+ * else compares them with what was last deployed, so an owner change that was held or refused would never be retried. */
 function nodeConfigHash(node: EffectiveNode, mode: string, service: string, credentialGeneration: number): string {
-  return configHash({ v: 1, ...(node.version ? { version: node.version } : {}), mode, service, node: node.node, credentialGeneration,
+  const hash = configHash({ v: 1, ...(node.version ? { version: node.version } : {}), mode, service, node: node.node, credentialGeneration,
     workloads: [...node.workloads], settings: JSON.parse(canonicalJson(node.settings)) as Settings } as Parameters<typeof configHash>[0]);
+  return workerOf(service) === undefined ? hash : createHash("sha256").update(canonicalJson([hash, node.ownerSetId])).digest("hex");
 }
 
 /**
@@ -107,6 +109,25 @@ export function desiredEdgeContent(service: string, nodes: readonly EffectiveNod
   } catch {
     return undefined;
   }
+}
+
+/**
+ * serviceContent of a service with agents while every agent already runs what is desired, so that only its hostnames can
+ * differ from the slot last committed; undefined for any other (its agents' own changes carry the Worker's then).
+ */
+export function desiredAgentContent(service: string, nodes: readonly EffectiveNode[],
+  running: (node: EffectiveNode) => { credentialGeneration: number; configHash: string } | undefined): string | undefined {
+  const root = nodes.find((n) => n.node === service);
+  if (!root || nodes.some((n) => n.mode !== root.mode || (n.mode !== "shadow" && n.mode !== "live"))) return undefined;
+  const hashes: { node: string; configHash: string }[] = [];
+  for (const n of nodes) {
+    const agent = n.version ? running(n) : undefined;
+    if (n.version && !agent) return undefined;
+    const configHash = nodeConfigHash(n, root.mode, service, agent?.credentialGeneration ?? 0);
+    if (agent && agent.configHash !== configHash) return undefined;
+    hashes.push({ node: n.node, configHash });
+  }
+  return serviceContent({ nodes: hashes, hosts: [...new Set(root.hosts)].map((name) => ({ name })) });
 }
 
 export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs: WorkerConfigInputs): WorkerConfigV1 {
