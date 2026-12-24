@@ -107,9 +107,16 @@ function allocation(versions: unknown): string {
   return id;
 }
 
-interface CheckedVersion { version: ServingWorker; inherited: string[]; commitment: string }
+interface CheckedVersion { version: ServingWorker; inherited: string[]; commitment: string; moduleSha256: string }
 
-export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
+/** An uploader that knows this run's own build. */
+export interface BundledUploader extends WorkerUploader {
+  /** Whether the serving version runs other code than this build. By content: another commit with the same module is not.
+   * Read-only. Throws when the serving version can't be read or verified. */
+  outdated(): Promise<boolean>;
+}
+
+export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader {
   const { mode, accountId, namespaceId, apiToken, fetch, journal, preflight } = deps;
   const propagation = deps.propagation ?? createPropagation();
   const bundle = { ...deps.bundle }, operators = { ...deps.operatorDigests };
@@ -209,18 +216,20 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
       else check(b?.type === "plain_text" && b.text === value);
     }
     const config = JSON.parse(manifest.config) as WorkerConfigV1;
-    return { version: { versionId: id, source: manifest.source, config, verifiers: manifest.verifiers }, inherited, commitment };
+    return { version: { versionId: id, source: manifest.source, config, verifiers: manifest.verifiers }, inherited, commitment, moduleSha256: manifest.moduleSha256 };
   }
-  async function serving() {
+  async function current() {
     try {
       await privateWorker();
-      const current = await inspect(await activeId());
-      check(await activeId() === current.version.versionId);
-      return current.version;
+      const checked = await inspect(await activeId());
+      check(await activeId() === checked.version.versionId);
+      return checked;
     } catch {
       throw failure("version");
     }
   }
+  const serving = async () => (await current()).version;
+  const outdated = async () => (await current()).moduleSha256 !== bundle.sha256;
   async function compatible(source: string, servingVersionId: string) {
     compatibleWith = undefined;
     try {
@@ -335,5 +344,5 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): WorkerUploader {
       throw failure("promotion");
     }
   }
-  return { serving, compatible, upload, staged, promote };
+  return { serving, outdated, compatible, upload, staged, promote };
 }

@@ -51,9 +51,9 @@ import {
 } from "./worker-deploy.js";
 import { frozenWorkerNames } from "../workers/desired.js";
 import { displayName, MAX_CLOCK_SKEW_MS, readyFeatures, trust, workerOf, workerService, type ActivationProof } from "./worker-contract.js";
-import { createPropagation } from "./worker-propagation.js";
+import { createPropagation, type Propagation } from "./worker-propagation.js";
 import type { WORKER_PAGING_SECRETS } from "./worker-bindings.js";
-import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
+import { createWorkerUploader, type BundledUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
 export const MONITORING_ENV = [
@@ -125,7 +125,7 @@ export interface ApplierSeams {
   /** The Cloudflare account's Access apps and policies (default: cloudflareClient(ctx), which needs CF_API_TOKEN). */
   cf?: Pick<CfClient, "listAccessApps" | "listAccessPolicies" | "updateApp">;
   /** The Worker version transport (default: createWorkerUploader over the Cloudflare API and the bundled module). */
-  uploader?: WorkerUploader;
+  uploader?: WorkerUploader & Partial<Pick<BundledUploader, "outdated">>;
   /** The SSH transport (default: createSshRemote). Given exactly the options production would use. */
   remote?: (options: SshRemoteOptions) => SshRemote;
   /** Whether the agent transport is open (default: AGENT_TRANSPORT_AVAILABLE). Gates the removal's grant detach. */
@@ -425,8 +425,38 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       holds: read.holds ?? new Map(), approvedSha: source.sha, head: source.head, ...(source.base ? { base: source.base } : {}),
       roster: "plan" });
     if (r.status === "held") return { held: r.reason };
+    const code = await codeDue(s);
     return { ops: new Map(r.intent.ops.map((op) => [op.key, op])), holds: r.intent.holds, heldServices: r.intent.heldServices,
-      due: r.due(r.intent) };
+      due: { ...r.due(r.intent), ...(code ? { code } : {}) } };
+  }
+  /**
+   * The Worker version transport over this run's build (apply only), or why there is none. Reading with it writes
+   * nothing. apply.yml builds the module (the "Bundle the monitoring Worker" step): absent, it is a named missing input.
+   */
+  async function openUploader(s: StateBranch, propagation?: Propagation): Promise<{ uploader: NonNullable<ApplierSeams["uploader"]> } | { hold: string }> {
+    if (seams.uploader) return { uploader: seams.uploader };
+    const bootstrap = await readBootstrap(s);
+    const bundle = await workerBundle(env, seams.bundlePath), { paging } = pagingInputs(secrets);
+    if (!bootstrap || !bundle) return { hold: notConfigured([bootstrap ? WORKER_BUNDLE_INPUT : BOOTSTRAP_FILE]) };
+    try {
+      return { uploader: createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
+        apiToken: secrets.require("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
+        journal: versionJournal(s), preflight: workerPreflight, ...(propagation ? { propagation } : {}), ...(paging ? { paging } : {}) }) };
+    } catch {
+      return { hold: APPLIER_HELD.uploader };
+    }
+  }
+  /** Whether this run has to deploy the Worker for its code alone. Not in check and drift: they build no Worker. A missing
+   * build holds nothing here: the applier names it for the changes that need it. */
+  async function codeDue(s: StateBranch): Promise<AgentDue["code"]> {
+    if (!apply) return undefined;
+    const opened = await openUploader(s);
+    if (!("uploader" in opened)) return { action: "report", reason: `not checked for new Worker code: ${opened.hold}` };
+    try {
+      return await opened.uploader.outdated?.() ? { action: "update", reason: DUE.code } : undefined;
+    } catch {
+      return { action: "report", reason: CODE_UNREAD };
+    }
   }
   function originClaimed(desired: DesiredState): boolean {
     const origin = monitoringWorkerOrigin(ctx.account);
@@ -510,6 +540,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // The applier-only work still due over these fresh reads: a planned trigger op no longer in it is skipped as done.
     const still = r.due(intent);
     const due = new Set([...[...still.worker.keys()].map((k) => `monitoring-worker:${k}`), ...[...still.records.keys()].map((k) => `agent-record:${k}`)]);
+    // The Worker pass below deploys this build's code whatever else it does; the row is judged by reading it back.
+    const code = run.ops.find((op) => op.kind === "monitoring-worker-code");
+    if (code) due.add(`${code.kind}:${code.key}`);
     // A planned trigger op no longer due because its service or node is held at apply time says so, never "done".
     const heldTriggers = new Map<string, string>();
     for (const op of run.ops) {
@@ -538,7 +571,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
           if (entry.transition && entry.managed && !entry.unknown) switched.add(service);
         }
       }
-      return { pending, switched, agents, committed, retiring };
+      const codeLive = code ? await uploader.outdated?.().then((x) => !x, () => false) : undefined;
+      return { pending, switched, agents, committed, retiring, ...(codeLive === undefined ? {} : { codeLive }) };
     };
 
     // Held for the deployer and quiesce: unavailable or frozen droplets, held nodes and the intent's holds. An admitted
@@ -562,20 +596,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
 
     // One window for the whole run: opened by each promotion, so a run that promotes nothing never waits.
     const propagation = createPropagation(now, ctx.sleep);
-    let uploader = seams.uploader;
-    if (!uploader) {
-      // Read only here, on an approved apply with every other input: no other run reads it. apply.yml builds it (the
-      // "Bundle the monitoring Worker" step). Absent, it is a named missing input that holds every agent change, never a failure.
-      const bundle = await workerBundle(env, seams.bundlePath), { paging } = pagingInputs(secrets);
-      if (!bundle) return hold(notConfigured([WORKER_BUNDLE_INPUT]));
-      try {
-        uploader = bundle && createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
-          apiToken: value("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
-          journal: versionJournal(s), preflight: workerPreflight, propagation,
-          ...(paging ? { paging } : {}) });
-      } catch { /* held below */ }
-      if (!uploader) return hold(APPLIER_HELD.uploader);
-    }
+    const opened = await openUploader(s, propagation);
+    if (!("uploader" in opened)) return hold(opened.hold);
+    const { uploader } = opened;
 
     const zoneNames = desired.account.cloudflare.zones;
     const serviceOf = new Map(desired.droplets.flatMap((d) => (d.monitoring?.needsAgent ? [[d.name, d.monitoring.service] as const] : [])));
@@ -942,12 +965,16 @@ async function approvedIntent(o: {
 /** Why a service is held whose Worker's file (or, once removed, its base's) says frozen. */
 export const WORKER_FROZEN = "the Worker is frozen";
 
+/** The live Worker's code could not be compared with this build's. */
+export const CODE_UNREAD = "not checked: the live monitoring Worker's code could not be read, so new code would not be noticed in this run";
+
 /** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
 export const DUE = {
   pending: (generation: number) => `${PENDING_DUE} (generation ${generation}): the Worker pass settles it, resends it, or reports it still pending`,
   switched: (generation: number) => `${SWITCHED_DUE} (generation ${generation}): the Worker pass ` +
     "adopts and activates it on its members' evidence, or reports why not",
   worker: "deploy the reviewed Worker change: no agent change in this service",
+  code: "deploy the monitoring Worker's new code: this build differs from the live one. No service's settings change",
   differs: "deploy the reviewed Worker config: the service's last committed Worker config differs from it (an earlier update did not land)",
   first: "deploy the service's first Worker generation: it has no agent",
   retire: `${RETIRE_DUE}: head no longer publishes it and it has no agent node (revoked under a new tombstone ` +

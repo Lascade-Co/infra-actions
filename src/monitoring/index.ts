@@ -76,7 +76,9 @@ export interface BuiltApplier {
       /** Services whose journal still holds a committed receipt (a recorded retirement drops it). */
       committed?: ReadonlySet<string>;
       /** Services whose journal still holds a retirement mark (a recorded retirement or a verified withdrawal clears it). */
-      retiring?: ReadonlySet<string> }>;
+      retiring?: ReadonlySet<string>;
+      /** Whether the live Worker runs this build's code, read back. Set when that was planned. */
+      codeLive?: boolean }>;
   };
   /** The run's main Worker pass, which did the Worker work: each monitoring-worker trigger op is reported from it. */
   pass?: { outcome: string; reason?: string; services: ReadonlyMap<string, { state: string; reason?: string; failure?: string; waiting?: "open-incident" | { nodes: string[] } }>;
@@ -199,6 +201,11 @@ async function reportTriggers(result: ApplyResult, triggers: readonly PlanOp[], 
           ? `its Worker change did not land (${"error" in change ? change.error : change.held})` : undefined;
       if (why === undefined) out.applied.push(op);
       else out.failed.push({ op, error: WITHDRAW_FAILED(why) });
+    } else if (op.kind === "monitoring-worker-code") {
+      // Done only on the readback of the live version, whatever the pass did for the services.
+      if (after.codeLive) out.applied.push(op);
+      else out.failed.push({ op, error: built.pass?.reason === "stale-approval" ? OVERTAKEN
+        : CODE_FAILED(built.pass?.reason ?? built.pass?.outcome ?? "no Worker pass") });
     } else if (op.kind === "monitoring-worker") {
       // A resume trigger is judged by the journal (its row settled, its switch adopted and settled); any other by what
       // the pass did for its service.
@@ -268,6 +275,9 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
   if (!resumed && (!rollout || rollout.state === "unchanged")) return { held: NO_OP };
   return "done";
 }
+
+/** The Worker's new code did not go live. The next apply finds that by itself. */
+export const CODE_FAILED = (why: string): string => `the new Worker code is not live (${why}): the previous version still runs. Run apply again`;
 
 /** A live service keeps its settings while it has an open incident, so that nothing it is still paging about is orphaned. */
 export const OPEN_INCIDENT = "not live yet: this service has an open incident, and its settings can't change until that closes. " +

@@ -18,7 +18,7 @@ import { coordinatorVerifier, deriveCoordinatorToken, openCredentialStore } from
 import { installerFile, readInstallerRecords, type InstallerRecord } from "../../src/monitoring/installer-records.js";
 import { resolveMonitoring } from "../../src/monitoring/resolve.js";
 import {
-  APPLIER_HELD, bumpBeforeRetire, CLEAR_SETUP, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
+  APPLIER_HELD, bumpBeforeRetire, CLEAR_SETUP, CODE_UNREAD, committedReceipts, createProductionMonitoringDeps, DUE, freshInstallerAccess, MONITORING_ENV, NOT_WANTED, removalCleanup, removalStorage,
   runServiceReset, WORKER_BUNDLE_INPUT, type ApplierSeams,
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
@@ -1391,8 +1391,11 @@ describe("the production applier", () => {
     // The Worker version edge: in memory, promote rebinds the Worker (its Durable Object storage kept).
     let serving: ServingWorker = { versionId: "example-v1", source, config: empty, verifiers: [] };
     const versions = new Map<string, { worker: ServingWorker; config: string }>([["example-v1", { worker: serving, config: workerConfigJson(empty) }]]);
-    const uploader: DeployDeps["uploader"] = {
+    /** The code of this run's build, and of the version that serves. Until a test changes it, both are the same. */
+    const code = { built: "one", serving: "one", unreadable: false };
+    const uploader: NonNullable<ApplierSeams["uploader"]> = {
       serving: async () => structuredClone(serving), compatible: async () => true,
+      outdated: async () => { if (code.unreadable) throw new Error("unreadable"); return code.built !== code.serving; },
       upload: async (u) => {
         if (control.failUpload) throw new Error("simulated upload failure");
         const id = `example-v${versions.size + 1}`;
@@ -1408,6 +1411,7 @@ describe("the production applier", () => {
         known = new Set([...serving.config.services, ...serving.config.tombstones].map((x) => x.service));
         await c.rebind(bindingsOf(v.config, v.worker.verifiers));
         serving = v.worker;
+        code.serving = code.built;
         events.push("worker promote");
       },
     };
@@ -1593,7 +1597,7 @@ describe("the production applier", () => {
       return runServiceReset({ service, account, declaredHostnames: declaredHostnames(desiredOf(infra)), state, fetch, secrets: new Secrets({ ...env(), ...vars }), remote,
         applyState: async () => control.applyState });
     };
-    return { state, events, unexpected, github, operatorCalls, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, tick, clear, slept };
+    return { state, events, unexpected, github, operatorCalls, run, planApply, beat, given: () => given, serving: () => serving, running, cfApps, control, code, tick, clear, slept };
   }
 
   describe("a Worker file claims the operator API's hostname", () => {
@@ -1710,6 +1714,63 @@ describe("the production applier", () => {
       const { MONITORING_AGENTS_ENABLED: _switch, GITHUB_SHA: _source, ...secretValues } = env();
       for (const value of Object.values(secretValues)) expect(text).not.toContain(value);
       expect(h.github.every((g) => g.startsWith("GET "))).toBe(true);
+    });
+  });
+
+  describe("new Worker code with no monitoring change", () => {
+    const codeRow = (r: { plan: { ops: PlanOp[] } }) => r.plan.ops.filter((op) => op.kind === "monitoring-worker-code").map((op) => [op.key, op.action, op.reason]);
+    async function installed(c: Client) {
+      const h = await harness(c);
+      expect((await h.planApply(sha, head(), head([shop, W1]))).result!.failed).toEqual([]);
+      h.events.length = 0;
+      return h;
+    }
+    const later = { env: { ...env(), GITHUB_SHA: "e".repeat(40) } };
+
+    it("is deployed by the next apply, and by no other: services, agents and their settings stay as they are", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await installed(c);
+        // Another commit of this repository with the same Worker code: nothing to do.
+        const same = await h.planApply(sha2, head(), head(), later);
+        expect([same.ready, h.events]).toEqual([[], []]);
+        h.code.built = "two";
+        const before = { config: h.serving().config, status: await c.status(shop) };
+        const r = await h.planApply(sha2, head(), head(), later);
+        expect(r.ready.map((op) => [op.kind, op.key, op.action, op.reason])).toEqual([["monitoring-worker-code", "monitoring-worker", "update", DUE.code]]);
+        expect(r.result).toMatchObject({ failed: [], skipped: [] });
+        expect(r.result!.applied.map((op) => op.kind)).toEqual(["monitoring-worker-code"]);
+        expect(h.events).toEqual(["worker upload", "worker promote"]);
+        expect(h.serving().source).toBe("e".repeat(40));
+        expect(h.serving().config).toEqual(before.config);
+        expect(await c.status(shop)).toMatchObject({ generation: before.status.generation, candidate: null });
+        expect((await h.planApply(sha2, head(), head(), later)).ready).toEqual([]);
+      });
+    });
+
+    it("fails its row when the new code did not go live, and is planned again by the next apply", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await installed(c);
+        h.code.built = "two";
+        h.control.failUpload = true;
+        const r = await h.planApply(sha2, head(), head(), later);
+        expect(r.result!.applied).toEqual([]);
+        expect(r.result!.failed.map((f) => f.error)).toEqual(["the new Worker code is not live (upload): the previous version still runs. Run apply again"]);
+        h.control.failUpload = false;
+        expect((await h.planApply(sha2, head(), head(), later)).result!.applied.map((op) => op.kind)).toEqual(["monitoring-worker-code"]);
+      });
+    });
+
+    it("is not planned by a check or drift, which build no Worker, and says so when the live one can't be read", async () => {
+      await runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: true }, async (c) => {
+        const h = await installed(c);
+        h.code.built = "two";
+        for (const mode of ["check", "drift"] as const) expect(codeRow(await h.planApply(sha2, head(), head(), { ...later, mode }))).toEqual([]);
+        h.code.unreadable = true;
+        const r = await h.planApply(sha2, head(), head(), later);
+        expect(r.ready).toEqual([]);
+        expect(codeRow(r)).toEqual([["monitoring-worker", "report", CODE_UNREAD]]);
+        expect(h.events).toEqual([]);
+      });
     });
   });
 
