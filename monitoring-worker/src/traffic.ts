@@ -23,7 +23,7 @@ export function trafficMetrics(recent: readonly EdgeObservation[], at: number): 
   const resourceMetrics = recent.filter((e) => e.payload.minute === minute && e.payload.quality !== "unknown" && e.payload.hosts.length).map((e) => ({
     resource: { attributes: [{ key: "service.name", value: { stringValue: displayName(e.service) } }] },
     scopeMetrics: [{ scope: { name: "monitoring-worker" }, metrics: Object.entries(METRICS).map(([name, { description, count }]) => ({
-      name, description, unit: "{request}",
+      name, description,
       gauge: { dataPoints: e.payload.hosts.map((h) => ({ timeUnixNano, asInt: String(count(h)), attributes: [{ key: "site.host", value: { stringValue: h.name } }] })) },
     })) }],
   }));
