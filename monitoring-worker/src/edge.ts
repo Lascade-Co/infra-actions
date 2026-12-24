@@ -25,7 +25,7 @@ const SETTLED = 0.8;
 /** Cloudflare estimates busy hosts from sampled requests. Asked for this confidence level, it returns the range the true
  * count lies in, Z standard deviations to each side. A check then acts only on what the whole range agrees on. */
 const CONFIDENCE = 0.95;
-const Z = 1.959964;
+export const Z = 1.959964;
 /**
  * Settling margin: judge a minute only once it closed at least this many minutes before the cron.
  * Spec §3 saw analytics about a minute behind, with no freshness guarantee, and an empty minute
@@ -36,8 +36,8 @@ const Z = 1.959964;
 export const SETTLE_MINUTES = 2;
 const SETTLE = SETTLE_MINUTES * MINUTE;
 
-/** Data-quality reasons mark the affected service's minutes unknown; they are not collection or Worker liveness faults. */
-export const isDataQuality = (issue: EdgeIssue): boolean => issue === "sampled";
+/** Data-quality reasons mark the affected service's minutes, or a missing Worker's jobs, unknown; they are not collection or Worker liveness faults. */
+export const isDataQuality = (issue: EdgeIssue): boolean => issue === "sampled" || issue === "worker_missing";
 
 /** Exclusive end of the newest minute old enough to judge at `at` (a UTC minute boundary). */
 export function settledEnd(at: number): number {
@@ -460,10 +460,10 @@ function buildRequest(scopes: Scope[], limit: number, paths: boolean): GraphQLRe
   return { query: `query ${paths ? "EdgePaths" : "EdgeTotals"}(${definitions.join(", ")}) { viewer { ${fields.join("\n")} } }`, variables };
 }
 
-const record = (v: unknown): Record<string, unknown> | undefined =>
+export const record = (v: unknown): Record<string, unknown> | undefined =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
 
-async function readJson(response: Response): Promise<unknown> {
+export async function readJson(response: Response, maxBody = MAX_BODY): Promise<unknown> {
   if (!response.body || !response.headers.get("content-type")?.toLowerCase().includes("json")) {
     await response.body?.cancel();
     return undefined;
@@ -476,7 +476,7 @@ async function readJson(response: Response): Promise<unknown> {
       const next = await reader.read();
       if (next.done) return JSON.parse(text + decoder.decode()) as unknown;
       total += next.value.byteLength;
-      if (total > MAX_BODY) {
+      if (total > maxBody) {
         await reader.cancel();
         return undefined;
       }
@@ -485,6 +485,13 @@ async function readJson(response: Response): Promise<unknown> {
   } finally {
     reader.releaseLock();
   }
+}
+
+/** How long a 429 asks to wait, when it says so. */
+export function retryAfter(response: Response, now: number): number | undefined {
+  const after = response.headers.get("retry-after");
+  if (after && /^\d{1,8}$/.test(after)) return Number(after) * 1_000;
+  return after && Number.isFinite(Date.parse(after)) ? Math.max(0, Date.parse(after) - now) : undefined;
 }
 
 function parseGroups(groups: unknown[], scope: Scope, paths: boolean): EdgeRow[] | undefined {
@@ -560,9 +567,7 @@ export async function collectEdge(
       if (response.status === 429) {
         throttled = true;
         issues.add("rate_limited");
-        const after = response.headers.get("retry-after");
-        if (after && /^\d{1,8}$/.test(after)) retryAfterMs = Number(after) * 1_000;
-        else if (after && Number.isFinite(Date.parse(after))) retryAfterMs = Math.max(0, Date.parse(after) - scheduledAt);
+        retryAfterMs = retryAfter(response, scheduledAt) ?? retryAfterMs;
         await response.body?.cancel();
         return undefined;
       }

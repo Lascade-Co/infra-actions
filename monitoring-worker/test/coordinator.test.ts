@@ -1,8 +1,9 @@
 import { Response, type Request } from "miniflare";
 import { describe, expect, it } from "vitest";
+import { compare } from "../../src/monitoring/shadow-report.js";
 import { SETTLE_MINUTES } from "../src/edge.js";
-import { upcoming, wakeTime, type Active, type Intent } from "../src/storage.js";
-import { blue, confirmed, fixture, hash, heartbeat, host, key, min, node, red, root, runtime, start, switches, target, web } from "./runtime.js";
+import { upcoming, wakeTime, type Active, type Intent, type ShadowPage } from "../src/storage.js";
+import { accountApi, blue, confirmed, engine, fixture, hash, heartbeat, host, key, min, node, read, red, root, runtime, start, switches, target, web, worker } from "./runtime.js";
 
 type Client = Parameters<Parameters<typeof runtime>[1]>[0];
 
@@ -1290,5 +1291,157 @@ it("pages a correct-clock node's new failure inside a fast node's clock lead aft
     for (let i = 0; i < 3; i++) await control("alarm", start + min + 20_000);
     expect(calls.filter((e) => e.kind === "page").map((e) => [e.kind, e.severity])).toEqual([["page", "major"], ["page", "major"]]);
     expect(await status()).toMatchObject({ activeSeverity: "major", pendingSeverity: "major" });
+  });
+});
+
+// ---------- a Worker's runs ----------
+
+const at = (m: number) => start + m * min, FIVE = "*/5 * * * *", FAILED = "scriptThrewException";
+/** A cron every minute, with the alarms that are due. */
+async function crons(c: Client, clock: { now: number }, from: number, to: number) {
+  for (let i = from; i <= to; i++) {
+    clock.now = at(i);
+    await c.control("cron", clock.now);
+    let wake = await c.control("wake", clock.now, undefined, engine);
+    for (let n = 0; wake !== null && wake <= clock.now && n < 12; n++) wake = await c.control("alarm", clock.now, undefined, engine);
+  }
+}
+/** The shadow records of the Worker's service. */
+async function records(c: Client): Promise<ShadowPage> {
+  return (await c.send(`/v1/shadow?service=${engine}`, "GET", read)).json() as Promise<ShadowPage>;
+}
+type Bench = Client & { clock: { now: number }; api: ReturnType<typeof accountApi>; run: (from: number, to: number) => Promise<void> };
+async function withWorker(services: ReturnType<typeof worker>[], test: (b: Bench) => Promise<void>) {
+  const clock = { now: start }, api = accountApi(clock);
+  await runtime({ bindings: fixture(services), analytics: (req) => api.analytics(req), schedules: (name) => api.schedules(name) },
+    (c) => test({ ...c, clock, api, run: (from, to) => crons(c, clock, from, to) }));
+}
+
+it("a Worker service without hostnames is prepared, activated with no proofs, and collects runs", async () => {
+  await withWorker([worker("live")], async ({ activateWorker, run, status, api, calls, heartbeatResponses }) => {
+    await activateWorker();
+    expect((await status(engine)).runs).toEqual({ through: null, readAt: null, unreadable: 0 });
+    api.crons = [FIVE, "0 0 31W * *"]; // the second is one we don't understand
+    await run(1, 12);
+    // Each minute the two queries; the schedules at once, and again ten minutes later.
+    expect(api.asked.filter((a) => a.startsWith("schedules"))).toEqual(["schedules of mail-engine", "schedules of mail-engine"]);
+    expect(api.asked).toHaveLength(12 * 2 + 2);
+    expect(await status(engine)).toMatchObject({ generation: 1, mode: "live", lastProcessedMinute: null, activeSeverity: null,
+      runs: { through: at(9), readAt: at(11), unreadable: 1 }, pipeline: { at: at(12), healthy: true, issues: [] } });
+    expect(heartbeatResponses).toHaveLength(12);
+    expect(calls).toEqual([]);
+  });
+});
+
+it("a failing job on it opens an incident through the provider double", async () => {
+  await withWorker([worker("live")], async ({ activateWorker, run, status, api, calls, evict }) => {
+    await activateWorker();
+    api.status = (m) => m === 5 || m === 10 ? FAILED : "success";
+    await run(1, 12);
+    expect(calls).toEqual([]);
+    await evict(engine);
+    await run(13, 13);
+    expect(calls.map((c) => [c.kind, c.service])).toEqual([["open", engine], ["page", engine]]);
+    expect(calls[0]).toMatchObject({ severity: "major", signals: [{ key: `scheduled_job:${FIVE}`, evidence: { worker: "mail-engine", failed: 2, status: FAILED } }] });
+    // Its next success ends it, and half an hour later the incident.
+    await run(14, 49);
+    expect(calls.map((c) => c.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
+    expect(await status(engine)).toMatchObject({ openIncident: false, queued: 0 });
+  });
+});
+
+it("crashes open an incident too, and with hostnames both kinds of evidence are judged in one minute", async () => {
+  const t = worker("live"), clock = { now: start }, api = accountApi(clock);
+  t.hosts = [{ name: "mail.example.test", zoneTag: "a".repeat(32) }];
+  t.nodes[0]!.settings.checks.http_5xx = { enabled: true, severity: "major", window_minutes: 5, min_errors: 3, min_ratio: 0.05 };
+  const site = lagging(clock, () => [[200, 20]], () => [], () => 0);
+  await runtime({ bindings: fixture([t]), schedules: (name) => api.schedules(name),
+    analytics: async (req) => (await req.clone().text()).includes("workersInvocations") ? api.analytics(req) : site(req) }, async (c) => {
+    await c.activateWorker();
+    api.crashes = (m) => m >= 10 ? 2 : 0;
+    await crons(c, clock, 1, 25);
+    expect(c.calls.filter((e) => e.kind === "open")).toMatchObject([{ signals: [{ key: "worker_crash", evidence: { worker: "mail-engine" } }] }]);
+    expect(await c.status(engine)).toMatchObject({ lastProcessedMinute: at(22), activeSeverity: "major" });
+  });
+});
+
+it("new settings keep the known schedules: one removed around the switch is still reported", async () => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    c.api.crons = [FIVE, "0 4 * * *"];
+    await c.activateWorker();
+    await c.run(1, 12);
+    c.api.crons = [FIVE];
+    await c.activateWorker(2, at(12) + 1000);
+    // The outcomes start anew, and the schedules are read again at once.
+    expect((await c.status(engine)).runs).toEqual({ through: null, readAt: null, unreadable: 0 });
+    await c.run(13, 13);
+    expect((await records(c)).records.filter((r) => r.wouldPage)).toMatchObject([{ start: at(13), checks: ["schedule_removed"], severity: "minor" }]);
+    expect((await c.status(engine)).runs).toMatchObject({ readAt: at(13) });
+  });
+});
+
+it("restore restarts `since`, so runs due while it was paused are not missed", async () => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    await c.activateWorker();
+    await c.run(1, 12);
+    await c.activateWorker(2, at(12) + 1000);
+    // Failures that the first settings never judged, still among the records after the restore.
+    c.api.status = (m) => m === 20 || m === 25 ? FAILED : "success";
+    c.clock.now = at(26);
+    await c.control("advance", at(26), undefined, engine);
+    expect((await c.command("restore", 2, engine)).status).toBe(200);
+    await c.run(27, 45);
+    expect(c.api.from.slice(12)).toEqual([...Array.from({ length: 19 }, () => at(26))]);
+    expect((await records(c)).records.filter((r) => r.wouldPage)).toEqual([]);
+    expect(await c.status(engine)).toMatchObject({ generation: 1, activeSeverity: null, runs: { through: at(42) } });
+  });
+});
+
+it("shadow without hostnames: a would-be incident is recorded and coverage advances while runs are read", async () => {
+  await withWorker([worker()], async (c) => {
+    await c.activateWorker();
+    c.api.status = (m) => m === 5 || m === 10 ? FAILED : "success";
+    await c.run(1, 20);
+    const { records: found, coverage } = await records(c);
+    expect(found.filter((r) => r.wouldPage)).toMatchObject([{ start: at(13), checks: ["scheduled_job"], pages: 1, evidenceQuality: "complete" }]);
+    expect(coverage).toMatchObject({ from: start, through: at(20) });
+    // Only the minute of the activation, before the first reading.
+    expect(found.filter((r) => !r.wouldPage)).toMatchObject([{ start, end: at(1), evidenceQuality: "unknown" }]);
+    expect(c.calls).toEqual([]);
+  });
+});
+
+it("shadow without hostnames: coverage stops when runs can't be read", async () => {
+  await withWorker([worker()], async (c) => {
+    await c.activateWorker();
+    await c.run(1, 5);
+    c.api.runs = () => new Response(null, { status: 503 });
+    await c.run(6, 9);
+    const gaps = async () => (await records(c)).records.filter((r) => !r.wouldPage && r.start > start);
+    expect(await gaps()).toMatchObject([{ start: at(6), end: null, evidenceQuality: "unknown" }]);
+    expect((await c.status(engine)).pipeline).toMatchObject({ healthy: false, issues: ["runs"] });
+    c.api.runs = undefined;
+    await c.run(10, 12);
+    expect(await gaps()).toMatchObject([{ start: at(6), end: at(10) }]);
+    const page = await records(c);
+    expect(compare(page.records, [], { coverage: [page.coverage] })).toMatchObject({ unknownMinutes: 1 + 4 });
+  });
+});
+
+it("a rate limit on the runs is kept across eviction, and nothing is asked until it is over", async () => {
+  await withWorker([worker()], async (c) => {
+    await c.activateWorker();
+    c.api.runs = () => new Response(null, { status: 429, headers: { "retry-after": "150" } });
+    await c.run(1, 1);
+    expect(c.api.asked).toEqual(["runs", "crashes"]);
+    await c.evict(engine);
+    c.api.runs = undefined;
+    await c.run(2, 3);
+    expect(c.api.asked).toHaveLength(2);
+    expect((await c.status(engine)).pipeline).toMatchObject({ healthy: false, issues: ["rate_limited"] });
+    expect(c.heartbeatResponses).toEqual([]);
+    await c.run(4, 4);
+    expect(c.api.asked).toHaveLength(5);
+    expect(c.heartbeatResponses).toEqual([204]);
   });
 });
