@@ -191,6 +191,28 @@ describe("the command line", () => {
     expect(short.errors.at(-1)).toMatch(/^warning: the traffic rows end at 2036-01-12T01:00:00\.000Z/);
   });
 
+  it("warns when the crash check of a Worker with hostnames has no crash data", () => {
+    const warning = "warning: no crash data between from and to, so the crash check can't raise anything";
+    expect(run(file("none.json", site())).errors).toContain(warning);
+    const counted = { minute: at(1), runs: 100, crashes: 0, interval: 1, variance: { runs: 0, crashes: 0 } };
+    expect(run(file("some.json", site({ crashes: [counted] }))).errors).not.toContain(warning);
+    // Only from the range that is replayed.
+    expect(run(file("outside.json", site({ crashes: [{ ...counted, minute: at(3) }] }))).errors).toContain(warning);
+    const { worker_crash: _, ...checks } = settings.checks;
+    expect(run(file("off.json", site({ settings: { ...settings, checks } }))).errors).not.toContain(warning);
+  });
+
+  it("says that no open incident resolves past the end of the traffic rows", () => {
+    const edge = each(start, at(1)).map((m) => response(m, m >= at(0, 30) && m < at(0, 40) ? 500 : 200, 100));
+    const short = run(file("open.json", site({ edge })));
+    expect(short.out.join("\n")).toContain(" open ");
+    expect(short.out.join("\n")).not.toContain(" resolve ");
+    expect(short.errors.at(-1)).toMatch(/and open incidents can't resolve past that point$/);
+    // The same outage, recorded to the end, does resolve.
+    const all = each(start, at(2)).map((m) => response(m, m >= at(0, 30) && m < at(0, 40) ? 500 : 200, 100));
+    expect(run(file("closed.json", site({ edge: all }))).out.join("\n")).toContain(" resolve ");
+  });
+
   it("refuses data that would rehearse something else", () => {
     refused(undefined, /Give one JSON file/);
     refused(join(dir, "none.json"), /could not be read/);

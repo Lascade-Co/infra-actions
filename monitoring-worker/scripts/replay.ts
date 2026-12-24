@@ -29,7 +29,7 @@ import { approved as validHost, settings as validSettings, workerOf, workerServi
 import { alertDescription, alertTitle, incidentDescription, incidentTitle } from "../src/delivery-text.js";
 import { settledEnd, windows } from "../src/edge.js";
 import { initialState, reduce, reduceEdgeBatch, type Effect } from "../src/episodes.js";
-import { runsTarget } from "../src/runs-collect.js";
+import { CRASH_SETTLE, runsTarget } from "../src/runs-collect.js";
 import { emptyRuns } from "../src/runs.js";
 import { rank } from "../src/signals.js";
 import { applyTransition, counters, type Active } from "../src/storage.js";
@@ -39,8 +39,6 @@ const MINUTE = 60_000;
 const WEEK = 7 * 24 * 60 * MINUTE;
 /** A run's record can be read once the run is this old. */
 const RECORD_LAG = 3 * MINUTE;
-/** As in runs-collect.ts: crashes are judged once a minute is this old. */
-const CRASH_SETTLE = 5 * MINUTE;
 /** A longer range is a mistake in the file, such as a time in the wrong unit, and would run for hours. */
 const MAX_RANGE = 31 * 24 * 60 * MINUTE;
 /** A time outside these is in another unit, or a mistake. */
@@ -229,10 +227,14 @@ function inspect(input: ReplayInput): { error: string } | { lines: string[] } {
       : compared <= from + 4 * MINUTE ? "yes" : `only from ${iso(compared)}`}`);
   }
   if (!runs.length && !crashes) lines.push("warning: no run and no crash data of this Worker between from and to");
+  // A Worker with hosts gets requests, so no crash data at all reads like data that was left out.
+  if (checks.worker_crash?.enabled && hosts.length && !crashes) {
+    lines.push("warning: no crash data between from and to, so the crash check can't raise anything");
+  }
   const ends = lastTraffic(input);
   // The newest minute that gets judged is 3 minutes old.
   if (web && ends < minuteOf(to) - 3 * MINUTE) {
-    lines.push(`warning: the traffic rows end at ${iso(ends)}, before "to": the traffic checks are rehearsed only up to there`);
+    lines.push(`warning: the traffic rows end at ${iso(ends)}, before "to": the traffic checks are rehearsed only up to there, and open incidents can't resolve past that point`);
   }
   return { lines };
 }

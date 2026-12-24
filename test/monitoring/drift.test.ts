@@ -425,6 +425,16 @@ it.each([
   expect(monitoringDriftLines(drift).some((l) => l.includes("Worker checks"))).toBe(runGaps > 0);
 });
 
+it("counts no run gap for a Worker with only the crash check, whose schedules are never read", async () => {
+  const crashes = jobs({ worker_crash: { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } });
+  // `through` never moves without schedules: what was proven once stays where it was.
+  for (const through of [null, now - 24 * 60 * MINUTE]) {
+    const drift = await runsDrift({ through, readAt: null, unreadable: 0 }, crashes);
+    expect(drift).toMatchObject({ statusAvailable: 1, runGaps: 0 });
+    expect(monitoringDriftLines(drift).some((l) => l.includes("Worker checks"))).toBe(false);
+  }
+});
+
 it("counts neither for a Worker with its three Worker checks off, nor before its first activation", async () => {
   const stale = { through: null, readAt: null, unreadable: 1 };
   const off = jobs({ scheduled_job: { enabled: false, severity: "major" }, flapping: { enabled: true, severity: "critical", failures: 3, window_minutes: 30 } });

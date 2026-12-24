@@ -292,9 +292,11 @@ async function readShadow(read: ReadOperator, gen: number, service: string, envi
   return retry === "stale" ? undefined : retry;
 }
 
+/** Whether `through` should move: only a Worker whose schedules are read. For crashes alone it stays where it was, and a
+ * failed crash read already shows through `pipeline.healthy`. */
 function expectsRuns(root: MonitoredMember | undefined): boolean {
   const c = root?.monitoring.settings.checks;
-  return root?.kind === "worker" && !!(c?.scheduled_job?.enabled || c?.worker_crash?.enabled || c?.schedule_removed?.enabled);
+  return root?.kind === "worker" && !!(c?.scheduled_job?.enabled || c?.schedule_removed?.enabled);
 }
 
 function expectsEdgeProgress(root: MonitoredMember | undefined): boolean {

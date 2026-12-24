@@ -68,6 +68,17 @@ describe("worker_crash", () => {
     expect(judge(lookback(10, { 0: 1, 6: 8, 7: 8 }), true)).toStrictEqual(symptom(false, 1, 50, 5));
   });
 
+  it("clears once the 15 minutes are under 80% of the limit, though the last 5 are still over half of it", () => {
+    // The last 5 minutes: 2 of 50 is 4%, over 2.5%. The 15 minutes: 5 of 150 is 3.3%, under 4% though not under 3 crashes.
+    expect(judge(lookback(10, { 0: 1, 2: 1, 7: 1, 8: 1, 9: 1 }), true)).toStrictEqual(symptom(false, 2, 50, 5));
+  });
+
+  it("keeps an ongoing alert without a verdict on an exact count of 0 while crashes may have gone unseen", () => {
+    // Sampled, but the ranges have no width: neither "over half the limit" nor, with 27 possibly unseen, "clean".
+    const exact = [minute(0, 40, 0, { interval: 10 })];
+    expect(judge(exact, true)).toEqual([]);
+  });
+
   it("clears when the 15 minutes hold no runs at all", () => {
     expect(judge([])).toStrictEqual(symptom(false, 0, 0));
     expect(judge([], true)).toStrictEqual(symptom(false, 0, 0, 5));

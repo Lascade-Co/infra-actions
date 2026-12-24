@@ -20,7 +20,7 @@ const CRASH_LIMIT = 5_000;
 /** A full page of run records with long names is larger than any traffic answer. */
 const RUN_BODY = 6 * 1024 * 1024;
 /** Run records are complete later than traffic: crashes are judged once a minute is this old. */
-const CRASH_SETTLE = 5 * MINUTE;
+export const CRASH_SETTLE = 5 * MINUTE;
 const MIN_CRASH_MINUTES = 5;
 /** Records are ordered by when a run started, a few seconds after it was scheduled. So one scheduled at the end of a minute
  * can come after others of the next minute, and be missing from a full page that ends there. */
