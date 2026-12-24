@@ -308,6 +308,17 @@ describe("approved agent apply", () => {
     expect(result.skipped.map((s) => s.op.key)).toEqual(f.ops.slice(6).map((op) => op.key));
   });
 
+  it("updates the servers of one service back to back, whatever their names sort between", async () => {
+    const f = fixture();
+    f.deploy("a.worker.example.test", before, "shop.example.test");
+    f.deploy("b.example.test", before);
+    f.deploy("c.example.test", before);
+    f.deploy("shop.example.test", before);
+    f.deploy("z.worker.example.test", before, "shop.example.test");
+    expect((await f.apply()).applied).toHaveLength(5);
+    expect(mutations(f).map((w) => w.node)).toEqual(["a.worker.example.test", "shop.example.test", "z.worker.example.test", "b.example.test", "c.example.test"]);
+  });
+
   it.each(["wrong-boot", "wrong-node", "wrong-hash", "stale", "late", "unauthenticated", "head-changed"] as const)(
     "%s proof cannot activate; a confirmed broken first installation is disabled, not removed", async (variant) => {
       const f = fixture(); f.deploy(); const proof = f.deps.heartbeat;
