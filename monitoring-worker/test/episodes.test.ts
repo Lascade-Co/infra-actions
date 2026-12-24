@@ -472,8 +472,20 @@ const pagesOf = (effects: Effect[]) => effects.flatMap((e) => e.kind === "page" 
 
 it("keeps a repeated Minor problem Minor, however often it comes back", () => {
   const r = replay([0, 5, 10, 15, 20].flatMap((m) => [blip(m, true), blip(m + 1, false)]), undefined, quietMemory);
-  expect(pagesOf(r.effects)).toEqual(["10:00", "10:05", "10:10", "10:15", "10:20"].map((t) => [t, "minor", "message"]));
+  expect(pagesOf(r.effects)).toEqual([["10:00", "minor", "message"]]);
+  expect(notes(r.effects).filter((n) => n === "recurrence")).toHaveLength(4);
   expect(r.state).toMatchObject({ peak: "minor", starts: [], flapping: null });
+});
+
+it("still tells people about another Minor problem in the same incident, and about the same one in the next", () => {
+  const other = (m: number, active: boolean): ObservationV1 => ({ ...memory(m, active), kind: "host", id: `other:${m}:${Number(active)}`,
+    payload: { signal: "memory_high", workload: "shop/worker", active } });
+  const r = replay([blip(0, true), blip(1, false), other(5, true), other(6, false), blip(10, true), blip(11, false), other(12, true), other(13, false)], undefined, quietMemory);
+  expect(pagesOf(r.effects)).toEqual([["10:00", "minor", "message"], ["10:05", "minor", "message"]]);
+  const closed = reduce(r.state, tick(60, 1, at(43)), quietMemory);
+  expect(closed.effects.map((e) => e.kind)).toContain("resolve");
+  const next = replay([blip(61, true)], closed.state, quietMemory);
+  expect(next.effects.map((e) => e.kind)).toEqual(["open", "page"]);
 });
 
 it("still escalates repeated Major problems, and counts only those", () => {
@@ -486,9 +498,11 @@ it("still escalates repeated Major problems, and counts only those", () => {
     memory(12, true), memory(13, false), lost(15, true), lost(16, false), memory(20, true)], undefined, using);
   expect(pagesOf(r.effects).filter(([, severity]) => severity === "critical")).toEqual([["10:20", "critical", "call"]]);
   expect(r.state.starts).toEqual([at(5), at(12), at(20)]);
+  // The restarts messaged once, although each was another task.
+  expect(pagesOf(r.effects).filter(([, severity]) => severity === "minor")).toEqual([["10:00", "minor", "message"]]);
   // Once it is flapping, another Minor blip on its own still does not call.
   const later = replay([memory(21, false), lost(22, true)], r.state, using);
-  expect(pagesOf(later.effects)).toEqual([["10:22", "minor", "message"]]);
+  expect(pagesOf(later.effects)).toEqual([]);
 });
 
 it("counts an episode that starts Minor and turns Major", () => {
