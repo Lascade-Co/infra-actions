@@ -172,6 +172,20 @@ describe("approved Worker version transport", () => {
     expect(h.writes()).toEqual([`POST ${scripts}/versions?bindings_inherit=strict`, `POST ${scripts}/deployments`, `POST ${scripts}/deployments?force=true`]);
   });
 
+  it("compares the live code with this build by content, and reads only", async () => {
+    const h = harness();
+    // The serving version was uploaded from another commit: what counts is its module.
+    expect(h.records.get(old)!.source).not.toBe(source);
+    h.records.set(old, { ...h.records.get(old)!, moduleSha256: hash(module) });
+    h.versions.get(old)!.annotations["workers/message"] = workerManifestCommitment(h.records.get(old)!);
+    expect(await createWorkerUploader(h.deps).outdated()).toBe(false);
+    const changed = `${module}// changed`;
+    expect(await createWorkerUploader({ ...h.deps, bundle: { ...h.deps.bundle, module: changed, sha256: hash(changed) } }).outdated()).toBe(true);
+    h.records.delete(old);
+    await expect(createWorkerUploader(h.deps).outdated()).rejects.toThrow("Monitoring Worker uploader");
+    expect(h.writes()).toEqual([]);
+  });
+
   it.each(["wrong namespace", "migration", "split", "wrong source", "broken pin", "missing journal", "preview", "unknown binding", "redirect", "compatibility flag"])(
     "cannot stage with %s", async (problem) => {
       const h = harness(), existing = h.versions.get(old)!;

@@ -40,6 +40,7 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  monitoring   agent-installation node name (droplet name); the approved agent plan's own change op, or a held report
  *  monitoring   monitoring-worker  service name (its Worker cohort generation); a report, or an update when only the
  *                                  applier's Worker pass has work for it (a pending activation, a Worker-only change)
+ *  monitoring   monitoring-worker-code  "monitoring-worker"; this build's Worker code is not the live one (planned by apply only)
  *  monitoring   agent-record      node name; a journal-only change the applier makes with no agent op (forget a
  *                                  retained marker, cancel a tombstone, record a held removal's opt-out)
  */
@@ -61,6 +62,7 @@ export type ResourceKind =
   | "ssh-config"
   | "agent-installation"
   | "monitoring-worker"
+  | "monitoring-worker-code"
   | "agent-record";
 
 /**
