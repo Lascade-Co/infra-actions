@@ -67,8 +67,8 @@ export function accountApi(clock: { now: number }) {
   const iso = (ms: number) => new Date(ms).toISOString();
   const api = {
     crons: ["*/5 * * * *"], modified: start - 600 * min,
-    /** The status of the run due at that minute, counted from `start`. */
-    status: (_minute: number, _cron: string) => "success",
+    /** The status of the run due at that minute, counted from `start`. Null: it never started. */
+    status: (_minute: number, _cron: string): string | null => "success",
     /** Of 10 runs in that minute, how many crashed. */
     crashes: (_minute: number) => 0,
     /** Answers in place of the real one. */
@@ -89,7 +89,10 @@ export function accountApi(clock: { now: number }) {
         const until = Math.min(to, clock.now - 3 * min + 1);
         const row = (scriptName: string, cron: string, due: number, status: string) => ({ scriptName, cron, scheduledDatetime: iso(due + 20_000), status });
         return answer({ workersInvocationsScheduled: [...dueTimes(parseCron("* * * * *")!, from - 1, until).map((due) => row("monitoring-worker", "* * * * *", due, "success")),
-          ...variables.workers.filter((w) => w !== "monitoring-worker" && !api.gone.has(w)).flatMap((w) => api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, until) : []).map((due) => row(w, cron, due, api.status((due - start) / min, cron)))))] });
+          ...variables.workers.filter((w) => w !== "monitoring-worker" && !api.gone.has(w)).flatMap((w) => api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, until) : []).flatMap((due) => {
+            const status = api.status((due - start) / min, cron);
+            return status === null ? [] : [row(w, cron, due, status)];
+          })))] });
       }
       api.asked.push("crashes");
       return answer({ workersInvocationsAdaptive: dueTimes(parseCron("* * * * *")!, from - 1, to - 1).map((minute) => ({
@@ -133,6 +136,7 @@ export class Coordinator extends Real {
   stateLimit() { return this.testLimit ?? super.stateLimit(); }
   async limit(bytes) { this.testLimit = bytes; }
   async size() { return new TextEncoder().encode(JSON.stringify(await this.ctx.storage.get('snapshot-v1'))).length; }
+  async state() { return { signals: Object.keys((await this.ctx.storage.get('snapshot-v1')).active.state.active) }; }
   async retained() {
     const histories = await this.ctx.storage.list({ prefix: 'shadow-v1:' });
     return [...histories.values()].reduce((sum, row) => sum + row.store.entries.length, 0);
@@ -178,6 +182,7 @@ export default {
     if (action === 'advance') { await stub.advance(at); return Response.json(true); }
     if (action === 'mismatch') { await stub.mismatch(data[0]); return Response.json(true); }
     if (action === 'size') return Response.json(await stub.size());
+    if (action === 'state') return Response.json(await stub.state());
     if (action === 'retained') return Response.json(await stub.retained());
     if (action === 'limit') { await stub.limit(data[0]); return Response.json(true); }
     return Response.json(action === 'alarm' ? await stub.fire(at) : await stub.nextWake());

@@ -134,7 +134,7 @@ describe("a failed read leaves its part absent", () => {
   it("a refused crash query leaves only the crashes absent", async () => {
     const r = await collect([due], { crashes: () => new Response(null, { status: 500 }) });
     expect(parts(r)).toEqual(["records", "schedules", "since"]);
-    expect(r.issues).toEqual(["runs"]);
+    expect(r.issues).toEqual(["crashes"]);
   });
 
   const good = run("mail-engine", time(-10)), minute = crash("mail-engine", time(-10), 5, 1, 2);
@@ -151,7 +151,7 @@ describe("a failed read leaves its part absent", () => {
     crash("mail-engine", time(-5), 5, 1), crash("mail-engine", time(-21), 5, 1)])("one malformed crash minute fails the part (%#)", async (bad) => {
     const r = await collect([due], { crashes: [crash("mail-engine", time(-9), 5, 1), bad] });
     expect(parts(r)).toEqual(["records", "schedules", "since"]);
-    expect(r.issues).toEqual(["runs"]);
+    expect(r.issues).toEqual(["crashes"]);
   });
   const known = entry(FIVE, time(-90));
   it.each([() => found(known, null), () => found({ ...known, cron: "" }), () => found({ ...known, modified_on: "soon" }), () => found({ ...known, created_on: undefined }),
@@ -177,8 +177,8 @@ describe("a failed read leaves its part absent", () => {
     const limited = () => new Response(null, { status: 429, headers: { "retry-after": "180" } });
     const first = await collect([due, site], { crashes: limited });
     expect(first).toMatchObject({ retryAfterMs: 180_000, read: [] });
-    expect([...first.issues].sort()).toEqual(["rate_limited", "runs", "schedules"]);
-    expect([...first.byService.get(of(site))!].sort()).toEqual(["rate_limited", "runs"]);
+    expect([...first.issues].sort()).toEqual(["crashes", "rate_limited", "schedules"]);
+    expect([...first.byService.get(of(site))!].sort()).toEqual(["crashes", "rate_limited"]);
     expect(parts(first)).toEqual(["records", "since"]);
 
     const later = await collect(Array.from({ length: 24 }, (_, i) => target(`engine-${i}`, { readSchedules: true })), { schedules: limited });
@@ -224,7 +224,7 @@ describe("a full page", () => {
     const r = await collect([mail], { crashes: Array.from({ length: 5000 }, () => crash("mail-engine", time(-8), 5, 0)) });
     expect(r.payloads.get(of(mail))).not.toHaveProperty("crashes");
     expect(r.payloads.get(of(mail))).toHaveProperty("records");
-    expect(r.issues).toEqual(["runs"]);
+    expect(r.issues).toEqual(["crashes"]);
   });
 
   it("fits the size limit with long names", async () => {
@@ -266,6 +266,11 @@ describe("what a service needs read", () => {
     expect(want(known(null, null))!.from).toBe(time(-360));
   });
 
+  it("starts at the state's own `since`, from before the settings changed", () => {
+    expect(want({ ...known(null, null), since: time(-25) }, all, time(-10))!).toMatchObject({ since: time(-10), from: time(-25) });
+    expect(want({ ...known(time(-3), time(-3)), since: time(-25) }, all, time(-10))!.from).toBe(time(-25));
+  });
+
   it.each(["schedules", "worker_missing"] as const)("is only the last 30 minutes when nothing but its schedules (%s) failed for over an hour", (issue) => {
     const from = (through: number | null, readAt: number | null, issues: EdgeIssue[] = [issue], since = time(-600)) =>
       want(known(through, readAt), all, since, issues)!.from;
@@ -275,6 +280,7 @@ describe("what a service needs read", () => {
     expect(from(null, null)).toBe(time(-30));
     expect(from(time(-50), null, [issue], time(-60))).toBe(time(-60));
     expect(from(time(-200), time(-61), [issue], time(-10))).toBe(time(-10));
+    expect(from(time(-200), time(-61), [issue, "crashes"])).toBe(time(-30)); // Nothing waits for the crashes.
     // An outage: the runs couldn't be read either, or nothing went wrong until our own Worker stopped.
     for (const issues of [[issue, "runs"], [issue, "rate_limited"], ["runs"], ["sampled"], []] as EdgeIssue[][]) expect(from(time(-200), time(-61), issues)).toBe(time(-230));
   });

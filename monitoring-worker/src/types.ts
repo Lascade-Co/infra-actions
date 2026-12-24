@@ -74,8 +74,8 @@ export interface GraphQLRequest {
 /** The caller owns the fixed provider URL and scoped token. It must pass the supplied signal to fetch. */
 export type QueryGraphQL = (request: GraphQLRequest, signal: AbortSignal) => Promise<Response>;
 
-/** Of a Worker's runs, crashes or schedules. `worker_missing`: Cloudflare knows no Worker of that name. */
-export type RunsIssue = "runs" | "schedules" | "worker_missing";
+/** What couldn't be read of a Worker. `worker_missing`: Cloudflare knows no Worker of that name. */
+export type RunsIssue = "runs" | "crashes" | "schedules" | "worker_missing";
 export type EdgeIssue = RunsIssue | "transport" | "rate_limited" | "http" | "invalid_response" | "truncated" | "budget" | "sampled" | "ambiguous";
 
 export interface EdgeCollection {

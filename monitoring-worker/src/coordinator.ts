@@ -6,8 +6,8 @@ import { observation, permits, sha256, trust } from "./auth.js";
 import { isDataQuality, SETTLE_MINUTES, settledEnd } from "./edge.js";
 import { createOneUptimeProvider, type DeliveryCode, type DeliveryEvent, type OneUptimeEnv, type ProviderFactory } from "./delivery.js";
 import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, sequenceOf, type Effect } from "./episodes.js";
-import { carryRuns, emptyRuns } from "./runs.js";
-import { runsTarget } from "./runs-collect.js";
+import { carryRuns, emptyRuns, restoreRuns } from "./runs.js";
+import { OVERLAP, runsTarget } from "./runs-collect.js";
 import { observeQuality } from "./shadow.js";
 import { MINUTE, ordered, rank } from "./signals.js";
 import { AGENT_RESERVE, applyTransition, CapacityError, cohortBeat, counters, EDGE_RESERVE, HISTORY_BUDGET, historyBytes, OUTBOX_LIMIT,
@@ -47,7 +47,9 @@ function hasWeb(d: Deployment) {
 }
 /** What to read of a Worker's runs, or null. `since`: nothing from before an activation or restore is judged. */
 const runsOf = (a: Active, now: number, pipeline?: Snapshot["pipeline"]) =>
-  runsTarget(a.config.service, root(a.config).settings, a.state.runs, a.activatedAt, now, pipeline?.issues ?? []);
+  runsTarget(a.config.service, root(a.config).settings, a.state.runs, a.activatedAt, now,
+    // Older issues say nothing about the time since: our own cron had stopped.
+    pipeline && now - pipeline.at <= 5 * MINUTE ? pipeline.issues : []);
 const same = (a: Deployment, b: Deployment) => a.service === b.service && a.generation === b.generation && canonicalJson(a) === canonicalJson(b);
 /** A live writer with an open incident or queued work. Only the serving writer receives events, ticks
  * and alarms, so a switch away would strand its queued cancel or resolve and every cancel or resolve it
@@ -144,9 +146,10 @@ function completeCloseOut(a: Active) {
 function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof proofMap>) {
   const d = s.candidate!;
   const c = d.config;
-  // New settings must not hide a schedule removed around the switch, so the known ones are kept.
+  // New settings must not hide a schedule removed around the switch, nor a run that the old ones hadn't seen yet.
   const known = s.active?.state.runs;
-  const runs = workerOf(c.service) === undefined ? undefined : known ? carryRuns(known) : emptyRuns();
+  const runs = workerOf(c.service) === undefined ? undefined : s.active && known
+    ? carryRuns(known, Math.max(known.through ?? known.since ?? s.active.activatedAt, now - OVERLAP)) : emptyRuns();
   const initial = initialState(c.service, c.mode, hasWeb(c), runs);
   initial.generation = s.incidentGeneration;
   const a: Active = { ...d, activatedAt: now, activationProofs, state: initial, wakeAt: null, outbox: [], links: {}, resolvedThrough: 0, shadow: counters(), outboundPages: 0 };
@@ -287,8 +290,11 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         if (unresolved(s.active)) return 409; // see unresolved(): only this writer can stop its ladder
         if (s.previous) handoff(s.active, s.previous, now);
         suspend(s, s.active);
+        const replaced = s.active.state.runs;
         s.active = s.previous; delete s.previous; delete s.pipeline;
         if (s.active) {
+          const { runs } = s.active.state;
+          if (runs) s.active.state = { ...s.active.state, runs: restoreRuns(runs, replaced) };
           delete s.active.closingOut;
           s.active.activatedAt = now;
           if (!s.active.state.peak) s.active.state.generation = s.incidentGeneration;

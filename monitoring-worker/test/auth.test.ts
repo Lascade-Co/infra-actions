@@ -76,9 +76,10 @@ it("trusts the checks of a Worker service only as the contract describes them", 
   };
   expect(read(good)().deployments[0]!.nodes[0]!.settings.checks).toEqual(good);
   expect(read({ ...good, scheduled_job: rule })).not.toThrow(); // `failures` is optional
+  expect(read({ ...good, worker_crash: { ...crash, window_minutes: 60 } })).not.toThrow();
   const { min_errors: _, ...short } = crash;
   for (const bad of [{ scheduled_job: { ...rule, failures: 0 } }, { scheduled_job: { ...rule, failures: 11 } }, { scheduled_job: { enabled: true } },
-    { worker_crash: short }, { worker_crash: { ...crash, min_ratio: 0 } }, { worker_crash: { ...crash, window_minutes: 1.5 } },
+    { worker_crash: short }, { worker_crash: { ...crash, min_ratio: 0 } }, { worker_crash: { ...crash, window_minutes: 1.5 } }, { worker_crash: { ...crash, window_minutes: 61 } },
     { schedule_removed: { ...rule, severity: "none" } }, { schedule_removed: { ...rule, failures: 1 } }]) {
     expect(read({ ...good, ...bad })).toThrow(/^invalid deployment$/);
   }

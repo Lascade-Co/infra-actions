@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Checks, RunRecord, RunsPayload, Settings } from "../../src/monitoring/types.js";
 import { dueTimes, parseCron } from "../src/cron.js";
-import { carryRuns, emptyRuns, judgeJobs, type JobEvidence, type RunsState } from "../src/runs.js";
+import { carryRuns, emptyRuns, judgeJobs, restoreRuns, type JobEvidence, type RunsState } from "../src/runs.js";
 
 const MINUTE = 60_000, WORKER = "mail-engine", FIVE = "*/5 * * * *", HOURLY = "0 * * * *";
 /** "10:05" and "10:05:48" are on the first day, "02T10:05" on the second. */
@@ -400,6 +400,22 @@ describe("schedules", () => {
     const kept = carryRuns(played);
     expect(kept).toEqual({ at: null, through: null, readAt: null, schedules: played.schedules, jobs: {} });
     expect(judge(kept, time("10:10"), { since, schedules: [] }).signals).toMatchObject([{ key: `schedule_removed:${HOURLY}`, active: true, evidence: { removed: [HOURLY], added: [] } }]);
+  });
+
+  it("new settings judge from the `since` they are given, though they were activated later; restored ones from the restore", () => {
+    const old = play(HOURLY, { end: "10:00" }).state, kept = carryRuns(old, time("09:57"));
+    const canary = [time("09:58"), time("09:59"), time("10:00")];
+    const raised = (state: RunsState, runs: string[]) => judge(state, time("10:03"), { since: time("10:01"), records: { from: time("09:57"), canary,
+      rows: runs.map((due) => ({ cron: HOURLY, at: time(due), status: FAILED })) } }).signals.map((x) => x.active);
+    expect(raised(kept, ["10:00"])).toEqual([true]);
+    expect(raised({ ...kept, since: time("10:00") }, ["10:00"])).toEqual([]);
+    expect(raised(carryRuns(old), ["10:00"])).toEqual([]);
+    // The state it leaves still has it.
+    expect(judge(kept, time("10:03"), { since: time("10:01") }).state.since).toBe(time("09:57"));
+    const other = { ...old, schedules: { [FIVE]: old.schedules![HOURLY]! } };
+    expect(restoreRuns({ ...old, since: 5 }, other)).toEqual({ ...old, readAt: null, schedules: other.schedules });
+    expect(restoreRuns(old)).toEqual({ ...old, readAt: null });
+    expect(restoreRuns(old, emptyRuns()).schedules).toEqual(old.schedules);
   });
 
   it("a schedule that comes back isn't blamed for failures from before it was removed", () => {

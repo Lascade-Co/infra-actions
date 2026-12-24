@@ -122,7 +122,7 @@ const settings = fields({
     restart_loop: fields({ ...rule, restarts: threshold, window_minutes: minutes }), agent_silent: fields({ ...rule, minutes }),
     flapping: fields({ ...rule, failures: threshold, window_minutes: minutes }),
     scheduled_job: fields(rule, { failures: integer(1, 10) }),
-    worker_crash: fields({ ...rule, window_minutes: minutes, min_ratio: (x) => x !== 0 && pct(1)(x), min_errors: integer(1, 1_000_000) }),
+    worker_crash: fields({ ...rule, window_minutes: integer(1, 60), min_ratio: (x) => x !== 0 && pct(1)(x), min_errors: integer(1, 1_000_000) }),
     schedule_removed: fields(rule),
   }),
   diagnostics: fields({}, { host_metrics: bool, docker_events: bool, container_logs: bool, gunicorn_logs: bool,

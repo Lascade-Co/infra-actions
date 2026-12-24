@@ -40,13 +40,21 @@ export interface RunsState {
   readAt: number | null;
   schedules: Record<string, KnownSchedule> | null;
   jobs: Record<string, JobState>;
+  /** Set when these settings took over from others: jobs are judged from here, where those had got to, and not from the
+   * activation. Records come minutes after a run, so a failure just before the switch was still unknown then. */
+  since?: number;
 }
 export interface JobEvidence { worker: string; cron: string; failed: number; missed: number; due: number; status?: string }
 export interface ScheduleEvidence { worker: string; removed: string[]; added: string[] }
 
 export const emptyRuns = (): RunsState => ({ at: null, through: null, readAt: null, schedules: null, jobs: {} });
 /** What new settings keep: the known schedules, never the outcomes. They are read again at once. */
-export const carryRuns = (s: RunsState): RunsState => ({ ...emptyRuns(), schedules: s.schedules });
+export const carryRuns = (s: RunsState, since?: number): RunsState => ({ ...emptyRuns(), schedules: s.schedules, ...(since === undefined ? {} : { since }) });
+/** Restored settings judge from the restore. They go on from the schedules known to those they replace, which have already
+ * reported what was removed in between. */
+export function restoreRuns({ since: _, ...s }: RunsState, replaced?: RunsState): RunsState {
+  return { ...s, readAt: null, schedules: replaced?.schedules ?? s.schedules };
+}
 
 type Run = JobState["recent"][number];
 type Records = NonNullable<RunsPayload["records"]>;
@@ -133,7 +141,7 @@ function judgeJob(cron: string, known: KnownSchedule, job: JobState, at: number,
 /** `active`: keys of the symptoms that a removed schedule, or the next reading of the schedules, must clear. Never changes the given state. */
 export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, settings: Settings, worker: string,
     active: readonly string[]): { state: RunsState; signals: Symptom[] } {
-  const { records, since } = payload;
+  const { records } = payload, since = state.since ?? payload.since;
   const signals: Symptom[] = [];
   const signal = (check: "scheduled_job" | "schedule_removed", key: string, on: boolean, evidence: JobEvidence | ScheduleEvidence) => {
     const rule = settings.checks[check];

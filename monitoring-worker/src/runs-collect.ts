@@ -11,7 +11,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const TIMEOUT = 4_000;
 /** Read again, because records can come late (LATE_RECORDS in runs.ts). */
-const OVERLAP = 30 * MINUTE;
+export const OVERLAP = 30 * MINUTE;
 /** After an outage, catch up at most this far. */
 const CATCH_UP = 6 * HOUR;
 const SCHEDULES_EVERY = 10 * MINUTE;
@@ -57,8 +57,8 @@ export function runsTarget(service: string, { checks }: Settings, state: RunsSta
   const stuck = now - (readAt ?? since) > HOUR && issues.some((i) => i === "schedules" || i === "worker_missing") &&
     !issues.some((i) => i === "runs" || i === "rate_limited");
   // For crashes alone the schedules are never read, and nothing waits for the records.
-  const arrived = stuck || !jobs ? now : Math.min(now, state?.through ?? since);
-  return { service, worker, since, from: Math.max(since, arrived - OVERLAP, now - CATCH_UP),
+  const arrived = stuck || !jobs ? now : Math.min(now, state?.through ?? since), first = state?.since ?? since;
+  return { service, worker, since, from: Math.max(first, arrived - OVERLAP, now - CATCH_UP),
     readSchedules: jobs && (readAt === null || now - readAt >= SCHEDULES_EVERY),
     crashMinutes: Math.max(MIN_CRASH_MINUTES, checks.worker_crash?.enabled ? checks.worker_crash.window_minutes : 0) };
 }
@@ -184,7 +184,7 @@ export async function collectRuns(targets: readonly RunsTarget[], at: number, ac
     const { body } = await ask((signal) => send(query("WorkerCrashes", CRASHES, [...workers], account, from, end), signal));
     const rows = rowsOf(body, "workersInvocationsAdaptive");
     const minutes = rows && rows.length < CRASH_LIMIT ? every(rows, (row) => parseCrash(row, workers, from, end)) : undefined;
-    if (!minutes) { shared.add("runs"); return; }
+    if (!minutes) { shared.add("crashes"); return; }
     for (const { service, worker } of targets) {
       payloads.get(service)!.crashes = { end, minutes: minutes.flatMap(({ worker: name, ...minute }) => name === worker ? [minute] : []) };
     }

@@ -1491,3 +1491,145 @@ it("a deleted Worker widens the shared query only in an outage and the first min
     expect(await c.status(shop)).toMatchObject({ shadow: { open: 0 }, runs: { readAt: at(11) }, pipeline: { healthy: true, issues: ["worker_missing"] } });
   });
 }, 30_000);
+
+/** Crons with one daily job that is due at 11:00, minute 60, besides the five-minute one. */
+const daily = (api: Bench["api"], status: string | null = FAILED) => {
+  api.crons = [FIVE, "0 11 * * *"];
+  api.status = (_, cron) => cron === FIVE ? "success" : status;
+};
+const would = async (c: Client) => (await records(c)).records.filter((r) => r.wouldPage);
+
+it.each([["failed", FAILED, 63], ["never started", null, 70]] as const)("a daily job that %s just before new settings is reported by them", async (_, status, reported) => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    daily(c.api, status);
+    await c.activateWorker();
+    await c.run(1, 60);
+    await c.activateWorker(2, at(61));
+    await c.run(62, reported - 1);
+    expect(await would(c)).toEqual([]);
+    await c.run(reported, reported + 2);
+    expect(await would(c)).toMatchObject([{ start: at(reported), checks: ["scheduled_job"], pages: 1 }]);
+  });
+});
+
+it("a five-minute job's failure just before new settings counts with the next one", async () => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    c.api.status = (m) => m >= 60 ? FAILED : "success";
+    await c.activateWorker();
+    await c.run(1, 60);
+    await c.activateWorker(2, at(61));
+    await c.run(62, 68);
+    expect(await would(c)).toMatchObject([{ start: at(68), checks: ["scheduled_job"] }]);
+  });
+});
+
+it("a failure that the old settings reported isn't reported again by the new ones", async () => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    daily(c.api);
+    await c.activateWorker();
+    await c.run(1, 63);
+    expect(await would(c)).toHaveLength(1);
+    await c.activateWorker(2, at(64));
+    await c.run(65, 80);
+    expect(await would(c)).toEqual([]);
+  });
+});
+
+it("a job that failed just before a service went live is paged", async () => {
+  await withWorker([worker(), worker("live", 2)], async (c) => {
+    daily(c.api);
+    await c.activateWorker();
+    await c.run(1, 60);
+    await c.activateWorker(2, at(61));
+    await c.run(62, 63);
+    expect(c.calls.map((e) => e.kind)).toEqual(["open", "page"]);
+  });
+});
+
+it("a restore judges from the restore, also for settings that had taken over from others", async () => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    daily(c.api);
+    await c.activateWorker();
+    await c.run(1, 40);
+    await c.activateWorker(2, at(41));
+    await c.run(42, 50);
+    await c.rebind(fixture([worker("shadow", 2), worker("shadow", 3)]));
+    await c.activateWorker(3, at(51));
+    await c.run(52, 60);
+    await c.control("advance", at(61), undefined, engine);
+    expect((await c.command("restore", 3, engine)).status).toBe(200);
+    await c.run(62, 75);
+    expect(c.api.from.slice(-14)).toEqual(Array(14).fill(at(61)));
+    expect(await c.status(engine)).toMatchObject({ generation: 2 });
+    expect(await would(c)).toEqual([]);
+  });
+});
+
+it("a restore doesn't report a removed schedule again, but does report one removed since", async () => {
+  await withWorker([worker(), worker("shadow", 2)], async (c) => {
+    c.api.crons = [FIVE, "0 4 * * *", "0 5 * * *"];
+    await c.activateWorker();
+    await c.run(1, 12);
+    await c.activateWorker(2, at(12) + 1000);
+    c.api.crons = [FIVE, "0 5 * * *"];
+    await c.run(13, 14);
+    expect(await would(c)).toMatchObject([{ start: at(13), checks: ["schedule_removed"] }]);
+    c.api.crons = [FIVE];
+    await c.control("advance", at(15), undefined, engine);
+    expect((await c.command("restore", 2, engine)).status).toBe(200);
+    await c.run(16, 17);
+    expect(await would(c)).toMatchObject([{ start: at(16), checks: ["schedule_removed"] }]);
+    c.clock.now = at(18);
+    const { signals } = (await c.control("state", at(18), undefined, engine)) as unknown as { signals: string[] };
+    expect(signals).toEqual(["schedule_removed:0 5 * * *"]);
+  });
+});
+
+it("one failed schedules read before our own cron stopped doesn't shorten the catch-up", async () => {
+  await withWorker([worker()], async (c) => {
+    daily(c.api);
+    await c.activateWorker();
+    await c.run(1, 40);
+    c.api.refused = () => new Response(null, { status: 503 });
+    await c.run(41, 41);
+    expect((await c.status(engine)).pipeline!.issues).toEqual(["schedules"]);
+    c.api.refused = undefined;
+    await c.run(180, 180);
+    expect(await would(c)).toMatchObject([{ start: at(180), checks: ["scheduled_job"] }]);
+  });
+});
+
+it("runs sent with a refused traffic batch change nothing", async () => {
+  const t = worker("live");
+  t.hosts = [{ name: "mail.example.test", zoneTag: "a".repeat(32) }];
+  t.nodes[0]!.settings.checks.http_5xx = { enabled: true, severity: "major", window_minutes: 5, min_errors: 3, min_ratio: 0.05 };
+  await runtime({ bindings: fixture([t]) }, async (c) => {
+    await c.activateWorker();
+    const { revision, runs: before } = await c.status(engine), now = at(10);
+    const payload = { since: start, schedules: [{ cron: FIVE, modifiedAt: start - 600 * min }], records: { from: start, canary: [at(5)], rows: [{ cron: FIVE, at: at(5), status: FAILED }] } };
+    const send = (recent: unknown[]) => c.control("edge", now, [1, revision, { recent, baseline: [], issues: [] }, now, 0, payload], engine);
+    expect(await send(Array.from({ length: 6 }, (_, i) => ({ ...edge(at(i + 1), 1), service: engine, node: engine })))).toBe(false);
+    expect((await c.status(engine)).runs).toEqual(before);
+    expect(await send([])).toBe(true);
+    expect((await c.status(engine)).runs).toEqual({ through: at(5), readAt: now, unreadable: 0 });
+  });
+});
+
+it("runs that don't fit change nothing, and the next minute reads the same data", async () => {
+  await withWorker([worker("live")], async (c) => {
+    c.api.status = (m) => m === 5 || m === 10 ? FAILED : "success";
+    await c.activateWorker();
+    await c.run(1, 12);
+    const { runs: before } = await c.status(engine);
+    await c.control("limit", at(13), [64 * 1024 + 1], engine);
+    await c.run(13, 13);
+    expect((await c.status(engine)).runs).toEqual(before);
+    expect(c.heartbeatResponses).toHaveLength(12);
+    expect(c.calls).toEqual([]);
+    await c.control("limit", at(14), [1_500_000], engine);
+    await c.run(14, 14);
+    expect(c.api.from.at(-1)).toBe(c.api.from.at(-2));
+    expect(c.calls.map((e) => e.kind)).toEqual(["open", "page"]);
+    expect(c.heartbeatResponses).toHaveLength(13);
+  });
+});
