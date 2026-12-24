@@ -90,7 +90,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | Variable | Used by | For |
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare, workers | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules; reading Workers, their custom domains and routes, and Pages projects (permissions below) |
-| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames (permission "Workers Scripts Write", from Cloudflare's docs, not tried yet). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
+| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch. Not a stored secret: each workflow mints a short-lived token of the infra GitHub App (secrets `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY`), limited to the `infra` repo. The App needs Contents, Pull requests and Commit statuses, read and write |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites and on-call policies (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
@@ -107,7 +107,7 @@ The nine `MONITORING_*` secrets live in the `production` environment, with Infis
 
 `validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN`, `CF_WORKERS_TOKEN` (above) and the `MONITORING_*` secrets; a missing one fails that module's read, and the run fails.
 
-**Cloudflare token permissions.** `CF_API_TOKEN` (decision 14; `check` and `drift` only read with it) is used for everything but the Worker hostname writes, which have their own token, `CF_WORKERS_TOKEN`: its permissions are exactly "Workers Scripts Write". The Workers and Pages permissions, for both tokens, come from Cloudflare's docs and haven't been tried with a real token yet. API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
+**Cloudflare token permissions.** `CF_API_TOKEN` (decision 14; `check` and `drift` only read with it) is used for everything but the Worker hostname writes, which have their own token, `CF_WORKERS_TOKEN`: its permissions are exactly "Workers Scripts Write". Tried with real tokens on 2026-12-24: that one permission attaches and detaches a hostname, and needs no zone permission; the two read permissions below list what they should. API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
 
 | Scope | Permission | For |
 |---|---|---|
@@ -117,8 +117,8 @@ The nine `MONITORING_*` secrets live in the `production` environment, with Infis
 | Zone, all zones | DNS Write | `ssh-`, `vpc-` and site records; reading every record |
 | Zone, all zones | Zone Read | listing the zones (and their plan, for the WAF rule limit) |
 | Zone, all zones | **Zone WAF Write** ("Zone WAF: Edit" in the dashboard) | the WAF custom rule that blocks encoded slashes (decision 21): reading each zone's `http_request_firewall_custom` entry point ruleset, adding, changing and deleting the tool's one rule. Cloudflare's docs list Zone WAF Read or Write for the read and Zone WAF Write for the writes ([custom rulesets](https://developers.cloudflare.com/waf/custom-rules/custom-rulesets/), [permission names](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)). Without it every zone's WAF read fails: an error in the check, and nothing is applied. |
-| Account | Workers Scripts Read | listing Workers, their custom domains and their routes ([Worker files](#the-worker-file)); used only once the repo has a Worker file or `protect_worker_previews`. From Cloudflare's docs, not tried yet |
-| Account | Pages Read | the drift report's list of Pages projects; used only under the same condition. From Cloudflare's docs, not tried yet |
+| Account | Workers Scripts Read | listing Workers, their custom domains and their routes ([Worker files](#the-worker-file)); used only once the repo has a Worker file or `protect_worker_previews` |
+| Account | Pages Read | the drift report's list of Pages projects; used only under the same condition |
 
 ## Modules
 
