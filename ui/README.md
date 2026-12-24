@@ -38,7 +38,7 @@ The page is served by a Cloudflare Worker named `infra-ui` that has static asset
 | Deploy command | `npx wrangler@4 deploy` |
 | Build variable `NODE_VERSION` | `22` |
 | Build variable `SKIP_DEPENDENCY_INSTALL` | `1` |
-| Build watch paths | `ui/**`, `src/**`, `schema/**`, `examples/**`, `package.json`, `package-lock.json` |
+| Build watch paths | `ui/*`, `src/*`, `schema/*`, `examples/*`, `package.json`, `package-lock.json` (one `*`: it covers subfolders too, and `**` started no build) |
 | Preview (non-production branch) builds | off |
 
 Non-production branch builds stay off. Before anyone turns them on, check that they cannot read `INFRA_APP_PRIVATE_KEY`.
