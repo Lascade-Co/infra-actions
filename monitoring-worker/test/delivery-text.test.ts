@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { alertDescription, alertTitle, incidentDescription, incidentMarker, incidentTitle, noteText } from "../src/delivery-text.js";
+import { alertDescription, alertTitle, incidentDescription, incidentMarker, incidentTitle, noteText, telemetryQuery } from "../src/delivery-text.js";
 import type { Effect } from "../src/episodes.js";
 import type { Symptom } from "../src/signals.js";
 
 const service = "shop.example.test", at = Date.UTC(2026, 0, 12, 10);
+const dashboard = "https://oneuptime.example.test/dashboard/project-1";
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 const base = { id: "e", generation: 1, service, mode: "live" as const, at };
 const client = (active = true, hosts = [service]): Symptom => ({ key: "http_4xx_spike", check: "http_4xx_spike", source: "edge", active, severity: "minor", at,
@@ -16,7 +17,7 @@ const failure: Symptom = { key: "http_5xx", check: "http_5xx", source: "edge", a
 
 describe("what a person reads", () => {
   it("counts the 4xx answers of a 4xx spike, not the server errors, and says which requests they were", () => {
-    const text = incidentDescription({ ...base, kind: "open", severity: "minor", signals: [client()] } as Of<"open">, "m", "g");
+    const text = incidentDescription({ ...base, kind: "open", severity: "minor", signals: [client()] } as Of<"open">, "m", "g", dashboard);
     expect(text).toContain("about 142 of 1825 requests got a 4xx over 5 min (a week earlier: 9 of 1700)");
     expect(text).not.toContain("1/1825 failed");
     expect(text).toContain("  - Most frequent in the last 5 min:\n  - **400** ×71: `/api/hotel/` ×70\n  - **404** ×7: `/ships/{id}/` ×7\n" +
@@ -36,12 +37,12 @@ describe("what a person reads", () => {
 
   it("puts the cause in the alert people are paged with", () => {
     const page: Of<"page"> = { ...base, kind: "page", severity: "major", callAt: at, signals: [failure] };
-    expect(alertTitle(page)).toBe("shop.example.test: major failure (http_5xx)");
-    expect(alertDescription(page, "i", "t", "m")).toMatch(/^- `http_5xx` major.*124\/2013 failed over 15 min\n[^]*autocomplete[^]*page: e$/m);
+    expect(alertTitle(page)).toBe("shop.example.test (major): 124 of 2013 requests failed in 15 min, mostly 502 on /api/v3/autocomplete");
+    expect(alertDescription(page, "i", "t", "m", dashboard)).toMatch(/^- `http_5xx` major.*124\/2013 failed over 15 min\n[^]*autocomplete[^]*page: e$/m);
     // Work queued by the previous version has no signals.
     const { signals: _, ...old } = page;
-    expect(alertTitle(old)).toBe("shop.example.test: major failure");
-    expect(alertDescription(old, "i", "t", "m")).toMatch(/^Notification for OneUptime incident/);
+    expect(alertTitle(old)).toBe("shop.example.test (major): failure");
+    expect(alertDescription(old, "i", "t", "m", dashboard)).toMatch(/^\[Open the incident\]\([^]*\n\nNotification for OneUptime incident/);
   });
 
   it("stays inert whatever a path holds", () => {
@@ -49,6 +50,68 @@ describe("what a person reads", () => {
     (odd.evidence as { details: { routes: { route: string }[] } }).details.routes[0]!.route = "/a`**b**\n# c";
     const text = noteText({ ...base, kind: "note", reason: "promotion", severity: "major", peak: "major", signals: [odd] }, "m");
     expect(text).toContain("`brand.example.test/a**b**# c` ×13");
+  });
+});
+
+describe("a title that says what is wrong", () => {
+  const title = (check: string, evidence: object, ...more: Symptom[]) => incidentTitle({ ...base, kind: "open", severity: "major", signals: [
+    { key: check, check, source: "host", active: true, severity: "major", at, evidence } as unknown as Symptom, ...more] } as Of<"open">);
+  const node = "worker.shop.example.test";
+
+  it.each([
+    ["http_unavailable", { hosts: [service], responses: 40, failures: 40, minutes: 3, topRoutes: [] }, "down, 40 of 40 requests failed in 3 min"],
+    ["brand_unreachable", { hosts: ["brand.example.test"], responses: 9, failures: 9, minutes: 3, topRoutes: [] }, "brand.example.test down, 9 of 9 requests failed in 3 min"],
+    ["http_4xx_spike", client().evidence, "about 142 of 1825 requests rejected in 5 min, mostly 400 on /api/hotel/"],
+    ["container_restart", { node, workload: "shop/web", exitCode: 137, oom: true }, "shop/web stopped unexpectedly (out of memory)"],
+    ["container_restart", { node, workload: "shop/web", exitCode: 1 }, "shop/web stopped unexpectedly (exit code 1)"],
+    ["restart_loop", { node, workload: "shop/web" }, "shop/web keeps restarting"],
+    ["memory_high", { node, workload: "host", memoryPct: 96 }, "memory high on worker.shop.example.test (96%)"],
+    ["agent_silent", { node, deadline: at }, "worker.shop.example.test stopped reporting"],
+    ["something_new", { node }, "something_new"],
+  ])("%s", (check, evidence, text) => { expect(title(check, evidence)).toBe(`${service}: ${text}`); });
+
+  it("counts the other problems, and leads with the worst", () => {
+    expect(incidentTitle({ ...base, kind: "open", severity: "major", signals: [client(), failure] } as Of<"open">))
+      .toBe(`${service}: 124 of 2013 requests failed in 15 min, mostly 502 on /api/v3/autocomplete (+1 more)`);
+    expect(incidentTitle({ ...base, kind: "open", severity: "major", signals: [] } as Of<"open">)).toBe(`${service}: major failure`);
+  });
+});
+
+describe("links to what was logged", () => {
+  const opened = { ...base, at: at + 3 * 60_000, kind: "open", severity: "major", signals: [failure] } as Of<"open">;
+  const link = (text: string, name: string) => new URL(new RegExp(`\\[${name}\\]\\((\\S+?)\\)`).exec(text)![1]!);
+  const window = { range: "Custom", start: "2026-01-12T09:30:00.000Z", end: "2026-01-12T10:33:00.000Z" };
+
+  it("opens the service's logs and traces around the start, on all its servers", () => {
+    const text = incidentDescription(opened, "m", "g", dashboard);
+    const logs = link(text, "Logs"), traces = link(text, "Traces");
+    expect(logs.origin + logs.pathname).toBe(`${dashboard}/logs`);
+    expect(Object.fromEntries(logs.searchParams)).toEqual({ filters: JSON.stringify([["attributes.resource.service.name", [service]]]), ...window });
+    expect(traces.origin + traces.pathname).toBe(`${dashboard}/traces`);
+    expect(Object.fromEntries(traces.searchParams)).toEqual({ search: `@resource.service.name:${service}`, ...window });
+  });
+
+  it("links the incident from the alert", () => {
+    const text = alertDescription({ ...opened, kind: "page", callAt: at } as Of<"page">, "i1", "t", "m", dashboard);
+    expect(link(text, "Open the incident").href).toBe(`${dashboard}/incidents/i1`);
+    expect(link(text, "Logs").pathname).toBe("/dashboard/project-1/logs");
+  });
+
+  it("shows the same logs inside the incident, with its Traces tab narrowed alike", () => {
+    expect(telemetryQuery(opened)).toEqual({ telemetryType: "Log", metricViewData: null, telemetryQuery: {
+      attributes: { "resource.service.name": service },
+      time: { _type: "InBetween", startValue: window.start, endValue: window.end } } });
+  });
+
+  it("looks back no further than two hours, whatever the evidence says", () => {
+    const old = { ...opened, signals: [{ ...failure, at: at - 86_400_000 }] } as Of<"open">;
+    expect(telemetryQuery(old)!.telemetryQuery.time.startValue).toBe("2026-01-12T08:03:00.000Z");
+  });
+
+  it("has none for a Worker, which has no server that logs", () => {
+    const worker = { ...opened, service: "mail-engine.worker.internal" };
+    expect(telemetryQuery(worker)).toBeNull();
+    expect(incidentDescription(worker, "m", "g", dashboard)).not.toContain("[Logs]");
   });
 });
 
@@ -62,7 +125,7 @@ describe("what a person reads about a Worker", () => {
     evidence: { worker, crashes: 12, runs: 180, minutes: 15, ...extra } });
   const open = (...signals: Symptom[]) => ({ ...base, service: engine, kind: "open", severity: "major", signals }) as Of<"open">;
   /** The evidence part of a symptom's line. */
-  const says = (s: Symptom) => incidentDescription(open(s), "m", "g").split("\n").find((l) => l.startsWith("- "))!.replace(/^.*?Z: /, "");
+  const says = (s: Symptom) => incidentDescription(open(s), "m", "g", dashboard).split("\n").find((l) => l.startsWith("- "))!.replace(/^.*?Z: /, "");
 
   it.each([
     ["failed", { failed: 2, status: "scriptThrewException" }, "job `*/5 * * * *` failed 2 times in a row, last due 2027-01-01T10:05:00.000Z (`scriptThrewException`)"],
@@ -94,10 +157,10 @@ describe("what a person reads about a Worker", () => {
   it("shows the Worker's plain name, and keeps the full one in markers and page ids", async () => {
     const id = `${engine}:1:2:page`;
     const page: Of<"page"> = { ...base, id, service: engine, kind: "page", severity: "major", callAt: at, signals: [job({ failed: 2 })] };
-    expect(incidentTitle(open(job({ failed: 2 })))).toBe("mail-engine: scheduled_job");
-    expect(alertTitle(page)).toBe("mail-engine: major failure (scheduled_job)");
-    expect(incidentDescription(open(job({ failed: 2 })), "m", "g")).toContain("Grouped incident for `mail-engine`,");
-    const text = alertDescription(page, "i", "t", "m");
+    expect(incidentTitle(open(job({ failed: 2 })))).toBe("mail-engine: job */5 * * * * failed 2 times in a row");
+    expect(alertTitle(page)).toBe("mail-engine (major): job */5 * * * * failed 2 times in a row");
+    expect(incidentDescription(open(job({ failed: 2 })), "m", "g", dashboard)).toContain("Grouped incident for `mail-engine`,");
+    const text = alertDescription(page, "i", "t", "m", dashboard);
     expect(text).toContain("(`mail-engine`)");
     expect(text).toContain(`\npage: ${id}\n`);
     expect(await incidentMarker(engine, 1, at)).not.toBe(await incidentMarker(worker, 1, at));

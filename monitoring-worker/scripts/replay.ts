@@ -78,8 +78,8 @@ function between<T>(sorted: readonly T[], time: (value: T) => number, from: numb
 
 /** The title and the evidence lines as a person would read them, on one line. */
 function textOf(effect: Extract<Effect, { kind: "open" | "page" }>): string {
-  const [title, description] = effect.kind === "open" ? [incidentTitle(effect), incidentDescription(effect, "", "")]
-    : [alertTitle(effect), alertDescription(effect, "", "", "")];
+  const [title, description] = effect.kind === "open" ? [incidentTitle(effect), incidentDescription(effect, "", "", "")]
+    : [alertTitle(effect), alertDescription(effect, "", "", "", "")];
   return [title, description.split("\n").filter((line) => line.startsWith("- ")).map((line) => line.slice(2)).join("; ")]
     .filter(Boolean).join(" | ");
 }

@@ -182,7 +182,9 @@ it("accepts an unpaired recovered task with unknown exit reason and never counts
   const recovered = (m: number, taskId: string) => agent(m, { signal: "container_restart", workload: "shop/web", taskId, active: false });
   const r = run([loss(0, "one"), recovered(1, "one"), recovered(2, "one"), recovered(4, "two"), recovered(5, "two")]);
   expect(r.state).toMatchObject({ starts: [], recoveredAt: at(4), active: {} });
-  expect(r.pages.map((e) => e.severity)).toEqual(["minor", "minor"]);
+  // Two restarts of one workload: the second is the same Minor problem again.
+  expect(r.pages.map((e) => [e.at, e.severity])).toEqual([[at(0), "minor"]]);
+  expect(r.effects.filter((e) => e.kind === "note" && e.reason === "recurrence")).toHaveLength(1);
 });
 
 it("a long-running loss cannot become a standalone restart on a retried recovery after its lookback expired", () => {
@@ -280,7 +282,7 @@ it("two equal-time recovered restart_loop Major pulses never rearm a canceled la
 it("two independent recovered restart pulses at the third start page the crash loop just once, and never Critical", () => {
   const fourth = { ...loss(20, "four", false, other), id: "independent" };
   const r = run([loss(0, "one", false), loss(10, "two", false), loss(20, "three", false), fourth]);
-  expect(r.pages.map((page) => [page.at, page.severity])).toEqual([[at(0), "minor"], [at(10), "minor"], [at(20), "major"]]);
+  expect(r.pages.map((page) => [page.at, page.severity])).toEqual([[at(0), "minor"], [at(20), "major"]]);
   expect(r.state.starts).toEqual([at(20)]);
   expect(r.state.activeSeverity).toBeNull();
 });

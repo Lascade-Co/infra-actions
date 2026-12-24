@@ -12,7 +12,8 @@ const MAX_PAGE_SIGNALS = 3;
 
 type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed" | CloseOutReason;
 type Operation =
-  | { kind: "open"; severity: Severity; signals: Symptom[] }
+  /** `pageId`: the page this incident makes itself. Only of a Minor one, which messages once and has nothing to cancel. */
+  | { kind: "open"; severity: Severity; signals: Symptom[]; pageId?: string }
   | { kind: "note"; reason: Reason; severity: Severity | null; peak: Severity; signals: Symptom[] }
   /** `signals`: what is wrong at this severity, so the message says so without opening the incident. Absent in old state. */
   | { kind: "page"; severity: Severity; callAt: number | null; signals?: Symptom[] }
@@ -57,6 +58,8 @@ export interface ServiceState extends Sources {
   idleSince: number | null;
   ack: Severity | null;
   notifications: { id: string; severity: Severity }[];
+  /** Minor problems this incident already sent a message about. Absent in old state. */
+  told?: string[];
   pending: { id: string; severity: Severity; callAt: number } | null;
   lastLateMinute: number | null;
   /** Human closure mutes repeats until clear or worsening. A provisional mute also
@@ -343,6 +346,14 @@ function announce(s: ServiceState, changes: Symptom[]): void {
   }
 }
 
+/** What a person would call the same problem: each lost task of a workload is another restart of it, and each removed
+ * schedule is a change of its own. */
+function problem(s: Symptom): string {
+  const { taskId, removed } = s.evidence as { taskId?: string; removed?: string[] };
+  if (removed) return `${s.key}:${removed.join()}`;
+  return taskId && s.key.endsWith(`:${taskId}`) ? s.key.slice(0, -taskId.length - 1) : s.key;
+}
+
 function failing(s: ServiceState, out: Effect[], settings: Settings, severity: Severity, changes: Symptom[], sustained: boolean): void {
   const opening = !s.peak;
   const resuming = sustained && !s.pending && rank(s.activeSeverity) < rank("major");
@@ -370,6 +381,7 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   if (opening) {
     s.generation++;
     s.sequence = 0;
+    s.told = [];
     emit(s, out, { kind: "open", severity, signals: changes });
   } else if (beginning || increased || changes.length) {
     note(s, out, beginning ? "recurrence" : increased ? "promotion" : "symptoms", changes);
@@ -383,7 +395,15 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   if (rank(severity) <= rank(s.ack)) return;
   const callAt = severity === "minor" ? null : severity === "critical" ? s.now : s.now + 15 * MINUTE;
   const worst = Object.values(s.active).filter((a) => a.severity === severity && !a.uncertain).slice(0, MAX_PAGE_SIGNALS);
+  if (severity === "minor") {
+    // The same Minor problem coming back is a note in the incident, not another message.
+    const told = s.told ?? [], news = worst.map(problem).filter((p) => !told.includes(p));
+    if (worst.length && !news.length) return;
+    s.told = [...told, ...news].slice(-128);
+  }
   const id = emit(s, out, { kind: "page", severity, callAt, ...(worst.length ? { signals: worst } : {}) });
+  const opened = out.find((e) => e.kind === "open" && e.generation === s.generation);
+  if (opened?.kind === "open" && severity === "minor") opened.pageId = id;
   // ACK correlation outlives cancellation, including for one-shot Minor notifications.
   s.notifications = [...s.notifications, { id, severity }].slice(-128);
   if (callAt !== null) s.pending = { id, severity, callAt };

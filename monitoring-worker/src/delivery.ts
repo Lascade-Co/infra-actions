@@ -15,7 +15,7 @@
 import type { Provider, ProviderContext, ReceiptFromProvider } from "./coordinator.js";
 import {
   alertDescription, alertTag, alertTitle, GENERATION_TAG, generationTag, incidentDescription, incidentMarker, incidentTitle,
-  noteMarker, noteText, PAGE_LINE, pageMarker,
+  noteMarker, noteText, PAGE_LINE, pageMarker, telemetryQuery,
 } from "./delivery-text.js";
 import type { Effect } from "./episodes.js";
 import { ID, OneUptimeClient, parseEndpoint, rowId, str, unwrap, type Endpoint, type Failure, type Fetch, type ListPage, type Result } from "./oneuptime.js";
@@ -69,7 +69,7 @@ export const CAPABILITIES: CapabilityRecord = {
     correlatedLookup: { status: "verified", note: "Search is a case-insensitive substring filter with an exact count. Every repeated create found the first one." },
   },
   incident: {
-    pageOnCreate: { status: "upstream-source", note: "onCallDutyPolicies on create. Unused: the incident carries no policy." },
+    pageOnCreate: { status: "upstream-source", note: "onCallDutyPolicies on create. Used only for an incident that opens as Minor, which messages once." },
     ackRead: { status: "unverified", note: "Native paging is unused. The linked-alert route uses incidentAckEvidence instead of the incident's peak severity." },
     cancelOnRecovery: { status: "unsupported", note: "No API operation stops an open incident's pending ladder without acknowledging or resolving the whole incident (spec §8 readiness gate)." },
     promotionPaging: { status: "unverified", note: "A severity edit is not known to re-page (spec §§8, 14)." },
@@ -120,7 +120,7 @@ export interface OneUptimeEnv {
 
 export type DeliveryCode =
   | "refused" | "request_failed" | "internal" | "hold_ambiguous" | "hold_unreliable" | "incident_unknown" | "incident_mismatch"
-  | "incident_deleted" | "states_unusable" | "human_closure" | "incident_ack_covered" | "page_covered_by_ack"
+  | "incident_deleted" | "states_unusable" | "human_closure" | "incident_ack_covered" | "page_covered_by_ack" | "page_by_incident"
   | "cancel_nothing_sent" | "absent_after_quiet" | "link_pending" | "ack_cleanup_pending";
 /** Redacted operational event: codes, statuses and local effect IDs only. Never headers or bodies. */
 export interface DeliveryEvent { code: DeliveryCode; kind: Effect["kind"] | "sync"; effectId: string; failure?: Failure; status?: number }
@@ -300,7 +300,8 @@ const held = (code: DeliveryCode) => new Halt(code, true);
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 type Ack = NonNullable<ReceiptFromProvider["ack"]>;
 interface OwnedAlert { id: string; effectId: string; severity: Severity | null; state: string; createdAt: unknown }
-interface IncidentView { id: string; resolved: boolean; ackState?: string; severity: Severity | null }
+/** `pageId`: the Minor page the incident made itself when it was created. */
+interface IncidentView { id: string; resolved: boolean; ackState?: string; severity: Severity | null; pageId?: string | undefined }
 interface Snapshot { inc: IncidentView; states: StateSets; alerts: OwnedAlert[] }
 /** Incident ACK coverage comes from history, even after a recovery cancel resolved its target. */
 interface View extends Snapshot { answered: OwnedAlert[]; ack?: Ack }
@@ -314,6 +315,12 @@ class Attempt {
       ...(s.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: s.requestTimeoutMs }),
       ...(s.budgetMs === undefined ? {} : { budgetMs: s.budgetMs }),
       ...(s.maxBytes === undefined ? {} : { maxBytes: s.maxBytes }) });
+  }
+
+  /** The project's address in OneUptime's dashboard. */
+  private get dashboard(): string {
+    const { origin, projectId } = this.s.config.endpoint;
+    return `${origin}/dashboard/${projectId}`;
   }
 
   async deliver(e: Effect): Promise<ReceiptFromProvider> {
@@ -387,11 +394,14 @@ class Attempt {
     if (found[0]) return this.confirmed(found[0]);
     const created = this.need(await this.client.create("incident", {
       title: incidentTitle(e),
-      description: incidentDescription(e, marker, await generationTag(e.service, e.generation)),
+      description: incidentDescription(e, marker, await generationTag(e.service, e.generation), this.dashboard),
+      telemetryQuery: telemetryQuery(e) ?? undefined,
       incidentSeverityId: this.routes[e.severity].severityId,
       declaredAt: new Date(e.at).toISOString(),
       isVisibleOnStatusPage: false,
       shouldStatusPageSubscribersBeNotifiedOnIncidentCreated: false,
+      // The message then links to the incident. Above Minor an alert pages, because its pending call can be stopped.
+      ...(e.pageId && e.severity === "minor" ? { onCallDutyPolicies: [{ _id: this.routes.minor.policyId }] } : {}),
     }));
     return this.confirmed(created.id);
   }
@@ -432,12 +442,17 @@ class Attempt {
       this.log("page_covered_by_ack");
       return this.confirmed(v.inc.id, { ack });
     }
+    if (v.inc.pageId === e.id) {
+      this.log("page_by_incident");
+      return this.confirmed(v.inc.id, { ack });
+    }
     const tag = await alertTag(v.inc.id);
     const marker = await pageMarker(v.inc.id, e.id);
     // The only paging source. callAt is descriptive: OneUptime's rules place Major's +15 call, never the Worker.
     const created = this.need(await this.client.create("alert", {
       title: alertTitle(e),
-      description: alertDescription(e, v.inc.id, tag, marker),
+      description: alertDescription(e, v.inc.id, tag, marker, this.dashboard),
+      telemetryQuery: telemetryQuery(e) ?? undefined,
       alertSeverityId: this.routes[e.severity].alertSeverityId,
       onCallDutyPolicies: [{ _id: this.routes[e.severity].policyId }],
     }));
@@ -569,7 +584,9 @@ class Attempt {
         this.log(error.code, error.result);
       }
     }
-    return { inc, states, alerts, answered, ack: coverage(unresolved, states, answered) };
+    // An ACK of an incident that sent the Minor message itself answers at least that.
+    const own: Ack | undefined = !inc.resolved && inc.ackState && inc.pageId ? { severity: "minor" } : undefined;
+    return { inc, states, alerts, answered, ack: coverage(unresolved, states, answered) ?? own };
   }
 
   private async ackStartedAt(incidentId: string, incidentStateId: string): Promise<number> {
@@ -629,7 +646,8 @@ class Attempt {
     const state = str(row["currentIncidentStateId"]) ?? "";
     const severityId = str(row["incidentSeverityId"]);
     return { id, resolved: states.resolved.has(state), ackState: states.acknowledged.has(state) ? state : undefined,
-      severity: SEVERITIES.find((s) => this.routes[s].severityId === severityId) ?? null };
+      severity: SEVERITIES.find((s) => this.routes[s].severityId === severityId) ?? null,
+      pageId: PAGE_LINE.exec(str(row.description) ?? "")?.[1] };
   }
 
   private async states(kind: "incident" | "alert"): Promise<StateSets> {

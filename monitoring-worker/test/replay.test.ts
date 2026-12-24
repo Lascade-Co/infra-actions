@@ -43,7 +43,7 @@ describe("replay", () => {
     // A record shows 3 minutes after its run, and the incident ends 30 minutes after the recovery.
     expect(seen(effects)).toEqual(["05:49 open major", "05:49 page major", "07:04 cancel -", "07:34 resolve -"]);
     expect(effects[0]!.at).toBe("2036-01-12T05:49:00.000Z");
-    expect(effects[0]!.text).toContain("mail-engine: scheduled_job");
+    expect(effects[0]!.text).toContain("mail-engine: job */5 * * * * failed 2 times in a row | ");
     expect(effects[1]!.text).toContain("job `*/5 * * * *` failed 2 times in a row");
     expect(effects[1]!.text).toContain("(call at 2036-01-12T06:04:00.000Z)");
     expect(effects.map((e) => e.text).join()).not.toContain("\n");
@@ -168,7 +168,7 @@ describe("the command line", () => {
     const good = run(file("good.json", missed()));
     expect(good.code).toBe(0);
     expect(good.out).toHaveLength(2);
-    expect(good.out[0]).toMatch(/^2036-01-12T04:20:00\.000Z open major mail-engine: scheduled_job \| /);
+    expect(good.out[0]).toMatch(/^2036-01-12T04:20:00\.000Z open major mail-engine: job \*\/5 \* \* \* \* did not start 2 times in a row \| /);
     expect(good.errors).toEqual(["used: 2036-01-12T00:00:00.000Z to 2036-01-12T05:00:00.000Z",
       "runs of `*/5 * * * *`: 49", "monitoring Worker: its own run in 300 of 300 minutes", "crash data: 0 minutes"]);
   });
