@@ -1445,3 +1445,49 @@ it("a rate limit on the runs is kept across eviction, and nothing is asked until
     expect(c.heartbeatResponses).toEqual([204]);
   });
 });
+
+it("a daily job that failed while nothing could be read for three hours is reported afterwards", async () => {
+  await withWorker([worker()], async (c) => {
+    c.api.crons = [FIVE, "0 11 * * *"];
+    c.api.status = (_, cron) => cron === FIVE ? "success" : FAILED;
+    await c.activateWorker();
+    await c.run(1, 12);
+    c.api.runs = c.api.refused = () => new Response(null, { status: 503 });
+    await c.run(13, 192);
+    expect((await records(c)).records.filter((r) => r.wouldPage)).toEqual([]);
+    c.api.runs = c.api.refused = undefined;
+    await c.run(193, 194);
+    expect((await records(c)).records.filter((r) => r.wouldPage)).toMatchObject([{ start: at(193), checks: ["scheduled_job"] }]);
+    // Caught up at once: the next query is a short one again.
+    expect(c.api.from.at(-1)).toBe(at(190 - 30));
+  });
+}, 30_000);
+
+it("a deleted Worker widens the shared query only in an outage and the first minute after it", async () => {
+  const shop = "shop-engine.worker.internal";
+  await withWorker([worker(), worker("shadow", 1, shop)], async (c) => {
+    const reach = () => c.clock.now - c.api.from.at(-1)!, last = async () => (await c.status(shop)).pipeline!.issues;
+    c.api.crons = [FIVE, "0 13 * * *"];
+    c.api.status = (_, cron) => cron === FIVE ? "success" : FAILED;
+    await c.activateWorker();
+    await c.activateWorker(1, start, shop);
+    await c.run(1, 12);
+    c.api.gone.add("shop-engine");
+    await c.run(13, 80);
+    expect(await last()).toEqual(["worker_missing"]);
+    expect(reach()).toBe(34 * min); // As far as the other Worker needs: its data is 4 minutes behind.
+    c.api.runs = c.api.refused = () => new Response(null, { status: 503 });
+    await c.run(81, 260);
+    expect((await last()).sort()).toEqual(["runs", "schedules"]);
+    c.api.runs = c.api.refused = undefined;
+    await c.run(261, 261);
+    expect(reach()).toBeGreaterThan(180 * min);
+    expect(reach()).toBeLessThanOrEqual(360 * min);
+    expect((await records(c)).records.filter((r) => r.wouldPage)).toMatchObject([{ start: at(261), checks: ["scheduled_job"] }]);
+    for (let m = 262; m < 266; m++) {
+      await c.run(m, m);
+      expect(reach()).toBe(34 * min);
+    }
+    expect(await c.status(shop)).toMatchObject({ shadow: { open: 0 }, runs: { readAt: at(11) }, pipeline: { healthy: true, issues: ["worker_missing"] } });
+  });
+}, 30_000);

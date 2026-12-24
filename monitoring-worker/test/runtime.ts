@@ -54,15 +54,15 @@ export function web(t = target()) {
 }
 export const engine = "mail-engine.worker.internal", account = "c".repeat(32);
 /** A Worker's service without hostnames: no agent, so no proof is needed to activate it. */
-export function worker(mode: "shadow" | "live" = "shadow", generation = 1): ServiceConfig {
-  const t = target(mode, generation, engine), n = t.nodes[0]!;
+export function worker(mode: "shadow" | "live" = "shadow", generation = 1, service = engine): ServiceConfig {
+  const t = target(mode, generation, service), n = t.nodes[0]!;
   delete n.version;
   n.workloads = [];
   n.settings = { incident: { recovery_minutes: 30 }, diagnostics: {}, checks: { scheduled_job: { enabled: true, severity: "major" },
     schedule_removed: { enabled: true, severity: "minor" }, worker_crash: { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } } };
   return t;
 }
-/** Cloudflare's account API for that Worker. Change its fields between crons. Records show up 3 minutes after a run. */
+/** Cloudflare's account API, where every Worker has the same schedules. Change its fields between crons. Records show up 3 minutes after a run. */
 export function accountApi(clock: { now: number }) {
   const iso = (ms: number) => new Date(ms).toISOString();
   const api = {
@@ -74,6 +74,8 @@ export function accountApi(clock: { now: number }) {
     /** Answers in place of the real one. */
     runs: undefined as (() => Response | Promise<Response>) | undefined,
     refused: undefined as (() => Response) | undefined,
+    /** Workers that were deleted. */
+    gone: new Set<string>(),
     /** What was asked, in order. */
     asked: [] as string[],
     from: [] as number[],
@@ -87,7 +89,7 @@ export function accountApi(clock: { now: number }) {
         const until = Math.min(to, clock.now - 3 * min + 1);
         const row = (scriptName: string, cron: string, due: number, status: string) => ({ scriptName, cron, scheduledDatetime: iso(due + 20_000), status });
         return answer({ workersInvocationsScheduled: [...dueTimes(parseCron("* * * * *")!, from - 1, until).map((due) => row("monitoring-worker", "* * * * *", due, "success")),
-          ...api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, until) : []).map((due) => row("mail-engine", cron, due, api.status((due - start) / min, cron))))] });
+          ...variables.workers.filter((w) => w !== "monitoring-worker" && !api.gone.has(w)).flatMap((w) => api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, until) : []).map((due) => row(w, cron, due, api.status((due - start) / min, cron)))))] });
       }
       api.asked.push("crashes");
       return answer({ workersInvocationsAdaptive: dueTimes(parseCron("* * * * *")!, from - 1, to - 1).map((minute) => ({
@@ -96,6 +98,7 @@ export function accountApi(clock: { now: number }) {
     },
     schedules(name: string): Response {
       api.asked.push(`schedules of ${name}`);
+      if (api.gone.has(name) && !api.refused) return new Response(null, { status: 404 });
       return api.refused?.() ?? Response.json({ success: true, result: { schedules: api.crons.map((cron) => ({ cron, created_on: iso(api.modified), modified_on: iso(api.modified) })) } });
     },
   };
@@ -284,9 +287,9 @@ function client(mf: Miniflare, calls: Effect[], lookups: string[], heartbeatResp
     expect((await command("activate", generation, root, switches(generation, names, at))).status).toBe(200);
   }
   /** Prepare and activate a Worker's service. */
-  async function activateWorker(generation = 1, at = start) {
-    await prepare(generation, at, engine);
-    expect((await command("activate", generation, engine)).status).toBe(200);
+  async function activateWorker(generation = 1, at = start, service = engine) {
+    await prepare(generation, at, service);
+    expect((await command("activate", generation, service)).status).toBe(200);
   }
   const evict = (name = root) => mf.unsafeEvictDurableObject("monitor", "Coordinator", { name });
   return { calls, lookups, heartbeatResponses, mf, send, event, command, status, control, prepare, activate, activateWorker, evict };

@@ -46,15 +46,18 @@ export interface RunsCollection {
   retryAfterMs?: number;
 }
 
-/** What to read for a service now; null when it is no Worker's or its three checks are off. */
-export function runsTarget(service: string, { checks }: Settings, state: RunsState | undefined, since: number, now: number): RunsTarget | null {
+/** What to read for a service now; null when it is no Worker's or its three checks are off. `issues`: its last minute's. */
+export function runsTarget(service: string, { checks }: Settings, state: RunsState | undefined, since: number, now: number,
+    issues: readonly EdgeIssue[]): RunsTarget | null {
   const worker = workerOf(service), jobs = !!(checks.scheduled_job?.enabled || checks.schedule_removed?.enabled);
   if (worker === undefined || (!jobs && !checks.worker_crash?.enabled)) return null;
   const readAt = state?.readAt ?? null;
   // Runs wait for the schedules, so `through` stays put while those can't be read, as for a deleted Worker. All Workers
-  // share one query: it must not reach back hours for that one.
-  const unread = now - (readAt ?? since) > HOUR;
-  const arrived = unread ? now : Math.min(now, state?.through ?? now);
+  // share one query: it must not reach back hours for that one. In an outage the runs fail too, and are caught up later.
+  const stuck = now - (readAt ?? since) > HOUR && issues.some((i) => i === "schedules" || i === "worker_missing") &&
+    !issues.some((i) => i === "runs" || i === "rate_limited");
+  // For crashes alone the schedules are never read, and nothing waits for the records.
+  const arrived = stuck || !jobs ? now : Math.min(now, state?.through ?? since);
   return { service, worker, since, from: Math.max(since, arrived - OVERLAP, now - CATCH_UP),
     readSchedules: jobs && (readAt === null || now - readAt >= SCHEDULES_EVERY),
     crashMinutes: Math.max(MIN_CRASH_MINUTES, checks.worker_crash?.enabled ? checks.worker_crash.window_minutes : 0) };

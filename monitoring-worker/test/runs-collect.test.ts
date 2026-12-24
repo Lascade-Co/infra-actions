@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { workerService } from "../../src/monitoring/worker-contract.js";
 import { collectRuns, runsTarget, type RunsTarget } from "../src/runs-collect.js";
 import { emptyRuns } from "../src/runs.js";
-import type { GraphQLRequest, QueryGraphQL, Settings } from "../src/types.js";
+import type { EdgeIssue, GraphQLRequest, QueryGraphQL, Settings } from "../src/types.js";
 
 const min = 60_000, hour = 60 * min;
 const at = Date.UTC(2036, 0, 12, 10), time = (m: number, seconds = 0) => at + m * min + seconds * 1000;
@@ -240,7 +240,8 @@ describe("what a service needs read", () => {
   const settings = (checks: Settings["checks"]): Settings => ({ checks, incident: { recovery_minutes: 30 }, diagnostics: {} });
   const all = settings({ scheduled_job: rule, worker_crash: crashRule, schedule_removed: rule });
   const since = time(-600), known = (through: number | null, readAt: number | null) => ({ ...emptyRuns(), through, readAt });
-  const want = (state = known(null, null), using = all, from = since) => runsTarget(mail.service, using, state, from, at);
+  const want = (state = known(null, null), using = all, from = since, issues: EdgeIssue[] = []) =>
+    runsTarget(mail.service, using, state, from, at, issues);
 
   it("is nothing when all three checks are off", () => {
     const off = { enabled: false, severity: "major" as const };
@@ -248,7 +249,7 @@ describe("what a service needs read", () => {
       expect(want(undefined, settings(checks))).toBeNull();
     }
     expect(want()).toMatchObject({ service: mail.service, worker: "mail-engine", since });
-    expect(runsTarget("store.example.test", all, undefined, since, at)).toBeNull();
+    expect(runsTarget("store.example.test", all, undefined, since, at, [])).toBeNull();
   });
 
   it("starts 30 minutes before the data that arrived, at the earliest at the activation or 6 hours ago", () => {
@@ -256,16 +257,31 @@ describe("what a service needs read", () => {
     expect(want(known(time(-3), fresh))!.from).toBe(time(-33));
     expect(want(known(time(-100), fresh))!.from).toBe(time(-130));
     expect(want(known(time(-500), fresh))!.from).toBe(time(-360));
-    expect(want(known(null, fresh))!.from).toBe(time(-30));
     expect(want(known(time(-100), fresh), all, time(-110))!.from).toBe(time(-110));
   });
 
-  it("is only the last 30 minutes when its schedules weren't read for over an hour", () => {
-    expect(want(known(time(-200), time(-60)))!.from).toBe(time(-230));
-    expect(want(known(time(-200), time(-61)))!.from).toBe(time(-30));
-    expect(want(known(time(-200), null))!.from).toBe(time(-30));
-    expect(want(known(time(-50), null), all, time(-60))!.from).toBe(time(-60));
-    expect(want(known(time(-200), time(-61)), all, time(-10))!.from).toBe(time(-10));
+  it("starts at the activation when nothing was read since, at the earliest 6 hours ago", () => {
+    expect(want(known(null, null), all, time(-90))!.from).toBe(time(-90));
+    expect(want(undefined, all, time(-90), ["runs", "schedules"])!.from).toBe(time(-90));
+    expect(want(known(null, null))!.from).toBe(time(-360));
+  });
+
+  it.each(["schedules", "worker_missing"] as const)("is only the last 30 minutes when nothing but its schedules (%s) failed for over an hour", (issue) => {
+    const from = (through: number | null, readAt: number | null, issues: EdgeIssue[] = [issue], since = time(-600)) =>
+      want(known(through, readAt), all, since, issues)!.from;
+    expect(from(time(-200), time(-60))).toBe(time(-230));
+    expect(from(time(-200), time(-61))).toBe(time(-30));
+    expect(from(time(-200), null)).toBe(time(-30));
+    expect(from(null, null)).toBe(time(-30));
+    expect(from(time(-50), null, [issue], time(-60))).toBe(time(-60));
+    expect(from(time(-200), time(-61), [issue], time(-10))).toBe(time(-10));
+    // An outage: the runs couldn't be read either, or nothing went wrong until our own Worker stopped.
+    for (const issues of [[issue, "runs"], [issue, "rate_limited"], ["runs"], ["sampled"], []] as EdgeIssue[][]) expect(from(time(-200), time(-61), issues)).toBe(time(-230));
+  });
+
+  it("is only the last 30 minutes for crashes alone, whose schedules are never read", () => {
+    const crashes = settings({ worker_crash: crashRule });
+    for (const state of [undefined, known(time(-200), null), known(time(-200), time(-300))]) expect(want(state, crashes)!.from).toBe(time(-30));
   });
 
   it("includes the schedules every ten minutes, but not for crashes alone", () => {

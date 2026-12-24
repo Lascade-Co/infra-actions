@@ -46,7 +46,8 @@ function hasWeb(d: Deployment) {
   return d.hosts.length > 0 && !!(c.http_unavailable?.enabled || c.http_4xx_spike?.enabled || c.brand_unreachable?.enabled || c.http_5xx?.enabled);
 }
 /** What to read of a Worker's runs, or null. `since`: nothing from before an activation or restore is judged. */
-const runsOf = (a: Active, now: number) => runsTarget(a.config.service, root(a.config).settings, a.state.runs, a.activatedAt, now);
+const runsOf = (a: Active, now: number, pipeline?: Snapshot["pipeline"]) =>
+  runsTarget(a.config.service, root(a.config).settings, a.state.runs, a.activatedAt, now, pipeline?.issues ?? []);
 const same = (a: Deployment, b: Deployment) => a.service === b.service && a.generation === b.generation && canonicalJson(a) === canonicalJson(b);
 /** A live writer with an open incident or queued work. Only the serving writer receives events, ticks
  * and alarms, so a switch away would strand its queued cancel or resolve and every cancel or resolve it
@@ -407,11 +408,11 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
   }
 
   async collection() {
-    const { active, revision, cooldown } = await this.read();
+    const { active, revision, cooldown, pipeline } = await this.read();
     const d = active?.config;
     if (d && !this.installed(d)) throw new Error("unknown deployment");
     const target: ServiceTarget | null = d && hasWeb(d) ? { root: d.service, hosts: d.hosts, settings: root(d).settings } : null;
-    return { generation: d?.generation ?? null, revision, cooldown, target, runs: active ? runsOf(active, Date.now()) : null };
+    return { generation: d?.generation ?? null, revision, cooldown, target, runs: active ? runsOf(active, Date.now(), pipeline) : null };
   }
 
   async edge(generation: number | null, revision: number, batch: EdgeCollection, at = Date.now(), cooldown = 0,
