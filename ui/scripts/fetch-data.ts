@@ -1,7 +1,8 @@
 // Build-time data: bakes the infra files, the head commit and the droplet snapshot into
-// src/generated/data.json. Real data only on the production branch with a token; every other
+// src/generated/data.json. Real data only on the production branch with the infra GitHub App; every other
 // build (previews, local) uses examples/infra. Logs counts only, never a name.
 // Node built-ins are imported without the "node:" prefix: the tests alias "node:*" to browser shims.
+import { createPrivateKey, sign, type KeyObject } from "crypto";
 import { lstat, mkdir, readdir, readFile, writeFile } from "fs/promises";
 import { dirname, join } from "path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +14,8 @@ import { parseSnapshot } from "../../src/snapshot/index.ts";
 import type { Snapshot } from "../../src/snapshot/index.ts";
 import type { UiData } from "../src/data.ts";
 
-const API = "https://api.github.com/repos";
+const GITHUB = "https://api.github.com";
+const API = `${GITHUB}/repos`;
 const JSON_ACCEPT = "application/vnd.github+json";
 // The monitoring folders are flat. Keep named profiles and versioned YAML, never binaries.
 const slug = new RegExp(monitoring.definitions.slug.pattern);
@@ -92,22 +94,40 @@ async function readTarball(body: Uint8Array): Promise<{ files: Record<string, st
   return { files, links, oversized };
 }
 
+/** The JWT that signs in as the GitHub App: ten minutes at most, dated a minute back for clock skew. */
+function appJwt(clientId: string, privateKey: string, now: number): string {
+  let key: KeyObject;
+  try {
+    // A secret store may hold the PEM on one line, with its line breaks written as \\n.
+    key = createPrivateKey(privateKey.replace(/\\n/g, "\n"));
+  } catch {
+    throw new Error("reading the app key failed (not a private key)");
+  }
+  const seconds = Math.floor(now / 1000);
+  const part = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const body = `${part({ alg: "RS256", typ: "JWT" })}.${part({ iat: seconds - 60, exp: seconds + 540, iss: clientId })}`;
+  return `${body}.${sign("sha256", Buffer.from(body), key).toString("base64url")}`;
+}
+
 export async function buildData(
   env: Record<string, string | undefined>,
   fetchFn: typeof fetch,
   examplesDir: string,
 ): Promise<UiData> {
-  const token = env.INFRA_DATA_TOKEN;
+  const clientId = env.INFRA_APP_CLIENT_ID;
+  const privateKey = env.INFRA_APP_PRIVATE_KEY;
   const repo = env.INFRA_REPO;
-  if (env.WORKERS_CI_BRANCH !== "main" || !token || !repo) {
+  if (env.WORKERS_CI_BRANCH !== "main" || !clientId || !privateKey || !repo) {
     return { source: "examples", files: await readExamples(examplesDir), commit: null, snapshot: null };
   }
+  let bearer = appJwt(clientId, privateKey, Date.now());
   // Only a 404 may be tolerated (notFoundOk); any other failure fails the build, naming the step only.
-  const get = async (step: string, url: string, notFoundOk = false): Promise<Response | undefined> => {
+  const request = async (step: string, url: string, notFoundOk = false, post?: unknown): Promise<Response | undefined> => {
     let res: Response;
     try {
       res = await fetchFn(url, {
-        headers: { Authorization: `Bearer ${token}`, Accept: JSON_ACCEPT, "X-GitHub-Api-Version": "2022-11-28" },
+        ...(post === undefined ? {} : { method: "POST", body: JSON.stringify(post) }),
+        headers: { Authorization: `Bearer ${bearer}`, Accept: JSON_ACCEPT, "X-GitHub-Api-Version": "2022-11-28" },
       });
     } catch {
       throw new Error(`${step} failed (network error)`);
@@ -117,12 +137,21 @@ export async function buildData(
     throw new Error(`${step} failed (HTTP ${res.status})`);
   };
 
+  // The App can write to the infra repo; the token minted here can only read this one, for an hour.
+  const installation = await request("fetching the app installation", `${API}/${repo}/installation`);
+  const { id } = (await installation!.json()) as { id: number };
+  const minted = await request("fetching the app token", `${GITHUB}/app/installations/${id}/access_tokens`, false, {
+    repositories: [repo.split("/")[1]],
+    permissions: { contents: "read" },
+  });
+  bearer = ((await minted!.json()) as { token: string }).token;
+
   // The head commit first, then the tarball of that very commit: the files and the commit always match.
-  const commitRes = await get("fetching the head commit", `${API}/${repo}/commits/main`);
+  const commitRes = await request("fetching the head commit", `${API}/${repo}/commits/main`);
   const c = (await commitRes!.json()) as { sha: string; commit: { committer: { date: string } } };
   const commit = { sha: c.sha, date: c.commit.committer.date };
 
-  const tarball = await get("fetching the infra tarball", `${API}/${repo}/tarball/${encodeURIComponent(commit.sha)}`);
+  const tarball = await request("fetching the infra tarball", `${API}/${repo}/tarball/${encodeURIComponent(commit.sha)}`);
   const { files, links, oversized } = await readTarball(new Uint8Array(await tarball!.arrayBuffer()));
   if (links || oversized) {
     const why = [links ? `${links} link${links > 1 ? "s" : ""}` : "", oversized ? `${oversized} file${oversized > 1 ? "s" : ""} over ${MAX_FILE_BYTES} bytes` : ""];
@@ -137,7 +166,7 @@ export async function buildData(
     // An unreadable account.yaml is reported by the UI's checks; the default branch still applies.
   }
   let snapshot: Snapshot | null = null;
-  const snapRes = await get(
+  const snapRes = await request(
     "fetching the snapshot",
     `${API}/${repo}/contents/snapshot.json?ref=${encodeURIComponent(branch)}`,
     true,

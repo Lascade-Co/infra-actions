@@ -1,3 +1,4 @@
+import { generateKeyPairSync, verify } from "crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
@@ -9,7 +10,10 @@ import { buildData, run, summaryLine } from "../scripts/fetch-data.ts";
 
 const examples = join(dirname(fileURLToPath(import.meta.url)), "../../examples/infra");
 const token = "tok-123";
-const env = { WORKERS_CI_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" };
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+// PKCS#1, the form GitHub hands out.
+const pem = privateKey.export({ type: "pkcs1", format: "pem" }) as string;
+const env = { WORKERS_CI_BRANCH: "main", INFRA_APP_CLIENT_ID: "Iv1.test", INFRA_APP_PRIVATE_KEY: pem, INFRA_REPO: "org/infra" };
 const snapshot = { version: 1, generated_at: "2026-01-01T00:00:00Z", droplets: [{ name: "a.example.com" }] };
 
 let tmp: string;
@@ -61,12 +65,23 @@ interface Opts {
   snapshotText?: string;
   tarball?: Buffer;
   tarballStatus?: number;
+  installationStatus?: number;
+  mintStatus?: number;
 }
 
 function fakeFetch(o: Opts = {}) {
   const calls: { url: string; auth: string | null }[] = [];
+  const signIn: { url: string; auth: string | null; method: string; body: unknown }[] = [];
   const fn = (async (url: string, init?: RequestInit) => {
-    calls.push({ url, auth: new Headers(init?.headers).get("Authorization") });
+    const auth = new Headers(init?.headers).get("Authorization");
+    if (url.endsWith("/installation") || url.includes("/app/installations/")) {
+      signIn.push({ url, auth, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      const mint = url.includes("/app/");
+      const status = mint ? o.mintStatus : o.installationStatus;
+      if (status) return new Response("x", { status });
+      return Response.json(mint ? { token } : { id: 42 });
+    }
+    calls.push({ url, auth });
     if (url.endsWith("/tarball/abc123")) {
       return o.tarballStatus ? new Response("x", { status: o.tarballStatus }) : new Response(new Uint8Array(o.tarball ?? tarball));
     }
@@ -78,7 +93,7 @@ function fakeFetch(o: Opts = {}) {
     }
     return new Response("?", { status: 500 });
   }) as unknown as typeof fetch;
-  return { fn, calls };
+  return { fn, calls, signIn };
 }
 
 const withAccount = (yaml: string) => rawTar([["org-infra-abc123/account.yaml", yaml], ["org-infra-abc123/droplets/a.example.com.yaml", "x: 1\n"]]);
@@ -97,21 +112,14 @@ describe("buildData", () => {
 
   it("uses examples when only CF_PAGES_BRANCH says main", async () => {
     const f = vi.fn();
-    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ ...env, WORKERS_CI_BRANCH: undefined, CF_PAGES_BRANCH: "main" }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(f).not.toHaveBeenCalled();
   });
 
-  it("uses examples when only CF_PAGES_BRANCH says main", async () => {
+  it.each(["INFRA_APP_CLIENT_ID", "INFRA_APP_PRIVATE_KEY"])("uses examples without %s", async (name) => {
     const f = vi.fn();
-    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
-    expect(d.source).toBe("examples");
-    expect(f).not.toHaveBeenCalled();
-  });
-
-  it("uses examples without token", async () => {
-    const f = vi.fn();
-    const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ ...env, [name]: undefined }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
@@ -119,7 +127,7 @@ describe("buildData", () => {
 
   it("uses examples without INFRA_REPO", async () => {
     const f = vi.fn();
-    const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_DATA_TOKEN: token }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ ...env, INFRA_REPO: undefined }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
@@ -164,6 +172,28 @@ describe("buildData", () => {
     expect(calls).toHaveLength(3);
     for (const c of calls) expect(c.auth).toBe(`Bearer ${token}`);
     expect(calls[2]!.url).toContain("ref=snapshot");
+  });
+
+  it("signs in as the App and asks for a token that can only read the infra repo", async () => {
+    const { fn, signIn } = fakeFetch();
+    await buildData(env, fn, examples);
+    expect(signIn.map((c) => [c.method, c.url, c.body])).toEqual([
+      ["GET", "https://api.github.com/repos/org/infra/installation", undefined],
+      ["POST", "https://api.github.com/app/installations/42/access_tokens", { repositories: ["infra"], permissions: { contents: "read" } }],
+    ]);
+    for (const c of signIn) {
+      const [head, claims, sig] = c.auth!.replace("Bearer ", "").split(".");
+      expect(verify("sha256", Buffer.from(`${head}.${claims}`), publicKey, Buffer.from(sig!, "base64url"))).toBe(true);
+      const { iss, iat, exp } = JSON.parse(Buffer.from(claims!, "base64url").toString());
+      expect(iss).toBe("Iv1.test");
+      expect(iat).toBeLessThan(Date.now() / 1000);
+      expect(exp - iat).toBeLessThanOrEqual(600);
+    }
+  });
+
+  it("takes a key stored on one line", async () => {
+    const d = await buildData({ ...env, INFRA_APP_PRIVATE_KEY: pem.replace(/\n/g, "\\n") }, fakeFetch().fn, examples);
+    expect(d.source).toBe("infra");
   });
 
   it("fetches the head commit first, then the tarball of that commit", async () => {
@@ -269,6 +299,16 @@ describe("run (what the build prints)", () => {
     for (const l of logs) for (const bad of ["org/infra", "example.com", token, "droplets/"]) expect(l).not.toContain(bad);
   });
 
+  it.each([
+    ["the sign-in", { installationStatus: 404 }, env, "data: fetching the app installation failed (HTTP 404)"],
+    ["the token", { mintStatus: 422 }, env, "data: fetching the app token failed (HTTP 422)"],
+    ["the key", {}, { ...env, INFRA_APP_PRIVATE_KEY: "s3cret" }, "data: reading the app key failed (not a private key)"],
+  ])("fails the build and says so when %s is refused, without the key", async (_what, opts, e, line) => {
+    const logs: string[] = [];
+    expect(await run(e, fakeFetch(opts).fn, examples, out, (l) => logs.push(l), (l) => logs.push(l))).toBe(1);
+    expect(logs).toEqual([line]);
+  });
+
   it("does not echo an unexpected error's message", async () => {
     const logs: string[] = [];
     const boom = (async () => {
@@ -276,7 +316,7 @@ describe("run (what the build prints)", () => {
     }) as unknown as typeof fetch;
     const code = await run(env, boom, examples, out, (l) => logs.push(l), (l) => logs.push(l));
     expect(code).toBe(1);
-    expect(logs).toEqual(["data: fetching the head commit failed (network error)"]);
+    expect(logs).toEqual(["data: fetching the app installation failed (network error)"]);
   });
 
   it("prints the tarball-reading error with counts only", async () => {
