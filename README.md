@@ -348,7 +348,7 @@ See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
 ## The Worker file
 
-There's one file per Cloudflare Worker whose hostnames and logins the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code. The [monitoring](#monitoring) Worker may not have one (`worker-reserved`): the one-time bootstrap made its custom domain and apply deploys its versions. No droplet or Worker file may claim that domain, `monitoring.worker.hostname` in `account.yaml` (`hostname-claimed`).
+There's one file per Cloudflare Worker whose hostnames, logins or monitoring the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code. The [monitoring](#monitoring) Worker may not have one (`worker-reserved`): the one-time bootstrap made its custom domain and apply deploys its versions. No droplet or Worker file may claim that domain, `monitoring.worker.hostname` in `account.yaml` (`hostname-claimed`).
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/worker.schema.json
@@ -400,9 +400,77 @@ After a failed detach `drift` reports the hostname (`worker-hostname-unlisted`) 
 
 **Until the repo uses it.** While no Worker file exists (in the checkout or the base) and `protect_worker_previews` is off, the tool makes no Workers request, so the new permissions and `CF_WORKERS_TOKEN` aren't needed yet, and a previews app left from before isn't reported.
 
+### Monitoring a Worker
+
+`monitoring:` in a Worker's file turns on health checks: its web traffic, its crashes and its scheduled jobs page its `owners` through the same incidents as a droplet's [monitoring](#monitoring). No agent is involved, and no site is probed: the checks use real requests and real runs.
+
+```yaml
+# workers/example-engine.yaml
+name: example-engine
+owners: [admins]
+monitoring: worker              # the profile monitoring/worker.yaml
+```
+
+The long form changes single settings:
+
+```yaml
+monitoring:
+  profile: worker
+  mode: shadow                  # record problems, page nobody
+  checks:
+    scheduled_job: { severity: critical, failures: 1 }
+```
+
+A Worker with a `monitoring:` block is live at once. `mode: shadow` turns paging off. Like a live droplet, a live Worker needs `oneuptime.mode: apply` in `account.yaml`.
+
+The profile must exist as a file. A complete one (also in [`examples/infra/monitoring/`](examples/infra/monitoring/worker.yaml)):
+
+```yaml
+# monitoring/worker.yaml
+name: worker
+description: Traffic, crashes and scheduled jobs of a Cloudflare Worker
+checks:
+  http_unavailable: { enabled: true, severity: critical, duration_minutes: 2 }
+  http_5xx: { enabled: true, severity: major, window_minutes: 15, min_ratio: 0.05, min_errors: 3 }
+  brand_unreachable: { enabled: true, severity: major }
+  http_4xx_spike: { enabled: true, severity: minor }
+  worker_crash: { enabled: true, severity: major, window_minutes: 15, min_ratio: 0.05, min_errors: 3 }
+  scheduled_job: { enabled: true, severity: major }
+  schedule_removed: { enabled: true, severity: minor }
+  flapping: { enabled: true, severity: critical, failures: 3, window_minutes: 30 }
+incident: { recovery_minutes: 30 }
+diagnostics: {}
+```
+
+**What is refused.** `workloads`, `service`, `agent` and `diagnostics` describe a server, so a Worker file can't have them. Its file can't tune a droplet's agent check (`monitoring-worker-check`), and its profile can't turn on an agent check or diagnostics (`monitoring-worker-profile`; `{ enabled: false }` in the file switches such a check off). The four traffic checks cover the file's `hostnames`. A Worker without hostnames gets only the other checks, and tuning a traffic check in its file is an error (`monitoring-edge`).
+
+**The three Worker checks**, with the settings above:
+
+| Check | Raised when | Clears when |
+|---|---|---|
+| `scheduled_job` | a job fails or misses enough runs in a row | a later run succeeds, or its schedule is removed |
+| `worker_crash` | at least 3 runs, and at least 5% of runs, crash in 15 minutes, and the last 5 minutes are over both limits too | in the last 5 minutes under 2.5% of runs crash, or the 15 minutes hold fewer than 3 crashes or under 4% |
+| `schedule_removed` | a schedule the Worker had is gone (one message for each, naming schedules added at the same time) | the next reading of the schedules |
+
+- **Jobs** are the Worker's Cron Triggers, read from Cloudflare every 10 minutes. The file doesn't list them.
+- **How many failures.** A job that runs more often than hourly needs 2 failed runs in a row, any other job 1. `failures` under `scheduled_job` sets the number for every job of the Worker. A run fails when Cloudflare records any status but success.
+- **Missed runs.** A run not started 10 minutes after it was due is missed, and counts as failed. A job whose run records have once come late gets 25 minutes. When the tool can't be sure (records unread or late, a schedule changed in the last 15 minutes), the run counts as neither.
+- **Schedules the tool can't read** (for example one that restricts both the day of the month and the weekday) are never judged as missed, and need 2 failures in a row unless `failures` says otherwise. The drift report counts them.
+- **Crashes** are runs that Cloudflare counts as errors, such as an uncaught exception. A visitor who leaves early is not one, and previews don't count. Scheduled runs aren't counted here: they are `scheduled_job`'s. Crashes are judged about 5 minutes late, and only once a full window has passed since the Worker's current settings went live.
+
+All problems of one Worker share one incident, so a crash that also shows as a 5xx pages once. It closes once every problem has been clear for `recovery_minutes`; a Worker with hostnames also waits for its site to answer real requests. A Major problem that starts 3 times in 30 minutes becomes Critical (`flapping`). A removed schedule is Minor: whether it calls anyone depends on the owner's OneUptime rule for Minor.
+
+**When changes take effect.**
+
+- While a live Worker has an open incident, a change to its monitoring settings or hostnames doesn't go live: the apply says "not live yet: this service has an open incident". Run apply again once it closes. `mode: shadow`, or removing `monitoring:`, closes the incident first.
+- A hostname that moves to a Worker from another monitored service, as when a Worker with hostnames is renamed, leaves the new owner's monitoring waiting until the next apply at the earliest. See "Retiring a service" in the [rollout runbook](docs/monitoring-rollout.md#retiring-a-service-from-the-worker).
+- A Worker's service deploys only while `MONITORING_AGENTS_ENABLED` is `true`. With it off, the plan has no row for the Worker, only the monitoring preview.
+
+The Infra UI's monitoring preview lists droplets only. Before the first Worker opts in, see [Monitoring Cloudflare Workers](docs/monitoring-rollout.md#monitoring-cloudflare-workers) in the runbook.
+
 ## Monitoring
 
-A droplet opts in with `monitoring: <profile>` or a map with `profile` and per-node overrides. This is separate from the droplet creation profile. Monitoring profiles are data only and do not inherit from other profiles. The override below changes only the 5xx error count. The example uses passive HTTP checks on an existing site and doesn't need an agent.
+A droplet opts in with `monitoring: <profile>` or a map with `profile` and per-node overrides. This is separate from the droplet creation profile. A Cloudflare Worker opts in from its own file: see [Monitoring a Worker](#monitoring-a-worker). Monitoring profiles are data only and do not inherit from other profiles. The override below changes only the 5xx error count. The example uses passive HTTP checks on an existing site and doesn't need an agent.
 
 ```yaml
 # monitoring/edge-only.yaml

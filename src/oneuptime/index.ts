@@ -164,7 +164,7 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
       let verified = routes;
       routes = new Map();
       // Withdraw first. After an apply with no failed op the run's results carry the routes read back after
-      // this apply's policy writes, or, when it wrote no policy (or no droplet wants monitoring), the routes this
+      // this apply's policy writes, or, when it wrote no policy (or no droplet or Worker wants monitoring), the routes this
       // run's own diff observed. Never a previous run's or a failed apply's.
       results?.publishOneUptime(undefined);
       if (ctx.mode !== "apply" || !ctx.allowWrites || ctx.account.oneuptime?.mode !== "apply") {

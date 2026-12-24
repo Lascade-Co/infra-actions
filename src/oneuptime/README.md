@@ -1,6 +1,6 @@
 # oneuptime: on-call policies and owners in OneUptime
 
-From the droplet files the tool keeps, in one dedicated OneUptime project (decision 22), the on-call policies that opt-in monitoring (`monitoring:`) pages, and the owners on them as project members (invited from the pull request check).
+From the droplet and Worker files the tool keeps, in one dedicated OneUptime project (decision 22), the on-call policies that opt-in monitoring (`monitoring:`) pages, and the owners on them as project members (invited from the pull request check).
 
 **The tool manages no monitors.** The health-check monitors it used to make (decisions 24, 25, 28, 29, 33, 34) are retired: it never lists, creates, changes, deletes or reports one, so whatever monitors the project holds are a person's to keep or delete. The one exception is outside this module: the one-time `monitoring-bootstrap` creates the monitoring Worker's heartbeat monitor (`src/monitoring/bootstrap.ts`).
 
@@ -10,7 +10,7 @@ One provider (`createOneUptimeProvider` in `index.ts`) is the engine's `oneuptim
 
 | Step | Order |
 | --- | --- |
-| observe (reads only, a read-only client) | members (`/team-member`) → on-call policies, their rules and rule users → incident and alert severities, only when some droplet opts in to `monitoring:` |
+| observe (reads only, a read-only client) | members (`/team-member`) → on-call policies, their rules and rule users → incident and alert severities, only when some droplet or Worker opts in to `monitoring:` |
 | plan (pure) | invites (`team-member`) → policies (`on-call-policy`), in one plan, plus the routing check (below) |
 | apply (`mode: apply` only) | `applyPolicies` gets the policy ops. Then members and policies are read back, and the verified ids are published for the monitoring module. Invite ops are skipped: only the check sends invites. Any other kind is skipped as not a OneUptime object kind. |
 | the check's invite step | the engine, not this module: after the plan of a passing check in `mode: apply`, `sendInvites` sends the plan's invites through the invite-only client. |
@@ -25,7 +25,7 @@ One provider (`createOneUptimeProvider` in `index.ts`) is the engine's `oneuptim
 
 **Routing for monitoring.** `monitoringIds(ownerSetId)` answers the incident severity, alert severity and policy id of each level (Critical, Major, Minor) only when all of them were read completely, are distinct and match the wanted audience. Anything less is a warning for a service in shadow and an error for a live one (`oneuptime-monitoring-severities`, `oneuptime-monitoring-members`, `oneuptime-monitoring-policies`, `oneuptime-monitoring-disabled`). A severity list that can't be read counts as empty. A live service whose routing isn't verified after the policies were applied stops the apply ("Live monitoring routing could not be verified").
 
-**Frozen droplets.** Policies and invites are per owner set and per person, not per droplet, so a frozen service's owners are still invited and its owner set still gets its policies.
+**Frozen droplets and Workers.** Policies and invites are per owner set and per person, not per file, so a frozen service's owners are still invited and its owner set still gets its policies.
 
 ## Inputs from the files (F1.1)
 
@@ -33,6 +33,7 @@ One provider (`createOneUptimeProvider` in `index.ts`) is the engine's `oneuptim
 - **`DesiredDroplet` (`src/core/desired.ts`):**
   - `monitoring`: the service settings of an opted-in droplet. The droplet is a service's root when `monitoring.service` is its own name; only roots need owners here.
   - `ownerEmails`: `owners:` expanded (groups to their members, lowercase, deduplicated, sorted); `ownerSetId`: its id, hashed as SSH access sets are (`peopleSetId` in `src/core/naming.ts`), undefined without owners.
+- **`DesiredWorker`:** the same three fields for a Worker file with `monitoring:`. Each is a service of its own. `monitoredMembers` lists droplets and Workers together.
 
 ## Files
 

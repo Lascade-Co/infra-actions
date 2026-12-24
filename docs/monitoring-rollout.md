@@ -154,7 +154,7 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
 
 1. Create the two Cloudflare tokens in the Cloudflare dashboard and paste each straight into Infisical (`/monitoring`
    folder, `infra` project, `prod` environment). They are `MONITORING_WORKER_TOKEN` (Workers Scripts edit only) and `ANALYTICS_TOKEN`
-   (the analytics read token). Bootstrap refuses to start without both. The bootstrap never creates Cloudflare tokens.
+   (the analytics read token; see [Monitoring Cloudflare Workers](#monitoring-cloudflare-workers) for what a monitored Worker adds to it). Bootstrap refuses to start without both. The bootstrap never creates Cloudflare tokens.
 2. Run `node dist/cli.js monitoring-bootstrap <infra-dir> --dry-run`. It does every check that needs no created object
    and stops before the first write. Fix whatever it reports.
 3. Run it again without `--dry-run`. It writes every generated value to Infisical before it creates anything. Then it
@@ -525,6 +525,32 @@ or if it is new and untuned, add it with `mode: shadow`, and later go live like 
 3. Watch the service through a full healthy observation window. There is no older monitor to compare with or fall back
    on: to stop paging, put the service back in shadow (see "Rollback").
 4. Start the next service only once this one is healthy, with its own pull request.
+
+## Monitoring Cloudflare Workers
+
+A Worker's file opts in with `monitoring:` (see "Monitoring a Worker" in the [README](../README.md#monitoring-a-worker)).
+Do these before the first one.
+
+**Token.** The token behind `ANALYTICS_TOKEN` needs two more permissions. Add them in the Cloudflare dashboard:
+
+- **Account Analytics: Read**, for scheduled runs and crashes;
+- **Workers Scripts: Read**, for the schedules. It also allows reading the source code of every Worker in the account,
+  but no secret values.
+
+Adding permissions keeps the token's value, so nothing is redeployed. Without them the monitoring Worker withholds its
+heartbeat from the moment the first Worker service with a job or crash check is active, in shadow too, and OneUptime
+reports monitoring itself as broken.
+
+**Switch.** A Worker's service needs `MONITORING_AGENTS_ENABLED` to be `true`, like an agent change. With anything else
+nothing of it is deployed, and the plan has no row for it.
+
+**Read the first plan.** The pull request that adds the first monitored Worker can also list an existing service with
+agents as due ("the service's last committed Worker config differs from it"). That happens when an earlier change of
+only its hostnames never landed, and the apply deploys what its file says now. Read those rows before merging.
+
+**Rehearse.** `monitoring-worker/scripts/replay.ts` runs the Worker checks over a Worker's recorded Cloudflare data and
+lists what they would have sent, so that the expected pages are known before the Worker opts in. Its header comment says
+how to run it. The data holds real names: never commit it here, and delete it afterwards.
 
 ## If an agent rollout stops midway
 
