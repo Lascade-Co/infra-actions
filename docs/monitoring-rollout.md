@@ -709,11 +709,12 @@ do not move the infra repo's pin of the action back to an older one. Journal row
 while a retirement is under way, its write-ahead mark), and older versions refuse to read such a row: they hold every monitoring row and write nothing (other modules' applies,
 people and group Access changes included, still run). Fix forward with a newer pin instead.
 
-**A second reason, while a Worker service is published.** The monitoring Worker's config then carries `account`, which an
-older version of the tool refuses, so it can't read the serving Worker and holds all monitoring work. Anyone who must go
-back first removes every Worker's `monitoring:` and lets the retirements land; `account` goes with the last one. A version
-from before Worker health checks also can't load a profile that names `worker_crash`, `scheduled_job` or
-`schedule_removed`, so remove those profiles too. None of this lifts the first reason.
+**A second reason, once Workers are monitored.** A version from before Worker health checks can't load a Worker file with
+`monitoring:`, or a profile that names `worker_crash`, `scheduled_job` or `schedule_removed`: it then stops before any
+module runs, so no other change is applied either. And while a Worker service is published, the monitoring Worker's config
+carries `account`, which that version refuses: its Worker pass fails, and no monitoring change that needs the Worker goes
+through. Anyone who must go back first removes every Worker's `monitoring:` and those profiles, lets the retirements land
+(`account` goes with the last one), and only then moves the pin, in a later commit. None of this lifts the first reason.
 
 For an agent regression, revert the version pin so the previous reviewed release and its matching config return, and
 wait for a fresh heartbeat that reports the expected version and config hash. An old heartbeat proves nothing.
