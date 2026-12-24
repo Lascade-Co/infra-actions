@@ -112,9 +112,9 @@ describe("the applier-only work: trigger ops (U3)", () => {
     ["the Worker held the service", pass("deployed", [[shop, { state: "refused", reason: "held" }]]), [], ["skipped", "held: the Worker pass held this service"]],
     ["the generation was prepared, not activated", pass("deployed", [[shop, { state: "prepared" }]]), [],
       ["failed", "not live yet: the Worker prepared the new settings but did not switch to them. Run apply again"]],
-    ["another merge overtook the run", pass("refused", [[shop, { state: "activation-pending" }]], "stale-approval"), [shop],
-      ["failed", "stopped: another pull request was merged while this apply ran, so its plan is out of date. " +
-        "The apply of that merge does the rest: nothing to do unless that one fails too"]],
+    ["the commit left main during the run", pass("refused", [[shop, { state: "activation-pending" }]], "stale-approval"), [shop],
+      ["failed", "stopped: this apply's commit is no longer on infra's main, or main could not be read. " +
+        "Run apply again for the newest commit of main"]],
     ["an agent did not check in", pass("deployed", [[shop, { state: "prepared", waiting: { nodes: ["a.example.com", "b.example.com"] } }]]), [],
       ["failed", "not live yet: no fresh heartbeat from a.example.com, b.example.com, and the new settings need one. Check the agent there " +
         "(systemctl status infra-agent), then run apply again. The previous settings stay active until then"]],

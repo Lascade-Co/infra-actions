@@ -20,7 +20,7 @@ import { StateBranchError } from "../../src/monitoring/state-branch.js";
 import type { ActivationJournal, DeployResult, PendingActivation } from "../../src/monitoring/worker-deploy.js";
 import type { ServiceConfig } from "../../src/monitoring/worker-contract.js";
 import {
-  activationFence, APPLIER_HELD, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, recordRetirement, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
+  activationFence, APPLIER_HELD, approvedHead, createProductionInstallerDeps, createProductionMonitoringDeps, removalCleanup, recordRetirement, decodeCredentialKey, DUE, dueWork, HEARTBEAT_POLL_MS,
   MALFORMED_CREDENTIALS, mainProposal, releaseArch, MONITORING_ENV, PAGING_ENV, operatorHeartbeat, pagingInputs, productionRecheck, retiringServices, rolloutServices, sameChanges,
   NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
@@ -577,6 +577,38 @@ describe("production monitoring deps: the switch and missing inputs", () => {
     expect(held.unchanged).toBe(0);
     expect(held.ops.find((op) => op.kind === "agent-installation")).toMatchObject({ key: shop, action: "report", before: expected, after: expected });
     expect(held.ops.find((op) => op.kind === "monitoring-worker")).toMatchObject({ after: { nodes: [], held: [shop], steps: [] } });
+  });
+});
+
+describe("approvedHead: whether the commit this apply runs for is still approved", () => {
+  const [own, newer, newest] = ["a", "b", "c"].map((x) => x.repeat(40)) as [string, string, string];
+  function setup(status: string) {
+    const asked: string[] = [], state = { main: own, status };
+    const head = approvedHead({ repo: "example/infra", token: "synthetic-token", sha: own, fetch: async (url) => {
+      const path = new URL(url).pathname.replace("/repos/example/infra", "");
+      asked.push(path);
+      const body = path === "/git/ref/heads/main" ? { object: { sha: state.main } } : { status: state.status };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    } });
+    return { head, asked, state };
+  }
+
+  it("goes on when something else is merged during the run: that merge has its own apply, after this one", async () => {
+    const { head, asked, state } = setup("ahead");
+    expect(await head()).toBe(own);
+    state.main = newer;
+    expect(await head()).toBe(own);
+    expect(await head()).toBe(own);
+    // GitHub is asked once for each new head.
+    expect(asked.filter((p) => p.startsWith("/compare/"))).toEqual([`/compare/${own}...${newer}`]);
+    state.main = newest;
+    expect(await head()).toBe(own);
+  });
+
+  it.each(["diverged", "behind", "unknown"])("stops when main was rewritten without it (%s)", async (status) => {
+    const { head, state } = setup(status);
+    state.main = newer;
+    expect(await head()).toBe(newer);
   });
 });
 

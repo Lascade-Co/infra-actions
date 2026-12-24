@@ -146,9 +146,9 @@ const FORGOTTEN = RETAINED_MARKER_CLEARED;
 /** The transport's proof that units and files are gone and only recordings and state remain. */
 const retentionPending = (reply: RemoteStatus) => "retention" in reply && reply.retention === "pending-manual" &&
   !reply.ok && !reply.current && !reply.previous;
-/** A newer merge moved the approved commit while this run worked. Its own apply does what is left. */
-export const OVERTAKEN = "stopped: another pull request was merged while this apply ran, so its plan is out of date. " +
-  "The apply of that merge does the rest: nothing to do unless that one fails too";
+/** The approval is gone or can't be confirmed. A merge during the run doesn't do that (approvedHead). */
+export const OVERTAKEN = "stopped: this apply's commit is no longer on infra's main, or main could not be read. " +
+  "Run apply again for the newest commit of main";
 const activationPending = (state: string | undefined) => state === "activation-pending";
 
 class Stop extends Error {}

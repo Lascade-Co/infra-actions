@@ -628,7 +628,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       approved, heldServices: intent.heldServices, holdOut: retireHold, enrolled: session.observed })]
       .filter(([svc, r]) => !r.nodes.length && retireRows.has(svc) && !retireHeld.has(svc)));
 
-    const mainHead = infraMainHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch });
+    const mainHead = approvedHead({ repo: ctx.account.github.infra_repo, token: ghToken, fetch: ctx.fetch, sha: approvedSha });
     // The main pass's deployer journals through the fence, so the recheck can tell the activations its worker.activate
     // begins in this run from every other outstanding one. Removal passes use the journal itself.
     const fence = activationFence(session.journal);
@@ -1772,15 +1772,24 @@ export function operatorHeartbeat(o: {
   };
 }
 
-/** The current head of the infra repo's main (what .github/scripts/infra-main-head.sh checks). */
-export function infraMainHead(o: { repo: string; token: string; fetch: FetchFn }): () => Promise<string> {
+/**
+ * The commit this run applies, `sha`, while infra's main still holds it; else main's head. A merge during the run
+ * doesn't end the approval: its own apply waits for this one. Only a rewritten main does.
+ */
+export function approvedHead(o: { repo: string; token: string; fetch: FetchFn; sha: string }): () => Promise<string> {
   const gh = new ApiClient({ baseUrl: `${GITHUB_API}/repos/${o.repo}`, headers: githubHeaders(o.token),
     fetch: (url, init) => o.fetch(url, { ...init, signal: AbortSignal.timeout(20_000) }), allowWrites: false, name: "github" });
+  let confirmed = o.sha;
   return async () => {
     const ref = await gh.get<{ object?: { sha?: unknown } }>(`/git/ref/heads/${encodePath("main")}`);
-    const sha = ref.object?.sha;
-    if (typeof sha !== "string" || !SHA.test(sha)) throw new Error("the infra main head could not be read");
-    return sha;
+    const head = ref.object?.sha;
+    if (typeof head !== "string" || !SHA.test(head)) throw new Error("the infra main head could not be read");
+    if (head !== confirmed) {
+      const { status } = await gh.get<{ status?: unknown }>(`/compare/${o.sha}...${head}?per_page=1`);
+      if (status !== "ahead" && status !== "identical") return head;
+      confirmed = head;
+    }
+    return o.sha;
   };
 }
 
