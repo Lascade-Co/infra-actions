@@ -12,3 +12,5 @@ ui/src/generated/
 ui/.wrangler/
 # The monitoring Worker bundle (npm --prefix monitoring-worker run bundle), uploaded by apply.
 monitoring-worker/dist/
+# Recorded Worker data for the rehearsal (monitoring-worker/scripts/replay.ts), which holds real names.
+monitoring-worker/replay-data/
