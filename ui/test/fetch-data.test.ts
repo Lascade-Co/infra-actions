@@ -102,6 +102,13 @@ describe("buildData", () => {
     expect(f).not.toHaveBeenCalled();
   });
 
+  it("uses examples when only CF_PAGES_BRANCH says main", async () => {
+    const f = vi.fn();
+    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    expect(d.source).toBe("examples");
+    expect(f).not.toHaveBeenCalled();
+  });
+
   it("uses examples without token", async () => {
     const f = vi.fn();
     const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
