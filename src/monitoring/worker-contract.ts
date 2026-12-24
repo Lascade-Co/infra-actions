@@ -8,6 +8,15 @@ import { canonicalJson } from "./canonical-json.js";
 import type { AgentObservationV1, DiagnosticsSettings, MonitoringMode, Settings } from "./types.js";
 import { decodeWorkerBinding, MAX_WORKER_BINDINGS } from "./worker-bindings.js";
 
+/** The monitoring Worker's name in Cloudflare. Monitoring manages it, so it may have no Worker file (src/checks/workers.ts). */
+export const MONITORING_WORKER = "monitoring-worker";
+/** A monitored Worker's service name; every other service is a droplet, named by its domain. */
+export const workerService = (worker: string): string => `${worker}.worker.internal`;
+export function workerOf(service: string): string | undefined {
+  return /^([a-z0-9][a-z0-9-]{0,62})\.worker\.internal$/.exec(service)?.[1];
+}
+export const displayName = (service: string): string => workerOf(service) ?? service;
+
 export interface ApprovedHost {
   name: string;
   zoneTag: string;
@@ -35,7 +44,13 @@ export interface ServiceConfig {
 }
 type ServiceGeneration = Pick<ServiceConfig, "service" | "generation">;
 export type Tombstone = ServiceGeneration;
-export interface WorkerConfigV1 { v: 1; services: ServiceConfig[]; tombstones: Tombstone[] }
+export interface WorkerConfigV1 {
+  v: 1;
+  /** Cloudflare account id. Present only when a Worker service is published. */
+  account?: string;
+  services: ServiceConfig[];
+  tombstones: Tombstone[];
+}
 /** Secret binding, kept separate from WorkerConfigV1 and never returned in operator status. */
 export interface VerifierMaterial extends ServiceGeneration { node: string; sha256: string }
 export interface Deployment extends ServiceConfig { verifiers: Record<string, string> }
@@ -99,20 +114,24 @@ export function readyFeatures(diagnostics: DiagnosticsSettings, reported: string
 }
 
 const rule = { enabled: bool, severity }, minutes = integer(1, 1440), threshold = integer(1, 120);
-const settings = fields({
+export const settings = fields({
   checks: fields({}, {
     http_unavailable: fields({ ...rule, duration_minutes: minutes }),
     http_5xx: fields({ ...rule, window_minutes: minutes, min_ratio: (x) => x !== 0 && pct(1)(x), min_errors: integer(1, 1_000_000) }),
     brand_unreachable: fields(rule), http_4xx_spike: fields(rule), container_restart: fields(rule), memory_high: fields(rule),
     restart_loop: fields({ ...rule, restarts: threshold, window_minutes: minutes }), agent_silent: fields({ ...rule, minutes }),
     flapping: fields({ ...rule, failures: threshold, window_minutes: minutes }),
+    scheduled_job: fields(rule, { failures: integer(1, 10) }),
+    worker_crash: fields({ ...rule, window_minutes: integer(1, 60), min_ratio: (x) => x !== 0 && pct(1)(x), min_errors: integer(1, 1_000_000) }),
+    schedule_removed: fields(rule),
   }),
   diagnostics: fields({}, { host_metrics: bool, docker_events: bool, container_logs: bool, gunicorn_logs: bool,
     traces: fields({ enabled: bool, slow_request_seconds: (x) => x !== 0 && pct(3600)(x) }),
     local_recording: fields({ enabled: bool, max_mb: integer(1, 500) }) }),
   incident: fields({ recovery_minutes: minutes }),
 });
-const approved = fields({ name: domain, zoneTag: text(/^[a-f0-9]{32}$/, 32) }, {
+const cloudflareId = text(/^[a-f0-9]{32}$/, 32);
+export const approved = fields({ name: domain, zoneTag: cloudflareId }, {
   probeUserAgents: array(text(/^[ -~]+$/, 200), 8),
   failurePaths: array(text(/^\/(?:[a-zA-Z_][a-zA-Z0-9_-]*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)*\/?)?$/, 200), 20),
 });
@@ -124,7 +143,8 @@ export function validRouting(ids: unknown): ids is RoutingIds {
 const service = fields({ service: domain, generation, mode: oneOf("live", "shadow"), hosts: array(approved, 128),
   nodes: array(fields({ node: domain, settings, configHash: digest, workloads: array(workload, 128) }, { version }), 64),
 }, { environment: oneOf("prod", "staging", "internal"), routing: validRouting });
-const config = fields({ v: oneOf(1), services: array(service, 128), tombstones: array(fields({ service: domain, generation }), 64) });
+const config = fields({ v: oneOf(1), services: array(service, 128), tombstones: array(fields({ service: domain, generation }), 64) },
+  { account: cloudflareId });
 const verifiers = array(fields({ service: domain, node: domain, generation, sha256: digest }), 512);
 
 function check(valid: unknown): asserts valid {
@@ -155,6 +175,8 @@ export function trust(env: object) {
     check(root && new Set(s.nodes.map((n) => n.node)).size === s.nodes.length);
     check(new Set(s.hosts.map((h) => h.name)).size === s.hosts.length);
     check((s.mode === "live") === !!s.routing);
+    // A Worker has no droplet: it is its own only node, runs no agent, and is read through the account's API.
+    if (workerOf(s.service) !== undefined) check(data.account && s.nodes.length === 1 && !root.version);
     const scoped: Record<string, string> = {};
     for (const name of [...s.nodes.map((n) => n.node), ...s.hosts.map((h) => h.name)]) {
       check(!ownership.has(name) || ownership.get(name) === s.service);
@@ -180,7 +202,7 @@ export function trust(env: object) {
     names.add(t.service);
   }
   check(unused.size === 0 && names.size <= 64);
-  return { deployments, names, tombstones: data.tombstones };
+  return { deployments, names, tombstones: data.tombstones, account: data.account };
 }
 
 // Heartbeat values: the one rule set for the Worker's pipeline heartbeat (monitoring-worker/src/index.ts)

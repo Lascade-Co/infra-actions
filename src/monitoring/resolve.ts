@@ -3,11 +3,12 @@ import monitoringSchema from "../../schema/monitoring.schema.json" with { type: 
 import eventSchema from "../../schema/monitoring-event.schema.json" with { type: "json" };
 import type { Diagnostic, Level } from "../core/diagnostics.js";
 import type { DesiredState } from "../core/desired.js";
-import type { AccountConfig, DropletEntry, DropletFile, InfraConfig } from "../core/model.js";
+import type { AccountConfig, DropletEntry, DropletFile, InfraConfig, WorkerEntry } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
 import { validate, validateMonitoringSettings } from "../core/schema.js";
 import { parseWhoList } from "../core/values.js";
-import type { MonitoringMode, MonitoringOverrides, MonitoringProfile, Settings } from "./types.js";
+import type { MonitoringInput, MonitoringMode, MonitoringOverrides, MonitoringProfile, Settings } from "./types.js";
+import { MONITORING_WORKER, workerService } from "./worker-contract.js";
 
 export const INSTALLER_TOKEN = "infra-monitoring";
 
@@ -17,8 +18,8 @@ export function monitoringWorkerOrigin(account: AccountConfig): string | undefin
   return hostname === undefined ? undefined : `https://${hostname}`;
 }
 
-/** The monitoring Worker's name in Cloudflare. Monitoring manages it, so it may have no Worker file (src/checks/workers.ts). */
-export const MONITORING_WORKER = "monitoring-worker";
+// Declared in the wire contract, which the monitoring Worker imports too.
+export { MONITORING_WORKER };
 
 /**
  * The hostnames the Worker files claim: the operator tokens must never be sent to a name that another
@@ -41,7 +42,7 @@ export interface EffectiveNode {
   workloads: string[];
   /** The expanded service owner's peopleSetId, not a grant to the node. */
   ownerSetId: string;
-  /** The web root's own name and configured web.hostnames. Empty on workers. */
+  /** The web root's own name and configured web.hostnames; empty on a linked node. For a Cloudflare Worker, its file's hostnames. */
   hosts: string[];
 }
 
@@ -64,7 +65,44 @@ function merge(base: unknown, override: unknown): unknown {
   )]));
 }
 
-function settingsFor(config: InfraConfig, input: MonitoringOverrides, report: Report): Settings | undefined {
+const edgeChecks = ["http_unavailable", "http_5xx", "brand_unreachable", "http_4xx_spike"] as const;
+const restartChecks = ["container_restart", "restart_loop"] as const;
+const hostChecks = [...restartChecks, "memory_high", "agent_silent"] as const;
+const workerChecks = ["scheduled_job", "worker_crash", "schedule_removed"] as const;
+
+// A threshold or severity override also requests an inherited, enabled check.
+const overridden = (input: MonitoringOverrides, name: keyof Settings["checks"]) => Object.keys(input.checks?.[name] ?? {}).length > 0;
+
+type Merged = { checks: Partial<Record<string, { enabled?: boolean }>>; diagnostics: Record<string, boolean | { enabled?: boolean }> };
+
+/**
+ * Drop what only the other kind of service can run, so that one profile's extra checks do nothing on a droplet. Asking
+ * for such a check in the file itself is an error. It is looked at before the settings are validated: a half-written
+ * override would otherwise be told which keys it lacks. A Worker's profile may not bring what needs an agent either.
+ */
+function fitToKind(kind: "droplet" | "worker", { checks, diagnostics }: Merged, input: MonitoringOverrides, report: Report): boolean {
+  let fits = true;
+  const inherited: string[] = [];
+  for (const name of kind === "worker" ? hostChecks : workerChecks) {
+    const check = checks[name];
+    delete checks[name];
+    if (!check || check.enabled === false) continue;
+    if (overridden(input, name)) {
+      report("monitoring-worker-check", `monitoring.checks.${name}`, `${name} ${kind === "worker" ? "needs an agent on a droplet, and a Worker has none" : "is for Cloudflare Workers only"}: remove it from this file`);
+      fits = false;
+    } else inherited.push(name);
+  }
+  if (kind === "droplet") return fits;
+  for (const [name, source] of Object.entries(diagnostics)) {
+    if (typeof source === "object" ? source.enabled : source) inherited.push(name);
+    delete diagnostics[name];
+  }
+  if (!inherited.length) return fits;
+  report("monitoring-worker-profile", "monitoring.profile", `This profile needs an agent (${inherited.join(", ")}), which a Worker can't run. Use a profile made for Workers, or switch an agent check off in this file with { enabled: false }`);
+  return false;
+}
+
+function settingsFor(config: InfraConfig, kind: "droplet" | "worker", input: MonitoringOverrides, report: Report): Settings | undefined {
   let profile: MonitoringProfile | undefined;
   if (input.profile !== undefined) {
     const profiles = config.monitoringProfiles ?? {};
@@ -79,28 +117,26 @@ function settingsFor(config: InfraConfig, input: MonitoringOverrides, report: Re
     diagnostics: merge(profile?.diagnostics ?? {}, input.diagnostics),
     incident: merge(profile?.incident ?? {}, input.incident),
   };
+  if (!fitToKind(kind, settings as Merged, input, report)) return undefined;
   const issues = validateMonitoringSettings(settings);
   for (const issue of issues) report("monitoring-settings", `monitoring.${issue.path}`, issue.message);
   return issues.length ? undefined : settings as Settings;
 }
 
-const edgeChecks = ["http_unavailable", "http_5xx", "brand_unreachable", "http_4xx_spike"] as const;
-const restartChecks = ["container_restart", "restart_loop"] as const;
-const hostChecks = [...restartChecks, "memory_high", "agent_silent"] as const;
+/** Traffic checks need hostnames. `needs` says where this kind of file lists them. */
+function dropEdgeChecks({ checks }: Settings, input: MonitoringOverrides, needs: string, report: Report) {
+  for (const name of edgeChecks) {
+    if (overridden(input, name) && checks[name]?.enabled) report("monitoring-edge", `monitoring.checks.${name}`, `${name} needs ${needs}`);
+    delete checks[name];
+  }
+}
 
 /** An inherited input can become inactive on a particular node. Explicitly
  * requesting it without its prerequisite is an error, never broader discovery. */
 function applyDependencies(settings: Settings, input: MonitoringOverrides, web: boolean, report: Report): boolean {
   const { checks, diagnostics } = settings;
   const selected = !!input.workloads?.length;
-  // A threshold or severity override also requests an inherited, enabled check.
-  const overridden = (name: keyof Settings["checks"]) => Object.keys(input.checks?.[name] ?? {}).length > 0;
-  if (!web) {
-    for (const name of edgeChecks) {
-      if (overridden(name) && checks[name]?.enabled) report("monitoring-edge", `monitoring.checks.${name}`, `${name} needs web on the service root`);
-      delete checks[name];
-    }
-  }
+  if (!web) dropEdgeChecks(settings, input, "web on the service root", report);
 
   if (!selected) {
     const inactive: string[] = [];
@@ -125,7 +161,7 @@ function applyDependencies(settings: Settings, input: MonitoringOverrides, web: 
     for (const name of restartChecks) {
       const check = checks[name];
       if (!check?.enabled) continue;
-      const explicit = overridden(name) || (selected && input.diagnostics?.docker_events !== false);
+      const explicit = overridden(input, name) || (selected && input.diagnostics?.docker_events !== false);
       report("monitoring-dependency", `monitoring.checks.${name}`, `${name} is inactive: it requires docker_events and exact workloads`, explicit ? "error" : "warning");
       check.enabled = false;
     }
@@ -133,7 +169,7 @@ function applyDependencies(settings: Settings, input: MonitoringOverrides, web: 
   if (!diagnostics.host_metrics && checks.memory_high?.enabled) {
     if (!selected) {
       report("monitoring-dependency", "monitoring.checks.memory_high", "memory_high is inactive: it requires host_metrics or exact workloads",
-        overridden("memory_high") ? "error" : "warning");
+        overridden(input, "memory_high") ? "error" : "warning");
       checks.memory_high.enabled = false;
     } else {
       report("monitoring-host-memory", "monitoring.diagnostics.host_metrics", "Host memory evaluation is inactive; selected workload memory remains enabled", "info");
@@ -144,8 +180,7 @@ function applyDependencies(settings: Settings, input: MonitoringOverrides, web: 
 
 /** Match the actual audience, not group spellings. Never resolve a partial list
  * when a declared group is missing or a non-owner entry would be dropped. */
-function audience(account: AccountConfig, spec: DropletFile): string[] | undefined {
-  const owners = spec.owners ?? [];
+function audience(account: AccountConfig, owners: readonly string[]): string[] | undefined {
   const parsed = parseWhoList(owners);
   if (!parsed.length || parsed.length !== owners.length) return undefined;
   const emails = new Set<string>();
@@ -174,7 +209,44 @@ function agentVersion(config: InfraConfig, input: MonitoringOverrides, report: R
   return version;
 }
 
-export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, EffectiveNode>; diagnostics: Diagnostic[] } {
+const normalized = (monitoring: MonitoringInput): MonitoringOverrides => typeof monitoring === "string" ? { profile: monitoring } : monitoring;
+
+/** A Worker's file as a service of its own: a root with one node, no agent and nothing to link. */
+function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagnostics: Diagnostic[]): EffectiveNode | undefined {
+  const { name, owners: who, hostnames, monitoring } = file;
+  if (monitoring === undefined) return undefined;
+  let invalid = false;
+  const report: Report = (code, path, message, level = "error") => {
+    diagnostics.push({ level, code, file: source, path, message });
+    if (level === "error") invalid = true;
+  };
+  // As for a droplet: the loader's schema for in-memory callers too, without the parts that are normalized by now.
+  for (const issue of validate("worker", { name, owners: who, monitoring })) report("monitoring-input", issue.path, issue.message);
+  // Cloudflare takes a name such as "mail-", but the monitoring Worker would refuse its whole configuration over it.
+  const service = workerService(name);
+  if (!monitoringDomain.test(service)) report("monitoring-domain", "name", "Monitoring requires a Worker name that starts and ends with a letter or digit");
+  if (hostnames.length > maxHosts) report("monitoring-host-limit", "hostnames", `Monitoring permits at most ${maxHosts} hosts`);
+  else {
+    hostnames.forEach((host, i) => {
+      if (!monitoringDomain.test(host)) report("monitoring-domain", `hostnames[${i}]`, "Monitoring requires a canonical hostname with a final label starting with a letter");
+    });
+  }
+  if (invalid) return undefined;
+  const input = normalized(monitoring);
+  const settings = settingsFor(config, "worker", input, report);
+  if (!settings) return undefined;
+  const owners = audience(config.account, who);
+  if (!owners) report("monitoring-owners", "owners", "Monitoring requires a service owner set of known groups or internal email addresses");
+  if (!hostnames.length) dropEdgeChecks(settings, input, "hostnames in the Worker's file", report);
+  if (invalid || !owners) return undefined;
+  return { node: service, service, mode: input.mode ?? "live", settings, needsAgent: false, workloads: [], ownerSetId: peopleSetId(owners), hosts: [...hostnames] };
+}
+
+/**
+ * `workers` (by service name) stays apart from `nodes`: a node is a droplet, and agent-intent.ts holds any node that has
+ * no running one.
+ */
+export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, EffectiveNode>; workers: Map<string, EffectiveNode>; diagnostics: Diagnostic[] } {
   const nodes = new Map<string, EffectiveNode>();
   const diagnostics: Diagnostic[] = [];
   const roots = new Map<string, { spec: DropletFile; node: EffectiveNode; owners: string[] }>();
@@ -194,6 +266,8 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     // Explicit monitoring.service already uses the v1 domain schema. Legacy
     // droplet names (also the implicit service) and web targets do not.
     if (!monitoringDomain.test(name)) report("monitoring-domain", "name", "Monitoring requires a canonical node domain with a final label starting with a letter");
+    // Such a name is a Worker's service: the journal and the monitoring Worker would take one for the other.
+    else if (name.endsWith(workerService(""))) report("monitoring-domain", "name", "Names ending in .worker.internal are kept for monitored Cloudflare Workers");
     if (spec.web) {
       if (1 + spec.web.hostnames.length > maxHosts) {
         report("monitoring-host-limit", "web.hostnames", `Monitoring permits at most ${maxHosts} hosts including the service root`);
@@ -204,12 +278,12 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
       }
     }
     if (invalid) return;
-    const input = typeof monitoring === "string" ? { profile: monitoring } : monitoring;
-    const settings = settingsFor(config, input, report);
+    const input = normalized(monitoring);
+    const settings = settingsFor(config, "droplet", input, report);
     if (!settings) return;
     const mode = input.mode ?? "live";
     const workloads = [...(input.workloads ?? [])];
-    let owners = audience(config.account, spec);
+    let owners = audience(config.account, spec.owners ?? []);
     if (input.service !== undefined) {
       const root = roots.get(input.service);
       if (!root?.spec.web || spec.web || !spec.swarm || spec.swarm.cluster !== root.spec.swarm?.cluster || !spec.env || spec.env !== root.spec.env) {
@@ -259,5 +333,11 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     else resolve(entry);
   }
   for (const entry of links) resolve(entry);
-  return { nodes, diagnostics };
+
+  const workers = new Map<string, EffectiveNode>();
+  for (const entry of config.workers) {
+    const node = resolveWorker(config, entry, diagnostics);
+    if (node) workers.set(node.service, node);
+  }
+  return { nodes, workers, diagnostics };
 }

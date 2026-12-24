@@ -4,7 +4,7 @@
 // never deleted. Wire shapes live in ./api-people.ts.
 
 import { DNS_COMMENT_MARKER } from "../core/constants.js";
-import type { DesiredState } from "../core/desired.js";
+import { type DesiredState, monitoredMembers } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { ApiClient } from "../core/http.js";
 import type { ApplyResult, Json, ModulePlan, OpFailure, PlanOp, ResourceKind, RunContext } from "../core/plan.js";
@@ -215,21 +215,22 @@ interface SetWant {
   setId: string;
   severity?: Severity;
   owners: string[];
-  droplets: string[];
+  /** Labels of the droplets and Workers that page this set. */
+  services: string[];
 }
 
 /** One policy per managed key, even when multiple roots share an audience. */
 export function wantedSets(desired: DesiredState): Map<string, SetWant> {
   const out = new Map<string, SetWant>();
-  for (const d of desired.droplets) {
-    if (!isMonitored(d) || !d.ownerSetId) continue;
-    const setId = d.monitoring!.ownerSetId;
+  for (const m of monitoredMembers(desired)) {
+    if (!isMonitored(m) || !m.ownerSetId) continue;
+    const setId = m.monitoring.ownerSetId;
     const keys = policyKeys(setId);
     for (const severity of ["critical", "major", "minor"] as const) {
       const key = keys[severity];
       const s = out.get(key);
-      if (s) s.droplets.push(d.name);
-      else out.set(key, { setId, severity, owners: [...d.ownerEmails], droplets: [d.name] });
+      if (s) s.services.push(m.label);
+      else out.set(key, { setId, severity, owners: [...m.ownerEmails], services: [m.label] });
     }
   }
   return out;
@@ -281,7 +282,7 @@ function idsFor(after: PolicyView, users: ReadonlyMap<string, string>, current?:
 
 /**
  * Pure: one policy per managed key (Critical, Major and Minor of each owner set). Creates and updates
- * owned policies; reports owned policies no droplet needs, owned duplicates and owned policies
+ * owned policies; reports owned policies no monitored service needs, owned duplicates and owned policies
  * whose rules were renumbered by hand. Foreign policies never appear. Owners and admins who are
  * no project member yet are left out of the rules (warning); a later apply adds them. Nothing is
  * created or changed while some member's email can't be read (only reports).
@@ -333,13 +334,13 @@ export function planPolicies(desired: DesiredState, observed: PoliciesObserved, 
       diagnostics.push({
         level: "warning",
         code: "oneuptime-policy-user-missing",
-        message: `${email} is not in the OneUptime project yet: left out of on-call policy "${after.name}" (${set.droplets.join(", ")}) until they are invited; the next apply adds them`,
+        message: `${email} is not in the OneUptime project yet: left out of on-call policy "${after.name}" (${set.services.join(", ")}) until they are invited; the next apply adds them`,
       });
     }
     const base = { provider: MODULE, module: MODULE, kind: POLICY_KIND, key: setId } as const;
-    const droplets = set.droplets.join(", ");
+    const services = set.services.join(", ");
     if (!current) {
-      ops.push({ ...base, action: "create", before: null, after: viewJson(after), reason: `owner set of ${droplets} has no on-call policy`, ids: idsFor(after, users) });
+      ops.push({ ...base, action: "create", before: null, after: viewJson(after), reason: `owner set of ${services} has no on-call policy`, ids: idsFor(after, users) });
       continue;
     }
     if (!cleanRules(current.rules)) {
@@ -357,7 +358,7 @@ export function planPolicies(desired: DesiredState, observed: PoliciesObserved, 
       unchanged++;
       continue;
     }
-    ops.push({ ...base, action: "update", before: viewJson(before), after: viewJson(after), reason: `${diff.join(", ")} differ from the owner set of ${droplets}`, ids });
+    ops.push({ ...base, action: "update", before: viewJson(before), after: viewJson(after), reason: `${diff.join(", ")} differ from the owner set of ${services}`, ids });
   }
 
   for (const [setId, left] of bySet) {

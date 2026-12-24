@@ -1,4 +1,7 @@
+import { displayName, workerOf } from "../../src/monitoring/worker-contract.js";
+import { judgeCrashes, type CrashEvidence } from "./crashes.js";
 import { inspectEdge, rememberEdge } from "./edge.js";
+import { emptyRuns, judgeJobs, type JobEvidence, type RunsState, type ScheduleEvidence } from "./runs.js";
 import type { EdgeObservation, ObservationV1, SanitisedSummary, Settings, Severity } from "./types.js";
 
 export const MINUTE = 60_000;
@@ -9,14 +12,15 @@ const REPLAY_WINDOW = 5 * MINUTE;
 
 type Host = Extract<ObservationV1, { kind: "host" }>;
 type Heartbeat = Extract<ObservationV1, { kind: "heartbeat" }>;
+type Runs = Extract<ObservationV1, { kind: "runs" }>;
 export interface Symptom {
   key: string;
   check: keyof Settings["checks"];
-  source: "edge" | "host" | "heartbeat";
+  source: "edge" | "host" | "heartbeat" | "runs";
   active: boolean;
   severity: Severity;
   at: number;
-  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number };
+  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number } | JobEvidence | ScheduleEvidence | CrashEvidence;
   /** Retain the last known failure during an evidence gap, without paging on it. */
   uncertain?: boolean;
   /** Capacity prevented announcing this failure. Only a fresh verdict for this key can page or clear it. */
@@ -35,6 +39,8 @@ export interface Sources {
   hostTimes: Record<string, number>;
   losses: { task: string; at: number }[];
   seen: { node: string; id: string; at: number }[];
+  /** Only for a Worker's service. Absent on a server's, and in old state. */
+  runs?: RunsState;
 }
 
 export function emptySources(): Sources {
@@ -173,6 +179,25 @@ export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settin
   s.edge = { lastAt: through, recent: [...next.values()].filter((w) => w.at > through - length * MINUTE),
     baseline: baseline.filter((w) => w.at > through - WEEK - BASELINE * MINUTE) };
   return signals.map((signal) => ({ ...signal, source: "edge", check: edgeCheck(signal.key) }));
+}
+
+/** Judges a Worker's scheduled jobs and crashes. One that goes on is reported again on every call, so when a fence drops
+ * its signal, the next call brings it back. Only a removed schedule is reported once. */
+export function runsSignals(s: Sources & { siteRecoveredAt?: number }, input: Runs, settings: Settings,
+    active: Readonly<Record<string, Symptom>>, dismissed: Readonly<Record<string, Symptom>>): Symptom[] {
+  if (workerOf(input.service) === undefined) throw new Error("runs for a service that is not a Worker");
+  const worker = displayName(input.service);
+  // A removed schedule also ends a mute. Otherwise its job would still be muted when it is put back.
+  const jobs = judgeJobs(s.runs ?? emptyRuns(), input.at, input.payload, settings, worker,
+    [...new Set([...Object.keys(active), ...Object.keys(dismissed)])]);
+  s.runs = jobs.state;
+  // Crashes that a person closed still go on. Judged as new, one minute without a crash would end the mute and page again.
+  const ongoing = Object.hasOwn(active, "worker_crash") || Object.hasOwn(dismissed, "worker_crash");
+  // Crashes are known minutes after the site's answers. Those from before its last recovery belong to the outage that
+  // ended: raised now, they would page for it again.
+  const over = !ongoing && (input.payload.crashes?.end ?? Infinity) <= (s.siteRecoveredAt ?? -Infinity);
+  const crashes = judgeCrashes(input.at, input.payload, settings, worker, ongoing).filter((c) => !c.active || !over);
+  return [...jobs.signals, ...crashes];
 }
 
 function edgeCheck(key: string): Symptom["check"] {

@@ -29,6 +29,7 @@ import {
   PROVIDER_ORDER,
   reportTime,
   WORKER_GROUP,
+  opName,
 } from "./common.js";
 
 /** First line of every PR comment; the workflow finds and updates its own comment by it. */
@@ -128,7 +129,7 @@ export function opItem(op: PlanOp, opts: { action?: boolean; provider?: boolean;
     opts.action === false ? "" : op.heldAction ? `**would ${op.heldAction}**` : `**${op.action}**`,
     opts.provider ? PROVIDER_LABEL[op.provider] : "",
     op.kind,
-    code(op.key),
+    code(opName(op)),
   ]
     .filter(Boolean)
     .join(" ");
@@ -235,8 +236,8 @@ function warningsSections(doc: Doc, r: RunReport, opts: { except?: ReadonlySet<s
 // ---------- Monitoring (offline intent, not applied SSH operations) ----------
 
 function monitoringLine(d: MonitoringDelta): string {
-  const unknown = d.kind === "unknown";
-  if (unknown && !d.service) return `- ${code(d.node)} (base unknown): no monitoring in head; previous service and installer access unknown.`;
+  const unknown = d.kind === "unknown", name = code(d.label ?? d.node);
+  if (unknown && !d.service) return `- ${name} (base unknown): no monitoring in head; previous service and installer access unknown.`;
   const change = (before?: string, after?: string, showBoth = false) =>
     unknown || (before === after && !showBoth) ? after ?? "none" : `${before ?? "none"} → ${after ?? "none"}`;
   const parts: string[] = [];
@@ -255,7 +256,7 @@ function monitoringLine(d: MonitoringDelta): string {
     if (value) parts.push(code(`${path}: ${value.before ?? "none"} → ${value.after ?? "none"}`));
     else if (path === "hosts" || path === "workloads") parts.push(`${path} changed`);
   }
-  return `- ${code(d.node)} (${unknown ? "base unknown" : d.kind}): ${parts.join("; ")}`;
+  return `- ${name} (${unknown ? "base unknown" : d.kind}): ${parts.join("; ")}`;
 }
 
 function installerLabel(d: MonitoringDelta): string {
@@ -640,7 +641,7 @@ export function renderApplySummary(r: RunReport): string {
   if (stop) doc.always("", `**${stop.partial ? "Stopped part-way" : "Nothing was applied"}:** ${mdText(stop.reason)}.`);
   oneUptimeNote(doc, r);
 
-  const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}${f.op.worker ? ` (${WORKER_GROUP}${code(f.op.worker)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
+  const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(opName(f.op))}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}${f.op.worker ? ` (${WORKER_GROUP}${code(f.op.worker)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
   errorsSection(doc, r, failedItems);
   monitoringSection(doc, r);
   warningsSections(doc, r);

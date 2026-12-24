@@ -99,6 +99,9 @@ export interface ServiceStatus {
   lastProcessedMinute: number | null;
   cooldown: number;
   pipeline: Pipeline | null;
+  /** Of a Worker's service: up to when its run records have arrived, when its schedules were last read, and how many of
+   * them the parser can't read. Null for a server's. */
+  runs: { through: number | null; readAt: number | null; unreadable: number } | null;
   skippedReopens: number;
 }
 export const counters = () => ({ open: 0, page: 0, note: 0, resolve: 0, cancel: 0 });

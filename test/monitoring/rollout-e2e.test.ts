@@ -23,11 +23,13 @@ import {
 } from "../../src/monitoring/production.js";
 import { CLEAR_REFUSED } from "../../src/monitoring/clear-switch.js";
 import { createPropagation, PROPAGATION_POLL_MS, PROPAGATION_WAIT_MS } from "../../src/monitoring/worker-propagation.js";
-import { createMonitoringProvider, NOT_DUE, notConfigured, RESTORED, RETIRE_FAILED, WITHDRAW_FAILED } from "../../src/monitoring/index.js";
+import { freezeOps } from "../../src/engine.js";
+import { createMonitoringProvider, NOT_DUE, OPEN_INCIDENT, notConfigured, RESTORED, RETIRE_FAILED, WITHDRAW_FAILED } from "../../src/monitoring/index.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
 import { BOOTSTRAP_FILE } from "../../src/monitoring/bootstrap.js";
 import { RunResults, type PlanOp, type RunContext } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
+import type { RoutingIds } from "../../src/oneuptime/refs.js";
 import type { SshRemote, SshRemoteOptions } from "../../src/monitoring/remote.js";
 import type { StateBranch, StateTx } from "../../src/monitoring/state-branch.js";
 import { AGENT_GUARD_REASON, planAgents, RETIRE_CLOSING_OUT, type AgentAccess, type AgentIdentity, type AgentState } from "../../src/monitoring/plan.js";
@@ -37,7 +39,7 @@ import { REMOTE_SCRIPT } from "../../src/monitoring/remote-script.js";
 import { openRolloutJournal, type RolloutStorage } from "../../src/monitoring/rollout-journal.js";
 import { encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
 import { workerConfig, workerConfigJson, type ServiceConfig, type VerifierMaterial } from "../../src/monitoring/worker-config.js";
-import { trust } from "../../src/monitoring/worker-contract.js";
+import { trust, workerService } from "../../src/monitoring/worker-contract.js";
 import { createWorkerDeployer, declaredHostnames, rolloutInputs, type DeployDeps, type DeployResult, type ServingWorker } from "../../src/monitoring/worker-deploy.js";
 import { access, config, desiredOf, sha, shop, tokenId, workerName } from "./fake-transport.js";
 
@@ -1341,7 +1343,7 @@ describe("the production applier", () => {
   const empty = { v: 1 as const, services: [], tombstones: [] };
 
   /** Every network edge of one Worker, Monitoring state, Cloudflare Access, the SSH hosts and GitHub, in memory. */
-  async function harness(c: Client, { own = [] as readonly string[] } = {}) {
+  async function harness(c: Client, { own = [] as readonly string[], routes = new Map<string, RoutingIds>() } = {}) {
     let now = start, main = sha;
     const names = [shop, W1];
     /** The service each node beats for: shop's, or (own) its own. */
@@ -1361,7 +1363,9 @@ describe("the production applier", () => {
       failRevoke: false as boolean | string, unreadable: "", revokeClosingOut: 0,
       // lag: after each promotion the previous version still answers this many operator requests. dieAt: the runner is
       // cancelled as it sends this command.
-      lag: 0, dieAt: "" };
+      lag: 0, dieAt: "",
+      // This service's live writer has an open incident: its status says so and it refuses every activation.
+      openIncident: "" };
     /** Operator requests the previous version still answers, and the services it knows. */
     let lagging = 0, known = new Set<string>();
     const slept: number[] = [];
@@ -1482,6 +1486,10 @@ describe("the production applier", () => {
           events.push("worker revoke (closing out)");
           return new Response(JSON.stringify({ ok: false, reason: "closing-out" }), { status: 409, headers: { "content-type": "application/json" } });
         }
+        if (action === "activate" && control.openIncident === target) {
+          events.push("worker activate (open incident)");
+          return new Response(JSON.stringify({ ok: false }), { status: 409, headers: { "content-type": "application/json" } });
+        }
         if (action === "activate" && control.dropActivate) {
           events.push("worker activate (lost)");
           throw new Error("simulated cancellation in flight");
@@ -1493,7 +1501,9 @@ describe("the production applier", () => {
         }
         events.push(`worker ${action}`);
       }
-      return c.mf.dispatchFetch(url, init);
+      const reply = await c.mf.dispatchFetch(url, init);
+      if (command || !control.openIncident || new URL(url).searchParams.get("service") !== control.openIncident) return reply;
+      return Response.json({ ...await reply.json() as object, openIncident: true });
     };
     /** One apply run: the engine's context for the approved head and base, the deps, and applier(). */
     async function run(approvedSha: string, infra: InfraConfig, base: InfraConfig, ops?: readonly PlanOp[], runEnv = env(),
@@ -1502,7 +1512,7 @@ describe("the production applier", () => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
       const results = new RunResults();
-      results.publishOneUptime(new Map());
+      results.publishOneUptime(routes);
       results.publishCloudflare(zones);
       // A wait is time passing: every agent still running beats once.
       const sleep = async (ms: number) => { for (const node of running.keys()) { const { status } = await beat(node); if (ms !== PROPAGATION_POLL_MS) expect(status).toBe(200); } };
@@ -1541,7 +1551,7 @@ describe("the production applier", () => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
       const results = new RunResults();
-      results.publishOneUptime(new Map());
+      results.publishOneUptime(routes);
       results.publishCloudflare(zones);
       const sleep = async (ms: number) => {
         slept.push(ms);
@@ -2741,6 +2751,399 @@ describe("the production applier", () => {
           expect(h.unexpected).toEqual([]);
         });
       });
+    });
+
+    describe("a Cloudflare Worker's service", () => {
+      const mail = "mail-engine", MAIL = workerService(mail), other = "report-jobs", OTHER = workerService(other);
+      const major = { enabled: true, severity: "major" } as const;
+      /** `infra` with one Worker file per name, each live on the jobs profile. */
+      const withWorkers = (infra: InfraConfig, workers: Record<string, Partial<InfraConfig["workers"][number]["file"]>> = { [mail]: {} }) => {
+        infra.monitoringProfiles["jobs"] = { name: "jobs", checks: { scheduled_job: major, schedule_removed: major,
+          worker_crash: { ...major, window_minutes: 15, min_ratio: 0.05, min_errors: 3 } }, diagnostics: {}, incident: { recovery_minutes: 30 } };
+        infra.workers = Object.entries(workers).map(([name, over]) => ({ source: `workers/${name}.yaml`,
+          file: { name, owners: ["admins"], hostnames: [], access: [], frozen: false, monitoring: "jobs", ...over } }));
+        return infra;
+      };
+      const none = () => head([shop, W1]);
+      const jobs = (workers?: Parameters<typeof withWorkers>[1]) => withWorkers(none(), workers);
+      const changed = { monitoring: { profile: "jobs", checks: { scheduled_job: { failures: 3 } } } };
+      const ids = (n: number) => ({ severityId: `severity-${n}`, alertSeverityId: `alert-${n}`, policyId: `policy-${n}` });
+      const team = { owners: ["shop-team"] };
+      const setOf = (infra: InfraConfig) => resolveMonitoring(infra).workers.get(MAIL)!.ownerSetId;
+      const routes = new Map([[setOf(jobs()), { critical: ids(1), major: ids(2), minor: ids(3) }],
+        [setOf(jobs({ [mail]: team })), { critical: ids(4), major: ids(5), minor: ids(6) }]]);
+      const accountId = jobs().account.cloudflare.account_id;
+      const deployed = ["worker upload", "worker promote", "worker prepare", "worker activate"];
+      const workerEvents = (h: Awaited<ReturnType<typeof harness>>) => h.events.filter((e) => e.startsWith("worker"));
+      const rows = (ops: readonly PlanOp[]) => ops.filter((op) => op.kind === "monitoring-worker").map((op) => [op.key, op.action, op.reason]);
+      // A live service activates only where the Worker can page, so this Worker has its (fake) provider.
+      const live = (run: (h: Awaited<ReturnType<typeof harness>>, c: Client) => Promise<void>, own: readonly string[] = []) =>
+        runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: false }, async (c) => {
+          const h = await harness(c, { own: [...own, MAIL, OTHER], routes });
+          await run(h, c);
+          expect(h.unexpected).toEqual([]);
+        });
+      const add = async (h: Awaited<ReturnType<typeof harness>>, infra = jobs()) => {
+        expect((await h.planApply(sha, infra, none())).result!.failed).toEqual([]);
+        h.events.length = 0;
+      };
+
+      it("a Worker file with monitoring: planned, prepared, activated and journaled in one apply", () => live(async (h, c) => {
+        const check = await h.planApply(sha, jobs(), none(), { mode: "check" });
+        expect(triggers(check.plan.ops)).toEqual([["monitoring-worker", MAIL, "update", DUE.worker]]);
+        expect(h.events).toEqual([]);
+        const r = await h.planApply(sha, jobs(), none());
+        expect(r.ready).toEqual(check.ready);
+        expect(r.ready[0]!.worker).toBe(mail);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual([MAIL]);
+        expect(h.events.filter((e) => !e.startsWith("commit"))).toEqual(deployed);
+        expect(h.serving().config).toMatchObject({ account: accountId, services: [{ service: MAIL, mode: "live", hosts: [], nodes: [{ node: MAIL }] }] });
+        expect(await c.status(MAIL)).toMatchObject({ generation: 1, candidate: null, installed: true });
+        const j = (await journalOf(h, MAIL))!;
+        expect(j).toMatchObject({ agents: {}, committed: { generation: 1 } });
+        expect(j.pending).toBeUndefined();
+      }));
+
+      it("the same checkout again: nothing due", () => live(async (h) => {
+        await add(h);
+        for (const mode of ["check", "apply"] as const) {
+          const again = await h.planApply(sha2, jobs(), jobs(), { mode });
+          expect(again.plan.ops).toEqual([]);
+          expect(again.result).toBeUndefined();
+        }
+        expect(h.events).toEqual([]);
+      }));
+
+      it("changed settings activate a new generation", () => live(async (h, c) => {
+        await add(h);
+        const r = await h.planApply(sha2, jobs({ [mail]: changed }), jobs());
+        expect(triggers(r.plan.ops)).toEqual([["monitoring-worker", MAIL, "update", DUE.worker]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(workerEvents(h)).toEqual(deployed);
+        expect(await c.status(MAIL)).toMatchObject({ generation: 2, candidate: null });
+        expect(await journalOf(h, MAIL)).toMatchObject({ committed: { generation: 2 } });
+        expect(h.serving().config.account).toBe(accountId);
+      }));
+
+      /** The Worker's live writer first answers closing-out, as it does while it closes an open incident. */
+      const retires = (gone: () => InfraConfig) => live(async (h, c) => {
+        await add(h);
+        const { highWater } = await c.status(MAIL);
+        h.control.clock = true;
+        h.control.revokeClosingOut = 2;
+        const r = await h.planApply(sha2, gone(), jobs());
+        expect(triggers(r.plan.ops)).toEqual([["monitoring-worker", MAIL, "update", DUE.retire]]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => op.key)).toEqual([MAIL]);
+        expect(workerEvents(h)).toEqual(["worker upload", "worker promote", "worker revoke (closing out)", "worker revoke (closing out)",
+          "worker revoke", "worker upload", "worker promote"]);
+        // No Worker service left: the account goes with the last one.
+        expect(h.serving().config).toEqual({ v: 1, services: [], tombstones: [{ service: MAIL, generation: highWater + 1 }] });
+        expect(await c.status(MAIL)).toMatchObject({ generation: null, candidate: null });
+        expect((await journalOf(h, MAIL))!.committed).toBeUndefined();
+        expect((await h.planApply(sha2, gone(), gone())).plan.ops).toEqual([]);
+      });
+      it("removing the block closes the open incident, then retires the service", () => retires(() => jobs({ [mail]: { monitoring: undefined } })));
+      it("removing the whole file does the same", () => retires(none));
+
+      it("a frozen Worker's service is held and says so, while other services go ahead", () => live(async (h, c) => {
+        const both = (mine: Partial<InfraConfig["workers"][number]["file"]>, theirs: typeof mine = {}) => jobs({ [mail]: mine, [other]: theirs });
+        // Never deployed yet, and frozen: held as its first deployment.
+        const cause = `${mail} is held (the Worker is frozen)`;
+        const first = await h.planApply(sha, both({ frozen: true }), none());
+        expect(rows(first.plan.ops)).toEqual([[OTHER, "update", DUE.worker], [MAIL, "report", DUE.changeHeld(cause, DUE.worker)]]);
+        expect(first.result!.applied.map((op) => op.key)).toEqual([OTHER]);
+        expect(h.serving().config.services.map((x) => x.service)).toEqual([OTHER]);
+        // Unfrozen it deploys; frozen again, a change to it waits while the other's goes ahead.
+        expect((await h.planApply(sha2, both({}), both({ frozen: true }))).result!.applied.map((op) => [op.key, op.reason])).toEqual([[MAIL, DUE.first]]);
+        const sha3 = "f".repeat(40);
+        const change = await h.planApply(sha3, both({ ...changed, frozen: true }, changed), both({}));
+        expect(rows(change.plan.ops)).toEqual([[OTHER, "update", DUE.worker], [MAIL, "report", DUE.changeHeld(cause, DUE.worker)]]);
+        expect(change.result!.failed).toEqual([]);
+        expect(await c.status(OTHER)).toMatchObject({ generation: 2 });
+        expect(await c.status(MAIL)).toMatchObject({ generation: 1, candidate: null });
+        // So does a retirement: the block goes while the file is frozen, or the frozen file goes.
+        for (const gone of [both({ monitoring: undefined, frozen: true }, changed), jobs({ [other]: changed })]) {
+          const r = await h.planApply(sha3, gone, both({ frozen: true }, changed));
+          expect(rows(r.plan.ops)).toEqual([[MAIL, "report", DUE.retireHeld(cause)]]);
+          expect(r.result).toBeUndefined();
+        }
+        // The applier's own check, had such an op been planned some other way.
+        h.events.length = 0;
+        const op: PlanOp = { provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: MAIL, action: "update", before: null, after: null, reason: DUE.retire };
+        const { built } = await h.run(sha3, jobs({ [other]: changed }), both({ frozen: true }, changed), [op]);
+        expect(built.triggers!.held.get(`monitoring-worker:${MAIL}`)).toBe(`held: its service is held at apply time (${mail}: the Worker is frozen)`);
+        // The pass only releases the other service's rollback slot: nothing is sent to either.
+        expect(workerEvents(h)).toEqual(["worker upload", "worker promote"]);
+        expect(h.serving().config.services.map((x) => [x.service, x.generation])).toEqual([[MAIL, 1], [OTHER, 2]]);
+        expect(await c.status(MAIL)).toMatchObject({ generation: 1 });
+        // Unfrozen by a commit that changes nothing else, the held change goes live.
+        const freed = await h.planApply(sha3, both(changed, changed), both({ ...changed, frozen: true }, changed));
+        expect(freed.result!.applied.map((x) => [x.key, x.reason])).toEqual([[MAIL, DUE.differs]]);
+        expect(await c.status(MAIL)).toMatchObject({ generation: 2, candidate: null });
+      }));
+
+      it("a Worker service and an agent service change in one apply, and neither holds the other", () => live(async (h, c) => {
+        const own = { own: [W1] };
+        const r = await h.planApply(sha, withWorkers(head([shop], own)), none());
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => [op.kind, op.key])).toEqual([["agent-installation", W1], ["monitoring-worker", MAIL]]);
+        for (const service of [MAIL, W1]) expect(await c.status(service)).toMatchObject({ generation: 1, candidate: null });
+        // The agent's change fails on its node; the Worker's lands.
+        const longer = head([shop], own);
+        const w1 = longer.droplets.find((d) => d.file.name === W1)!.file;
+        w1.monitoring = { ...w1.monitoring as object, incident: { recovery_minutes: 45 } } as typeof w1.monitoring;
+        h.control.failInstallOf = W1;
+        const half = await h.planApply(sha2, withWorkers(longer, { [mail]: changed }), withWorkers(head([shop], own)));
+        expect(half.result!.failed.map((f) => f.op.key)).toEqual([W1]);
+        expect(half.result!.applied.map((op) => op.key)).toEqual([MAIL]);
+        expect(await c.status(MAIL)).toMatchObject({ generation: 2, candidate: null });
+        expect(await c.status(W1)).toMatchObject({ generation: 1 });
+      }, [W1]));
+
+      it("keeps the account while a node of another service is removed, a pass that names only that service", () => live(async (h, c) => {
+        expect((await h.planApply(sha, withWorkers(head()), none())).result!.failed).toEqual([]);
+        const r = await h.planApply(sha2, withWorkers(head([W1])), withWorkers(head()));
+        expect(r.result!.failed).toEqual([]);
+        expect(r.result!.applied.map((op) => [op.key, op.action])).toEqual([[W1, "delete"]]);
+        expect(h.serving().config).toMatchObject({ account: accountId });
+        expect(h.serving().config.services.filter((x) => x.service === MAIL)).toHaveLength(1);
+        expect(await c.status(MAIL)).toMatchObject({ generation: 1, installed: true });
+      }));
+
+      it("retires one of two Workers and keeps the account for the other", () => live(async (h, c) => {
+        await add(h, jobs({ [mail]: {}, [other]: {} }));
+        const r = await h.planApply(sha2, jobs({ [other]: {} }), jobs({ [mail]: {}, [other]: {} }));
+        expect(r.result!.failed).toEqual([]);
+        expect(h.serving().config).toMatchObject({ account: accountId, services: [{ service: OTHER }], tombstones: [{ service: MAIL }] });
+        expect(await c.status(OTHER)).toMatchObject({ generation: 1, installed: true });
+      }));
+
+      /** Who the slot the Worker serves for mail-engine pages. */
+      const paged = async (h: Awaited<ReturnType<typeof harness>>, c: Client) => {
+        const { generation: g } = await c.status(MAIL);
+        return h.serving().config.services.find((x) => x.service === MAIL && x.generation === g)!.routing!.major.policyId;
+      };
+
+      it("owners changed while frozen: once only unfrozen, the new owners are paged", () => live(async (h, c) => {
+        await add(h);
+        const held = await h.planApply(sha2, jobs({ [mail]: { ...team, frozen: true } }), jobs());
+        expect(held.ready).toEqual([]);
+        expect(await paged(h, c)).toBe("policy-2");
+        const freed = await h.planApply(sha2, jobs({ [mail]: team }), jobs({ [mail]: { ...team, frozen: true } }));
+        expect(triggers(freed.plan.ops)).toEqual([["monitoring-worker", MAIL, "update", DUE.differs]]);
+        expect(freed.result!.failed).toEqual([]);
+        expect(await paged(h, c)).toBe("policy-5");
+        expect((await h.planApply(sha2, jobs({ [mail]: team }), jobs({ [mail]: team }))).plan.ops).toEqual([]);
+      }));
+
+      it("owners changed during an open incident: refused, then the next unrelated commit pages the new owners", () => live(async (h, c) => {
+        await add(h);
+        h.control.openIncident = MAIL;
+        const refused = await h.planApply(sha2, jobs({ [mail]: team }), jobs());
+        expect(refused.result!.failed.map((f) => [f.op.key, f.error])).toEqual([[MAIL, OPEN_INCIDENT]]);
+        expect(await paged(h, c)).toBe("policy-2");
+        h.control.openIncident = "";
+        const next = await h.planApply("f".repeat(40), jobs({ [mail]: team, [other]: {} }), jobs({ [mail]: team }));
+        expect(next.result!.failed).toEqual([]);
+        expect(next.result!.applied.map((op) => [op.key, op.reason])).toEqual([[MAIL, DUE.differs], [OTHER, DUE.worker]]);
+        expect(await paged(h, c)).toBe("policy-5");
+      }));
+
+      it("a frozen Worker's activation an earlier run left pending is shown, not resumed", () => live(async (h) => {
+        h.control.dropActivate = true;
+        await h.planApply(sha, jobs(), none());
+        h.control.dropActivate = false;
+        expect((await journalOf(h, MAIL))!.pending).toBeDefined();
+        const r = await h.planApply(sha2, jobs({ [mail]: { frozen: true } }), jobs(), { mode: "check" });
+        expect(triggers(r.plan.ops)).toEqual([["monitoring-worker", MAIL, "update", DUE.pending(1)]]);
+        // As the engine runs every plan through it, before anything is applied.
+        expect(rows(freezeOps(r.plan, new Set(), new Set([mail])).ops)).toEqual([[MAIL, "report", `frozen Worker, would update: ${DUE.pending(1)}`]]);
+      }));
+
+      describe("a hostname that moves between services", () => {
+        const brand = "brand.example.com", second = "www.example.com";
+        const hosting = (infra: InfraConfig, ...hostnames: string[]) => {
+          infra.droplets.find((d) => d.file.name === shop)!.file.web!.hostnames = hostnames;
+          return infra;
+        };
+        /** Each service's hostnames in the slot the Worker serves. */
+        const served = async (h: Awaited<ReturnType<typeof harness>>, c: Client) => {
+          const out: Record<string, string[]> = {};
+          for (const service of new Set(h.serving().config.services.map((x) => x.service))) {
+            const { generation: g } = await c.status(service);
+            const slot = h.serving().config.services.find((x) => x.service === service && x.generation === g);
+            if (slot) out[service] = slot.hosts.map((x) => x.name);
+          }
+          return out;
+        };
+        const waits = (host: string, owner: string) => `held: ${host} is still published for ${owner}; deployed by the next apply`;
+        const outcome = (r: Awaited<ReturnType<Awaited<ReturnType<typeof harness>>["planApply"]>>) => ({
+          applied: r.result?.applied.map((op) => op.key) ?? [], failed: r.result?.failed.map((f) => [f.op.key, f.error]) ?? [],
+          skipped: r.result?.skipped.filter((x) => x.op.action !== "report").map((x) => [x.op.key, x.reason]) ?? [] });
+        const settled = async (h: Awaited<ReturnType<typeof harness>>, infra: InfraConfig) =>
+          expect((await h.planApply(sha2, infra, infra)).ready).toEqual([]);
+
+        it("from a droplet to a Worker: the Worker waits one apply, the droplet and an unrelated service don't", () => live(async (h, c) => {
+          const before = withWorkers(hosting(edgeOnly(), brand), { [mail]: {}, [other]: {} });
+          await add(h, before);
+          const after = withWorkers(hosting(edgeOnly()), { [mail]: { hostnames: [brand] }, [other]: changed });
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [OTHER, shop], failed: [], skipped: [[MAIL, waits(brand, shop)]] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [], [OTHER]: [], [shop]: [shop] });
+          const next = await h.planApply(sha2, after, after);
+          expect(rows(next.ready)).toEqual([[MAIL, "update", DUE.differs]]);
+          expect(outcome(next)).toEqual({ applied: [MAIL], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [brand], [OTHER]: [], [shop]: [shop] });
+          await settled(h, after);
+        }));
+
+        it("from a Worker to a droplet without an agent", () => live(async (h, c) => {
+          const before = withWorkers(hosting(edgeOnly()), { [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          const after = withWorkers(hosting(edgeOnly(), brand), { [mail]: {} });
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [MAIL], failed: [], skipped: [[shop, waits(brand, mail)]] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [], [shop]: [shop] });
+          expect(outcome(await h.planApply(sha2, after, after))).toEqual({ applied: [shop], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [], [shop]: [shop, brand] });
+          await settled(h, after);
+        }));
+
+        it.each([["still monitored", { [mail]: {} }], ["gone", {}]])("from a Worker (%s) to a droplet with an agent, whose agents don't change", (_, kept) => live(async (h, c) => {
+          const before = withWorkers(hosting(head()), { [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          const after = withWorkers(hosting(head(), brand), kept);
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [MAIL], failed: [], skipped: [[shop, waits(brand, mail)]] });
+          const next = await h.planApply(sha2, after, after);
+          expect(rows(next.ready)).toEqual([[shop, "update", DUE.differs]]);
+          expect(outcome(next)).toEqual({ applied: [shop], failed: [], skipped: [] });
+          expect((await served(h, c))[shop]).toEqual([shop, brand]);
+          await settled(h, after);
+        }));
+
+        it("a new agent service on a Worker's hostname: its installs wait with it", () => live(async (h, c) => {
+          const before = jobs({ [mail]: { hostnames: [shop] } });
+          await add(h, before);
+          const after = withWorkers(head());
+          const first = outcome(await h.planApply(sha2, after, before));
+          expect(first).toEqual({ applied: [MAIL], failed: [], skipped: [[shop, waits(shop, mail)], [W1, waits(shop, mail)]] });
+          expect(h.events.some((e) => e.startsWith("ssh"))).toBe(false);
+          expect(outcome(await h.planApply(sha2, after, after))).toEqual({ applied: [shop, W1], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [], [shop]: [shop] });
+          await settled(h, after);
+        }));
+
+        it("a Worker replaces an agent service on its hostname: the service retires first", () => live(async (h, c) => {
+          const before = head();
+          await add(h, before);
+          const after = jobs({ [mail]: { hostnames: [shop] } });
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [shop, W1], failed: [], skipped: [[MAIL, waits(shop, shop)]] });
+          expect(await served(h, c)).toEqual({});
+          const next = await h.planApply(sha2, after, after);
+          // The agents' removal retired shop; recording that in its journal is the next apply's, as for any such service.
+          expect(rows(next.ready)).toEqual([[MAIL, "update", DUE.first], [shop, "update", DUE.retire]]);
+          expect(outcome(next)).toEqual({ applied: [MAIL, shop], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [shop] });
+          await settled(h, after);
+        }));
+
+        /** The journal as a run wrote it before the content was recorded. */
+        const older = async (h: Awaited<ReturnType<typeof harness>>, over: object = {}) => {
+          const path = `rollout/${shop}.json`, j = JSON.parse(h.state.files.get(path)!);
+          expect(j.committed.content).toMatch(/^[a-f0-9]{64}$/);
+          const { content, ...rest } = j.committed;
+          h.state.files.set(path, JSON.stringify({ ...j, committed: { ...rest, ...over } }));
+          return content as string;
+        };
+
+        it.each([["without", edgeOnly], ["with", head]] as const)("a claim over a journal that never recorded the content (a droplet %s an agent) still goes live", (_, build) => live(async (h, c) => {
+          const before = withWorkers(hosting(build()), { [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          const content = await older(h);
+          const after = withWorkers(hosting(build(), brand), { [mail]: {} });
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [MAIL], failed: [], skipped: [[shop, waits(brand, mail)]] });
+          expect(await journalOf(h)).toMatchObject({ committed: { generation: 1, content } });
+          const next = await h.planApply(sha2, after, after);
+          expect(rows(next.ready)).toEqual([[shop, "update", DUE.differs]]);
+          expect(outcome(next)).toEqual({ applied: [shop], failed: [], skipped: [] });
+          expect((await served(h, c))[shop]).toEqual([shop, brand]);
+          await settled(h, after);
+        }));
+
+        it("records no content for a slot the journal didn't commit: the row says the service needs a change of its own", () => live(async (h) => {
+          const before = withWorkers(hosting(edgeOnly()), { [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          await older(h, { hash: "0".repeat(64) });
+          const r = outcome(await h.planApply(sha2, withWorkers(hosting(edgeOnly(), brand), { [mail]: {} }), before));
+          expect(r).toEqual({ applied: [MAIL], failed: [], skipped: [[shop,
+            `held: ${brand} is still published for ${mail}; the journal doesn't show what ${shop} runs now, so no later apply finds this by itself: change something else in its monitoring after this apply`]] });
+          expect((await journalOf(h))!.committed).not.toHaveProperty("content");
+        }));
+
+        it("touches no journal but that of a service that waited", () => live(async (h) => {
+          const before = withWorkers(hosting(edgeOnly()), { [mail]: { hostnames: [brand] }, [other]: {} });
+          await add(h, before);
+          await older(h);
+          const after = withWorkers(hosting(edgeOnly()), { [mail]: {}, [other]: { hostnames: [brand] } });
+          expect(outcome(await h.planApply(sha2, after, before)).skipped).toEqual([[OTHER, waits(brand, mail)]]);
+          expect((await journalOf(h))!.committed).not.toHaveProperty("content");
+        }));
+
+        it("a Worker renamed before its first deployment was activated: the row says to deploy the old name once without the hostname", () => live(async (h, c) => {
+          h.control.dieAt = "prepare";
+          await h.planApply(sha, jobs({ [mail]: { hostnames: [brand] } }), none());
+          h.control.dieAt = "";
+          h.control.dead = false;
+          const after = jobs({ [other]: { hostnames: [brand] } });
+          const reason = `held: ${brand} is still published for ${mail}, which was never activated, so nothing retires it: deploy ${mail} once without ${brand} first`;
+          for (const base of [jobs({ [mail]: { hostnames: [brand] } }), after]) {
+            expect(outcome(await h.planApply(sha2, after, base))).toEqual({ applied: [], failed: [], skipped: [[OTHER, reason]] });
+          }
+          // Deployed without the name, it lets go of it.
+          const deploy = jobs({ [mail]: {}, [other]: { hostnames: [brand] } });
+          expect(outcome(await h.planApply(sha2, deploy, after))).toEqual({ applied: [MAIL], failed: [], skipped: [[OTHER, waits(brand, mail)]] });
+          expect(outcome(await h.planApply(sha2, deploy, deploy))).toEqual({ applied: [OTHER], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [], [OTHER]: [brand] });
+        }));
+
+        it("a renamed Worker: the old name retires, then the new one deploys", () => live(async (h, c) => {
+          const before = jobs({ [mail]: { hostnames: [brand] } });
+          await add(h, before);
+          const after = jobs({ [other]: { hostnames: [brand] } });
+          expect(outcome(await h.planApply(sha2, after, before))).toEqual({ applied: [MAIL], failed: [], skipped: [[OTHER, waits(brand, mail)]] });
+          expect(outcome(await h.planApply(sha2, after, after))).toEqual({ applied: [OTHER], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [OTHER]: [brand] });
+          await settled(h, after);
+        }));
+
+        it("a swap waits, says so on both rows and holds nothing else; a commit that lets go of one name settles it", () => live(async (h, c) => {
+          const both = (mine: string[], theirs: string[], infra = none()) => withWorkers(infra, { [mail]: { hostnames: mine }, [other]: { hostnames: theirs } });
+          await add(h, both([brand], [second]));
+          const swapped = both([second], [brand], edgeOnly());
+          const stuck = (host: string, owner: string) => `held: ${host} is still published for ${owner}, which waits too; deployed by a later apply, once ${owner} has let go of it`;
+          const waiting = [[MAIL, stuck(second, other)], [OTHER, stuck(brand, mail)]];
+          expect(outcome(await h.planApply(sha2, swapped, both([brand], [second])))).toEqual({ applied: [shop], failed: [], skipped: waiting });
+          expect(outcome(await h.planApply(sha2, swapped, swapped))).toEqual({ applied: [], failed: [], skipped: waiting });
+          expect(await served(h, c)).toEqual({ [MAIL]: [brand], [OTHER]: [second], [shop]: [shop] });
+          const split = both([], [brand], edgeOnly());
+          expect(outcome(await h.planApply(sha2, split, swapped))).toEqual({ applied: [MAIL], failed: [], skipped: [[OTHER, waits(brand, mail)]] });
+          expect(outcome(await h.planApply(sha2, split, split))).toEqual({ applied: [OTHER], failed: [], skipped: [] });
+          expect(outcome(await h.planApply(sha2, swapped, split))).toEqual({ applied: [MAIL], failed: [], skipped: [] });
+          expect(await served(h, c)).toEqual({ [MAIL]: [second], [OTHER]: [brand], [shop]: [shop] });
+          await settled(h, swapped);
+        }));
+      });
+
+      it("a file whose monitoring doesn't resolve is never a retirement", () => live(async (h) => {
+        await add(h);
+        const broken = () => jobs({ [mail]: { monitoring: "no-such-profile" } });
+        for (const base of [jobs(), broken()]) {
+          const r = await h.planApply(sha2, broken(), base);
+          expect(r.ready).toEqual([]);
+        }
+        expect(h.events).toEqual([]);
+        expect(await journalOf(h, MAIL)).toMatchObject({ committed: { generation: 1 } });
+      }));
     });
 
     /** The cohort commit's write is dropped, as when the runner is cancelled after the Worker activated the cohort. */

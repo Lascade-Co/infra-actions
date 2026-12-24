@@ -541,29 +541,46 @@ describe("engine: monitoring agents (offline, report-only)", () => {
   };
 
   it("keeps a legacy apply unchanged: no monitoring op, nothing read for opted-out nodes, no apply stage or result", async () => {
-    const legacy = async (extra: Partial<EngineOptions>) => {
-      const f = fakeModules({ droplets: EXISTING });
-      const reads: string[] = [];
-      const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {}, ...extra });
-      expect(reportPassed(report)).toBe(true);
-      expect(reads).toEqual([]);
-      expect(report.plans.find((p) => p.module === "monitoring")).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
-      expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
-      expect(report.applied.map((a) => a.module)).toEqual(["droplets", "cloudflare", "firewall", "sshconfig"]);
-      return { report, ctx: f.contexts[0]! };
-    };
-    const without = await legacy({});
-    expect(without.ctx.run).toBeUndefined();
-    // With the dispatched commit and a base, the monitoring module also has run and results: still nothing changes.
-    const withRun = await legacy({ infraCommit: SHA, baseDir: EXAMPLE_DIR });
-    expect(withRun.ctx.run?.approvedSha).toBe(SHA);
-    expect(withRun.ctx.results).toBeInstanceOf(RunResults);
-    const { infraCommit, startedAt: _a, finishedAt: _b, ...rest } = withRun.report;
-    const { startedAt: _c, finishedAt: _d, ...before } = without.report;
-    expect(infraCommit).toBe(SHA);
-    // The base adds its load and comparison stages only; the plans, results and diagnostics are the same.
-    expect(rest.stages.filter((st) => st.stage !== "load base" && st.stage !== "checks against base")).toEqual(before.stages);
-    expect({ ...rest, stages: [] }).toEqual({ ...before, stages: [] });
+    const { dir, cleanup } = await tempDir();
+    try {
+      // The example's one monitored file is a Worker's.
+      await cp(EXAMPLE_DIR, dir, { recursive: true });
+      await rm(join(dir, "workers", "mail-engine.yaml"));
+      const legacy = async (extra: Partial<EngineOptions>) => {
+        const f = fakeModules({ droplets: EXISTING });
+        const reads: string[] = [];
+        const report = await runEngine({ mode: "apply", infraDir: dir, env: {}, fetch: noFetch, modules: withMonitoring(f, reads), now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {}, ...extra });
+        expect(reportPassed(report)).toBe(true);
+        expect(reads).toEqual([]);
+        expect(report.plans.find((p) => p.module === "monitoring")).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });
+        expect(report.stages.some((s) => s.stage === "apply monitoring")).toBe(false);
+        expect(report.applied.map((a) => a.module)).toEqual(["droplets", "cloudflare", "firewall", "sshconfig"]);
+        return { report, ctx: f.contexts[0]! };
+      };
+      const without = await legacy({});
+      expect(without.ctx.run).toBeUndefined();
+      // With the dispatched commit and a base, the monitoring module also has run and results: still nothing changes.
+      const withRun = await legacy({ infraCommit: SHA, baseDir: dir });
+      expect(withRun.ctx.run?.approvedSha).toBe(SHA);
+      expect(withRun.ctx.results).toBeInstanceOf(RunResults);
+      const { infraCommit, startedAt: _a, finishedAt: _b, ...rest } = withRun.report;
+      const { startedAt: _c, finishedAt: _d, ...before } = without.report;
+      expect(infraCommit).toBe(SHA);
+      // The base adds its load and comparison stages only; the plans, results and diagnostics are the same.
+      expect(rest.stages.filter((st) => st.stage !== "load base" && st.stage !== "checks against base")).toEqual(before.stages);
+      expect({ ...rest, stages: [] }).toEqual({ ...before, stages: [] });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("a monitored Worker alone makes the run read the inventory, which is asked for no node", async () => {
+    const f = fakeModules({ droplets: EXISTING });
+    const reads: string[] = [];
+    const report = await runEngine({ mode: "check", infraDir: EXAMPLE_DIR, baseDir: EXAMPLE_DIR, env: {}, fetch: noFetch, modules: withMonitoring(f, reads) });
+    expect(reads).toEqual([""]);
+    expect(report.plans.find((p) => p.module === "monitoring")!.ops).toEqual([]);
+    expect(report.monitoring).toEqual([]);
   });
 
   it("stops at a forged monitoring change: the module's apply refuses it", async () => {
@@ -774,12 +791,13 @@ describe("freezeOps: the SSH access exception (option b)", () => {
 });
 
 describe("engine: Workers", () => {
-  /** Runs with the example checkout as base and, as head, a copy whose site-web file is `head` (null: removed). */
+  /** Runs with two copies of the example checkout whose only Worker file is site-web, as given (null: removed). */
   async function runWorkers(baseFile: string | null, headFile: string | null, withBase = true) {
     const t = await tempDir();
     try {
       const write = async (dir: string, text: string | null) => {
         await cp(EXAMPLE_DIR, dir, { recursive: true });
+        await rm(join(dir, "workers", "mail-engine.yaml"));
         const file = join(dir, "workers", "site-web.yaml");
         if (text === null) await rm(file);
         else await writeFile(file, text);

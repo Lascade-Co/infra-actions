@@ -17,6 +17,10 @@ export interface Checks {
   memory_high?: CheckSettings;
   agent_silent?: CheckSettings & { minutes: number };
   flapping?: CheckSettings & { failures: number; window_minutes: number };
+  /** failures absent: 2 for a job that runs more often than hourly, otherwise 1. */
+  scheduled_job?: CheckSettings & { failures?: number };
+  worker_crash?: CheckSettings & { window_minutes: number; min_ratio: number; min_errors: number };
+  schedule_removed?: CheckSettings;
 }
 
 export interface DiagnosticsSettings {
@@ -123,6 +127,18 @@ export interface TickPayload {
   deadline: number;
 }
 
+export interface RunRecord { cron: string; /** epoch ms, as Cloudflare gave it */ at: number; status: string }
+export interface CrashMinute { minute: number; runs: number; crashes: number; interval: number; variance: { runs: number; crashes: number } }
+export interface ScheduleEntry { cron: string; modifiedAt: number }
+/** An absent part was not read this time (failed, or not due). It is never "nothing happened". */
+export interface RunsPayload {
+  /** The service's activation or restore. Nothing due before it is judged. */
+  since: number;
+  records?: { from: number; rows: RunRecord[]; /** Minutes in which the monitoring Worker's own run was seen. */ canary: number[] };
+  crashes?: { /** Exclusive end of the newest settled minute. */ end: number; minutes: CrashMinute[] };
+  schedules?: ScheduleEntry[];
+}
+
 interface Observation<K, P> {
   v: 1;
   id: string;
@@ -134,7 +150,8 @@ interface Observation<K, P> {
   payload: P;
 }
 export type AgentObservationV1 = Observation<"heartbeat", HeartbeatPayload> | Observation<"host", HostPayload>;
-export type ObservationV1 = AgentObservationV1 | Observation<"edge", EdgePayload> | Observation<"tick", TickPayload>;
+/** "runs", like "tick", is made inside the monitoring Worker: agents can't send it. */
+export type ObservationV1 = AgentObservationV1 | Observation<"edge", EdgePayload> | Observation<"tick", TickPayload> | Observation<"runs", RunsPayload>;
 
 /** Returned only after durable acceptance. A recording window is UTC epoch milliseconds. */
 export interface Receipt {

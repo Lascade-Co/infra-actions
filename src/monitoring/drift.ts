@@ -2,7 +2,7 @@
 // provider writes, SSH or filesystem access, and no response/transport errors escape it.
 import releases from "../../schema/agent-release.schema.json" with { type: "json" };
 import events from "../../schema/monitoring-event.schema.json" with { type: "json" };
-import type { DesiredDroplet, DesiredState } from "../core/desired.js";
+import { monitoredMembers, type DesiredState, type MonitoredMember } from "../core/desired.js";
 import type { RunContext } from "../core/plan.js";
 import { HEARTBEAT_FRESH_MS, retainedOnly, targetOf, type AgentObserved } from "./plan.js";
 import { workerHostnames } from "./resolve.js";
@@ -16,6 +16,8 @@ const CURSOR = /^\d{1,16}(?:\.\d{1,16}){3}$/;
 const PAGE_SIZE = 64, MAX_PAGES = 32, MAX_RECORDS = 2000, MAX_SERVICES = 64;
 const MAX_BYTES = 128 * 1024;
 const READ_BUDGET_MS = 25_000;
+/** Run data is proven to have arrived minutes after the runs, never at once: only more than this is behind. */
+const RUNS_LATE_MS = 15 * 60_000;
 const SHADOW_WINDOW_MS = 8 * 24 * 60 * 60_000;
 const FEATURES = events.definitions.heartbeat.properties.features.items.enum;
 const BOOT_ID = new RegExp(events.definitions.id.pattern);
@@ -56,6 +58,10 @@ export interface MonitoringDrift {
   retained: number;
   cronGaps: number;
   pipelineGaps: number;
+  /** Schedules of monitored Workers that Cloudflare didn't let the monitoring Worker read. */
+  unreadableSchedules: number;
+  /** Services whose Worker checks are behind: late run records, unreadable schedules or a missing Worker, not which. */
+  runGaps: number;
   queued: number;
   suspended: number;
   skippedReopens: number;
@@ -75,11 +81,10 @@ const generation = (n: unknown): n is number => count(n) && n > 0;
 const six = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const plus = (a: number, b: number) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
 
-interface Cohort { service: string; root?: DesiredDroplet; nodes: DesiredDroplet[] }
+interface Cohort { service: string; root?: MonitoredMember; nodes: MonitoredMember[] }
 function cohorts(desired: DesiredState, observed: AgentObserved): Cohort[] {
   const groups = new Map<string, Cohort>();
-  for (const node of desired.droplets) {
-    if (!node.monitoring) continue;
+  for (const node of monitoredMembers(desired)) {
     const { service } = node.monitoring;
     const group = groups.get(service) ?? { service, nodes: [] };
     if (node.name === service) group.root = node;
@@ -167,6 +172,7 @@ interface Status {
   pipeline: { at: number; healthy: boolean } | null;
   candidate: boolean;
   closingOut: { since: number; draining: number } | null;
+  runs: { through: number | null; unreadable: number } | null;
   heartbeats: Map<string, Beat>;
   lastProcessedMinute: number | null;
   queued: number;
@@ -200,7 +206,7 @@ function validDelivery(value: unknown, now: number): boolean {
 function statusOf(value: unknown, now: number): Status | undefined {
   if (!object(value)) return undefined;
   const { generation: gen, installed, activeHash, highWater, revision, mode, candidate, pipeline, heartbeats,
-    lastProcessedMinute, queued, skippedReopens, suspended, delivery, closingOut } = value;
+    lastProcessedMinute, queued, skippedReopens, suspended, delivery, closingOut, runs } = value;
   if (typeof installed !== "boolean" || !count(highWater) || !count(revision) || !count(queued) || !count(skippedReopens) || typeof suspended !== "boolean" ||
       !(gen === null ? mode === null && activeHash === null : generation(gen) && gen <= highWater && six(activeHash) && (mode === "live" || mode === "shadow")) ||
       !(candidate === null || (object(candidate) && generation(candidate.generation) && candidate.generation === highWater && candidate.generation !== gen &&
@@ -209,12 +215,16 @@ function statusOf(value: unknown, now: number): Status | undefined {
       !(lastProcessedMinute === null || timestamp(lastProcessedMinute, now)) || (delivery != null && !validDelivery(delivery, now)) ||
       // Additive: an older Worker omits it. Present, it names the prepared generation being switched to.
       !(closingOut == null || (object(closingOut) && closingOut.generation === highWater && timestamp(closingOut.since, now) &&
-        count(closingOut.draining)))) return undefined;
+        count(closingOut.draining))) ||
+      // Additive too, and null for a droplet's service.
+      !(runs == null || (object(runs) && (runs.through === null || timestamp(runs.through, now)) && (runs.readAt === null || timestamp(runs.readAt, now)) &&
+        count(runs.unreadable)))) return undefined;
   const beats = readBeats(heartbeats, now);
   if (!beats || (gen === null && beats.size)) return undefined;
   return { installed, generation: gen as Status["generation"], mode: mode as Status["mode"], candidate: candidate !== null,
     pipeline: pipeline as Status["pipeline"], heartbeats: beats, lastProcessedMinute, queued, skippedReopens, suspended, deliveryHistory: delivery != null,
-    closingOut: closingOut == null ? null : { since: closingOut.since as number, draining: closingOut.draining as number } };
+    closingOut: closingOut == null ? null : { since: closingOut.since as number, draining: closingOut.draining as number },
+    runs: runs == null ? null : { through: runs.through as number | null, unreadable: runs.unreadable as number } };
 }
 
 interface ShadowPage { records: ShadowRecord[]; coverage: ShadowCoverage; evictions: Evictions; revision: number; next: string | null }
@@ -282,7 +292,14 @@ async function readShadow(read: ReadOperator, gen: number, service: string, envi
   return retry === "stale" ? undefined : retry;
 }
 
-function expectsEdgeProgress(root: DesiredDroplet | undefined): boolean {
+/** Whether `through` should move: only a Worker whose schedules are read. For crashes alone it stays where it was, and a
+ * failed crash read already shows through `pipeline.healthy`. */
+function expectsRuns(root: MonitoredMember | undefined): boolean {
+  const c = root?.monitoring.settings.checks;
+  return root?.kind === "worker" && !!(c?.scheduled_job?.enabled || c?.schedule_removed?.enabled);
+}
+
+function expectsEdgeProgress(root: MonitoredMember | undefined): boolean {
   const monitoring = root?.monitoring;
   if (!monitoring?.hosts.length) return false;
   // Match Coordinator.hasWeb: hosts alone do not schedule an edge collection.
@@ -300,7 +317,7 @@ export async function observeDrift(ctx: RunContext, desired: DesiredState, obser
   const retained = [...observed.inventory?.values() ?? []].filter((e) => e.managed && retainedOnly(e)).length;
   const out: MonitoringDrift = { services: groups.length, statusAvailable: 0, uninstalledDeployments: 0, modeMismatches: 0, versionMismatches: 0,
     configMismatches: 0, unknownAgents: 0, missingHeartbeats: 0, staleHeartbeats: 0, missingHostMetrics: 0, unexpectedFeatureReports: 0,
-    optionalInputsUnobserved: 0, pendingEnrollment: 0, prepared: 0, retained: 0, cronGaps: 0, pipelineGaps: 0,
+    optionalInputsUnobserved: 0, pendingEnrollment: 0, prepared: 0, retained: 0, cronGaps: 0, pipelineGaps: 0, unreadableSchedules: 0, runGaps: 0,
     queued: 0, suspended: 0, skippedReopens: 0, deliveryHistory: 0,
     ...(retained ? { retainedData: retained } : {}),
     ...(shadowGroups.length ? { shadow: { expected: shadowGroups.length, snapshots: 0 } } : {}) };
@@ -368,6 +385,12 @@ async function measureDrift(ctx: RunContext, observed: AgentObserved, groups: Co
       if (status.pipeline === null || readAt - status.pipeline.at > HEARTBEAT_FRESH_MS) out.cronGaps++;
       if (status.pipeline?.healthy === false || (expectsEdgeProgress(root) && (status.lastProcessedMinute === null ||
           readAt - status.lastProcessedMinute > HEARTBEAT_FRESH_MS))) out.pipelineGaps++;
+      if (status.runs && expectsRuns(root)) {
+        const { through, unreadable } = status.runs;
+        out.unreadableSchedules = plus(out.unreadableSchedules, unreadable);
+        // The status doesn't say since when the service is active, so nothing proven yet counts too.
+        if (through === null || readAt - through > RUNS_LATE_MS) out.runGaps++;
+      }
       if (mode === "shadow" && status.mode === "shadow") shadowReads.push({ group, generation: status.generation });
     } else if (mode) {
       // No active deployment: even an edge-only cohort is pending.
@@ -379,7 +402,7 @@ async function measureDrift(ctx: RunContext, observed: AgentObserved, groups: Co
       const beat = status.heartbeats.get(node.name);
       if (status.generation === null || !beat || (known && !enrollment.deployed)) out.pendingEnrollment++;
       if (!beat) { if (status.generation !== null) out.missingHeartbeats++; continue; }
-      const monitoring = node.monitoring!;
+      const { monitoring } = node;
       if (readAt - beat.at > HEARTBEAT_FRESH_MS) out.staleHeartbeats++;
       else {
         const diagnostics = monitoring.settings.diagnostics;
@@ -450,6 +473,7 @@ export function monitoringDriftLines(r: MonitoringDrift | undefined): string[] {
       `Missing heartbeats: ${r.missingHeartbeats}; stale heartbeats: ${r.staleHeartbeats}; pending enrollments: ${r.pendingEnrollment}`,
       `Missing required host metrics: ${r.missingHostMetrics}; unexpected feature reports: ${r.unexpectedFeatureReports}; optional inputs not recently observed: ${r.optionalInputsUnobserved}`,
       `Prepared cohorts: ${r.prepared}; retained cohorts without config: ${r.retained}; cron gaps: ${r.cronGaps}; pipeline gaps: ${r.pipelineGaps}`,
+      ...(r.unreadableSchedules || r.runGaps ? [`Worker schedules that can't be read: ${r.unreadableSchedules}; services whose Worker checks are behind: ${r.runGaps}`] : []),
       `Queued effects: ${r.queued}; suspended cohorts: ${r.suspended}; skipped reopens: ${r.skippedReopens}`,
     ] : []),
     ...(r.closingOut ? [`Closing out live incidents before a switch to shadow: ${r.closingOut.services} service(s), the longest for ` +
@@ -469,6 +493,6 @@ export function monitoringDriftLines(r: MonitoringDrift | undefined): string[] {
 export function monitoringDriftNeedsAttention(r: MonitoringDrift): boolean {
   return r.statusAvailable < r.services || !!(r.modeMismatches || r.versionMismatches || r.configMismatches || r.missingHeartbeats ||
     r.staleHeartbeats || r.unknownAgents || r.pendingEnrollment || r.missingHostMetrics || r.unexpectedFeatureReports ||
-    r.prepared || r.retained || r.cronGaps || r.pipelineGaps || r.queued || r.suspended || r.skippedReopens || r.closingOut ||
+    r.prepared || r.retained || r.cronGaps || r.pipelineGaps || r.unreadableSchedules || r.runGaps || r.queued || r.suspended || r.skippedReopens || r.closingOut ||
     (r.shadow && shadowEvidenceIncomplete(r.shadow)));
 }

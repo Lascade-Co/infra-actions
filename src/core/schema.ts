@@ -120,8 +120,8 @@ function messageOf(e: ErrorObject): string {
  */
 export function validate(kind: SchemaKind, data: unknown): SchemaIssue[] {
   const issues = issuesOf(validatorFor(kind), data);
-  if (issues.length || kind === "profile" || kind === "worker") return issues;
-  if (kind === "account" || kind === "droplet") {
+  if (issues.length || kind === "profile") return issues;
+  if (kind === "account" || kind === "droplet" || kind === "worker") {
     const monitoring = (data as Record<string, unknown>).monitoring;
     return monitoring === undefined ? [] : plainDataIssues(monitoring, ["monitoring"]);
   }

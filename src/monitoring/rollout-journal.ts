@@ -629,8 +629,24 @@ export async function openRolloutJournal(approvedSha: string, roster: readonly R
     } catch { return "unknown" as const; }
   }
 
+  /** Record the serviceContent of a committed slot journaled before it was recorded, so a plan can compare the service with
+   * its file. Only for exactly that slot (`hash`, which the caller checked against the Worker's), and never replaced. */
+  async function recordContent(input: { service: string; hash: string; content: string }) {
+    try {
+      const p = structuredClone(input), owner = services.get(p?.service);
+      check(owner && matches(p.hash, HASH) && matches(p.content, HASH));
+      let other = false;
+      await change(owner, s => {
+        if (s.committed?.hash !== p.hash) { other = true; return false; }
+        if (s.committed.content !== undefined) return false;
+        s.committed = { ...s.committed, content: p.content };
+      });
+      return other ? "not-recorded" as const : "recorded" as const;
+    } catch { return "unknown" as const; }
+  }
+
   return {
-    adoptSwitched, recordRetired, markRetiring, clearRetiring,
+    recordContent, adoptSwitched, recordRetired, markRetiring, clearRetiring,
     /** service -> the generation of its write-ahead retirement mark (an opening snapshot). */
     retiring: retiring as ReadonlyMap<string, number>,
     journal, inventory, observed, committed, resetService,

@@ -1,12 +1,15 @@
 // Offline comparison of intent, never observed state or an instruction to grant access.
-import type { DropletFile, EnvName, InfraConfig } from "../core/model.js";
+import type { DropletFile, EnvName, InfraConfig, WorkerFile } from "../core/model.js";
 import { INSTALLER_TOKEN, resolveMonitoring, type EffectiveNode } from "./resolve.js";
 import type { MonitoringMode, Severity } from "./types.js";
+import { workerService } from "./worker-contract.js";
 
 type Setting = boolean | number | Severity;
 
 export interface MonitoringDelta {
   node: string;
+  /** What people call it, when that is not `node`: a Worker's own name. */
+  label?: string;
   /** The head service, or the former service on opt-out. Absent if neither resolved. */
   service?: string;
   oldService?: string;
@@ -46,31 +49,43 @@ function settingsOf(node?: EffectiveNode): Map<string, Setting> {
   return values;
 }
 
-function pinned(node: EffectiveNode | undefined, file: DropletFile | undefined): boolean {
+type File = DropletFile | WorkerFile;
+
+function pinned(node: EffectiveNode | undefined, file: File | undefined): boolean {
   return !!node?.needsAgent && typeof file?.monitoring === "object" && !!file.monitoring.agent;
 }
 
 /** Like Cloudflare, compare resolved principals, including aliases across revisions.
  * These IDs must never enter the delta or the output. */
-function explicitGrant(config: InfraConfig, file: DropletFile | undefined, id: string): boolean {
+function explicitGrant(config: InfraConfig, file: File | undefined, id: string): boolean {
   const tokens = config.account.cloudflare.service_tokens;
-  return !!file?.ssh.some((entry) => {
+  return !!file && "ssh" in file && file.ssh.some((entry) => {
     if (!entry.startsWith("token:")) return false;
     const key = entry.slice("token:".length);
     return Object.hasOwn(tokens, key) && tokens[key]?.toLowerCase() === id;
   });
 }
 
+const envOf = (file: File | undefined): EnvName | undefined => (file && "env" in file ? file.env : undefined);
+
 /** Resolve both complete checkouts: a profile, group, service root or fleet pin can affect unedited files. */
 export function previewMonitoring(base: InfraConfig | undefined, head: InfraConfig): MonitoringDelta[] {
-  const previous = base && resolveMonitoring(base).nodes;
-  const current = resolveMonitoring(head).nodes;
-  const oldFiles = new Map(base?.droplets.map(({ file }) => [file.name, file]));
-  const files = new Map(head.droplets.map(({ file }) => [file.name, file]));
+  const previous = base && resolveMonitoring(base), current = resolveMonitoring(head);
+  const droplets = (config?: InfraConfig) => new Map<string, File>(config?.droplets.map(({ file }) => [file.name, file]));
+  // A Worker goes by its service name, as everywhere past its file, so it can't meet a droplet.
+  const workers = (config?: InfraConfig) => new Map<string, File>(config?.workers.map(({ file }) => [workerService(file.name), file]));
+  return [
+    ...compare(base, head, previous?.nodes, current.nodes, droplets(base), droplets(head)),
+    ...compare(base, head, previous?.workers, current.workers, workers(base), workers(head)),
+  ];
+}
+
+function compare(base: InfraConfig | undefined, head: InfraConfig, previous: ReadonlyMap<string, EffectiveNode> | undefined,
+  current: ReadonlyMap<string, EffectiveNode>, oldFiles: ReadonlyMap<string, File>, files: ReadonlyMap<string, File>): MonitoringDelta[] {
   const fleetChanged = base?.account.monitoring?.agent.version !== head.account.monitoring?.agent.version;
   const deltas: MonitoringDelta[] = [];
   const candidates = new Set(current.keys());
-  for (const file of oldFiles.values()) if (file.monitoring !== undefined) candidates.add(file.name);
+  for (const [node, file] of oldFiles) if (file.monitoring !== undefined) candidates.add(node);
   for (const node of [...candidates].sort()) {
     const before = previous?.get(node), after = current.get(node);
     const oldFile = oldFiles.get(node), file = files.get(node);
@@ -80,10 +95,12 @@ export function previewMonitoring(base: InfraConfig | undefined, head: InfraConf
     const unknown = !base || (!before && oldFile?.monitoring !== undefined);
     const frozen = file?.frozen ?? oldFile?.frozen ?? false;
     const overridden = pinned(after, file);
-    const oldEnv = before && oldFile?.env, newEnv = after && file?.env;
+    const oldEnv = before && envOf(oldFile), newEnv = after && envOf(file);
+    const name = (file ?? oldFile)!.name;
     const changedPaths: string[] = [];
     const settings: MonitoringDelta["settings"] = {};
-    let installer: MonitoringDelta["installer"] = "unknown";
+    // Nothing is ever installed on a Worker.
+    let installer: MonitoringDelta["installer"] = name === node ? "unknown" : "unchanged";
     let retainPrevious = false;
     if (!unknown) {
       const oldId = before?.needsAgent ? base.account.cloudflare.service_tokens[INSTALLER_TOKEN]?.toLowerCase() : undefined;
@@ -116,7 +133,7 @@ export function previewMonitoring(base: InfraConfig | undefined, head: InfraConf
       if (!changedPaths.length && !(fleetChanged && overridden)) continue;
     }
     deltas.push({
-      node, service: after?.service ?? before?.service, oldService: before?.service,
+      node, ...(name === node ? {} : { label: name }), service: after?.service ?? before?.service, oldService: before?.service,
       kind: unknown ? "unknown" : !before ? "added" : !after ? "removed" : changedPaths.length ? "changed" : "exempt",
       changedPaths: changedPaths.sort(), settings,
       oldPin: before?.version, newPin: after?.version,

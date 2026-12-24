@@ -8,6 +8,7 @@ import type { Json, PlanOp, ProviderName, ResourceKind } from "../core/plan.js";
 import { reportDiagnostics, type CredentialStatus, type RunReport, type StageResult } from "../core/report.js";
 import { RETAINED_MARKER_CLEARED } from "../monitoring/apply-agents.js";
 import { RETAINED_DATA_NOTE } from "../monitoring/plan.js";
+import { displayName } from "../monitoring/worker-contract.js";
 
 /** The drift report and Telegram warn when a credential expires within this many days. */
 export const EXPIRY_WARN_DAYS = 30;
@@ -55,14 +56,16 @@ const monitoringFields = new Set([
 const monitoringNotices: Record<string, string> = {
   "monitoring-profile": "Expected a complete profile in monitoring/<profile>.yaml",
   "monitoring-audience": "Review the service and owner-set change in the monitoring preview",
-  "monitoring-domain": "Use a canonical domain for the node and its hostnames",
+  "monitoring-domain": "Use a canonical domain for the node and its hostnames; names ending in .worker.internal are kept for Workers",
   "monitoring-host-limit": "Too many edge hostnames including the service root",
   "monitoring-mode": "Match the service root's monitoring mode",
   "monitoring-service": "Link a non-web node directly to an opted-in web root in the same cluster and environment",
   "monitoring-recovery": "Match the service root's recovery policy",
   "monitoring-flapping": "Configure service-wide flapping on the root",
   "monitoring-owners": "Set internal owners on the root; linked owners must resolve to the same audience",
-  "monitoring-edge": "Edge checks require web on the service root",
+  "monitoring-edge": "Edge checks require web on the service root, or hostnames in the Worker's file",
+  "monitoring-worker-check": "A check only the other kind of service (droplet or Cloudflare Worker) can run: remove it from this file",
+  "monitoring-worker-profile": "The profile needs an agent, which a Worker can't run: use a profile made for Workers, or switch an agent check off in the Worker's file with { enabled: false }",
   "monitoring-host-memory": "Host memory evaluation is inactive; selected workload memory remains enabled",
   "monitoring-token": "Declare infra-monitoring in account.yaml cloudflare.service_tokens",
   "monitoring-release": "Host monitoring requires an exact reviewed pin in agent-releases/",
@@ -218,6 +221,9 @@ export function byKind(ops: readonly PlanOp[]): Array<[ResourceKind, PlanOp[]]> 
   return KIND_ORDER.filter((k) => g.has(k)).map((k) => [k, g.get(k)!]);
 }
 
+/** An op's key as people know it: a Worker's service by the Worker's own name. */
+export const opName = (op: PlanOp): string => (op.kind === "monitoring-worker" ? displayName(op.key) : op.key);
+
 /** A short label for an op's object, for lists. */
 export function opLabel(op: PlanOp): string {
   if (op.kind === "tunnel-ingress") {
@@ -228,7 +234,7 @@ export function opLabel(op: PlanOp): string {
     const after = op.after as { hosts?: unknown } | null;
     if (after && typeof after.hosts === "number") return `ssh config (${after.hosts} hosts)`;
   }
-  return op.key;
+  return opName(op);
 }
 
 /** Compact JSON with KNOWN_AFTER_CREATE shown bare. */

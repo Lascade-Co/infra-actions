@@ -15,8 +15,10 @@ import { SECRETS_ENV, SEVERITY_CRITICAL, SEVERITY_MINOR } from "./fake-oneuptime
 
 const EVERYONE = ["admin@example.com", "ops@example.com", "dev@example.com", "tools-owner@example.com"];
 
+/** Droplets only: the example's monitored Worker is left out (workers.test.ts covers Workers). */
 async function desired(optedIn = true): Promise<DesiredState> {
-  const loaded = loadInfraFiles(await (optedIn ? monitoredExample() : exampleWith({})));
+  const changes = { "workers/mail-engine.yaml": null };
+  const loaded = loadInfraFiles(await (optedIn ? monitoredExample(changes) : exampleWith(changes)));
   if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));
   const live = ["db.example.com", "shop.example.com", "tools.example.net", "worker.example.com"].map((n, i) => observedDroplet(n, { id: 100 + i }));
   return buildDesired(loaded.config, live);

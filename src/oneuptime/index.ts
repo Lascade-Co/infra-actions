@@ -1,4 +1,4 @@
-// OneUptime: members and invites, and on-call policies, from droplet files (B5, F1). The tool
+// OneUptime: members and invites, and on-call policies, from droplet and Worker files (B5, F1). The tool
 // manages no monitors: they were retired in favour of opt-in monitoring (`monitoring:`), whose
 // incidents page these policies. See README.md in this folder.
 //
@@ -7,7 +7,7 @@
 // monitoring pages through. This file wires them into the one `oneuptime` provider the engine runs:
 //
 //   observe: members -> policies -> incident and alert severities, the severities only when a
-//            droplet opts in to monitoring (all reads)
+//            droplet or Worker opts in to monitoring (all reads)
 //   diff:    invites (team-member), then policies (on-call-policy)
 //   apply:   policies only. Invites are never sent here: the PR check sends them (decision 23,
 //            the engine's invite step). The first failure stops the rest.
@@ -15,12 +15,12 @@
 // `account.oneuptime.mode: observe` is enforced by the engine, not here: it turns every OneUptime
 // change into a report op, never calls apply, and refuses OneUptime writes at the fetch level.
 
-import type { DesiredState } from "../core/desired.js";
+import { type DesiredState, monitoredMembers } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext, RunResultsWriter } from "../core/plan.js";
 import { readOnlyPeopleClient } from "./api-people.js";
 import { listAlertSeverities, listIncidentSeverities, type NamedSeverity } from "./api.js";
-import { acceptedMembers, adminEmails, observeMembers, planMembers, type MembersObserved, TEAM_MEMBER_KIND } from "./members.js";
+import { acceptedMembers, adminEmails, isMonitored, observeMembers, planMembers, type MembersObserved, TEAM_MEMBER_KIND } from "./members.js";
 import { applyPolicies, buildRefs, monitoringPolicySet, observePolicies, planPolicies, POLICY_KIND, type PoliciesObserved } from "./policies.js";
 import { distinctRoutingIds, type OneUptimeRefs, type RoutingIds, severityIds } from "./refs.js";
 
@@ -34,7 +34,7 @@ const MODULE = "oneuptime" as const;
 export interface OneUptimeAllObserved {
   members: MembersObserved;
   policies: PoliciesObserved;
-  /** Both absent when no droplet opts in to monitoring. An empty or unreadable catalog cannot authorize paging. */
+  /** Both absent when nothing opts in to monitoring. An empty or unreadable catalog cannot authorize paging. */
   incidentSeverities?: NamedSeverity[];
   alertSeverities?: NamedSeverity[];
 }
@@ -45,7 +45,7 @@ export async function observeOneUptime(ctx: RunContext, desired?: DesiredState):
   const client = readOnlyPeopleClient(ctx);
   const members = await observeMembers(ctx, client);
   const policies = await observePolicies(ctx, client);
-  if (!desired?.droplets.some((d) => d.monitoring)) return { members, policies };
+  if (!desired || !monitoredMembers(desired).length) return { members, policies };
   // A denied or unavailable severity read blocks live through diagnostics, never shadow. Neither
   // list stands in for the other.
   const incidentSeverities = await listIncidentSeverities(client).catch(() => []);
@@ -61,19 +61,20 @@ function monitoringRouting(desired: DesiredState, observed: OneUptimeAllObserved
   const accepted = acceptedMembers(observed.members);
   const admins = adminEmails(desired);
   const severities = severityIds(observed.incidentSeverities ?? [], observed.alertSeverities);
-  for (const d of desired.droplets) {
-    const node = d.monitoring;
-    if (!node || node.service !== d.name) continue;
+  for (const m of monitoredMembers(desired)) {
+    if (!isMonitored(m)) continue;
+    const node = m.monitoring;
+    // `droplet` groups output by droplet, so a Worker's diagnostic carries only its file.
     const issue = (code: string, message: string) => diagnostics.push({
-      code, level: node.mode === "live" ? "error" : "warning", file: d.source, droplet: d.name,
-      message: `${d.name}: live monitoring requires ${message}`,
+      code, level: node.mode === "live" ? "error" : "warning", file: m.source, ...(m.kind === "droplet" ? { droplet: m.label } : {}),
+      message: `${m.label}: live monitoring requires ${message}`,
     });
     if (desired.account.oneuptime?.mode !== "apply") {
       issue("oneuptime-monitoring-disabled", "OneUptime configured in apply mode");
       continue;
     }
     if (!severities) issue("oneuptime-monitoring-severities", "readable, distinct Critical, Major and Minor severity ids for both incidents and alerts");
-    if (!d.ownerEmails.length || !admins.length || node.ownerSetId !== d.ownerSetId || ![...d.ownerEmails, ...admins].every((e) => accepted.has(e))) {
+    if (!m.ownerEmails.length || !admins.length || node.ownerSetId !== m.ownerSetId || ![...m.ownerEmails, ...admins].every((e) => accepted.has(e))) {
       issue("oneuptime-monitoring-members", "readable, unambiguous and accepted OneUptime membership for all service owners and admins");
       continue;
     }
@@ -163,7 +164,7 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
       let verified = routes;
       routes = new Map();
       // Withdraw first. After an apply with no failed op the run's results carry the routes read back after
-      // this apply's policy writes, or, when it wrote no policy (or no droplet wants monitoring), the routes this
+      // this apply's policy writes, or, when it wrote no policy (or no droplet or Worker wants monitoring), the routes this
       // run's own diff observed. Never a previous run's or a failed apply's.
       results?.publishOneUptime(undefined);
       if (ctx.mode !== "apply" || !ctx.allowWrites || ctx.account.oneuptime?.mode !== "apply") {
@@ -187,7 +188,7 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
       if (result.failed.length) return result;
       // A successful create response alone cannot prove who will be paged. Read
       // back policy rules and membership after writes, reusing observed severities.
-      if (result.applied.length && planned.desired.droplets.some((d) => d.monitoring)) {
+      if (result.applied.length && monitoredMembers(planned.desired).length) {
         const client = readOnlyPeopleClient(ctx);
         const members = await observeMembers(ctx, client);
         const policies = await observePolicies(ctx, client);
@@ -195,7 +196,7 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
         const remaining = planPolicies(planned.desired, policies, members);
         verified = monitoringRouting(planned.desired, { ...observed, members, policies }, remaining, refs).routes;
       }
-      if (planned.desired.droplets.some((d) => d.monitoring?.mode === "live" && !verified.has(d.monitoring.ownerSetId))) {
+      if (monitoredMembers(planned.desired).some(({ monitoring }) => monitoring.mode === "live" && !verified.has(monitoring.ownerSetId))) {
         throw new Error("Live monitoring routing could not be verified after OneUptime policy reconciliation");
       }
       routes = verified;

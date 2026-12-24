@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
-import type { AgentObservationV1, Receipt } from "../../src/monitoring/types.js";
+import type { AgentObservationV1, Receipt, RunsPayload } from "../../src/monitoring/types.js";
 import { canonicalJson } from "../../src/monitoring/canonical-json.js";
-import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, type ActivationProof } from "../../src/monitoring/worker-contract.js";
+import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, workerOf, type ActivationProof } from "../../src/monitoring/worker-contract.js";
 import { observation, permits, sha256, trust } from "./auth.js";
 import { isDataQuality, SETTLE_MINUTES, settledEnd } from "./edge.js";
 import { createOneUptimeProvider, type DeliveryCode, type DeliveryEvent, type OneUptimeEnv, type ProviderFactory } from "./delivery.js";
 import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, sequenceOf, type Effect } from "./episodes.js";
+import { carryRuns, emptyRuns, restoreRuns } from "./runs.js";
+import { runsTarget } from "./runs-collect.js";
 import { observeQuality } from "./shadow.js";
 import { MINUTE, ordered, rank } from "./signals.js";
 import { AGENT_RESERVE, applyTransition, CapacityError, cohortBeat, counters, EDGE_RESERVE, HISTORY_BUDGET, historyBytes, OUTBOX_LIMIT,
@@ -43,6 +45,11 @@ function hasWeb(d: Deployment) {
   const c = root(d).settings.checks;
   return d.hosts.length > 0 && !!(c.http_unavailable?.enabled || c.http_4xx_spike?.enabled || c.brand_unreachable?.enabled || c.http_5xx?.enabled);
 }
+/** What to read of a Worker's runs, or null. `since`: nothing from before an activation or restore is judged. */
+const runsOf = (a: Active, now: number, pipeline?: Snapshot["pipeline"]) =>
+  runsTarget(a.config.service, root(a.config).settings, a.state.runs, a.activatedAt, now,
+    // Older issues say nothing about the time since: our own cron had stopped.
+    pipeline && now - pipeline.at <= 5 * MINUTE ? pipeline.issues : []);
 const same = (a: Deployment, b: Deployment) => a.service === b.service && a.generation === b.generation && canonicalJson(a) === canonicalJson(b);
 /** A live writer with an open incident or queued work. Only the serving writer receives events, ticks
  * and alarms, so a switch away would strand its queued cancel or resolve and every cancel or resolve it
@@ -139,7 +146,11 @@ function completeCloseOut(a: Active) {
 function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof proofMap>) {
   const d = s.candidate!;
   const c = d.config;
-  const initial = initialState(c.service, c.mode, hasWeb(c));
+  // New settings must not hide a schedule removed around the switch, nor a run that the old ones hadn't decided yet.
+  const known = s.active?.state.runs;
+  const runs = workerOf(c.service) === undefined ? undefined : s.active && known
+    ? carryRuns(known, s.active.activatedAt, now) : emptyRuns();
+  const initial = initialState(c.service, c.mode, hasWeb(c), runs);
   initial.generation = s.incidentGeneration;
   const a: Active = { ...d, activatedAt: now, activationProofs, state: initial, wakeAt: null, outbox: [], links: {}, resolvedThrough: 0, shadow: counters(), outboundPages: 0 };
   for (const n of c.nodes) {
@@ -158,8 +169,9 @@ function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof 
 
 /** Quality is a separate clock: an incident or a late overlap cannot fill a missed minute.
  * Jump directly over a long outage instead of synthesizing an observation for every minute.
+ * `runsRead`: only for a Worker's service whose runs are due, whether the records were read this minute.
  */
-function recordQuality(h: Recording, a: Active, at: number, recent?: EdgeCollection["recent"]) {
+function recordQuality(h: Recording, a: Active, at: number, recent?: EdgeCollection["recent"], runsRead?: boolean) {
   const minute = (time: number) => Math.floor(time / MINUTE) * MINUTE;
   // Web quality follows the settled edge horizon: newer minutes are pending, not missing.
   const horizon = a.state.hasWeb ? settledEnd(at) : minute(at);
@@ -186,8 +198,9 @@ function recordQuality(h: Recording, a: Active, at: number, recent?: EdgeCollect
   } else {
     // A fast linked node must not mask another agent's silence. Wait for the current
     // minute to close before calling a missing beat; don't advance on an old replay.
-    if (!a.config.nodes.some((n) => n.version)) return;
-    const proof = cohortBeat(a, at);
+    // A Worker without hostnames has no agent either: that its runs were read stands for the beat.
+    if (runsRead === undefined && !a.config.nodes.some((n) => n.version)) return;
+    const proof = runsRead ? at : cohortBeat(a, at);
     if (proof !== undefined && proof >= h.nextAt) {
       missingUntil(minute(proof));
       sample(proof, "complete");
@@ -277,8 +290,11 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         if (unresolved(s.active)) return 409; // see unresolved(): only this writer can stop its ladder
         if (s.previous) handoff(s.active, s.previous, now);
         suspend(s, s.active);
+        const replaced = s.active.state.runs;
         s.active = s.previous; delete s.previous; delete s.pipeline;
         if (s.active) {
+          const { runs } = s.active.state;
+          if (runs) s.active.state = { ...s.active.state, runs: restoreRuns(runs, replaced) };
           delete s.active.closingOut;
           s.active.activatedAt = now;
           if (!s.active.state.peak) s.active.state.generation = s.incidentGeneration;
@@ -379,6 +395,9 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     const candidate = c ? { generation: c.config.generation, hash: await sha256(canonicalJson(c.config)),
       preparedAt: c.preparedAt, heartbeats: c.heartbeats } : null;
     const installed = (!a || this.installed(a.config, deployments)) && (!c || this.installed(c.config, deployments));
+    const known = a?.state.runs;
+    const runs = known ? { through: known.through, readAt: known.readAt,
+      unreadable: Object.values(known.schedules ?? {}).filter((k) => !k.readable).length } : null;
     return { generation: a?.config.generation ?? null, mode: a?.config.mode ?? null, revision: s.revision,
       highWater: s.highWater, installed, activeHash, heartbeats: a?.heartbeats ?? {}, candidate,
       incidentGeneration: a?.state.generation ?? s.incidentGeneration, openIncident: unresolved(a), activeSeverity: a?.state.activeSeverity ?? null,
@@ -387,7 +406,7 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       shadow: a?.shadow ?? counters(), outboundPages: a?.outboundPages ?? 0, queued: a?.outbox.length ?? 0,
       closingOut: a?.closingOut ? { generation: a.closingOut.generation, since: a.closingOut.since,
         draining: a.outbox.filter((i) => i.effect.generation <= a.closingOut!.incident).length } : null,
-      suspended: !!s.suspended || !!unresolved(s.previous), pipeline: s.pipeline ?? null, cooldown: s.cooldown,
+      suspended: !!s.suspended || !!unresolved(s.previous), pipeline: s.pipeline ?? null, runs, cooldown: s.cooldown,
       skippedReopens: a?.skippedReopens ?? 0, delivery: s.delivery ?? null };
   }
 
@@ -403,14 +422,15 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
   }
 
   async collection() {
-    const { active, revision, cooldown } = await this.read();
+    const { active, revision, cooldown, pipeline } = await this.read();
     const d = active?.config;
     if (d && !this.installed(d)) throw new Error("unknown deployment");
     const target: ServiceTarget | null = d && hasWeb(d) ? { root: d.service, hosts: d.hosts, settings: root(d).settings } : null;
-    return { generation: d?.generation ?? null, revision, cooldown, target };
+    return { generation: d?.generation ?? null, revision, cooldown, target, runs: active ? runsOf(active, Date.now(), pipeline) : null };
   }
 
-  async edge(generation: number | null, revision: number, batch: EdgeCollection, at = Date.now(), cooldown = 0): Promise<boolean> {
+  async edge(generation: number | null, revision: number, batch: EdgeCollection, at = Date.now(), cooldown = 0,
+      runs?: RunsPayload): Promise<boolean> {
     const now = Date.now();
     return transact(this.ctx.storage, now, (s, history) => {
       s.cooldown = Math.max(s.cooldown, cooldown);
@@ -420,7 +440,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       if (!this.installed(a.config)) return false;
       this.abandoned(a);
       s.pipeline = { at, healthy: batch.issues.every(isDataQuality), issues: batch.issues };
-      if (hasWeb(a.config)) {
+      const web = hasWeb(a.config), due = runsOf(a, now) !== null;
+      if (web) {
         // A minute newer than the settling margin may still be loading; it is never judged or recorded.
         if (batch.recent.length > 5 || batch.baseline.length > 5 || batch.recent.some((e) => e.at > settledEnd(at))) return false;
         // Only minutes that began after activation or restore belong to this generation.
@@ -428,7 +449,14 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         applyTransition(a, reduceEdgeBatch(a.state, { recent, baseline: batch.baseline }, root(a.config).settings, nodeSettings(a.config)),
           EDGE_RESERVE.outbox, history);
         if (history) recordQuality(history, a, at, recent);
-      } else if (history) recordQuality(history, a, at);
+      }
+      // After the traffic, so that the runs meet what it showed in the same minute.
+      if (due && runs) {
+        const { service } = a.config;
+        applyTransition(a, reduce(a.state, { v: 1, kind: "runs", service, node: service, id: `runs:${at}`, at, payload: runs },
+          root(a.config).settings, nodeSettings(a.config)), EDGE_RESERVE.outbox, history);
+      }
+      if (!web && history) recordQuality(history, a, at, undefined, due ? !!runs?.records : undefined);
       return true;
     }, EDGE_RESERVE.bytes, this.stateLimit()).catch((e: unknown) => {
       if (e instanceof CapacityError) return false; // The overlapping next collection retries these minutes.

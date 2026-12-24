@@ -61,6 +61,10 @@
       "description": "Plans show this Worker's changes, but apply skips them.",
       "type": "boolean",
       "default": false
+    },
+    "monitoring": {
+      "description": "Opt in to health checks (traffic, crashes, scheduled jobs) with a profile name or overrides. Omit for none.",
+      "$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/workerBlock"
     }
   },
   "allOf": [

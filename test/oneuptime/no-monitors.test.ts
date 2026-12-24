@@ -13,9 +13,9 @@ import { SECRETS_ENV } from "./fake-oneuptime.js";
 
 const SITE = "name: plain.example.com\nssh: [admins]\nowners: [admins]\nweb:\n  hostnames: [plain.example.net]\n  access:\n    /: [everyone]\n";
 
-/** The examples plus an ordinary website, none of them opted in to `monitoring:`. */
+/** The examples plus an ordinary website, none of them opted in to `monitoring:` (so without the monitored Worker). */
 async function notOptedIn(): Promise<DesiredState> {
-  const { config, diagnostics } = loadInfraFiles(await exampleWith({ "droplets/plain.example.com.yaml": SITE }));
+  const { config, diagnostics } = loadInfraFiles(await exampleWith({ "droplets/plain.example.com.yaml": SITE, "workers/mail-engine.yaml": null }));
   if (!config) throw new Error(JSON.stringify(diagnostics));
   return buildDesired(config, config.droplets.map(({ file }) => observedDroplet(file.name)));
 }

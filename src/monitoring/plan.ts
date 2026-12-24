@@ -8,7 +8,7 @@ import type { Action, Json, ModulePlan, PlanOp } from "../core/plan.js";
 import { configHash } from "./canonical.js";
 import type { MonitoringDelta } from "./preview.js";
 import type { EffectiveNode } from "./resolve.js";
-import { MAX_CLOCK_SKEW_MS } from "./worker-contract.js";
+import { MAX_CLOCK_SKEW_MS, workerOf } from "./worker-contract.js";
 
 /** An agent release and its exact resolved configuration (configHash). */
 export interface AgentIdentity {
@@ -152,11 +152,13 @@ function withDue(plan: ModulePlan, due: AgentDue | undefined): ModulePlan {
   if (!due || (!due.worker.size && !due.records.size && !due.held?.size)) return plan;
   const ops = plan.ops.filter((op) => !(op.kind === "monitoring-worker" && due.worker.has(op.key)));
   const base = { provider: "monitoring", module: "monitoring", before: null, after: null } as const;
-  for (const [service, reason] of due.worker) ops.push({ ...base, kind: "monitoring-worker", key: service, action: "update", reason });
+  // A Worker's service names its Worker, so the reports list it with that Worker's other changes.
+  const row = (service: string) => { const worker = workerOf(service); return { ...base, kind: "monitoring-worker" as const, key: service, ...(worker !== undefined ? { worker } : {}) }; };
+  for (const [service, reason] of due.worker) ops.push({ ...row(service), action: "update", reason });
   // A held retirement shows as a report row, unless the agent plan already has a row for the service.
   for (const [service, reason] of due.held ?? []) {
     if (!ops.some((op) => op.kind === "monitoring-worker" && op.key === service)) {
-      ops.push({ ...base, kind: "monitoring-worker", key: service, action: "report", heldAction: "update", reason });
+      ops.push({ ...row(service), action: "report", heldAction: "update", reason });
     }
   }
   for (const [node, { action, record, reason }] of due.records) {

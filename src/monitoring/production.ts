@@ -20,7 +20,7 @@ import { cloudflareClient, type CloudflareInstallerDeps } from "../cloudflare/in
 import { detachedAppBody, installerPolicyShape } from "../cloudflare/installer-access.js";
 import { attachmentGone, INSTALLER_HOLDS, installerAccess, installerRevision, installerView, namesHost, sshHost, type InstallerRead, type InstallerReadShare } from "../cloudflare/installer-inventory.js";
 import type { AccessApp } from "../cloudflare/types.js";
-import { optedOut, type DesiredDroplet, type DesiredState } from "../core/desired.js";
+import { monitoredMembers, optedOut, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import { ApiClient, type FetchFn } from "../core/http.js";
 import type { AccountConfig, InfraConfig } from "../core/model.js";
 import type { PlanOp, RunContext } from "../core/plan.js";
@@ -44,12 +44,13 @@ import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type Effect
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
-import { desiredEdgeContent, serviceContent, workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
+import { desiredAgentContent, desiredEdgeContent, serviceContent, withAccount, workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
   ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, declaredHostnames, isDeclaredOrigin, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployEvent, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
-import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
+import { frozenWorkerNames } from "../workers/desired.js";
+import { displayName, MAX_CLOCK_SKEW_MS, readyFeatures, trust, workerOf, workerService, type ActivationProof } from "./worker-contract.js";
 import { createPropagation } from "./worker-propagation.js";
 import type { WORKER_PAGING_SECRETS } from "./worker-bindings.js";
 import { createWorkerUploader, type WorkerUploaderDeps } from "./worker-uploader.js";
@@ -516,8 +517,9 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       if (op.kind === "agent-installation" || due.has(key)) continue;
       if (op.kind === "agent-record" && intent.holds.has(op.key)) heldTriggers.set(key, `held at apply time: ${intent.holds.get(op.key)}`);
       if (op.kind === "monitoring-worker" && intent.heldServices.has(op.key)) {
-        const node = desired.droplets.find((d) => d.monitoring?.service === op.key && intent.holds.has(d.name))?.name;
-        heldTriggers.set(key, `held: its service is held at apply time${node ? ` (${node}: ${intent.holds.get(node)})` : ""}`);
+        const node = desired.droplets.find((d) => d.monitoring?.service === op.key && intent.holds.has(d.name))?.name ??
+          (intent.holds.has(op.key) ? op.key : undefined);
+        heldTriggers.set(key, `held: its service is held at apply time${node ? ` (${displayName(node)}: ${intent.holds.get(node)})` : ""}`);
       }
     }
     // The journal as this run left it: affirmative evidence for each trigger op's outcome, read afresh.
@@ -595,7 +597,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const slots = await readWorkerSlots(serving, operatorStatus(operator));
     let config: WorkerConfigV1;
     try {
-      const generations = new Map([...new Set(desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : [])))]
+      const generations = new Map([...new Set(monitoredMembers(desired).map((m) => m.monitoring.service))]
         .map((service) => [service, slots.get(service)?.active ?? 1]));
       config = workerConfig(desired, i.refs, { zones: i.zones, generations, credentialGenerations });
       // A service whose every agent node, its root included, is finishing a removal retires as for an opt-out (a root
@@ -614,7 +616,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     for (const service of retireRows) {
       const members = [service, ...(serving?.config.services ?? []).filter((x) => x.service === service).flatMap((x) => x.nodes.map((n) => n.node))];
       const node = members.find((n) => retireHold.has(n));
-      if (node) retireHeld.set(service, `held: ${node} is held (${holds.get(node) ?? intent.holds.get(node) ?? "the droplet is frozen"})`);
+      if (node) retireHeld.set(service, `held: ${displayName(node)} is held (${holds.get(node) ?? intent.holds.get(node) ?? "the droplet is frozen"})`);
     }
     for (const [service, why] of retireHeld) heldTriggers.set(`monitoring-worker:${service}`, why);
     const listed = retiringServices({ serving, desired: config, highWater: new Map([...slots].map(([svc, x]) => [svc, x.highWater])), approved,
@@ -637,7 +639,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     const traced = (pass: DeployResult) => {
       ctx.trace?.(`worker pass: ${pass.outcome}${pass.reason ? ` (${pass.reason})` : ""}`);
       for (const [service, r] of pass.services) {
-        ctx.trace?.(`worker pass: ${service} generation ${r.generation} ${r.state}${r.reason ?? r.failure ? ` (${r.reason ?? r.failure})` : ""}, cohort ${r.cohort.length}, held out ${r.heldOut.length}`);
+        ctx.trace?.(`worker pass: ${displayName(service)} generation ${r.generation} ${r.state}${r.reason ?? r.failure ? ` (${r.reason ?? r.failure})` : ""}, cohort ${r.cohort.length}, held out ${r.heldOut.length}`);
       }
       return pass;
     };
@@ -679,6 +681,17 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     // Per marked service head publishes again: WITHDRAWN_NOTE, or why its withdrawal was not verified.
     const withdrawals = new Map<string, string>();
     const wantedAgain = [...session.retiring.keys()].filter((svc) => config.services.some((x) => x.service === svc)).sort(byCodePoint);
+    /** Leaves a service, and its agents' deploys with it, out of this run. */
+    const leaveOut = (service: string, reason: string) => {
+      proposal.services = proposal.services.filter((x) => x.service !== service);
+      for (const [node, change] of intent.approvedPlan.changes) {
+        if (change.kind !== "deploy" || change.config.service !== service) continue;
+        approved.changes.delete(node);
+        // Not wanted in this run either: its finished removal's marker is then left as it is, never cancelled.
+        if (session.observed.get(node)?.tombstone) approved.wanted.delete(node);
+        skip.set(node, reason);
+      }
+    };
     // A service head publishes whose journal still holds the receipt of a slot the Worker no longer serves: its
     // retirement landed and was not recorded yet (its removals just finished, or the run stopped first). Record it now
     // (its receipt and mark dropped), so the main pass deploys the service afresh above its tombstone. The only place a
@@ -690,17 +703,37 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
       const note = await recordRetirement({ service, serving, status: operatorStatus(operator), record: (input) => session.recordRetired(input) });
       if (note === RETIRED_NOTE) continue;
       withdrawals.set(service, `its retirement landed, but ${note}`);
-      proposal.services = proposal.services.filter((x) => x.service !== service);
-      for (const [node, change] of intent.approvedPlan.changes) {
-        if (change.kind !== "deploy" || change.config.service !== service) continue;
-        approved.changes.delete(node);
-        // Not wanted in this run either: its finished removal's marker is then left as it is, never cancelled.
-        if (session.observed.get(node)?.tombstone) approved.wanted.delete(node);
-        skip.set(node, `held: its service's earlier retirement landed, but ${note}; the next apply tries again`);
-      }
+      leaveOut(service, `held: its service's earlier retirement landed, but ${note}; the next apply tries again`);
     }
     // Receipts read afresh: a row settled above is committed now.
     const receipts = await committedReceipts(s).catch(() => session.committed);
+    // A hostname that moves to a service while another's published slot still holds it: one name in two services makes the
+    // Worker refuse everything. Only the claiming service waits, as it is; the next apply finds the claim still due.
+    if (withWorkers(roster)) {
+      const waiting = waitingClaims({ proposal, serving, active: new Map([...slots].map(([svc, x]) => [svc, x.active])), receipts });
+      for (const [service, { name, owner }] of waiting) {
+        // The next plan finds the claim by the content of the slot committed last. A journal from before that was recorded
+        // gets it now, from exactly the slot it committed. A service never committed, or with an agent change, is due anyway.
+        const receipt = receipts.get(service);
+        let found = receipt === undefined || intent.ops.some((op) => serviceOfOp(op) === service);
+        if (!found) {
+          const active = serving?.config.services.find((x) => x.service === service && x.generation === slots.get(service)?.active);
+          found = !!serving && !!active && slotHash(serving, active) === receipt &&
+            await session.recordContent({ service, hash: receipt!, content: serviceContent(active) }) === "recorded";
+        }
+        // Prepared by a run that stopped there, and gone from head: with no receipt nothing plans its retirement.
+        const stranded = slots.get(owner)?.active === null && !receipts.has(owner) && !config.services.some((x) => x.service === owner) &&
+          !retiring.has(owner);
+        const why = waiting.has(owner) ? "waits too" : intent.heldServices.has(owner) || retireHeld.has(owner) ? "is held" : undefined;
+        const who = displayName(owner);
+        const reason = `held: ${name} is still published for ${who}` +
+          (!found ? `; the journal doesn't show what ${displayName(service)} runs now, so no later apply finds this by itself: change something else in its monitoring after this apply`
+            : why ? `, which ${why}; deployed by a later apply, once ${who} has let go of it`
+            : stranded ? `, which was never activated, so nothing retires it: deploy ${who} once without ${name} first` : "; deployed by the next apply");
+        heldTriggers.set(`monitoring-worker:${service}`, reason);
+        leaveOut(service, reason);
+      }
+    }
     // Write-ahead: each retiring service's journal is marked before its tombstone is published; one the journal could
     // not mark is not retired in this run.
     const mark = async (service: string, generation: number) => (await session.markRetiring({ service, generation })) === "marked";
@@ -887,18 +920,27 @@ async function approvedIntent(o: {
   const inputs = rolloutInputs(desired, { inventory: entries });
   const { credentialGenerations } = inputs;
   const allowlist = trustedAllowlist({ desired, entries, instanceIds, credentialGenerations, access: o.access, arch: releaseArch(o.head.agentReleases) });
+  // The intent knows droplets only. A frozen Worker holds its service there as a frozen droplet does, so everything after
+  // it (the plan's rows, the Worker pass, the retirement) leaves that service as it is.
+  const frozenWorkers = new Map([...frozenWorkerNames(o.head, o.base)].map((name) => [workerService(name), WORKER_FROZEN]));
   // Held nodes are independent guards: the intent holds them (and their services) like frozen nodes.
   const derive = (holds: ReadonlyMap<string, string>) => {
     const intent = reconstructAgentIntent({ approvedSha, ...(o.base ? { base: o.base } : {}), head: { sha: approvedSha, config: o.head }, desired,
       inventory: { complete: true, entries, instanceIds }, allowlist, credentialGenerations, frozen: new Set(holds.keys()), pendingServices });
-    return intent.status === "ready" ? { status: "ready" as const, intent } : { status: "held" as const, reason: `held: ${intent.reason}` };
+    if (intent.status === "ready") return { status: "ready" as const, intent: { ...intent, holds: new Map([...intent.holds, ...frozenWorkers]),
+      heldServices: new Set([...intent.heldServices, ...frozenWorkers.keys()]) } };
+    return { status: "held" as const, reason: `held: ${intent.reason}` };
   };
   const first = derive(o.holds);
   if (first.status === "held") return first;
   const due = (intent: ReadyIntent) => dueWork({ intent, ...(o.base ? { base: o.base } : {}), head: o.head, pending: pendingRows,
-    committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map(), retiring: session?.retiring ?? new Map() });
+    committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map(), retiring: session?.retiring ?? new Map(),
+    withWorkers: withWorkers(roster) });
   return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, due, ...(session ? { session } : {}) };
 }
+
+/** Why a service is held whose Worker's file (or, once removed, its base's) says frozen. */
+export const WORKER_FROZEN = "the Worker is frozen";
 
 /** Why the applier's run has work outside any agent change op (U3). Causes only, never a value. */
 export const DUE = {
@@ -912,6 +954,8 @@ export const DUE = {
     "generation if the Worker still serves it; then read back from the Worker and recorded in its journal)",
   /** A retirement a hold keeps back: a report row naming the hold, so the plan never leaves it out silently. */
   retireHeld: (cause: string) => `held: ${cause}: would ${RETIRE_DUE} (head no longer publishes it) once the hold clears`,
+  /** A frozen Worker's change. A droplet's hold shows on the droplet's own row; a Worker has no other row. */
+  changeHeld: (cause: string, change: string) => `held: ${cause}: once the hold clears, would ${change}`,
   withdraw: `${WITHDRAW_DUE}: head publishes it again, but the journal shows its retirement never landed (its tombstone may still ` +
     "be published above the serving slot, its live writer closing out); the Worker pass stops publishing it and reads it back",
   /** A withdrawal and a reviewed Worker change of the same service in one commit: one row names both causes. */
@@ -933,7 +977,9 @@ export const DUE = {
 export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: InfraConfig; pending: readonly PendingActivation[];
   committed: ReadonlyMap<string, string>; content?: ReadonlyMap<string, string>;
   /** service -> the journal's write-ahead retirement mark (a retirement not yet recorded or withdrawn). */
-  retiring?: ReadonlyMap<string, number> }): AgentDue {
+  retiring?: ReadonlyMap<string, number>;
+  /** withWorkers(roster): services with agents are compared with their committed content too. */
+  withWorkers?: boolean }): AgentDue {
   const { intent } = o;
   const worker = new Map<string, string>();
   for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
@@ -948,7 +994,8 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   const carried = new Set(intent.ops.map(serviceOfOp));
   const byService = (config: InfraConfig | undefined) => {
     const out = new Map<string, { nodes: unknown[]; agents: boolean }>();
-    for (const n of config ? resolveMonitoring(config).nodes.values() : []) {
+    const all = config && resolveMonitoring(config);
+    for (const n of all ? [...all.nodes.values(), ...all.workers.values()] : []) {
       const x = out.get(n.service) ?? out.set(n.service, { nodes: [], agents: false }).get(n.service)!;
       x.nodes.push(n);
       x.agents ||= n.needsAgent;
@@ -966,25 +1013,9 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
     const retires = !a && o.committed.has(service) && !enrolled.has(service);
     // Head publishes it again over a retirement that never landed nor was withdrawn: state-based, whatever base was.
     const withdraws = !!a && !!o.retiring?.has(service);
-    if (intent.heldServices.has(service) || (retires && intent.holds.has(service))) {
-      // Work a hold keeps back: name the hold (the service's own, else the first held node of it in base or head).
-      const nodes = [...(b?.nodes ?? []), ...(a?.nodes ?? [])].map((n) => (n as { node: string }).node);
-      const node = [service, ...nodes].find((n) => intent.holds.has(n));
-      const cause = node ? `${node} is held (${intent.holds.get(node)})` : "its cohort is held";
-      if (retires) held.set(service, DUE.retireHeld(cause));
-      else if (withdraws) held.set(service, DUE.withdrawHeld(cause));
-      continue;
-    }
     const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
-    // A service gone from head whose journal still holds a committed receipt (the Worker serves it) and no live
-    // enrollment: the Worker pass retires it (an edge-only service, or one whose agents' removals all finished). A
-    // service with an enrolled agent keeps today's rule: its agents' delete ops carry the retirement.
-    if (!a) {
-      if (retires) worker.set(service, DUE.retire);
-      continue;
-    }
     let change: string | undefined;
-    if (o.base && key(b) !== key(a)) change = DUE.worker;
+    if (a && o.base && key(b) !== key(a)) change = DUE.worker;
     else if (a && !a.agents && !o.committed.has(service)) change = DUE.first;
     // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
     // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
@@ -992,6 +1023,32 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
       const want = desiredEdgeContent(service, a.nodes as EffectiveNode[]);
       // Only a service head publishes: one it does not (say set to off) is not compared, so it never triggers forever.
       if (want !== undefined && want !== o.content.get(service)) change = DUE.differs;
+    }
+    // One with agents gains a hostname without any agent change, so a claim that had to wait (waitingClaims) shows only here.
+    else if (o.withWorkers && o.base && a && o.content?.has(service)) {
+      const want = desiredAgentContent(service, a.nodes as EffectiveNode[], ({ node }) => {
+        const e = intent.approvedPlan.inventory.get(node);
+        return e?.managed && e.service === service && e.deployed && !e.tombstone && !e.transition && !e.unknown
+          ? { credentialGeneration: e.credentialGeneration, configHash: e.deployed.configHash } : undefined;
+      });
+      if (want !== undefined && want !== o.content.get(service)) change = DUE.differs;
+    }
+    if (intent.heldServices.has(service) || (retires && intent.holds.has(service))) {
+      // Work a hold keeps back: name the hold (the service's own, else the first held node of it in base or head).
+      const nodes = [...(b?.nodes ?? []), ...(a?.nodes ?? [])].map((n) => (n as { node: string }).node);
+      const node = [service, ...nodes].find((n) => intent.holds.has(n));
+      const cause = node ? `${displayName(node)} is held (${intent.holds.get(node)})` : "its cohort is held";
+      if (retires) held.set(service, DUE.retireHeld(cause));
+      else if (withdraws) held.set(service, DUE.withdrawHeld(cause));
+      else if (change && workerOf(service) !== undefined) held.set(service, DUE.changeHeld(cause, change));
+      continue;
+    }
+    // A service gone from head whose journal still holds a committed receipt (the Worker serves it) and no live
+    // enrollment: the Worker pass retires it (an edge-only service, or one whose agents' removals all finished). A
+    // service with an enrolled agent keeps today's rule: its agents' delete ops carry the retirement.
+    if (!a) {
+      if (retires) worker.set(service, DUE.retire);
+      continue;
     }
     // A withdrawal first, naming any Worker change of the same commit with it.
     if (withdraws) worker.set(service, change ? DUE.withdrawWith(change) : DUE.withdraw);
@@ -1251,7 +1308,7 @@ export async function runServiceReset(o: { service: string; account: AccountConf
     read: (path) => (path === own ? o.state.read(path) : o.state.read(path).catch(() => undefined)),
     transaction: () => Promise.reject(new Error("read only")),
   };
-  const roster = await journalRoster(lenient, { droplets: [] } as unknown as DesiredState).catch(() => undefined);
+  const roster = await journalRoster(lenient, { droplets: [], workers: [] } as unknown as DesiredState).catch(() => undefined);
   if (roster && !roster.some((r) => r.service === o.service)) return { outcome: "refused", reason: CLEAR_REFUSED.empty, observed: "nothing read" };
   let session: Awaited<ReturnType<typeof openRolloutJournal>>;
   try {
@@ -1385,7 +1442,7 @@ async function journalRoster(state: StateBranch, desired: DesiredState): Promise
   }
   // Every desired monitored service has a journal, an edge-only one (no agent node) too: its zero-cohort activation is
   // journaled write-ahead and settled there (commitEdge), like any other.
-  const monitored = desired.droplets.flatMap((d) => (d.monitoring ? [d.monitoring.service] : []));
+  const monitored = monitoredMembers(desired).map((m) => m.monitoring.service);
   return [...new Set([...files.keys(), ...owner.values(), ...monitored])].sort(byCodePoint).map((service) => {
     const nodes = [...owner].filter(([, s]) => s === service).map(([node]) => node).sort(byCodePoint);
     return { service, nodes, instanceIds: new Map(nodes.map((node) => [node, ids.get(node) as number])) };
@@ -1498,7 +1555,43 @@ export function mainProposal(o: {
     nodes.sort((a, b) => (a.node === service ? -1 : b.node === service ? 1 : byCodePoint(a.node, b.node)));
     services.push({ ...next, generation: active?.generation ?? next.generation, nodes });
   }
-  return { v: 1, services, tombstones: [] };
+  return withAccount({ v: 1, services, tombstones: [] }, o.desired.account);
+}
+
+/** Whether a Worker's service is, or ever was, monitored here. Without one, hostnames move as they did before Workers. */
+const withWorkers = (roster: readonly { service: string }[]): boolean => roster.some((r) => workerOf(r.service) !== undefined);
+
+/**
+ * The proposed services that name a node or hostname another service's slot still holds once the pass has published: with
+ * the name and that service. A slot stays unless the pass releases it: it keeps the active one, and any other only of a
+ * service it leaves alone or whose active slot is not committed yet. A service left out keeps all of its slots, which
+ * can make another wait too.
+ */
+export function waitingClaims(o: { proposal: WorkerConfigV1; serving: ServingWorker | undefined; active: ReadonlyMap<string, number | null>;
+  receipts: ReadonlyMap<string, string> }): Map<string, { name: string; owner: string }> {
+  const waiting = new Map<string, { name: string; owner: string }>();
+  const namesOf = (x: ServiceConfig) => [...x.hosts.map((h) => h.name), ...x.nodes.map((n) => n.node)];
+  const { serving } = o;
+  if (!serving) return waiting;
+  for (;;) {
+    const owners = new Map<string, string[]>();
+    for (const slot of serving.config.services) {
+      const { service } = slot;
+      const active = serving.config.services.find((x) => x.service === service && x.generation === o.active.get(service));
+      const released = slot !== active && active && !waiting.has(service) && o.proposal.services.some((x) => x.service === service) &&
+        o.receipts.get(service) === slotHash(serving, active);
+      if (!released) for (const name of namesOf(slot)) owners.set(name, [...(owners.get(name) ?? []), service]);
+    }
+    const before = waiting.size;
+    for (const next of o.proposal.services) {
+      if (waiting.has(next.service)) continue;
+      for (const name of namesOf(next)) {
+        const owner = owners.get(name)?.find((x) => x !== next.service);
+        if (owner !== undefined) { waiting.set(next.service, { name, owner }); break; }
+      }
+    }
+    if (waiting.size === before) return waiting;
+  }
 }
 
 /** The configHash of an approved config, or undefined when it is not a valid one. */

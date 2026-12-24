@@ -171,6 +171,63 @@ describe("workerConfig", () => {
     expect(workerConfigJson(config)).toBe(json);
   });
 
+  const jobs = { ...edgeSettings, name: "jobs", checks: { ...edgeSettings.checks, schedule_removed: { enabled: true, severity: "minor" } } } as const;
+  const mail = "mail-engine.worker.internal", accountId = "8".repeat(32);
+  /** infra() with a Worker that has two hostnames and shares the droplets' owners. */
+  function withWorker(over = {}): InfraConfig {
+    const input = infra();
+    input.account.cloudflare.account_id = accountId;
+    input.monitoringProfiles.jobs = structuredClone(jobs);
+    input.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", owners: ["owners"], frozen: false,
+      hostnames: ["www.example.org", "mail.eu.example.com"], access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], monitoring: "jobs", ...over } }];
+    return input;
+  }
+  const withMail = () => inputs({ generations: new Map([[shop, 7], [blog, 4], [mail, 3]]) });
+
+  it("publishes a Worker service with account, one node without a version, and its hosts with zone tags", () => {
+    const config = workerConfig(desiredOf(withWorker()), verified, withMail());
+    expect(config.account).toBe(accountId);
+    const published = config.services.find((s) => s.service === mail)!.nodes[0]!.configHash;
+    expect(published).toMatch(/^[a-f0-9]{64}$/);
+    expect(config.services.find((s) => s.service === mail)).toEqual({
+      service: mail, generation: 3, mode: "live", routing,
+      nodes: [{ node: mail, configHash: published, workloads: [], settings: { checks: jobs.checks, diagnostics: {}, incident: jobs.incident } }],
+      hosts: [{ name: "mail.eu.example.com", zoneTag: zone.eu }, { name: "www.example.org", zoneTag: zone.org }],
+    });
+    expect(trusted(config).names).toContain(mail);
+    // The droplets' services are exactly what they are without it.
+    expect(config.services.filter((s) => s.service !== mail)).toEqual(workerConfig(desiredOf(), verified, inputs()).services);
+    const slot = config.services.find((s) => s.service === mail)!;
+    expect(desiredEdgeContent(mail, [...resolveMonitoring(withWorker()).workers.values()])).toBe(serviceContent(slot));
+  });
+
+  it("publishes no account without a Worker service, and the JSON is byte-identical to before", () => {
+    const input = withWorker({ monitoring: undefined });
+    const config = workerConfig(desiredOf(input), verified, inputs());
+    expect(config).not.toHaveProperty("account");
+    expect(createHash("sha256").update(workerConfigJson(config)).digest("hex")).toBe("f10228d4d41e01de0e1ba29ee06053b633255b43abfad56c858cf2a73d661ee4");
+  });
+
+  it("a Worker's hash covers its owners, a droplet's never does", () => {
+    const other = (c: InfraConfig) => { c.account.groups.others = ["other@example.com"]; return c; };
+    const content = (c: InfraConfig, service: string) => { const r = resolveMonitoring(c); return desiredEdgeContent(service, [...r.nodes.values(), ...r.workers.values()]); };
+    expect(content(other(withWorker({ owners: ["others"] })), mail)).not.toBe(content(other(withWorker()), mail));
+    const moved = other(withWorker());
+    moved.droplets.find((d) => d.file.name === blog)!.file.owners = ["others"];
+    expect(content(moved, blog)).toBe(content(infra(), blog));
+  });
+
+  it("names the Worker's file, and no droplet, when its service can't be built", () => {
+    try {
+      workerConfig(desiredOf(withWorker()), { monitoringIds: () => undefined }, withMail());
+      throw new Error("expected workerConfig to fail");
+    } catch (e) {
+      const at = (e as WorkerConfigError).diagnostics.filter((d) => d.file === "workers/mail-engine.yaml");
+      expect(at.map((d) => d.code)).toEqual(["monitoring-worker-routing"]);
+      expect(at[0]).not.toHaveProperty("droplet");
+    }
+  });
+
   it("publishes only the reviewed root environment and never invents one", () => {
     const input = infra();
     // Standalone roots can omit env. Linked deployments get their identity from the reviewed root.

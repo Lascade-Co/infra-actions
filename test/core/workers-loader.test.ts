@@ -4,8 +4,9 @@ import { describe, expect, it } from "vitest";
 import { loadInfraDir, loadInfraFiles } from "../../src/core/loader.js";
 import { EXAMPLE_DIR, exampleWith, tempDir } from "../helpers.js";
 
+/** The example checkout with site-web as its only Worker file, then `changes`. */
 async function load(changes: Record<string, string | null>) {
-  return loadInfraFiles(await exampleWith(changes));
+  return loadInfraFiles(await exampleWith({ "workers/mail-engine.yaml": null, ...changes }));
 }
 
 const FILE = `name: site-web
@@ -73,8 +74,28 @@ describe("workers/", () => {
       await cleanup();
     }
   });
+  it("keeps monitoring as written, and leaves it out when the file has none", async () => {
+    const long = { profile: "worker", mode: "shadow", checks: { scheduled_job: { failures: 1 } } };
+    const file = async (monitoring?: unknown) =>
+      (await load({ "workers/site-web.yaml": FILE + (monitoring ? `monitoring: ${JSON.stringify(monitoring)}\n` : "") })).config!.workers.find((w) => w.file.name === "site-web")!.file;
+    expect((await file("worker")).monitoring).toBe("worker");
+    expect((await file(long)).monitoring).toEqual(long);
+    expect(await file()).not.toHaveProperty("monitoring");
+  });
+  it.each([
+    ["an unknown tag", "monitoring: !profile worker\n"],
+    ["a merge", "monitoring:\n  !!merge <<: { profile: worker }\n"],
+    ["a merged monitoring key", "!!merge <<: { monitoring: worker }\n"],
+  ])("refuses %s in monitoring, as in a droplet file", async (_what, text) => {
+    const { diagnostics } = await load({ "workers/site-web.yaml": FILE + text });
+    expect(diagnostics.filter((d) => d.level === "error").map((d) => [d.code, d.file])).toEqual([["yaml", "workers/site-web.yaml"]]);
+  });
+  it("still reads a tag or a merge in a file without monitoring", async () => {
+    const { config } = await load({ "workers/site-web.yaml": FILE + "description: !note hello\n!!merge <<: { frozen: true }\n" });
+    expect(config!.workers.find((w) => w.file.name === "site-web")!.file).toMatchObject({ description: "hello", frozen: true });
+  });
   it("is read from disk too", async () => {
-    // EXAMPLE_DIR holds workers/site-web.yaml; loadInfraFiles alone would not notice a missing folder in readInfraDir
-    expect((await loadInfraDir(EXAMPLE_DIR)).config!.workers.map((w) => w.file.name)).toEqual(["site-web"]);
+    // EXAMPLE_DIR holds two Worker files; loadInfraFiles alone would not notice a missing folder in readInfraDir
+    expect((await loadInfraDir(EXAMPLE_DIR)).config!.workers.map((w) => w.file.name)).toEqual(["mail-engine", "site-web"]);
   });
 });

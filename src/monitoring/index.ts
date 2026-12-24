@@ -3,7 +3,7 @@
 // agent change is a held report op and apply refuses any change op it is given. While it is open, the plan's
 // change ops are the approved agent plan's own (MonitoringDeps.changes), and apply builds the applier for
 // exactly those ops and runs it. Check and drift never build or call the applier.
-import type { DesiredState } from "../core/desired.js";
+import { monitoredMembers, type DesiredState } from "../core/desired.js";
 import type { ApplyResult, ModulePlan, PlanOp, Provider, RunContext } from "../core/plan.js";
 import { createAgentApplier, OVERTAKEN, UNNAMED_AGENT_OP, type AgentApplyDeps } from "./apply-agents.js";
 import type { Remote } from "./installer.js";
@@ -95,11 +95,11 @@ export interface MonitoringObserved extends AgentObserved {
 }
 
 /**
- * Whether monitoring is on in this run, on either side: a droplet opted in, a reviewed base-side agent node,
+ * Whether monitoring is on in this run, on either side: a droplet or a Worker opted in, a reviewed base-side agent node,
  * or the fleet pin (so earlier cleanup and installer records keep being read). A legacy run reads nothing.
  */
 export function monitoringRelevant(desired: DesiredState, review: readonly MonitoringDelta[] | undefined): boolean {
-  return desired.droplets.some((d) => d.monitoring) || !!desired.account.monitoring || !!review?.some((d) => d.oldPin !== undefined);
+  return monitoredMembers(desired).length > 0 || !!desired.account.monitoring || !!review?.some((d) => d.oldPin !== undefined);
 }
 
 /**
@@ -300,6 +300,7 @@ export function createMonitoringProvider(ctx: RunContext, deps: MonitoringDeps =
       // ctx.run is read here, never at creation: the engine sets it after the modules are created.
       const why = ctx.run && !ctx.run.base && ctx.run.baseUnavailable ? BASE_UNKNOWN[ctx.run.baseUnavailable] : undefined;
       const base = { at: ctx.now().getTime(), ...(review ? { review } : {}), ...(why ? { baseUnknown: why } : {}) };
+      // Droplets only: the inventory is of agents and installer grants, and a Worker has neither.
       const nodes = new Set(desired.droplets.filter((d) => d.monitoring).map((d) => d.name));
       for (const d of review ?? []) if (d.oldPin !== undefined) nodes.add(d.node);
       // A legacy run (no monitoring on either side and no fleet pin) reads nothing. With a fleet

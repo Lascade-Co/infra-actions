@@ -35,7 +35,11 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **Swarm.** At least one `role: manager` per cluster. All members agree on `encrypted_overlay`.
 - **Who-lists** (`ssh`, decision 18, and `web.access`, decision 19). Each group must be a key of `account.yaml` `groups`. Each email, in a list or in a group, must be in `account.yaml` `email_domain`: the part after `@` must equal it exactly (case-insensitive), so a subdomain or a look-alike suffix fails. **Exception, `web.access` only:** an outside address listed in `account.yaml` `external_people` (each added on purpose, so an outside person is a reviewed change to `account.yaml`); never in `ssh:` or `owners:`, and `external_people` may not hold an `email_domain` address (`external-in-domain`). Outside people sign in to Access with the emailed one-time PIN. Group emails are reported at their place in `account.yaml` (`groups.<name>[i]`). `everyone` stands alone in a list. `everyone`, `ip:` and `droplet:` are web only: an error in `ssh`. No group is named `staff` or `everyone`. An empty list or group is rejected again here, for configs built in code.
 - **Owners** (decision 26). `owners:` is checked like the other who-lists (unknown group, email outside `email_domain`), and takes groups and emails only: `staff`, `everyone`, `token:`, `ip:` and `droplet:` are errors (`owners-not-person`). These are errors whether or not `account.yaml` has a `oneuptime` section.
-- **Monitoring.** The rules for `monitoring:` live in `src/monitoring/resolve.ts`, and `checkConfig` reports what it finds. A service's root with no `owners:`, or with owners that don't resolve, is the error `monitoring-owners`. A droplet that doesn't opt in needs no owners.
+- **Monitoring.** The rules for `monitoring:` live in `src/monitoring/resolve.ts`, and `checkConfig` reports what it finds. A service's root with no `owners:`, or with owners that don't resolve, is the error `monitoring-owners`. A droplet that doesn't opt in needs no owners. A Worker file's `monitoring:` is resolved the same way, as a service of its own, with these differences:
+  - A check only the other kind of service can run, tuned in the file itself, is `monitoring-worker-check` (a droplet's agent checks on a Worker; `scheduled_job`, `worker_crash` and `schedule_removed` on a droplet). On a droplet, one that only the profile brings is dropped silently; on either kind, so is one the file switches off.
+  - A Worker whose profile turns on an agent check or diagnostics is `monitoring-worker-profile`.
+  - Traffic checks cover the file's `hostnames`; without any, tuning one is `monitoring-edge`.
+  - The schema refuses `workloads`, `service`, `agent` and `diagnostics`.
 - **CI and `/healthcheck/`.** A droplet with `web:` whose `ssh` has a `token:ci-*` entry and whose `web.access` has no `/healthcheck/` gets a warning: CI's post-deploy check would get the login.
 - **404 on extra hostnames.** On a site whose `"/"` is `[everyone]` and that has extra hostnames, a path open without a login under a path that needs one gets a warning: the tunnel's 404 rule covers it too there.
 
@@ -63,6 +67,8 @@ Problems that need the live account (a hostname attached elsewhere, a route, a t
 - **A removed file whose droplet is gone gets a warning** (`droplet-file-removed`). Its Cloudflare side is deleted on merge (SSH route, private name, site, tunnel routes, Access apps), along with its ssh config entry. The tool touches no OneUptime monitor.
 - **A changed `profile` on an existing droplet gets an info diagnostic** (`profile-changed`): nothing happens.
 
+**`checkMonitoringChange(base, head)`** (`src/monitoring/checks.ts`) also compares with the base. A changed owner set or service is the warning `monitoring-audience`, for droplets and Workers. Once a Worker is monitored, in the base or the head, a hostname that goes from one monitored service to another is the warning `hostname-moves`: the new owner's monitoring takes it over with the apply after this one at the earliest. Services that take hostnames from each other in a circle, such as a swap, are the error `hostname-swap`: split the change.
+
 Swarm peers need no reference check. Membership is by cluster name, so every peer is a droplet file by construction. Removing one is covered by the rules above and by the manager rule in `checkConfig`.
 
 ## Diagnostic codes
@@ -85,6 +91,11 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `email-domain` | error | `ssh[i]`, `web.access["<path>"][i]`, a Worker file's `access["<pattern>"]["<path>"][i]`, `owners[i]`, `allow.tunnel[i].who[j]`, or `groups.<name>[i]` in `account.yaml` |
 | `owners-not-person` | error | `owners[i]` (`staff`, `everyone`, `token:`, `ip:`, `droplet:`) |
 | `monitoring-owners` (`src/monitoring/resolve.ts`) | error | `owners` |
+| `monitoring-worker-check` | error | `monitoring.checks.<name>`, in a droplet or Worker file |
+| `monitoring-worker-profile` | error | `monitoring.profile` (a Worker file) |
+| `monitoring-edge` | error | `monitoring.checks.<name>` |
+| `monitoring-domain` | error | `name`, `web.hostnames[i]`, a Worker file's `hostnames[i]`; also a droplet name ending in `.worker.internal` |
+| `monitoring-host-limit` | error | `web.hostnames`, a Worker file's `hostnames` |
 | `ssh-missing` | error | `ssh` (empty list; the schema catches it first in a file) |
 | `who-list-empty` | error | `web.access["<path>"]`, `allow.tunnel[i].who` (the schema catches it first in a file) |
 | `everyone-mixed` | error | the list |
@@ -101,6 +112,9 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `removed-droplet-exists`, `removed-droplet-unverified`, `removed-droplet-referenced` | error | the removed file |
 | `droplet-file-removed` | warning | the removed file |
 | `profile-changed` | info | `profile` |
+| `monitoring-audience` | warning | `owners`, or `monitoring.service` of a linked droplet |
+| `hostname-moves` | warning | the file of the new owner |
+| `hostname-swap` | error | the file of each service that takes a hostname |
 
 The codes that need the live Workers (`worker-not-found`, `worker-change-held`, `worker-no-dev-name` and the rest) come from the workers module: [`src/workers/README.md`](../workers/README.md#diagnostic-codes).
 

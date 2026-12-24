@@ -293,7 +293,7 @@ function optsIntoMonitoring(doc: Document): boolean {
   return false;
 }
 
-// Monitoring profiles, agent releases and any droplet or account file whose root has or obtains a monitoring key
+// Monitoring profiles, agent releases and any droplet, Worker or account file whose root has or obtains a monitoring key
 // must be plain data: no merge (explicit or YAML 1.1), no tag that is not JSON, no unresolved tag. All of that
 // is decided on the YAML tree before conversion. Any other file, merges and unknown tags included, loads as before.
 function parseYaml(file: string, text: string, out: Diagnostic[], strict = false): Parsed | undefined {
@@ -720,6 +720,7 @@ interface RawWorker {
   hostnames?: string[];
   access?: Record<string, Record<string, string[]>>;
   frozen?: boolean;
+  monitoring?: MonitoringInput;
 }
 
 function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
@@ -732,5 +733,6 @@ function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
     hostnames: [...(raw.hostnames ?? [])],
     access: Object.entries(raw.access ?? {}).map(([pattern, rules]) => ({ pattern, rules: accessRules(rules, ["access", pattern], ctx) })),
     frozen: raw.frozen ?? false,
+    ...(raw.monitoring !== undefined ? { monitoring: raw.monitoring } : {}),
   };
 }

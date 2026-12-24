@@ -2,8 +2,9 @@ import { bearer, heartbeatTarget, isCommand, matches, observation, permits, read
 import type { OneUptimeEnv } from "./delivery.js";
 import { describeFailures } from "./edge-details.js";
 import { collectEdge, isDataQuality } from "./edge.js";
+import { collectRuns, type RunsCollection, type RunsTarget } from "./runs-collect.js";
 import { SHADOW_PAGE_SIZE } from "./storage.js";
-import type { EdgeCollection, QueryGraphQL } from "./types.js";
+import type { EdgeCollection, EdgeIssue, QueryGraphQL } from "./types.js";
 export { Coordinator } from "./coordinator.js";
 
 const reply = (status: number, data?: unknown) => Response.json(data ?? { ok: status === 200 }, {
@@ -76,9 +77,24 @@ async function pingHeartbeat(env: Env & OneUptimeEnv): Promise<boolean> {
   return response.ok;
 }
 
+const API = "https://api.cloudflare.com/client/v4";
+
+/** The Workers' runs. Whatever goes wrong here concerns them alone, so it ends as an issue and never as an error. */
+async function readRuns(env: Env, account: string | undefined, targets: readonly RunsTarget[], at: number, limited: boolean,
+    send: QueryGraphQL): Promise<RunsCollection> {
+  const failed = (issue: EdgeIssue): RunsCollection =>
+    ({ payloads: new Map(), issues: [issue], byService: new Map(targets.map((t) => [t.service, [issue]])) });
+  if (limited) return failed("rate_limited");
+  if (!env.ANALYTICS_TOKEN || !account) return failed("runs");
+  return collectRuns(targets, at, account, send, (worker, signal) => fetch(`${API}/accounts/${account}/workers/scripts/${worker}/schedules`, {
+    headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}` }, signal, redirect: "manual",
+  })).catch(() => failed("runs"));
+}
+
 async function evaluate(env: Env, at: number): Promise<boolean> {
   // Tombstones are configuration fences, not monitoring targets.
-  const services = [...new Set(trust(env).deployments.map((d) => d.service))];
+  const { deployments, account } = trust(env);
+  const services = [...new Set(deployments.map((d) => d.service))];
   if (!services.length) return true;
   // One unavailable coordinator must not stop the others; it still withholds the pipeline heartbeat.
   const settled = await Promise.allSettled(services.map(async (name) => {
@@ -90,15 +106,15 @@ async function evaluate(env: Env, at: number): Promise<boolean> {
   if (!inputs.some(({ generation }) => generation !== null)) return inputs.length === services.length && pingHeartbeat(env);
   const targets = inputs.flatMap(({ target }) => target ? [target] : []);
   const cooldown = Math.max(0, ...inputs.map((i) => i.cooldown));
+  const send: QueryGraphQL = (query, signal) => fetch(`${API}/graphql`, {
+    method: "POST", headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(query), signal, redirect: "manual",
+  });
   let collection: EdgeCollection = { recent: [], baseline: [], issues: [] };
   if (targets.length) {
     if (cooldown > Date.now()) collection.issues.push("rate_limited");
     else if (!env.ANALYTICS_TOKEN) collection.issues.push("transport");
     else {
-      const send: QueryGraphQL = (query, signal) => fetch("https://api.cloudflare.com/client/v4/graphql", {
-        method: "POST", headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}`, "content-type": "application/json" },
-        body: JSON.stringify(query), signal, redirect: "manual",
-      });
       collection = await collectEdge(targets, at, send);
       if (!collection.issues.includes("rate_limited")) await describeFailures(collection.recent, targets, send);
     }
@@ -106,12 +122,21 @@ async function evaluate(env: Env, at: number): Promise<boolean> {
   const retryAt = collection.retryAfterMs === undefined ? cooldown : Math.max(cooldown, Date.now() + collection.retryAfterMs);
   // Sampled analytics is a data-quality state of the services it affected, not a pipeline fault.
   const faults = collection.issues.filter((issue) => !isDataQuality(issue));
-  const recorded = await Promise.allSettled(inputs.map(({ stub, generation, revision, target }) => stub.edge(generation, revision, {
-    recent: collection.recent.filter((e) => e.service === target?.root),
-    baseline: collection.baseline.filter((e) => e.service === target?.root),
-    issues: target && collection.sampled?.includes(target.root) ? [...faults, "sampled"] : faults,
-  }, at, retryAt)));
-  if (inputs.length < services.length || faults.length ||
+  // Both use one token, so a limit on the traffic queries holds for the runs too.
+  const jobs = inputs.flatMap(({ runs }) => runs ? [runs] : []);
+  const reading = jobs.length ? readRuns(env, account, jobs, at, cooldown > Date.now() || faults.includes("rate_limited"), send) : undefined;
+  const recorded = await Promise.allSettled(inputs.map(async ({ stub, generation, revision, target, runs }) => {
+    // Only a Worker's service waits for the runs, and only it carries their faults.
+    const read = runs ? await reading : undefined;
+    const issues = [...new Set([...faults, ...(runs && read?.byService.get(runs.service) || [])])];
+    return stub.edge(generation, revision, {
+      recent: collection.recent.filter((e) => e.service === target?.root),
+      baseline: collection.baseline.filter((e) => e.service === target?.root),
+      issues: target && collection.sampled?.includes(target.root) ? [...issues, "sampled"] : issues,
+    }, at, read?.retryAfterMs === undefined ? retryAt : Math.max(retryAt, Date.now() + read.retryAfterMs), runs ? read?.payloads.get(runs.service) : undefined);
+  }));
+  const unread = (await reading)?.issues.some((issue) => !isDataQuality(issue));
+  if (inputs.length < services.length || faults.length || unread ||
       recorded.some((r) => r.status !== "fulfilled" || !r.value)) return false;
   // Independent, deployment-secret heartbeat only; never probe sites.
   return pingHeartbeat(env);

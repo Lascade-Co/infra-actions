@@ -14,7 +14,7 @@ export const SHADOW_LIMIT = 1_000;
 /** Unknown-data periods, capped separately so flapping data quality can never evict an incident. */
 export const SHADOW_GAP_LIMIT = 1_000;
 /**
- * Serialized size of a full store at its widest (both caps full, all nine checks, counters below 100,000).
+ * Serialized size of a full store at its widest (both caps full, all twelve checks, counters below 100,000).
  * It does not fit beside the coordinator's edge history inside one 1.5 MB snapshot; keep it under its own key.
  */
 export const SHADOW_BUDGET_BYTES = 640 * 1024;
@@ -90,7 +90,7 @@ function insert(s: ShadowStore, entry: ShadowEntry): void {
 
 function addChecks(entry: ShadowEntry, signals: readonly { check: string; active: boolean }[]): void {
   for (const { check, active } of signals) if (active && !entry.checks.includes(check)) entry.checks.push(check);
-  // There are nine checks; never let malformed input grow an entry.
+  // There are twelve checks; never let malformed input grow an entry.
   entry.checks = entry.checks.sort().slice(0, 16);
 }
 

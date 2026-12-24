@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as loader from "../../src/core/loader.js";
-import type { InfraConfig } from "../../src/core/model.js";
+import type { InfraConfig, WorkerFile } from "../../src/core/model.js";
+import { peopleSetId } from "../../src/core/naming.js";
 import { reportPassed } from "../../src/core/report.js";
 import { runEngine } from "../../src/engine.js";
 import { previewMonitoring } from "../../src/monitoring/preview.js";
-import { PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderLogLine, renderPrComment, renderTelegram } from "../../src/output/index.js";
+import { PR_COMMENT_MAX, renderApplySummary, renderBasicDetail, renderDriftReport, renderLogLine, renderPrComment, renderSealedLog, renderTelegram } from "../../src/output/index.js";
 import { fakeModules } from "../fakes.js";
 import { exampleFiles } from "../helpers.js";
 import { cleanReport, op } from "../output/fixtures.js";
@@ -300,5 +301,65 @@ describe("monitoring preview", () => {
     } finally {
       load.mockRestore();
     }
+  });
+
+  describe("a Worker's file", () => {
+    const service = "mail-engine.worker.internal", owners = peopleSetId(["admin@example.com", "ops@example.com"]);
+    function withWorker(over: Partial<WorkerFile> = {}): InfraConfig {
+      const c = config();
+      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", owners: ["admins"], hostnames: [], access: [], frozen: false,
+        monitoring: { profile: "web", checks: { http_unavailable: { enabled: false } } }, ...over } }];
+      return c;
+    }
+    const off = () => withWorker({ monitoring: undefined });
+
+    it("the pull request comment lists the Worker's monitoring as added, live, with its owner set", () => {
+      const r = report(off(), withWorker());
+      expect(r.monitoring).toMatchObject([{ node: service, label: "mail-engine", service, kind: "added", newMode: "live", newOwnerSetId: owners, installer: "unchanged", frozen: false }]);
+      const comment = renderPrComment(r);
+      expect(comment).toContain(`- \`mail-engine\` (added): mode \`none → live\`; owner set \`none → ${owners}\``);
+      expect(comment).not.toContain("worker.internal");
+      expect(comment).not.toContain("Installer access");
+      // A file added or removed whole is the same change.
+      expect(previewMonitoring(config(), withWorker())).toEqual(r.monitoring);
+      expect(previewMonitoring(withWorker(), config())).toMatchObject([{ node: service, kind: "removed", oldMode: "live" }]);
+      expect(previewMonitoring(withWorker(), withWorker())).toEqual([]);
+    });
+
+    it("shows a changed setting, and a frozen file as held", () => {
+      const head = withWorker({ frozen: true, monitoring: { profile: "web", mode: "shadow", checks: { http_unavailable: { enabled: false } } } });
+      expect(previewMonitoring(withWorker(), head)).toMatchObject([{ kind: "changed", changedPaths: ["frozen", "mode"], frozen: true }]);
+      // Its file gone: the base's freeze still holds it.
+      expect(previewMonitoring(head, config())).toMatchObject([{ kind: "removed", frozen: true }]);
+      expect(renderPrComment(report(withWorker(), head))).toContain("**frozen: held**");
+    });
+
+    it("a head that doesn't resolve is a check error, not a removal; without a base it is unknown, with no installer", () => {
+      expect(previewMonitoring(withWorker(), withWorker({ monitoring: "missing" }))).toEqual([]);
+      const unknown = previewMonitoring(undefined, withWorker()).filter((d) => d.node === service);
+      expect(unknown).toMatchObject([{ kind: "unknown", installer: "unchanged" }]);
+    });
+
+    it("every report names the Worker, not its service", () => {
+      const row = op({ provider: "monitoring", module: "monitoring", kind: "monitoring-worker", key: service, action: "update", before: null, after: null, reason: "deploy", worker: "mail-engine" });
+      const r = { ...report(withWorker(), withWorker()), plans: [{ module: "monitoring" as const, ops: [row], unchanged: 0, diagnostics: [] }] };
+      const applied = { ...r, mode: "apply" as const, applied: [{ module: "monitoring" as const, applied: [], failed: [{ op: row, error: "no" }], skipped: [] }] };
+      for (const text of [renderPrComment(r), renderApplySummary(applied), renderTelegram(applied).join("\n"), renderSealedLog(applied).join("\n"), renderBasicDetail(applied)]) {
+        expect(text).toContain("mail-engine");
+        expect(text).not.toContain("worker.internal");
+      }
+    });
+
+    it("the engine previews a checkout whose only monitored file is a Worker's", async () => {
+      const only = (c: InfraConfig) => { for (const { file } of c.droplets) delete file.monitoring; return c; };
+      const load = vi.spyOn(loader, "loadInfraDir").mockImplementation(async (path) => ({ config: only(path === "head" ? withWorker() : off()), diagnostics: [] }));
+      try {
+        const { modules } = fakeModules({ droplets: [], failObserve: { droplets: new Error("offline") } });
+        const check = await runEngine({ infraDir: "head", baseDir: "base", env: {}, modules, mode: "check", fetch: async () => { throw new Error("unexpected network"); } });
+        expect(check.monitoring?.map((d) => [d.label, d.kind])).toEqual([["mail-engine", "added"]]);
+      } finally {
+        load.mockRestore();
+      }
+    });
   });
 });

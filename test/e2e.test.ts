@@ -19,7 +19,7 @@ import { runEngine } from "../src/engine.js";
 import { createModules } from "../src/registry.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
 import { doDroplet, fakeDo } from "./droplets/fake-do.js";
-import { EDGE_PROFILE, EXAMPLE_DIR, exampleFiles, monitoredExample } from "./helpers.js";
+import { EDGE_PROFILE, EXAMPLE_DIR, exampleFiles, monitoredExample, tempDir } from "./helpers.js";
 import { fakeOneUptimeAll } from "./oneuptime/fake-all.js";
 import { SECRETS_ENV as OU_SECRETS } from "./oneuptime/fake-oneuptime.js";
 import { FakeWorkers, WORKERS_TOKEN } from "./workers/fake.js";
@@ -135,10 +135,11 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
   for (const t of Object.values(account.cloudflare.tunnels)) cf.tunnels[t] = { tunnel_id: t, source: "cloudflare", version: 1, config: { ingress: [{ service: "http_status:404" }] } };
   // The hand-made Gateway default deny the WARP rules go above (decision 38).
   cf.gateway = [defaultDeny(5000, "ip.dst in {10.0.0.0/8}")];
-  // The example's Worker is deployed; its hostname and logins are the tool's to make.
+  // The example's Workers are deployed; site-web's hostname and logins are the tool's to make.
   const workers = new FakeWorkers();
   workers.joinAccount(cf);
   workers.addWorker("site-web");
+  workers.addWorker("mail-engine");
   /** Every Cloudflare write in order, whichever fake answers it: "<method> <what>", with names in place of ids. */
   const cfWrites: string[] = [];
   const noteWrite = (input: string, init?: RequestInit) => {
@@ -166,6 +167,8 @@ async function world(opts: { members?: readonly string[]; snapshotBranch?: strin
     ],
   });
   const ou = fakeOneUptimeAll();
+  // The example's mail-engine Worker is monitored live, which needs all three severities.
+  ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
   for (const email of opts.members ?? NEEDED) ou.people.addMember(email);
   const gh = fakeGitHub(
     account.github.infra_repo,
@@ -239,9 +242,10 @@ describe("end to end: the example checkout against fakes of every API", () => {
       ["worker-2.example.com", "nyc1"],
     ]);
     expect(created.every((d) => d.networks?.v4?.some((n) => n.type === "private"))).toBe(true);
-    // The example's Worker file: its hostname, the login on /ops and the one on its workers.dev name.
+    // The example's Worker files: site-web's hostname, the login on its /ops, and one on each workers.dev name.
     expect(w.workers.domains.map((d) => [d.hostname, d.service])).toEqual([["www.example.com", "site-web"]]);
     expect(w.cf.apps.map((a) => a.name).filter((n) => n?.startsWith("infra-sync: worker ")).sort()).toEqual([
+      "infra-sync: worker mail-engine.team.workers.dev",
       "infra-sync: worker site-web.team.workers.dev",
       "infra-sync: worker www.example.com/ops",
     ]);
@@ -251,9 +255,11 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(snap.droplets.every((d: { managed: boolean }) => d.managed)).toBe(true);
     expect(w.gh.snapshotPuts()).toBe(1);
     const firstWrites = w.writes();
-    // No example droplet opts in to monitoring, so OneUptime needs nothing.
-    expect(firstWrites.oneuptime).toBe(0);
-    for (const n of [firstWrites.digitalocean, firstWrites.cloudflare, firstWrites.github]) expect(n).toBeGreaterThan(0);
+    // No example droplet opts in to monitoring; the mail-engine Worker does, so only its owners (the admins, all
+    // members already) get their three policies.
+    expect(w.ou.people.policies).toHaveLength(3);
+    expect(w.ou.writes().filter((c) => !c.path.startsWith("/on-call-duty-policy"))).toEqual([]);
+    for (const n of [firstWrites.digitalocean, firstWrites.cloudflare, firstWrites.oneuptime, firstWrites.github]) expect(n).toBeGreaterThan(0);
 
     const second = await run(w, "apply");
     expect(reportPassed(second)).toBe(true);
@@ -366,10 +372,10 @@ describe("end to end: the example checkout against fakes of every API", () => {
 });
 
 /** The example checkout with its services opted in to shadow monitoring, written to `tmp`, with account.yaml's oneuptime.mode set. */
-async function monitoredWithMode(mode: "observe" | "apply"): Promise<string> {
+async function monitoredWithMode(mode: "observe" | "apply", changes: Record<string, string | null> = {}): Promise<string> {
   tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
   const dir = join(tmp, "infra");
-  for (const [path, text] of Object.entries(await monitoredExample())) {
+  for (const [path, text] of Object.entries(await monitoredExample(changes))) {
     await mkdir(dirname(join(dir, path)), { recursive: true });
     await writeFile(join(dir, path), path === "account.yaml" ? text.replace("  mode: apply\n", `  mode: ${mode}\n`) : text);
   }
@@ -460,7 +466,8 @@ describe("end to end: OneUptime (F1.3)", () => {
   });
 
   it("mode observe: check, apply and drift plan everything, label it, and never write to OneUptime or invite anyone", async () => {
-    const dir = await monitoredWithMode("observe");
+    // Without the live Worker: live monitoring under observe mode fails the check.
+    const dir = await monitoredWithMode("observe", { "workers/mail-engine.yaml": null });
     const w = await world({ members: ["admin@example.com"] });
     const out = join(tmp!, "comment.md");
     const code = await main(["check", dir, "--base", dir, "--out", out], { stdout: () => {}, stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
@@ -493,6 +500,8 @@ describe("end to end: OneUptime (F1.3)", () => {
     const bare = text.replace(/\noneuptime:\n(?:  .*\n)+/, "\n");
     expect(bare).not.toContain("oneuptime:");
     await writeFile(file, bare);
+    // The live Worker needs a oneuptime section, so a checkout without one has none.
+    await rm(join(dir, "workers", "mail-engine.yaml"));
     const w = await world();
     const out = join(tmp, "comment.md");
     const stdout: string[] = [];
@@ -709,13 +718,14 @@ access:
 
   type Changes = Record<string, string | null>;
 
-  /** The example checkout twice, as main and as the pull request, each with its files replaced (text) or removed (null). */
+  /** The example checkout twice, as main and as the pull request, with site-web as its only Worker file, each with its files replaced (text) or removed (null). */
   async function checkouts(changes: { base?: Changes; head?: Changes }): Promise<{ base: string; head: string }> {
     tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
     const make = async (name: "base" | "head") => {
       const dir = join(tmp!, name);
       await cp(EXAMPLE_DIR, dir, { recursive: true });
       await mkdir(join(dir, "workers"), { recursive: true });
+      await rm(join(dir, "workers", "mail-engine.yaml"));
       for (const [file, text] of Object.entries(changes[name] ?? {})) {
         if (text === null) await rm(join(dir, file));
         else await writeFile(join(dir, file), text);
@@ -1127,7 +1137,7 @@ describe("end to end: run results reach monitoring in the real registry order", 
     tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
     const dir = join(tmp, "infra");
     await cp(EXAMPLE_DIR, dir, { recursive: true });
-    await mkdir(join(dir, "monitoring"));
+    await mkdir(join(dir, "monitoring"), { recursive: true });
     await writeFile(join(dir, "monitoring", "web.yaml"), EDGE_PROFILE);
     const shop = join(dir, "droplets", "shop.example.com.yaml");
     await writeFile(shop, `${(await readFile(shop, "utf8")).trimEnd()}\nmonitoring: { profile: web, mode: shadow }\n`);
@@ -1137,7 +1147,6 @@ describe("end to end: run results reach monitoring in the real registry order", 
   it("monitoring, before workers, sees the zones Cloudflare and the routes OneUptime published in this apply", async () => {
     const dir = await monitored();
     const w = await world();
-    w.ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
     const order: string[] = [];
     const seen: { zones?: unknown; routes?: unknown; refs?: boolean } = {};
     let setId: string | undefined;
@@ -1184,7 +1193,6 @@ describe("end to end: run results reach monitoring in the real registry order", 
     const dir = await monitored();
     await rm(join(dir, "workers"), { recursive: true });
     const w = await world();
-    w.ou.monitors.severities.push({ _id: "00000000-0000-4000-8000-000000000403", name: "Major", order: 2 });
     const paths: string[] = [];
     const fetch = (input: string, init?: RequestInit) => {
       paths.push(new URL(input).pathname);
@@ -1197,7 +1205,13 @@ describe("end to end: run results reach monitoring in the real registry order", 
     expect(paths.filter((p) => /\/(workers|pages)\//.test(p))).toEqual([]);
   });
 
-  it("a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", async () => {
+  it.each([
+    ["a legacy apply reads no Monitoring state and lists no Access policy, even with the switch and the state token set", false],
+    ["an apply whose only monitored file is a Worker's reads Monitoring state", true],
+  ])("%s", async (_, monitored) => {
+    const { dir, cleanup } = await tempDir();
+    await cp(EXAMPLE_DIR, dir, { recursive: true });
+    if (!monitored) await rm(join(dir, "workers", "mail-engine.yaml"));
     const w = await world();
     const urls: string[] = [];
     const fetch = (input: string, init?: RequestInit) => {
@@ -1208,13 +1222,16 @@ describe("end to end: run results reach monitoring in the real registry order", 
     vi.stubEnv("MONITORING_AGENTS_ENABLED", "true");
     vi.stubEnv("INFRA_GH_TOKEN", "synthetic-infra-gh-token-value");
     try {
-      const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, infraCommit: "a".repeat(40), env: ENV, fetch,
+      const report = await runEngine({ mode: "apply", infraDir: dir, infraCommit: "a".repeat(40), env: ENV, fetch,
         now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
       expect(reportPassed(report)).toBe(true);
     } finally {
       vi.unstubAllEnvs();
+      await cleanup();
     }
-    // Opening the state branch starts with its ref: never read here.
-    expect(urls.filter((u) => u.includes("monitoring-state") || u.endsWith("/access/policies"))).toEqual([]);
+    // Opening the state branch starts with its ref: never read by a legacy apply, and only read here.
+    expect(urls.filter((u) => u.includes("monitoring-state") && !u.startsWith("GET "))).toEqual([]);
+    expect(urls.some((u) => u.includes("monitoring-state"))).toBe(monitored);
+    if (!monitored) expect(urls.filter((u) => u.endsWith("/access/policies"))).toEqual([]);
   });
 });

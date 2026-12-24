@@ -8,12 +8,12 @@ describe("schemas", () => {
     const files = await exampleFiles();
     let n = 0;
     for (const [path, text] of Object.entries(files)) {
-      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : path.startsWith("workers/") ? "worker" : undefined;
+      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : path.startsWith("workers/") ? "worker" : path.startsWith("monitoring/") ? "monitoring" : undefined;
       if (!kind) continue;
       expect(validate(kind, parse(text)), path).toEqual([]);
       n++;
     }
-    expect(n).toBe(10); // account + 2 profiles + 6 droplets + 1 Worker
+    expect(n).toBe(12); // account + 2 profiles + 6 droplets + 2 Workers + 1 monitoring profile
   });
 
   // The TypeScript model (src/core/model.ts) mirrors the schemas. When a key is added to one,
@@ -60,7 +60,7 @@ describe("schemas", () => {
 
   it("Worker file keys match the TypeScript model", () => {
     const s = readSchema("worker") as { properties: Record<string, unknown> };
-    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "name", "owners"]);
+    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "monitoring", "name", "owners"]);
   });
 
   it("monitoring profiles, releases and events expose only the v1 data keys", () => {
@@ -71,8 +71,16 @@ describe("schemas", () => {
     expect(keysOf(defs.settings)).toEqual(["checks", "diagnostics", "incident"]);
     expect(keysOf(defs.dropletBlock)).toEqual(["agent", "checks", "diagnostics", "incident", "mode", "profile", "service", "workloads"]);
     expect(keysOf(defs.checks)).toEqual(
-      ["agent_silent", "brand_unreachable", "container_restart", "flapping", "http_4xx_spike", "http_5xx", "http_unavailable", "memory_high", "restart_loop"],
+      ["agent_silent", "brand_unreachable", "container_restart", "flapping", "http_4xx_spike", "http_5xx", "http_unavailable", "memory_high", "restart_loop", "schedule_removed", "scheduled_job", "worker_crash"],
     );
+    expect(keysOf(defs.checksOverride)).toEqual(keysOf(defs.checks));
+    expect(keysOf(defs.workerBlock)).toEqual(["checks", "incident", "mode", "profile"]);
+    expect(keysOf(defs.scheduledJobCheck)).toEqual(["enabled", "failures", "severity"]);
+    expect(keysOf(defs.crashCheck)).toEqual(["enabled", "min_errors", "min_ratio", "severity", "window_minutes"]);
+    // One request reads every Worker's crashes, so the window is short in both a file's own settings and a profile.
+    for (const def of [defs.crashCheck, defs.crashCheckOverride]) {
+      expect((def as { properties: object }).properties).toMatchObject({ window_minutes: { minimum: 1, maximum: 60 } });
+    }
     expect(keysOf(defs.diagnostics)).toEqual(["container_logs", "docker_events", "gunicorn_logs", "host_metrics", "local_recording", "traces"]);
     expect(keysOf(defs.traces)).toEqual(["enabled", "slow_request_seconds"]);
     expect(keysOf(defs.localRecording)).toEqual(["enabled", "max_mb"]);
@@ -126,6 +134,20 @@ describe("schemas", () => {
     });
     expect(issues.map((i) => i.path).sort()).toEqual(['web.access["/a"]', "allow.tunnel[0].port", "allow.tunnel[0].who", "env"].sort());
     expect(issues.find((i) => i.path === 'web.access["/a"]')!.message).toBe("a who-list needs at least one entry, each listed once");
+  });
+
+  it("a Worker opts in to monitoring with a profile, mode, checks and incident only", () => {
+    const worker = (monitoring: unknown) => validate("worker", { name: "mail-engine", owners: ["admins"], monitoring });
+    expect(worker("worker")).toEqual([]);
+    expect(worker({ profile: "worker", mode: "shadow", checks: { scheduled_job: { severity: "critical", failures: 1 } }, incident: { recovery_minutes: 10 } })).toEqual([]);
+    expect(worker({ checks: { scheduled_job: { failures: 10 }, worker_crash: { min_errors: 3, window_minutes: 60 }, schedule_removed: { enabled: false } } })).toEqual([]);
+    for (const bad of [{ workloads: ["a/b"] }, { service: "shop.example.com" }, { agent: { version: "1.2.3" } }, { diagnostics: {} },
+      { checks: { scheduled_job: { failures: 0 } } }, { checks: { scheduled_job: { failures: 11 } } }, { checks: { worker_crash: { window_minutes: 61 } } }]) {
+      const issues = worker({ profile: "worker", ...bad });
+      expect(issues.length, JSON.stringify(bad)).toBeGreaterThan(0);
+      for (const issue of issues) expect(issue.path, JSON.stringify(bad)).toMatch(/^monitoring/);
+    }
+    expect(worker("../worker")).not.toEqual([]);
   });
 
   it("accepts the documented who-list entries", () => {

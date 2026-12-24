@@ -1,22 +1,26 @@
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { buildDesired } from "../../src/core/desired.js";
-import { loadInfraFiles } from "../../src/core/loader.js";
+import { buildDesired, monitoredMembers } from "../../src/core/desired.js";
+import { loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
 import type { DropletFile } from "../../src/core/model.js";
+import { peopleSetId } from "../../src/core/naming.js";
 import { readiness, type PilotEvidence } from "../../src/monitoring/readiness.js";
 import { compare, type ShadowCoverage, type ShadowRecord } from "../../src/monitoring/shadow-report.js";
 import type { AgentObservationV1, MonitoringMode, Severity } from "../../src/monitoring/types.js";
-import { workerConfig, type ServiceConfig } from "../../src/monitoring/worker-config.js";
+import { workerConfig, workerConfigJson, type ServiceConfig } from "../../src/monitoring/worker-config.js";
+import { trust } from "../../src/monitoring/worker-contract.js";
 import { policyKeys, refsFrom } from "../../src/oneuptime/refs.js";
-import { exampleFiles } from "../helpers.js";
+import { exampleFiles, monitoredExample } from "../helpers.js";
 
 // Use the Worker's Miniflare harness without pulling its Cloudflare types into A's tsconfig.
 interface Reply { status: number; json(): Promise<unknown> }
 interface RuntimeClient {
   event(body: AgentObservationV1, token: string): Promise<Reply>;
   command(action: string, generation?: number, service?: string, proofs?: { node: string; bootId: string; switchedAt: number }[]): Promise<Reply>;
-  control(action: string, at: number): Promise<number | null>;
-  status(): Promise<unknown>;
+  control(action: string, at: number, data?: unknown[], service?: string): Promise<number | null>;
+  status(service?: string): Promise<unknown>;
+  activateWorker(): Promise<void>;
+  calls: NonNullable<Delivery["effect"]>[];
   send(path: string, method: string, token: string): Promise<Reply>;
   evict(): Promise<void>;
 }
@@ -27,7 +31,7 @@ interface Delivery {
 }
 interface Harness {
   runtime(options: { bindings: Record<string, string>; analytics: typeof analytics;
-    provider: (req: Delivery) => Promise<unknown> }, run: (client: RuntimeClient) => Promise<void>): Promise<void>;
+    schedules?: (worker: string) => Response; provider: (req: Delivery) => Promise<unknown> }, run: (client: RuntimeClient) => Promise<void>): Promise<void>;
   fixture(services: ServiceConfig[]): Record<string, string>;
   key(node: string): string;
   heartbeat(node: string): Extract<AgentObservationV1, { kind: "heartbeat" }>;
@@ -38,9 +42,19 @@ interface Harness {
   red: string;
   blue: string;
   read: string;
+  engine: string;
+  account: string;
+  confirmed: object;
+  accountApi(clock: { now: number }): {
+    crons: string[];
+    status: (minute: number) => string;
+    analytics(req: unknown): Promise<Response>;
+    schedules(name: string): Response;
+  };
 }
 const harness = fileURLToPath(new URL("../../monitoring-worker/test/runtime.ts", import.meta.url));
-const { runtime, fixture, key, heartbeat, start, min, root, node, red, blue, read } = await import(harness) as Harness;
+const { runtime, fixture, key, heartbeat, start, min, root, node, red, blue, read, engine, account, confirmed, accountApi } =
+  await import(harness) as Harness;
 const at = (minute: number) => start + minute * min;
 // The Worker judges a minute only once it has settled: the cron that first judges the minute
 // closing at at(n) runs at settled(n). Agent events and alarms around that cron use the same wall clock.
@@ -70,6 +84,7 @@ async function deployment(mode: MonitoringMode) {
     access: [{ path: "/", who: ["everyone"] }] };
   const linked = droplet(node, "worker", { mode, service: root, workloads: ["shop/jobs"], incident: { recovery_minutes: 30 },
     diagnostics: { docker_events: true }, checks: { container_restart: { enabled: true, severity: "minor" } } });
+  config.workers = [];
   config.droplets = [web, linked].map((file) => ({ file, source: `droplets/${file.name}.yaml` }));
   const desired = buildDesired(config, []);
   const ownerSet = desired.droplets.find((d) => d.name === root)?.ownerSetId;
@@ -271,3 +286,115 @@ it.each<MonitoringMode>(["live", "shadow"])("one_timeline (%s)", async (mode) =>
     expect(writes.filter((e) => e.kind === "resolve")).toMatchObject([{ at: at(52), reason: "healthy" }]);
   });
 });
+
+
+// ---------- from a Worker's file to its page ----------
+
+// The titles that the OneUptime adapter gives a delivered effect; the provider double stands in for the adapter.
+const { incidentTitle, alertTitle } = await import(fileURLToPath(new URL("../../monitoring-worker/src/delivery-text.ts", import.meta.url))) as {
+  incidentTitle(effect: object): string; alertTitle(effect: object): string;
+};
+const owners = { admins: ["admin@example.com", "ops@example.com"], "shop-team": ["dev@example.com"] };
+
+/** What workerConfig publishes for a checkout, and the bindings that carry exactly that text to the monitoring Worker. */
+function publish(files: InfraFiles) {
+  const { config, diagnostics } = loadInfraFiles(files);
+  expect(diagnostics).toEqual([]);
+  if (!config) throw new Error("invalid example checkout");
+  const desired = buildDesired(config, []);
+  // Each group pages through policies of its own, so a route taken from the wrong owners shows.
+  const policies = Object.fromEntries(Object.entries(owners).flatMap(([group, emails]) => {
+    const keys = policyKeys(peopleSetId(emails));
+    return levels.map((level) => [keys[level], `${group}-${level}`]);
+  }));
+  const refs = refsFrom(policies, {}, levels.map((name) => ({ name, id: `incident-${name}` })), levels.map((name) => ({ name, id: `alert-${name}` })));
+  const published = workerConfig(desired, refs, {
+    zones: [{ name: "example.com", id: zone }, { name: "example.net", id: "b".repeat(32) }],
+    generations: new Map(monitoredMembers(desired).map((m) => [m.monitoring.service, 1])), credentialGenerations: new Map(),
+  });
+  const bindings = { ...fixture([]), MONITORING_CONFIG: workerConfigJson(published), MONITORING_VERIFIERS: "[]" };
+  return { published, bindings };
+}
+
+it.each([["the example checkout", exampleFiles], ["with droplets monitored too", monitoredExample]] as const)(
+  "the monitoring Worker trusts what a Worker file publishes (%s)", async (_, checkout) => {
+    const files = await checkout();
+    const trusted = trust(publish(files).bindings);
+    expect(trusted.account).toBe("0123456789abcdef0123456789abcdef");
+    const [service, ...others] = trusted.deployments.filter((d) => d.service === engine);
+    expect(others).toEqual([]);
+    expect(service?.nodes.map((n) => n.node)).toEqual([engine]);
+    expect(service?.nodes[0]).not.toHaveProperty("version");
+
+    const { "workers/mail-engine.yaml": removed, ...rest } = files;
+    expect(removed).toBeDefined();
+    const without = publish(rest);
+    expect(without.published).not.toHaveProperty("account");
+    expect(trust(without.bindings).account).toBeUndefined();
+  });
+
+it.each<MonitoringMode>(["live", "shadow"])("a Worker file's hourly job fails and recovers (%s)", async (mode) => {
+  const files = await exampleFiles();
+  // The account id that the harness's fake account API answers for.
+  files["account.yaml"] = files["account.yaml"]!.replace("0123456789abcdef0123456789abcdef", account);
+  files["workers/mail-engine.yaml"] = files["workers/mail-engine.yaml"]!
+    .replace("owners: [admins]", "owners: [shop-team]")
+    .replace(/^monitoring: worker$/m, mode === "live" ? "monitoring: worker" : "monitoring: { profile: worker, mode: shadow }");
+  const { published, bindings } = publish(files);
+  expect(published.services).toMatchObject([{ service: engine, mode, hosts: [] }]);
+
+  const clock = { now: start }, api = accountApi(clock), requests: Delivery[] = [];
+  api.crons = ["0 * * * *"];
+  api.status = (minute) => minute === 60 ? "scriptThrewException" : "success";
+  const provider = async (request: Delivery) => {
+    requests.push(request);
+    return { ...confirmed, ...(request.effect?.kind === "page" && { pageId: `page-for-${request.effect.id}` }) };
+  };
+  await runtime({ bindings, analytics: (req) => api.analytics(req), schedules: (name) => api.schedules(name), provider }, async (c) => {
+    let through = 0;
+    async function run(until: number) {
+      while (through < until) {
+        clock.now = at(++through);
+        await c.control("cron", clock.now);
+        let wake = await c.control("wake", clock.now, undefined, engine);
+        for (let i = 0; wake !== null && wake <= clock.now && i < 12; i++) wake = await c.control("alarm", clock.now, undefined, engine);
+        expect(wake === null || wake > clock.now).toBe(true);
+      }
+    }
+    await c.activateWorker();
+    await run(59);
+    expect(await c.status(engine)).toMatchObject({ openIncident: false, pipeline: { healthy: true, issues: [] } });
+    expect(requests).toEqual([]);
+
+    await run(75);
+    if (mode === "shadow") {
+      expect(await c.status(engine)).toMatchObject({ activeSeverity: "major", outboundPages: 0, shadow: { open: 1, page: 1 } });
+    } else {
+      expect(c.calls.map((e) => e.kind)).toEqual(["open", "page"]);
+      const [open, page] = c.calls;
+      expect(open).toMatchObject({ severity: "major", service: engine, signals: [{ check: "scheduled_job", active: true,
+        evidence: { worker: "mail-engine", cron: "0 * * * *", failed: 1, status: "scriptThrewException" } }] });
+      expect(incidentTitle(open!)).toBe("mail-engine: scheduled_job");
+      expect(page).toMatchObject({ severity: "major" });
+      expect(alertTitle(page!)).toBe("mail-engine: major failure (scheduled_job)");
+      expect(requests.find((r) => r.effect?.kind === "page")?.context.routing?.major).toEqual(
+        { policyId: "shop-team-major", severityId: "incident-major", alertSeverityId: "alert-major" });
+    }
+
+    // The job runs again at minute 120 and succeeds.
+    await run(119);
+    expect(await c.status(engine)).toMatchObject({ activeSeverity: "major" });
+    expect(c.calls.filter((e) => e.kind === "cancel")).toEqual([]);
+    await run(125);
+    expect(await c.status(engine)).toMatchObject({ activeSeverity: null });
+    if (mode === "live") {
+      expect(c.calls.map((e) => e.kind)).toEqual(["open", "page", "cancel", "note"]);
+      expect(requests.find((r) => r.effect?.kind === "cancel")).toMatchObject(
+        { effect: { notificationId: c.calls[1]!.id }, context: { pageId: `page-for-${c.calls[1]!.id}` } });
+      return;
+    }
+    expect(requests).toEqual([]);
+    const { records } = await (await c.send(`/v1/shadow?service=${engine}`, "GET", read)).json() as { records: ShadowRecord[] };
+    expect(records.filter((r) => r.wouldPage)).toMatchObject([{ service: engine, severity: "major", pages: 1, checks: ["scheduled_job"] }]);
+  });
+}, 30_000);

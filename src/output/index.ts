@@ -7,7 +7,7 @@
 import { formatDiagnostic, NotImplementedError } from "../core/diagnostics.js";
 import type { PlanOp } from "../core/plan.js";
 import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
-import { allDiagnostics } from "./common.js";
+import { allDiagnostics, opName } from "./common.js";
 import { renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
 
 export { PR_COMMENT_MARKER, PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
@@ -49,7 +49,7 @@ export function renderLogLine(r: RunReport): string {
  * line behind a fixed prefix, so no text from an API can start a workflow command.
  */
 export function renderSealedLog(r: RunReport): string[] {
-  const row = (op: PlanOp) => `${op.provider} ${op.kind} ${op.key}`;
+  const row = (op: PlanOp) => `${op.provider} ${op.kind} ${opName(op)}`;
   return [
     ...r.stages.filter((s) => s.status === "failed" || s.status === "skipped").map((s) => `stage ${s.stage}: ${s.status}${s.error ? `: ${s.error}` : ""}`),
     ...allDiagnostics(r).filter((d) => d.level === "error").map((d) => `error ${formatDiagnostic(d)}`),
@@ -64,7 +64,7 @@ export function renderSealedLog(r: RunReport): string[] {
 }
 
 const opLine = (op: PlanOp): string =>
-  `| ${op.action} | ${op.provider} | ${op.kind} | \`${op.key}\` | ${op.droplet ?? ""} | ${op.reason.replace(/\|/g, "\\|")} |`;
+  `| ${op.action} | ${op.provider} | ${op.kind} | \`${opName(op)}\` | ${op.droplet ?? ""} | ${op.reason.replace(/\|/g, "\\|")} |`;
 
 /**
  * Plain markdown with everything in the report: stages, diagnostics, every op. Used for the
@@ -91,7 +91,7 @@ export function renderBasicDetail(r: RunReport): string {
   }
   for (const a of r.applied) {
     out.push("", `## applied ${a.module}: ${a.applied.length} done, ${a.failed.length} failed, ${a.skipped.length} skipped`);
-    for (const f of a.failed) out.push(`- FAILED ${f.op.kind} \`${f.op.key}\`: ${f.error}`);
+    for (const f of a.failed) out.push(`- FAILED ${f.op.kind} \`${opName(f.op)}\`: ${f.error}`);
   }
   if (r.unmanaged.length) out.push("", "## Droplets with no file", "", ...r.unmanaged.map((d) => `- ${d.name} (${d.region}, id ${d.id})`));
   if (r.credentials.length) out.push("", "## Credentials", "", ...r.credentials.map((x) => `- ${x.name}: expires ${x.expiresAt ?? "unknown"}`));

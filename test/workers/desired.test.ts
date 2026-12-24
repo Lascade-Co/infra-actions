@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../../src/core/constants.js";
 import { buildDesired } from "../../src/core/desired.js";
 import type { InfraConfig, WorkerFile } from "../../src/core/model.js";
+import { peopleSetId } from "../../src/core/naming.js";
 import { freezeOps } from "../../src/engine.js";
 import { isFrozenReport } from "../../src/output/common.js";
 import { desiredWorkers, resolveWorkerWho } from "../../src/workers/desired.js";
@@ -36,6 +37,8 @@ describe("desiredWorkers", () => {
         source: "workers/site-web.yaml",
         frozen: true,
         hosts: [{ hostname: "www.example.com", zone: "example.com", access: [{ path: "/", norm: "", who: [{ kind: "everyone" }], everyone: true, needsLogin: false }] }],
+        ownerEmails: ["admin@example.com", "ops@example.com"],
+        ownerSetId: peopleSetId(["admin@example.com", "ops@example.com"]),
       },
     ]);
   });

@@ -154,7 +154,7 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
 
 1. Create the two Cloudflare tokens in the Cloudflare dashboard and paste each straight into Infisical (`/monitoring`
    folder, `infra` project, `prod` environment). They are `MONITORING_WORKER_TOKEN` (Workers Scripts edit only) and `ANALYTICS_TOKEN`
-   (the analytics read token). Bootstrap refuses to start without both. The bootstrap never creates Cloudflare tokens.
+   (the analytics read token; see [Monitoring Cloudflare Workers](#monitoring-cloudflare-workers) for what a monitored Worker adds to it). Bootstrap refuses to start without both. The bootstrap never creates Cloudflare tokens.
 2. Run `node dist/cli.js monitoring-bootstrap <infra-dir> --dry-run`. It does every check that needs no created object
    and stops before the first write. Fix whatever it reports.
 3. Run it again without `--dry-run`. It writes every generated value to Infisical before it creates anything. Then it
@@ -332,12 +332,19 @@ in the plan says "cleanup pending: the service's retirement has not landed: the 
 publishes the service again, that its stalled retirement is being withdrawn). The next apply resumes them once the
 retirement lands or is withdrawn.
 
-A hostname moved in one commit from a retiring edge-only service to another service fails the run's main Worker pass,
-which runs first: the retiring service still serves the name, and one Worker version cannot give a name to two
-services. That fails every other change of the main pass in that run too: every other service's Worker change, and
-every agent install or upgrade in that run (their generations are never prepared). The retirement's own pass still
-runs after it, and once the retirement has landed the next apply deploys the move and the agent changes. To avoid the
-failed run, retire the service in one pull request and move the hostname in a later one.
+A hostname moved in one commit from one monitored service to another waits, once a Cloudflare Worker's service is or was
+monitored: one Worker version cannot give a name to two services, and the old owner serves it until its own change or
+retirement lands. Only the service that takes the name is left out of that apply, and its agents' installs with it. Its
+row says "held: ... is still published for ...; deployed by the next apply", and every other change goes ahead. The next
+apply deploys it. In a chain (C takes a name from B, which takes one from A) each link takes one more apply. The pull
+request warns about such a move, and refuses two services that take names from each other: split that change. Two rows
+need a person: one that says the old owner "was never activated" (deploy that service once without the name; the
+`monitoring-clear-switch` command resets only its journal), and one that says the journal doesn't show what the service runs now (change something else in its monitoring).
+
+With no Worker's service ever monitored, such a move still fails the run's main Worker pass, which runs first, and with
+it every other service's Worker change and every agent install or upgrade in that run. Once the old owner's retirement
+has landed, the next apply deploys the move and the agent changes. To avoid the failed run, retire the service in one
+pull request and move the hostname in a later one.
 
 **A close-out that cannot drain.** A live service's retirement lands only once its writer has sent the close-out
 (cancel, note, resolve). Three cases keep that from happening, run after run:
@@ -519,6 +526,32 @@ or if it is new and untuned, add it with `mode: shadow`, and later go live like 
    on: to stop paging, put the service back in shadow (see "Rollback").
 4. Start the next service only once this one is healthy, with its own pull request.
 
+## Monitoring Cloudflare Workers
+
+A Worker's file opts in with `monitoring:` (see "Monitoring a Worker" in the [README](../README.md#monitoring-a-worker)).
+Do these before the first one.
+
+**Token.** The token behind `ANALYTICS_TOKEN` needs two more permissions. Add them in the Cloudflare dashboard:
+
+- **Account Analytics: Read**, for scheduled runs and crashes;
+- **Workers Scripts: Read**, for the schedules. It also allows reading the source code of every Worker in the account,
+  but no secret values.
+
+Adding permissions keeps the token's value, so nothing is redeployed. Without them the monitoring Worker withholds its
+heartbeat from the moment the first Worker service with a job or crash check is active, in shadow too, and OneUptime
+reports monitoring itself as broken.
+
+**Switch.** A Worker's service needs `MONITORING_AGENTS_ENABLED` to be `true`, like an agent change. With anything else
+nothing of it is deployed, and the plan has no row for it.
+
+**Read the first plan.** The pull request that adds the first monitored Worker can also list an existing service with
+agents as due ("the service's last committed Worker config differs from it"). That happens when an earlier change of
+only its hostnames never landed, and the apply deploys what its file says now. Read those rows before merging.
+
+**Rehearse.** `monitoring-worker/scripts/replay.ts` runs the Worker checks over a Worker's recorded Cloudflare data and
+lists what they would have sent, so that the expected pages are known before the Worker opts in. Its header comment says
+how to run it. The data holds real names: never commit it here, and delete it afterwards.
+
 ## If an agent rollout stops midway
 
 **Do not retry or roll back an uncertain switch.** Keep both generations of configuration and their corresponding
@@ -675,6 +708,13 @@ For a **completed** cutover, undo the change in this order:
 do not move the infra repo's pin of the action back to an older one. Journal rows now record each slot's content (and,
 while a retirement is under way, its write-ahead mark), and older versions refuse to read such a row: they hold every monitoring row and write nothing (other modules' applies,
 people and group Access changes included, still run). Fix forward with a newer pin instead.
+
+**A second reason, once Workers are monitored.** A version from before Worker health checks can't load a Worker file with
+`monitoring:`, or a profile that names `worker_crash`, `scheduled_job` or `schedule_removed`: it then stops before any
+module runs, so no other change is applied either. And while a Worker service is published, the monitoring Worker's config
+carries `account`, which that version refuses: its Worker pass fails, and no monitoring change that needs the Worker goes
+through. Anyone who must go back first removes every Worker's `monitoring:` and those profiles, lets the retirements land
+(`account` goes with the last one), and only then moves the pin, in a later commit. None of this lifts the first reason.
 
 For an agent regression, revert the version pin so the previous reviewed release and its matching config return, and
 wait for a fresh heartbeat that reports the expected version and config hash. An old heartbeat proves nothing.

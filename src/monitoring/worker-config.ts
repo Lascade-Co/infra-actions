@@ -3,7 +3,7 @@
 // ids come only from the verified OneUptime getter and zone tags only from observed account zones.
 // Both packages use the same data-only contracts; the Worker keeps its Cloudflare globals separate.
 import type { Zone } from "../cloudflare/types.js";
-import type { DesiredDroplet, DesiredState } from "../core/desired.js";
+import { monitoredMembers, type DesiredState, type MonitoredMember } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { OneUptimeRefs, RoutingIds } from "../oneuptime/refs.js";
 import monitoringSchema from "../../schema/monitoring.schema.json" with { type: "json" };
@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { canonicalJson, configHash } from "./canonical.js";
 import type { EffectiveNode } from "./resolve.js";
 import type { Settings } from "./types.js";
-import { validRouting, type ApprovedHost, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-contract.js";
+import { validRouting, workerOf, type ApprovedHost, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-contract.js";
 export type { ApprovedHost, ServiceConfig, Tombstone, VerifierMaterial, WorkerConfigV1, WorkerNode } from "./worker-contract.js";
 
 /** Pass the OneUptime provider after a successful apply (its verified getter), not refs built from a raw snapshot. */
@@ -73,12 +73,17 @@ const zoneTag = /^[a-f0-9]{32}$/;
 const generation = (n: number | undefined): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1;
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-interface Member { droplet: DesiredDroplet; node: EffectiveNode }
+/** A configuration with the account it needs: present only while it has a slot of a Worker service (trust() requires it then). */
+export function withAccount({ services, tombstones }: WorkerConfigV1, account: string | undefined): WorkerConfigV1 {
+  return { v: 1, ...(account !== undefined && services.some((s) => workerOf(s.service) !== undefined) ? { account } : {}), services, tombstones };
+}
 
-/** A node's configHash as its Worker entry carries it (and its agent checks it). */
+/** A node's configHash as its Worker entry carries it (and its agent checks it). A Worker's covers its owners too: nothing
+ * else compares them with what was last deployed, so an owner change that was held or refused would never be retried. */
 function nodeConfigHash(node: EffectiveNode, mode: string, service: string, credentialGeneration: number): string {
-  return configHash({ v: 1, ...(node.version ? { version: node.version } : {}), mode, service, node: node.node, credentialGeneration,
+  const hash = configHash({ v: 1, ...(node.version ? { version: node.version } : {}), mode, service, node: node.node, credentialGeneration,
     workloads: [...node.workloads], settings: JSON.parse(canonicalJson(node.settings)) as Settings } as Parameters<typeof configHash>[0]);
+  return workerOf(service) === undefined ? hash : createHash("sha256").update(canonicalJson([hash, node.ownerSetId])).digest("hex");
 }
 
 /**
@@ -106,29 +111,49 @@ export function desiredEdgeContent(service: string, nodes: readonly EffectiveNod
   }
 }
 
+/**
+ * serviceContent of a service with agents while every agent already runs what is desired, so that only its hostnames can
+ * differ from the slot last committed; undefined for any other (its agents' own changes carry the Worker's then).
+ */
+export function desiredAgentContent(service: string, nodes: readonly EffectiveNode[],
+  running: (node: EffectiveNode) => { credentialGeneration: number; configHash: string } | undefined): string | undefined {
+  const root = nodes.find((n) => n.node === service);
+  if (!root || nodes.some((n) => n.mode !== root.mode || (n.mode !== "shadow" && n.mode !== "live"))) return undefined;
+  const hashes: { node: string; configHash: string }[] = [];
+  for (const n of nodes) {
+    const agent = n.version ? running(n) : undefined;
+    if (n.version && !agent) return undefined;
+    const configHash = nodeConfigHash(n, root.mode, service, agent?.credentialGeneration ?? 0);
+    if (agent && agent.configHash !== configHash) return undefined;
+    hashes.push({ node: n.node, configHash });
+  }
+  return serviceContent({ nodes: hashes, hosts: [...new Set(root.hosts)].map((name) => ({ name })) });
+}
+
 export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs: WorkerConfigInputs): WorkerConfigV1 {
   const diagnostics: Diagnostic[] = [];
-  const fail = (code: string, message: string, at?: DesiredDroplet) =>
-    diagnostics.push({ level: "error", code, message, ...(at ? { file: at.source, droplet: at.name } : {}) });
+  const fail = (code: string, message: string, at?: MonitoredMember) =>
+    diagnostics.push({ level: "error", code, message, ...(at ? { file: at.source, ...(at.kind === "droplet" ? { droplet: at.name } : {}) } : {}) });
 
   // Only opted-in nodes in an effective shadow or live mode; anything else is never published.
-  const groups = new Map<string, Member[]>();
-  for (const droplet of desired.droplets) {
-    const node = droplet.monitoring;
-    if (!node || (node.mode !== "shadow" && node.mode !== "live")) continue;
-    groups.set(node.service, [...(groups.get(node.service) ?? []), { droplet, node }]);
+  const groups = new Map<string, MonitoredMember[]>();
+  const monitored = monitoredMembers(desired);
+  for (const member of monitored) {
+    const { mode, service } = member.monitoring;
+    if (mode !== "shadow" && mode !== "live") continue;
+    groups.set(service, [...(groups.get(service) ?? []), member]);
   }
 
   const zoneOf = zoneLookup(desired, inputs.zones);
   const services: ServiceConfig[] = [];
   for (const name of [...groups.keys()].sort(byText)) {
     const members = groups.get(name)!;
-    const root = members.find((m) => m.node.node === name);
-    const at = root?.droplet ?? members[0]!.droplet;
+    const root = members.find((m) => m.name === name);
+    const at = root ?? members[0]!;
     if (!root) { fail("monitoring-worker-service", "The service root is not an opted-in node", at); continue; }
-    const { mode, ownerSetId } = root.node;
-    if (members.some((m) => m.node.mode !== mode || m.node.ownerSetId !== ownerSetId ||
-        m.node.settings.incident.recovery_minutes !== root.node.settings.incident.recovery_minutes)) {
+    const { mode, ownerSetId, hosts: approved, settings: { incident } } = root.monitoring;
+    if (members.some(({ monitoring: m }) => m.mode !== mode || m.ownerSetId !== ownerSetId ||
+        m.settings.incident.recovery_minutes !== incident.recovery_minutes)) {
       fail("monitoring-worker-service", "Linked nodes must share the root's mode, owners and recovery policy", at);
       continue;
     }
@@ -139,20 +164,21 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
 
     // The root owns the edge: its approved hostnames, root first, then the rest in a stable order.
     const hosts: ApprovedHost[] = [];
-    for (const host of [name, ...[...new Set(root.node.hosts)].filter((h) => h !== name).sort(byText)]) {
-      if (!root.node.hosts.includes(host)) continue;
+    for (const host of [name, ...[...new Set(approved)].filter((h) => h !== name).sort(byText)]) {
+      if (!approved.includes(host)) continue;
       const tag = zoneOf(host);
       if (tag) hosts.push({ name: host, zoneTag: tag });
       else fail("monitoring-worker-zone", "An approved hostname has no unique observed zone listed in account.yaml", at);
     }
 
     // Every node carries its own host settings and hash; root first, then linked nodes by name.
-    const ordered = [root, ...members.filter((m) => m !== root).sort((a, b) => byText(a.node.node, b.node.node))];
+    const ordered = [root, ...members.filter((m) => m !== root).sort((a, b) => byText(a.name, b.name))];
     const nodes: WorkerNode[] = [];
-    for (const { droplet, node } of ordered) {
+    for (const member of ordered) {
+      const node = member.monitoring;
       const credentialGeneration = node.version ? inputs.credentialGenerations.get(node.node) : 0;
       if (credentialGeneration === undefined || !Number.isSafeInteger(credentialGeneration) || credentialGeneration < 0) {
-        fail("monitoring-worker-credential", "An agent node needs its installed credential generation", droplet);
+        fail("monitoring-worker-credential", "An agent node needs its installed credential generation", member);
         continue;
       }
       const workloads = [...node.workloads];
@@ -161,7 +187,7 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
         settings = JSON.parse(canonicalJson(node.settings)) as Settings;
         hash = nodeConfigHash(node, mode, name, credentialGeneration);
       } catch {
-        fail("monitoring-worker-settings", "A node's settings are not valid v1 monitoring configuration", droplet);
+        fail("monitoring-worker-settings", "A node's settings are not valid v1 monitoring configuration", member);
         continue;
       }
       nodes.push({ node: node.node, ...(node.version ? { version: node.version } : {}), configHash: hash, workloads, settings });
@@ -175,9 +201,9 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
       else fail("monitoring-worker-routing", "Live monitoring needs distinct verified incident severity, alert severity and policy ids for each level", at);
     }
 
-    if (!generation(serviceGeneration) || nodes.length !== members.length || hosts.length !== new Set(root.node.hosts).size) continue;
+    if (!generation(serviceGeneration) || nodes.length !== members.length || hosts.length !== new Set(approved).size) continue;
     if (mode === "live" && !routing) continue;
-    const { env } = root.droplet;
+    const { env } = root;
     const service: ServiceConfig = { service: name, ...(env === undefined ? {} : { environment: env }),
       generation: serviceGeneration, mode, nodes, hosts, ...(routing ? { routing } : {}) };
     if (historyBytes(service) > HISTORY_BUDGET) {
@@ -192,7 +218,7 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
   for (const s of services) {
     for (const n of [...s.nodes.map((x) => x.node), ...s.hosts.map((h) => h.name)]) {
       if ((owner.get(n) ?? s.service) !== s.service) {
-        const at = desired.droplets.find((d) => d.name === s.service);
+        const at = monitored.find((m) => m.name === s.service);
         fail("monitoring-worker-ownership", "A node or hostname belongs to more than one monitored service", at);
       }
       owner.set(n, s.service);
@@ -205,7 +231,7 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
   }
 
   if (diagnostics.length) throw new WorkerConfigError(diagnostics);
-  const json = workerConfigJson({ v: 1, services, tombstones });
+  const json = workerConfigJson(withAccount({ v: 1, services, tombstones }, desired.account.cloudflare.account_id));
   if (json.length > CONFIG_LIMIT) throw new WorkerConfigError([{ level: "error", code: "monitoring-worker-limit", message: "The Worker configuration exceeds 512 KiB" }]);
   // A fresh, canonically ordered copy that shares nothing with desired state.
   return JSON.parse(json) as WorkerConfigV1;

@@ -189,7 +189,7 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
   for (const d of observed) byName.set(d.name, [...(byName.get(d.name) ?? []), d]);
   const fileNames = new Set(config.droplets.map((d) => d.file.name));
   // checkConfig reports resolution diagnostics once, even before observation.
-  const { nodes } = resolveMonitoring(config);
+  const { nodes, workers } = resolveMonitoring(config);
 
   const droplets: DesiredDroplet[] = config.droplets.map(({ file: spec, source }) => {
     const monitoring = nodes.get(spec.name);
@@ -253,5 +253,31 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
   });
 
   const unmanaged = observed.filter((d) => !fileNames.has(d.name)).sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id);
-  return { account, profiles: config.profiles, droplets, unmanaged, diagnostics, workers: desiredWorkers(config) };
+  return { account, profiles: config.profiles, droplets, unmanaged, diagnostics, workers: desiredWorkers(config, workers) };
+}
+
+/** A droplet or a Worker that opted in to monitoring, for code that only cares whose service it is. */
+export interface MonitoredMember {
+  kind: "droplet" | "worker";
+  /** Node name. */
+  name: string;
+  /** For messages: a Worker's plain name, not its service name. */
+  label: string;
+  source: string;
+  monitoring: EffectiveNode;
+  /** The file's own owners. [] on a linked droplet that lists none: monitoring.ownerSetId is always the service's. */
+  ownerEmails: string[];
+  ownerSetId?: string;
+  env?: EnvName;
+  frozen: boolean;
+}
+
+/** Every monitored droplet, then every monitored Worker, each in file order. */
+export function monitoredMembers(desired: DesiredState): MonitoredMember[] {
+  const member = (kind: MonitoredMember["kind"], d: DesiredDroplet | DesiredWorker, env?: EnvName): MonitoredMember[] =>
+    d.monitoring ? [{
+      kind, name: d.monitoring.node, label: d.name, source: d.source, monitoring: d.monitoring,
+      ownerEmails: d.ownerEmails, ...(d.ownerSetId ? { ownerSetId: d.ownerSetId } : {}), ...(env ? { env } : {}), frozen: d.frozen,
+    }] : [];
+  return [...desired.droplets.flatMap((d) => member("droplet", d, d.env)), ...desired.workers.flatMap((w) => member("worker", w))];
 }

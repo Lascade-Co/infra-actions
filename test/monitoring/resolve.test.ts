@@ -1,13 +1,15 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { checkChange, checkConfig } from "../../src/checks/index.js";
-import { buildDesired } from "../../src/core/desired.js";
+import { buildDesired, monitoredMembers } from "../../src/core/desired.js";
 import { errorsIn } from "../../src/core/diagnostics.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
-import type { InfraConfig } from "../../src/core/model.js";
+import type { InfraConfig, WorkerFile } from "../../src/core/model.js";
 import { peopleSetId } from "../../src/core/naming.js";
 import { resolveMonitoring } from "../../src/monitoring/resolve.js";
-import type { MonitoringInput, MonitoringOverrides } from "../../src/monitoring/types.js";
+import type { MonitoringInput, MonitoringOverrides, MonitoringProfile } from "../../src/monitoring/types.js";
+import { desiredEdgeContent, serviceContent, workerConfig, workerConfigJson } from "../../src/monitoring/worker-config.js";
 import v1 from "../fixtures/monitoring/v1.json" with { type: "json" };
 import { exampleFiles, observedDroplet } from "../helpers.js";
 
@@ -38,6 +40,7 @@ const loaded = loadInfraFiles({
 });
 if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));
 
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const root = (c: InfraConfig) => c.droplets[0]!.file;
 const member = (c: InfraConfig) => c.droplets[1]!.file;
 function config(input: MonitoringInput = "web"): InfraConfig {
@@ -348,5 +351,273 @@ describe("service membership", () => {
     expect(legacy).not.toHaveProperty("monitoring");
     expect(legacy).not.toHaveProperty("derivedInstaller");
     expect(legacy.sshTokens).toEqual(["infra-monitoring"]);
+  });
+});
+
+describe("existing services do not change", () => {
+  // Pinned before Worker files could be monitored: a checkout without a monitored Worker must publish exactly this,
+  // or the next apply would restart every live service.
+  it("nodes, configHash and workerConfigJson of a checkout without a monitored Worker are the same as before", () => {
+    const c = cohort();
+    const { nodes } = valid(c);
+    const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const route = (n: number) => ({ severityId: id(n), alertSeverityId: id(n + 1), policyId: id(n + 2) });
+    const published = workerConfig(buildDesired(c, []), { monitoringIds: () => ({ critical: route(301), major: route(311), minor: route(321) }) }, {
+      zones: [{ id: "0123456789abcdef0123456789abcdef", name: "example.com" }],
+      generations: new Map([[shop, 7]]), credentialGenerations: new Map([[worker, 2]]),
+    });
+    expect(sha256(JSON.stringify([...nodes]))).toBe("46aeddcefb0e92dffc114dc64c15b2eda4ba5c609dfc5ec435d604835cb48a02");
+    expect(published.services.flatMap((s) => s.nodes.map((n) => [n.node, n.configHash]))).toEqual([
+      ["shop.example.com", "272ac5f1d18fb99816131e487b120297bb7ffbe16d2085076097d9954fc735e8"],
+      ["worker.example.com", "b99c3f757bf34c38e60e0fb36c8a8d78c8d5908f3455d8541425699b4b819534"],
+    ]);
+    expect(sha256(workerConfigJson(published))).toBe("9d38b5c08283ac9a6772e24c2e4bf3ebab845e5bbb3513cac85da15e41bde656");
+    expect(published.services.map(serviceContent)).toEqual(["3b2c0a121b3f14a5d2f3fa66128577770d8788bd2957a8217106bbe6345a8903"]);
+    expect(desiredEdgeContent(shop, [...valid(config()).nodes.values()])).toBe("686b2b0cbedc6c75f3422b852c1643879206ac8820c8baf1df56838573ad80c7");
+  });
+});
+
+describe("Worker files", () => {
+  const name = "mail-engine", service = "mail-engine.worker.internal", source = "workers/mail-engine.yaml";
+  const scheduled_job = { enabled: true, severity: "major" } as const;
+  const worker_crash = { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } as const;
+  const schedule_removed = { enabled: true, severity: "minor" } as const;
+  const runs = { scheduled_job, worker_crash, schedule_removed };
+  const profile = { name: "jobs", checks: { http_unavailable, http_5xx, brand_unreachable, http_4xx_spike, flapping, ...runs }, diagnostics: {}, incident: { recovery_minutes: 30 } } as MonitoringProfile;
+
+  function withWorker(over: Partial<WorkerFile> = {}): InfraConfig {
+    const c = structuredClone(loaded.config!);
+    delete root(c).monitoring;
+    c.monitoringProfiles.jobs = structuredClone(profile);
+    const hostnames = over.hostnames ?? ["www.example.com", "example.net"];
+    c.workers = [{ source: `workers/${over.name ?? name}.yaml`, file: {
+      name, owners: ["shop-team"], hostnames, frozen: false, monitoring: "jobs",
+      access: hostnames.length ? [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }] : [], ...over,
+    } }];
+    return c;
+  }
+  /** The errors a Worker's file gives, which checkConfig passes on; nothing of it is monitored then. */
+  function refused(c: InfraConfig): Array<[string, string | undefined]> {
+    const { workers, diagnostics } = resolveMonitoring(c);
+    const errors = errorsIn(diagnostics);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(workers.size).toBe(0);
+    for (const d of errors) {
+      expect(d.file).toBe(c.workers[0]!.source);
+      expect(d).not.toHaveProperty("droplet");
+    }
+    expect(errorsIn(checkConfig(c))).toEqual(expect.arrayContaining(errors));
+    expect(buildDesired(c, []).workers[0]).not.toHaveProperty("monitoring");
+    return errors.map((d) => [d.code, d.path]);
+  }
+
+  it("resolves a Worker file to <name>.worker.internal, live, without an agent, with its hostnames as hosts", () => {
+    const c = withWorker();
+    const original = structuredClone(c);
+    const { nodes, workers, diagnostics } = resolveMonitoring(c);
+    expect(diagnostics).toEqual([]);
+    expect(nodes.size).toBe(0);
+    expect([...workers]).toEqual([[service, {
+      node: service, service, mode: "live", needsAgent: false, workloads: [], hosts: ["www.example.com", "example.net"],
+      ownerSetId: peopleSetId(["dev@example.com"]), settings: { checks: profile.checks, diagnostics: {}, incident: { recovery_minutes: 30 } },
+    }]]);
+    expect(workers.get(service)).not.toHaveProperty("version");
+    expect(checkConfig(c)).toEqual([]);
+    workers.get(service)!.settings.checks.scheduled_job!.severity = "critical";
+    workers.get(service)!.hosts.pop();
+    expect(c).toEqual(original);
+  });
+
+  it("takes the long form, and needs no agent pin or installer token", () => {
+    const c = withWorker({ monitoring: { profile: "jobs", mode: "shadow", checks: { scheduled_job: { severity: "critical", failures: 1 } }, incident: { recovery_minutes: 10 } } });
+    delete c.account.monitoring;
+    delete c.account.cloudflare.service_tokens["infra-monitoring"];
+    expect(valid(c).workers.get(service)).toMatchObject({
+      mode: "shadow", settings: { checks: { scheduled_job: { enabled: true, severity: "critical", failures: 1 } }, incident: { recovery_minutes: 10 } },
+    });
+  });
+
+  it("without monitoring, a Worker is not a service", () => {
+    const c = withWorker();
+    delete c.workers[0]!.file.monitoring;
+    expect(resolveMonitoring(c)).toEqual({ nodes: new Map(), workers: new Map(), diagnostics: [] });
+    expect(monitoredMembers(buildDesired(c, []))).toEqual([]);
+  });
+
+  it("a Worker without hostnames keeps only the crash, job and flapping checks, without a warning", () => {
+    const { workers, diagnostics } = resolveMonitoring(withWorker({ hostnames: [] }));
+    expect(diagnostics).toEqual([]);
+    expect(workers.get(service)).toMatchObject({ hosts: [] });
+    expect(workers.get(service)!.settings.checks).toEqual({ flapping, ...runs });
+  });
+
+  it("naming an http check on a Worker without hostnames is an error", () => {
+    const monitoring = { profile: "jobs", checks: { http_5xx: { min_errors: 7 } } };
+    expect(refused(withWorker({ hostnames: [], monitoring }))).toEqual([["monitoring-edge", "monitoring.checks.http_5xx"]]);
+    expect(valid(withWorker({ monitoring })).workers.get(service)!.settings.checks.http_5xx?.min_errors).toBe(7);
+  });
+
+  it("a profile that needs an agent is an error on a Worker: monitoring-worker-profile", () => {
+    // docker brings checks and diagnostics; the other two bring only one of them.
+    expect(refused(withWorker({ monitoring: "docker" }))).toEqual([["monitoring-worker-profile", "monitoring.profile"]]);
+    expect(resolveMonitoring(withWorker({ monitoring: "docker" })).diagnostics[0]!.message).toContain("{ enabled: false }");
+    const checks = withWorker();
+    checks.monitoringProfiles.jobs!.checks.agent_silent = { enabled: true, severity: "minor", minutes: 5 };
+    expect(refused(checks)).toEqual([["monitoring-worker-profile", "monitoring.profile"]]);
+    const recording = withWorker();
+    recording.monitoringProfiles.jobs!.diagnostics = { local_recording: { enabled: true, max_mb: 50 } };
+    expect(refused(recording)).toEqual([["monitoring-worker-profile", "monitoring.profile"]]);
+    // What a profile has switched off asks for nothing, and is left out.
+    const off = withWorker();
+    off.monitoringProfiles.jobs!.checks.memory_high = { enabled: false, severity: "minor" };
+    off.monitoringProfiles.jobs!.diagnostics = { host_metrics: false, traces: { enabled: false, slow_request_seconds: 5 } };
+    expect(valid(off).workers).toEqual(valid(withWorker()).workers);
+  });
+
+  it.each(["container_restart", "restart_loop", "memory_high", "agent_silent"] as const)("overriding %s on a Worker is an error, even half written", (check) => {
+    for (const over of [{ severity: "minor" }, { enabled: true }] as const) {
+      expect(refused(withWorker({ monitoring: { profile: "jobs", checks: { [check]: over } } }))).toEqual([["monitoring-worker-check", `monitoring.checks.${check}`]]);
+    }
+    const { diagnostics } = resolveMonitoring(withWorker({ monitoring: { profile: "jobs", checks: { [check]: { severity: "minor" } } } }));
+    expect(diagnostics[0]!.message).toContain("remove it from this file");
+    // Tuning a check the profile has switched off asks for nothing.
+    const off = withWorker({ monitoring: { profile: "jobs", checks: { [check]: { severity: "major" } } } });
+    Object.assign(off.monitoringProfiles.jobs!.checks, { [check]: { ...v1.settings.checks[check], enabled: false } });
+    expect(valid(off).workers.get(service)!.settings.checks).toEqual(profile.checks);
+    // Switching it off is how a file uses a shared profile that has it.
+    const shared = withWorker({ monitoring: { profile: "jobs", checks: { [check]: { enabled: false } } } });
+    Object.assign(shared.monitoringProfiles.jobs!.checks, { [check]: v1.settings.checks[check] });
+    expect(valid(shared).workers.get(service)!.settings.checks).toEqual(profile.checks);
+  });
+
+  it("overriding scheduled_job, worker_crash or schedule_removed on a droplet is an error; inherited ones are dropped", () => {
+    const c = config("jobs");
+    c.monitoringProfiles.jobs = structuredClone(profile);
+    const { nodes, diagnostics } = resolveMonitoring(c);
+    expect(diagnostics).toEqual([]);
+    expect(nodes).toEqual(valid(config("web")).nodes);
+    for (const [check, over] of [["scheduled_job", { failures: 3 }], ["worker_crash", { enabled: true }], ["schedule_removed", { severity: "major" }]] as const) {
+      root(c).monitoring = { profile: "jobs", checks: { [check]: over } };
+      rejected(c, shop, `monitoring.checks.${check}`);
+      const errors = errorsIn(resolveMonitoring(c).diagnostics);
+      expect(errors.map((d) => d.code)).toEqual(["monitoring-worker-check"]);
+      expect(errors[0]!.message).toContain("remove it from this file");
+      root(c).monitoring = { profile: "jobs", checks: { [check]: { enabled: false } } };
+      expect(valid(c).nodes).toEqual(nodes);
+    }
+    // Tuning a check the profile has switched off asks for nothing.
+    c.monitoringProfiles.jobs!.checks.scheduled_job = { enabled: false, severity: "major" };
+    root(c).monitoring = { profile: "jobs", checks: { scheduled_job: { severity: "critical" } } };
+    expect(valid(c).nodes).toEqual(nodes);
+  });
+
+  it("a monitored droplet can't take a name kept for Workers' services", () => {
+    const c = config("web"), taken = "mail-engine.worker.internal";
+    root(c).name = taken;
+    member(c).monitoring = undefined;
+    const errors = errorsIn(resolveMonitoring(c).diagnostics);
+    expect(errors).toMatchObject([{ code: "monitoring-domain", path: "name", droplet: taken }]);
+    expect(resolveMonitoring(c).nodes.has(taken)).toBe(false);
+    // Unmonitored, its name is nobody's service.
+    delete root(c).monitoring;
+    expect(errorsIn(resolveMonitoring(c).diagnostics)).toEqual([]);
+  });
+
+  it("owners must resolve, as for a droplet", () => {
+    for (const owners of [["shop-team", "unknown"], ["outside@example.net"], ["staff"]]) {
+      expect(refused(withWorker({ owners }))).toEqual([["monitoring-owners", "owners"]]);
+    }
+  });
+
+  it("a Worker name that is no valid label, such as one ending in a dash, is monitoring-domain", () => {
+    const bad = withWorker({ name: "mail-" });
+    expect(refused(bad)).toEqual([["monitoring-domain", "name"]]);
+    delete bad.workers[0]!.file.monitoring;
+    expect(checkConfig(bad)).toEqual([]);
+    const long = "m".repeat(63);
+    expect(valid(withWorker({ name: long })).workers.has(`${long}.worker.internal`)).toBe(true);
+  });
+
+  it("a hostname with a numeric final label is monitoring-domain", () => {
+    expect(refused(withWorker({ hostnames: ["www.example.com", "api.example.123"] }))).toEqual([["monitoring-domain", "hostnames[1]"]]);
+  });
+
+  it("more than 128 hostnames is monitoring-host-limit", () => {
+    const hostnames = Array.from({ length: 128 }, (_, i) => `site-${i}.example.com`);
+    expect(valid(withWorker({ hostnames })).workers.get(service)!.hosts).toHaveLength(128);
+    expect(refused(withWorker({ hostnames: [...hostnames, "more.example.com"] }))).toEqual([["monitoring-host-limit", "hostnames"]]);
+  });
+
+  it("refuses what describes a server, and an unknown or incomplete profile", () => {
+    for (const bad of [{ workloads: ["shop/web"] }, { service: shop }, { agent: { version: "1.2.3" } }, { diagnostics: { host_metrics: true } }]) {
+      expect(refused(withWorker({ monitoring: { profile: "jobs", ...bad } }))).toEqual([["monitoring-input", `monitoring.${Object.keys(bad)[0]}`]]);
+    }
+    expect(refused(withWorker({ monitoring: "missing" }))).toEqual([["monitoring-profile", "monitoring.profile"]]);
+    expect(refused(withWorker({ monitoring: { checks: { scheduled_job } } }))).toEqual([["monitoring-settings", "monitoring.incident"]]);
+  });
+
+  it("no droplet can link to a Worker's service", () => {
+    const c = withWorker();
+    member(c).monitoring = { profile: "docker", workloads: ["shop/tasks"], service };
+    rejected(c, worker, "monitoring.service");
+  });
+
+  it("changing a Worker's owners between base and head gives the monitoring-audience warning", () => {
+    const base = withWorker(), head = withWorker({ owners: ["admins"] });
+    const [warning, ...rest] = checkChange(base, head);
+    expect(rest).toEqual([]);
+    expect(warning).toMatchObject({ level: "warning", code: "monitoring-audience", file: source, path: "owners" });
+    expect(warning).not.toHaveProperty("droplet");
+    expect(warning!.message).toContain(name);
+    expect(warning!.message).not.toContain("worker.internal");
+    expect(checkChange(base, withWorker({ owners: ["dev@example.com"] }))).toEqual([]);
+    head.account.groups["shop-team"] = ["new@example.com"];
+    head.workers = structuredClone(base.workers);
+    expect(checkChange(base, head).map((d) => d.code)).toEqual(["monitoring-audience"]);
+  });
+
+  describe("a hostname that moves between monitored services", () => {
+    const two = (mine: string[], theirs: string[] | undefined) => {
+      const c = withWorker({ hostnames: mine });
+      if (theirs) c.workers.push({ source: "workers/site-web.yaml", file: { ...structuredClone(c.workers[0]!.file), name: "site-web", hostnames: theirs } });
+      return c;
+    };
+    const moves = (base: InfraConfig, next: InfraConfig) => checkChange(base, next).filter((d) => d.code.startsWith("hostname-")).map((d) => [d.level, d.code, d.file, d.message]);
+
+    it("is a warning: the new owner's monitoring starts one apply later", () => {
+      expect(moves(two(["www.example.com"], []), two([], ["www.example.com"]))).toEqual([["warning", "hostname-moves", "workers/site-web.yaml",
+        "www.example.com moves here from mail-engine: site-web's monitoring takes it over once mail-engine has let go of it, with the apply after this one at the earliest"]]);
+      expect(moves(two(["www.example.com"], []), two(["www.example.com"], []))).toEqual([]);
+      // A droplet's service gives one up; the same between two droplets says nothing while no Worker is monitored.
+      const droplet = withWorker({ hostnames: [] });
+      root(droplet).monitoring = "web";
+      expect(moves(droplet, withWorker({ hostnames: ["brand.example.com"] })).map((d) => d.slice(0, 3))).toEqual([["warning", "hostname-moves", source]]);
+    });
+
+    it("both ways at once is an error: neither could go first", () => {
+      const message = (from: string, to: string) => `${to} takes a hostname from ${from} while giving one up in the same change, in a circle, so none of them could go first: split it, and first remove one of the hostnames from its old owner`;
+      expect(moves(two(["www.example.com"], ["example.net"]), two(["example.net"], ["www.example.com"]))).toEqual([
+        ["error", "hostname-swap", source, message("site-web", "mail-engine")], ["error", "hostname-swap", "workers/site-web.yaml", message("mail-engine", "site-web")]]);
+      // One that retires lets go of its names whatever it is waited on for.
+      expect(moves(two(["www.example.com"], ["example.net"]), two(["example.net"], undefined)).map((d) => d[1])).toEqual(["hostname-moves"]);
+    });
+  });
+
+  it("joins the desired state apart from the droplets, which monitoredMembers lists first", () => {
+    const c = withWorker({ frozen: true });
+    root(c).monitoring = "web";
+    c.workers.unshift({ source: "workers/api.yaml", file: { name: "api", owners: ["admins"], hostnames: [], access: [], frozen: false } });
+    const desired = buildDesired(c, []);
+    const [plain, monitored] = desired.workers;
+    expect(plain).toMatchObject({ name: "api", ownerEmails: ["admin@example.com", "ops@example.com"] });
+    expect(plain).not.toHaveProperty("monitoring");
+    expect(monitored).toMatchObject({ name, ownerEmails: ["dev@example.com"], monitoring: { service } });
+    expect(monitored!.ownerSetId).toBe(monitored!.monitoring!.ownerSetId);
+    expect(monitoredMembers(desired)).toEqual([
+      { kind: "droplet", name: shop, label: shop, source: `droplets/${shop}.yaml`, monitoring: desired.droplets[0]!.monitoring,
+        ownerEmails: ["dev@example.com"], ownerSetId: peopleSetId(["dev@example.com"]), env: "prod", frozen: false },
+      { kind: "worker", name: service, label: name, source, monitoring: monitored!.monitoring,
+        ownerEmails: ["dev@example.com"], ownerSetId: peopleSetId(["dev@example.com"]), frozen: true },
+    ]);
   });
 });
