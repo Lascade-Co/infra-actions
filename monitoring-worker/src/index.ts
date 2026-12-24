@@ -4,6 +4,7 @@ import { describeFailures } from "./edge-details.js";
 import { collectEdge, isDataQuality } from "./edge.js";
 import { collectRuns, type RunsCollection, type RunsTarget } from "./runs-collect.js";
 import { SHADOW_PAGE_SIZE } from "./storage.js";
+import { sendTraffic, type TrafficEnv } from "./traffic.js";
 import type { EdgeCollection, EdgeIssue, QueryGraphQL } from "./types.js";
 export { Coordinator } from "./coordinator.js";
 
@@ -91,7 +92,7 @@ async function readRuns(env: Env, account: string | undefined, targets: readonly
   })).catch(() => failed("runs"));
 }
 
-async function evaluate(env: Env, at: number): Promise<boolean> {
+async function evaluate(env: Env & TrafficEnv, at: number, background: (work: Promise<unknown>) => void): Promise<boolean> {
   // Tombstones are configuration fences, not monitoring targets.
   const { deployments, account } = trust(env);
   const services = [...new Set(deployments.map((d) => d.service))];
@@ -135,6 +136,8 @@ async function evaluate(env: Env, at: number): Promise<boolean> {
       issues: target && collection.sampled?.includes(target.root) ? [...issues, "sampled"] : issues,
     }, at, read?.retryAfterMs === undefined ? retryAt : Math.max(retryAt, Date.now() + read.retryAfterMs), runs ? read?.payloads.get(runs.service) : undefined);
   }));
+  // After every check has its minute, and beside what is left of this run: a slow or failed send delays nothing.
+  background(sendTraffic(env, collection.recent, at).then((sent) => { if (!sent) console.warn({ event: "traffic_metrics_not_sent" }); }));
   const unread = (await reading)?.issues.some((issue) => !isDataQuality(issue));
   if (inputs.length < services.length || faults.length || unread ||
       recorded.some((r) => r.status !== "fulfilled" || !r.value)) return false;
@@ -147,8 +150,8 @@ export default {
     try { return await route(req, env); }
     catch { console.error({ event: "coordinator_unavailable" }); return reply(503); }
   },
-  async scheduled(controller, env) {
-    const healthy = await evaluate(env, controller.scheduledTime).catch(() => false);
+  async scheduled(controller, env, ctx) {
+    const healthy = await evaluate(env, controller.scheduledTime, (work) => ctx.waitUntil(work)).catch(() => false);
     if (!healthy) console.warn({ event: "monitoring_pipeline_degraded" });
   },
 } satisfies ExportedHandler<Env>;

@@ -433,7 +433,7 @@ describe("binding budget shared with the deployer's preflight", () => {
     const h = harness();
     if (inherited) withPaging(h);
     const uploader = await ready(h);
-    expect(fits).toBe(51);
+    expect(fits).toBe(50);
     expect(await uploader.upload(sized(fits, mode))).toBe(next);
     expect(h.state.upload!.bindings).toHaveLength(1 + 6 + (inherited ? 6 : 0) + fits);
   });
@@ -495,6 +495,30 @@ describe("paging inputs", () => {
     // The way back is to a version that may carry fewer secrets.
     await uploader.promote(old, next);
     expect((await uploader.serving())?.versionId).toBe(old);
+  });
+
+  it("sets the metrics token when the run has one, and keeps the serving version's otherwise", async () => {
+    const token = "synthetic-telemetry-token", name = "TELEMETRY_OTLP_TOKEN", h = harness();
+    const sent = () => h.state.upload!.bindings.filter((b) => b.name === name);
+    const first = createWorkerUploader({ ...given(h), telemetryToken: token });
+    expect(await first.compatible(source, old)).toBe(true);
+    await first.upload(live());
+    expect(sent()).toEqual([{ name, type: "secret_text", text: token }]);
+    expect((await first.staged(next)).versionId).toBe(next);
+    await first.promote(next, old);
+    expect((await first.serving())?.versionId).toBe(next);
+    // The way back is to a version without it.
+    await first.promote(old, next);
+    expect((await first.serving())?.versionId).toBe(old);
+
+    const later = harness();
+    later.versions.get(old)!.resources.bindings.push({ name, type: "secret_text" });
+    const second = createWorkerUploader(given(later));
+    expect(await second.compatible(source, old)).toBe(true);
+    await second.upload(live());
+    expect(later.state.upload!.bindings.filter((b) => b.name === name)).toEqual([{ name, type: "inherit" }]);
+    expect((await second.staged(next)).versionId).toBe(next);
+    expect(() => createWorkerUploader({ ...given(harness()), telemetryToken: "a\nb" })).toThrow(/^Monitoring Worker uploader: configuration$/);
   });
 
   it("refuses a live service, before any write, when neither the serving version nor the run has them", async () => {
