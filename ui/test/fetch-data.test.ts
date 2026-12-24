@@ -9,7 +9,7 @@ import { buildData, run, summaryLine } from "../scripts/fetch-data.ts";
 
 const examples = join(dirname(fileURLToPath(import.meta.url)), "../../examples/infra");
 const token = "tok-123";
-const env = { CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" };
+const env = { WORKERS_CI_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" };
 const snapshot = { version: 1, generated_at: "2026-01-01T00:00:00Z", droplets: [{ name: "a.example.com" }] };
 
 let tmp: string;
@@ -43,10 +43,11 @@ function rawTar(entries: Array<[name: string, text: string, type?: "0" | "1" | "
 beforeAll(async () => {
   tmp = mkdtempSync(join(tmpdir(), "fetch-data-test-"));
   const top = join(tmp, "org-infra-abc123");
-  for (const d of ["droplets", "profiles", ".github"]) mkdirSync(join(top, d), { recursive: true });
+  for (const d of ["droplets", "profiles", "workers", ".github"]) mkdirSync(join(top, d), { recursive: true });
   writeFileSync(join(top, "account.yaml"), "github:\n  infra_repo: org/infra\n");
   writeFileSync(join(top, "droplets/a.example.com.yaml"), "x: 1\n");
   writeFileSync(join(top, "profiles/p.yaml"), "y: 2\n");
+  writeFileSync(join(top, "workers/w.yaml"), "w: 1\n");
   writeFileSync(join(top, "README.md"), "# hi\n");
   writeFileSync(join(top, ".github/x.yml"), "z: 3\n");
   const out = join(tmp, "t.tgz");
@@ -85,17 +86,25 @@ const withAccount = (yaml: string) => rawTar([["org-infra-abc123/account.yaml", 
 describe("buildData", () => {
   it("uses examples off main", async () => {
     const f = vi.fn();
-    const d = await buildData({ ...env, CF_PAGES_BRANCH: "preview-x" }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ ...env, WORKERS_CI_BRANCH: "preview-x" }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(d.commit).toBeNull();
     expect(Object.keys(d.files)).toContain("account.yaml");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
+    expect(Object.keys(d.files)).toContain("workers/site-web.yaml");
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("uses examples when only CF_PAGES_BRANCH says main", async () => {
+    const f = vi.fn();
+    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token, INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    expect(d.source).toBe("examples");
     expect(f).not.toHaveBeenCalled();
   });
 
   it("uses examples without token", async () => {
     const f = vi.fn();
-    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_REPO: "org/infra" }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
@@ -103,7 +112,7 @@ describe("buildData", () => {
 
   it("uses examples without INFRA_REPO", async () => {
     const f = vi.fn();
-    const d = await buildData({ CF_PAGES_BRANCH: "main", INFRA_DATA_TOKEN: token }, f as unknown as typeof fetch, examples);
+    const d = await buildData({ WORKERS_CI_BRANCH: "main", INFRA_DATA_TOKEN: token }, f as unknown as typeof fetch, examples);
     expect(d.source).toBe("examples");
     expect(Object.keys(d.files).some((k) => k.startsWith("droplets/"))).toBe(true);
     expect(f).not.toHaveBeenCalled();
@@ -142,7 +151,7 @@ describe("buildData", () => {
     const { fn, calls } = fakeFetch();
     const d = await buildData(env, fn, examples);
     expect(d.source).toBe("infra");
-    expect(Object.keys(d.files).sort()).toEqual(["account.yaml", "droplets/a.example.com.yaml", "profiles/p.yaml"]);
+    expect(Object.keys(d.files).sort()).toEqual(["account.yaml", "droplets/a.example.com.yaml", "profiles/p.yaml", "workers/w.yaml"]);
     expect(d.commit).toEqual({ sha: "abc123", date: "2026-02-03T04:05:06Z" });
     expect(d.snapshot?.droplets).toHaveLength(1);
     expect(calls).toHaveLength(3);
@@ -236,7 +245,7 @@ describe("run (what the build prints)", () => {
     const logs: string[] = [];
     const code = await run(env, fakeFetch().fn, examples, out, (l) => logs.push(l), (l) => logs.push(l));
     expect(code).toBe(0);
-    expect(logs).toEqual(["data: infra, 3 files, 1 droplets, snapshot 1"]);
+    expect(logs).toEqual(["data: infra, 4 files, 1 droplets, snapshot 1"]);
     expect(JSON.parse(readFileSync(out, "utf8")).source).toBe("infra");
   });
 

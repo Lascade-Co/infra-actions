@@ -9,6 +9,7 @@ import droplet from "../../../schema/droplet.schema.json";
 import monitoring from "../../../schema/monitoring.schema.json";
 import monitoringEvent from "../../../schema/monitoring-event.schema.json";
 import profile from "../../../schema/profile.schema.json";
+import worker from "../../../schema/worker.schema.json";
 import type { SchemaKind } from "../../../src/core/schema.js";
 
 export type Path = Array<string | number>;
@@ -30,6 +31,7 @@ const ROOTS: Record<SchemaKind, Schema> = {
   monitoring: monitoring as Schema,
   "monitoring-event": monitoringEvent as Schema,
   profile: profile as Schema,
+  worker: worker as Schema,
 };
 
 const ROOTS_BY_ID = new Map(Object.values(ROOTS).map((schema) => [schema.$id, schema]));

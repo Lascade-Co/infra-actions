@@ -7,8 +7,8 @@
 import { readFileSync } from "node:fs";
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
 
-export type SchemaKind = "droplet" | "profile" | "account" | "monitoring" | "agent-release" | "monitoring-event";
-const SCHEMA_KINDS: readonly SchemaKind[] = ["droplet", "profile", "account", "monitoring", "agent-release", "monitoring-event"];
+export type SchemaKind = "droplet" | "profile" | "account" | "worker" | "monitoring" | "agent-release" | "monitoring-event";
+const SCHEMA_KINDS: readonly SchemaKind[] = ["droplet", "profile", "account", "worker", "monitoring", "agent-release", "monitoring-event"];
 
 const SCHEMA_DIR = new URL("../../schema/", import.meta.url);
 
@@ -120,7 +120,7 @@ function messageOf(e: ErrorObject): string {
  */
 export function validate(kind: SchemaKind, data: unknown): SchemaIssue[] {
   const issues = issuesOf(validatorFor(kind), data);
-  if (issues.length || kind === "profile") return issues;
+  if (issues.length || kind === "profile" || kind === "worker") return issues;
   if (kind === "account" || kind === "droplet") {
     const monitoring = (data as Record<string, unknown>).monitoring;
     return monitoring === undefined ? [] : plainDataIssues(monitoring, ["monitoring"]);

@@ -7,6 +7,7 @@ import droplet from "../../../schema/droplet.schema.json";
 import monitoring from "../../../schema/monitoring.schema.json";
 import monitoringEvent from "../../../schema/monitoring-event.schema.json";
 import profile from "../../../schema/profile.schema.json";
+import worker from "../../../schema/worker.schema.json";
 
 const SCHEMAS: Record<string, unknown> = {
   "account.schema.json": account,
@@ -15,6 +16,7 @@ const SCHEMAS: Record<string, unknown> = {
   "monitoring.schema.json": monitoring,
   "monitoring-event.schema.json": monitoringEvent,
   "profile.schema.json": profile,
+  "worker.schema.json": worker,
 };
 
 export function readFileSync(url: URL | string, enc: "utf8"): string {

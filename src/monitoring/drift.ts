@@ -5,6 +5,7 @@ import events from "../../schema/monitoring-event.schema.json" with { type: "jso
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import type { RunContext } from "../core/plan.js";
 import { HEARTBEAT_FRESH_MS, retainedOnly, targetOf, type AgentObserved } from "./plan.js";
+import { workerHostnames } from "./resolve.js";
 import { compare, driftSummary, type LegacyIncident, type ShadowCoverage, type ShadowRecord } from "./shadow-report.js";
 import type { DiagnosticsSettings } from "./types.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, requestedFeatures } from "./worker-contract.js";
@@ -110,6 +111,7 @@ function operatorOrigin(raw: string, desired: DesiredState): string | undefined 
       ...(node.web?.hostnames ?? []), ...(node.monitoring?.hosts ?? [])]) add(name);
   }
   for (const node of desired.unmanaged) add(node.name);
+  for (const name of workerHostnames(desired)) add(name);
   return names.has(host) ? undefined : `https://${host}`;
 }
 

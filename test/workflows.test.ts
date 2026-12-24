@@ -317,6 +317,21 @@ describe("check.yml", () => {
   });
 });
 
+describe("the Workers token", () => {
+  it("only the env of apply.yml's Apply step names it: no other step, job, with: or workflow", async () => {
+    for (const file of ["apply.yml", "check.yml", "drift.yml", "test.yml"]) {
+      const path = fileURLToPath(new URL(`../.github/workflows/${file}`, import.meta.url));
+      const wf = parse(await readFile(path, "utf8")) as { jobs: Record<string, { steps: Step[] }> };
+      if (file === "apply.yml") {
+        const apply = Object.values(wf.jobs)[0]!.steps.find((s) => s.name === "Apply")!;
+        expect(apply.env?.CF_WORKERS_TOKEN).toBe("${{ secrets.CF_WORKERS_TOKEN }}");
+        delete apply.env!.CF_WORKERS_TOKEN;
+      }
+      expect(JSON.stringify(wf), file).not.toContain("CF_WORKERS_TOKEN");
+    }
+  });
+});
+
 describe("ui-deploy-hook.sh", () => {
   it("never prints the hook URL", async () => {
     const text = await readFile(fileURLToPath(new URL("../.github/scripts/ui-deploy-hook.sh", import.meta.url)), "utf8");

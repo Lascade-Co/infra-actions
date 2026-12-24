@@ -17,7 +17,7 @@ import { AGENT_GUARD_REASON } from "../../src/monitoring/plan.js";
 import { createProductionMonitoringDeps, freshInstallerAccess, removalCleanup, removalStorage } from "../../src/monitoring/production.js";
 import { INSTALLER_TOKEN } from "../../src/monitoring/resolve.js";
 import { StateBranchError, type StateBranch, type StateTx } from "../../src/monitoring/state-branch.js";
-import { apiPolicyDefaults, desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
+import { apiPolicyDefaults, CF_TOKEN, desiredFor, droplet, FakeCloudflare, testAccount, testContext } from "./fake.js";
 
 const A = "a.example.com", SSH_A = "ssh-a.example.com", B = "b.example.com", SSH_B = "ssh-b.example.com";
 const INSTALLER = "00000000-0000-4000-8000-0000000001aa";
@@ -1196,5 +1196,52 @@ describe("installer grants: single-node removal (the applier's grant step)", () 
     expect(await access([A])).toBeUndefined();
     await complete(state, undefined);
     expect(state.record(A)).toBeUndefined();
+  });
+});
+
+describe("installer grants beside the workers module's logins", () => {
+  /** A staff login, a service token's and a WARP-less previews login, as the workers module makes them. */
+  function withWorkerLogins(f: FakeCloudflare) {
+    const staff: AccessPolicy = { id: "staff", name: "staff", decision: "allow", reusable: true, include: [{ email_domain: { domain: "example.com" } }] };
+    const machine: AccessPolicy = { id: "machine", name: "tokens", decision: "non_identity", include: [token(OTHER)] };
+    const app = (id: string, place: string, policies: AccessPolicy[], destinations: AccessApp["destinations"]): AccessApp =>
+      ({ id, name: `infra-sync: worker ${place}`, type: "self_hosted", ...(destinations?.[0]?.uri ? { domain: destinations[0].uri } : {}), destinations, policies });
+    f.apps.push(
+      app("w1", "www.example.com", [machine, staff], [{ type: "public", uri: "www.example.com" }]),
+      app("w2", "monitoring-worker.team.workers.dev", [staff], [{ type: "public", uri: "monitoring-worker.team.workers.dev" }]),
+      app("w3", "previews", [staff], [{ type: "all_preview_workers" }]),
+    );
+    return structuredClone(f.apps.filter((a) => a.name!.startsWith("infra-sync: worker ")));
+  }
+
+  it("attaches, records and later changes people exactly as without them, and leaves them alone", async () => {
+    const f = fake(), plain = fake();
+    const state = new MemState(), plainState = new MemState();
+    const logins = withWorkerLogins(f);
+    const shape = (p: ModulePlan) => [p.ops.map((o) => [o.kind, o.key, o.action]), p.diagnostics.map((d) => [d.level, d.code])];
+    for (const o of [{ want: [] }, {}, { people: true }] as Array<Opts & { people?: boolean }>) {
+      if (o.people) f.ssh[A] = plain.ssh[A] = ["dev@example.com"];
+      const r = await run(f, state, o), q = await run(plain, plainState, o);
+      expect(r.ready.length).toBeGreaterThan(0);
+      expect(shape(r.plan)).toEqual(shape(q.plan));
+      expect((await r.apply()).failed).toEqual([]);
+      expect((await q.apply()).failed).toEqual([]);
+    }
+    expect(linked(f)).toBe(true);
+    expect(state.record(A)).toMatchObject({ attached: true, revoked: false });
+    expect(f.apps.filter((a) => a.name!.startsWith("infra-sync: worker "))).toEqual(logins);
+  });
+
+  it("redacts a failed write's error on the installer path too", async () => {
+    const { f, state } = await attached();
+    f.droplets.push(droplet(9, B, "blr1", "10.0.1.9", ["env-staging", "ci-deploy"]));
+    const echo: RunContext["fetch"] = async (input, init) => init?.method === "POST" && input.endsWith("/access/apps")
+      ? new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: `bad request with ${CF_TOKEN}` }] }), { status: 400 })
+      : f.fetch(input, init);
+    const r = await run(f, state, { fetch: echo });
+    expect(r.observed.installer?.view).toBeDefined();
+    const result = await r.apply();
+    expect(result.failed.map((x) => x.error).join()).toContain("bad request with ***");
+    expect(JSON.stringify(result)).not.toContain(CF_TOKEN);
   });
 });

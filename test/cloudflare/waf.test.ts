@@ -3,8 +3,11 @@
 
 import { describe, expect, it } from "vitest";
 import { WAF_RULE_DESCRIPTION } from "../../src/core/constants.js";
-import { hostsOfExpression, WAF_PATH_TEST, wafExpression } from "../../src/cloudflare/waf.js";
-import { type Call, changes, droplet, FakeCloudflare, planOnly, run, type RunResult, Z_COM, Z_NET } from "./fake.js";
+import type { AccessApp, AccessPolicy, CloudflareObserved } from "../../src/cloudflare/types.js";
+import { hostsOfExpression, loginPathHosts, planWaf, WAF_PATH_TEST, wafExpression } from "../../src/cloudflare/waf.js";
+import { buildDesired } from "../../src/core/desired.js";
+import type { WorkerFile } from "../../src/core/model.js";
+import { type Call, changes, droplet, FakeCloudflare, planOnly, run, type RunResult, testAccount, Z_COM, Z_NET } from "./fake.js";
 
 const SHOP = "shop.example.com";
 const BLOG = "blog.example.com";
@@ -81,6 +84,102 @@ describe("which hostnames are in the rule", () => {
     g.frozen.add(BLOG);
     expect(wafOps(await run(g))).toEqual([]);
     expect(g.waf[Z_COM]).toBeUndefined();
+  });
+});
+
+describe("which Worker hostnames are in the rule", () => {
+  /** A Worker with a public root and the given rule on /ops, on every one of its hostnames. */
+  const worker = (name: string, hostnames: string[], over: Partial<WorkerFile> = {}): WorkerFile => ({
+    name,
+    owners: ["admins"],
+    hostnames,
+    access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],
+    frozen: false,
+    ...over,
+  });
+  const entries = (files: WorkerFile[]) => files.map((file) => ({ file, source: `workers/${file.name}.yaml` }));
+  const desiredFor = (files: WorkerFile[], base?: WorkerFile[]) => {
+    const desired = buildDesired({ account: testAccount(), profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: entries(files) }, []);
+    if (base) desired.baseWorkers = entries(base);
+    return desired;
+  };
+  const hostsFor = (zones: string[], ...files: WorkerFile[]) => Object.fromEntries(loginPathHosts(desiredFor(files), [], zones, []));
+  const policy = (decision: AccessPolicy["decision"]) => ({ name: "p", decision, include: [] });
+  /** A live Access app; by default a Worker's login on one path, open to people. */
+  const app = (destination: string, over: Partial<AccessApp> = {}): AccessApp => ({
+    id: destination,
+    name: `infra-sync: worker ${destination}`,
+    type: "self_hosted",
+    domain: destination,
+    policies: [policy("allow")],
+    ...over,
+  });
+  const liveHosts = (apps: AccessApp[], files: WorkerFile[] = [], base?: WorkerFile[]) =>
+    Object.fromEntries(loginPathHosts(desiredFor(files, base), [], ["example.com"], apps));
+  const OLD = "old.example.com";
+  const KEPT = { "example.com": [OLD] };
+
+  it("takes a login path's hostnames in their own zone: one level, the bare zone name and two levels deep", () => {
+    const files = [worker("site-web", ["www.example.com", "example.com", "a.b.example.com"]), worker("shop-web", ["www.example.net"])];
+    expect(hostsFor(["example.com", "example.net"], ...files)).toEqual({
+      "example.com": ["a.b.example.com", "example.com", "www.example.com"],
+      "example.net": ["www.example.net"],
+    });
+    // A zone the run did not observe has no rule to put them in.
+    expect(hostsFor(["example.net"], ...files)).toEqual({ "example.net": ["www.example.net"] });
+  });
+
+  it('leaves out a frozen Worker, a login only on "/" and paths open without a login', () => {
+    const only = (path: string, who: string) => ({ access: [{ pattern: "*", rules: [{ path, who: [who] }] }] });
+    expect(
+      hostsFor(
+        ["example.com"],
+        worker("cold", ["cold.example.com"], { frozen: true }),
+        worker("root", ["root.example.com"], only("/", "staff")),
+        worker("open", ["open.example.com"], only("/hooks", "ip:198.51.100.0/24")),
+      ),
+    ).toEqual({});
+  });
+
+  it("keeps a hostname gone from the files while its path login is live, also one this pull request removes", () => {
+    const apps = [app(`${OLD}/ops`)];
+    expect(liveHosts(apps)).toEqual(KEPT); // no base
+    // A [staff] path as Access lists it: the reusable staff policy, expanded, with its decision.
+    const staff = { id: "staff-policy", name: "staff", decision: "allow" as const, include: [], reusable: true, precedence: 1 };
+    expect(liveHosts([app(`${OLD}/ops`, { policies: [staff] })])).toEqual(KEPT);
+    expect(liveHosts(apps, [], [])).toEqual(KEPT); // removed by an earlier push
+    // The rule is written before the detach, which may fail.
+    expect(liveHosts(apps, [], [worker("site-web", [OLD])])).toEqual(KEPT);
+    // A frozen base file never detaches, so the login stays in use.
+    expect(liveHosts(apps, [], [worker("site-web", [OLD], { frozen: true })])).toEqual(KEPT);
+  });
+
+  it("goes by the live login for a frozen Worker, and by the file alone for an unfrozen one", () => {
+    const apps = [app(`${OLD}/ops`)];
+    const frozen = worker("site-web", [OLD], { frozen: true });
+    expect(liveHosts(apps, [frozen])).toEqual(KEPT);
+    // Moved into a frozen file.
+    expect(liveHosts(apps, [frozen], [worker("shop-web", [OLD])])).toEqual(KEPT);
+    expect(liveHosts(apps, [worker("site-web", [OLD], { access: [{ pattern: "*", rules: [{ path: "/", who: ["staff"] }] }] })])).toEqual({});
+  });
+
+  it("takes only a Worker app's path that people log in to", () => {
+    expect(
+      liveHosts([
+        app("token.example.com/ops", { policies: [policy("non_identity")] }),
+        app("ip.example.com/ops", { policies: [policy("bypass")] }),
+        app("root.example.com"),
+        app("hand.example.com/ops", { name: "partner portal" }),
+        app("site.example.com/ops", { name: "infra-sync: web-admin site.example.com/ops" }),
+        app("elsewhere.example.org/ops"), // its zone was not observed
+      ]),
+    ).toEqual({});
+  });
+
+  it("plans the rule of a zone whose only host is a Worker's", () => {
+    const observed: CloudflareObserved = { zones: [{ id: Z_COM, name: "example.com" }], targets: [], apps: [], tunnels: {}, dns: {}, waf: { [Z_COM]: null }, gateway: [] };
+    const plan = planWaf(desiredFor([worker("site-web", ["www.example.com"])]), observed, [], { phase: 1, deletionsAllowed: true });
+    expect(plan.ops.map((o) => [o.action, o.key, o.after])).toEqual([["create", "example.com", { hosts: ["www.example.com"] }]]);
   });
 });
 

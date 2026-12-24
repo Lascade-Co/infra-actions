@@ -3,6 +3,7 @@
 
 export const SECRET_NAMES = [
   "CF_API_TOKEN",
+  "CF_WORKERS_TOKEN",
   "DO_TOKEN",
   "INFRA_GH_TOKEN",
   "ONEUPTIME_API_KEY",

@@ -89,7 +89,7 @@ describe("PR comment: OneUptime section", () => {
     // Nothing of OneUptime is cut; the firewall detail is what gives way.
     for (const set of sets) for (const key of [set, `${set}:major`, `${set}:minor`]) expect(md).toContain(`on-call-policy \`${key}\``);
     expect(md).toContain("#### On-call policies (91)");
-    expect(md).toContain("<details><summary>Frozen droplets: changes shown, never applied (1)</summary>");
+    expect(md).toContain("<details><summary>Frozen droplets and Workers: changes shown, never applied (1)</summary>");
     expect(md).toContain("`loose-19.example.com`");
   });
 });

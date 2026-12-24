@@ -96,7 +96,7 @@ describe("loader: the example checkout", () => {
     const files = await exampleFiles();
     const acc = files["account.yaml"]!.replace(/  guards:\n(?:    .*\n)+/, "").replace(/  ssh_config_branch.*\n  ssh_config_file.*\n  snapshot_branch.*\n/, "").replace("  user: ubuntu\n", "");
     const c = loadInfraFiles({ ...files, "account.yaml": acc }).config!;
-    expect(c.account.cloudflare.guards).toEqual({ max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false });
+    expect(c.account.cloudflare.guards).toEqual({ max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false, max_worker_deletes: 5 });
     expect(c.account.github).toEqual({ infra_repo: "example-org/infra", ssh_config_branch: "ssh-config", ssh_config_file: "ssh_config", snapshot_branch: "snapshot" });
     expect(c.account.ssh_config.user).toBe("ubuntu");
   });

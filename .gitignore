@@ -9,5 +9,6 @@ infra-plan*.json
 # Infra UI build output and the data it generates at build time.
 ui/dist/
 ui/src/generated/
+ui/.wrangler/
 # The monitoring Worker bundle (npm --prefix monitoring-worker run bundle), uploaded by apply.
 monitoring-worker/dist/

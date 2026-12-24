@@ -42,6 +42,8 @@ export function cloudflareClient(ctx: RunContext): CfClient {
  */
 export async function observeCloudflare(ctx: RunContext, opts: { desired?: DesiredState; installer?: CloudflareInstallerDeps } = {}): Promise<CloudflareObserved> {
   const cf = cloudflareClient(ctx);
+  // A kept error is reported later as it is, and Cloudflare's may repeat a token.
+  const kept = (e: unknown) => ({ error: ctx.secrets.redact(errText(e)) });
   const zones = await cf.listZones();
   if (!zones.length) throw new Error("Cloudflare returned zero zones; refusing to plan");
   const targets = await cf.listTargets();
@@ -52,7 +54,7 @@ export async function observeCloudflare(ctx: RunContext, opts: { desired?: Desir
     try {
       tunnels[tid] = await cf.getTunnelConfig(tid);
     } catch (e) {
-      tunnels[tid] = { error: errText(e) };
+      tunnels[tid] = kept(e);
     }
   }
   const dns: CloudflareObserved["dns"] = {};
@@ -60,7 +62,7 @@ export async function observeCloudflare(ctx: RunContext, opts: { desired?: Desir
     try {
       dns[z.id] = await cf.listDnsRecords(z.id);
     } catch (e) {
-      dns[z.id] = { error: errText(e) };
+      dns[z.id] = kept(e);
     }
   }
   const waf: CloudflareObserved["waf"] = {};
@@ -68,14 +70,14 @@ export async function observeCloudflare(ctx: RunContext, opts: { desired?: Desir
     try {
       waf[z.id] = await cf.getWafEntrypoint(z.id);
     } catch (e) {
-      waf[z.id] = { error: errText(e) };
+      waf[z.id] = kept(e);
     }
   }
   let gateway: CloudflareObserved["gateway"];
   try {
     gateway = await cf.listGatewayRules();
   } catch (e) {
-    gateway = { error: errText(e) };
+    gateway = kept(e);
   }
   return { zones, targets, apps, tunnels, dns, waf, gateway, ...(installer ? { installer } : {}) };
 }
@@ -314,7 +316,16 @@ function hostnameTaken(desired: DesiredState, taken: readonly TakenHostname[]): 
 
 /** Performs the ops in the Worker's fail-closed order (create: target -> app -> ingress -> DNS; delete: DNS -> ingress -> app -> target), then the WAF rules. */
 export async function applyCloudflare(ctx: RunContext, ops: PlanOp[], _observed: CloudflareObserved): Promise<ApplyResult> {
-  return applyOps(cloudflareClient(ctx), ops);
+  return redactResult(ctx, await applyOps(cloudflareClient(ctx), ops));
+}
+
+/** The kept errors are reported later as they are, and Cloudflare's may repeat a token. */
+function redactResult(ctx: RunContext, result: ApplyResult): ApplyResult {
+  return {
+    ...result,
+    failed: result.failed.map((f) => ({ ...f, error: ctx.secrets.redact(f.error) })),
+    skipped: result.skipped.map((s) => ({ ...s, reason: ctx.secrets.redact(s.reason) })),
+  };
 }
 
 export interface CloudflareProviderDeps {
@@ -373,7 +384,7 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
         const read = createReadInstaller(state, cf, { principalId: principalOf(ctx), zoneNames: observed.zones.map((z) => z.name), droplets: planned.droplets });
         const record = state?.writable ? (auth: { node: string; appId: string; policyId: string; principalId: string }) =>
           unrecorded.has(auth.node) ? Promise.reject(new Error(REVOCATION_UNRECORDED)) : state.transaction((tx) => putAttachedRecord(tx, auth)) : undefined;
-        result = await applyOps(cf, ops.filter((op) => !heldOp(op)), read, { ...(record ? { record } : {}) });
+        result = redactResult(ctx, await applyOps(cf, ops.filter((op) => !heldOp(op)), read, { ...(record ? { record } : {}) }));
         result.skipped.push(...ops.filter(heldOp).map((op) => ({ op, reason: `held: ${REVOCATION_UNRECORDED}` })));
         if (unrecorded.size) {
           const sourceOf = new Map(planned.droplets.map((d) => [d.name, d.source]));

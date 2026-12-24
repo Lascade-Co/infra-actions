@@ -15,11 +15,11 @@ import type { UiData } from "../src/data.ts";
 
 const API = "https://api.github.com/repos";
 const JSON_ACCEPT = "application/vnd.github+json";
-// Only the two new data folders are flat. Keep named profiles and versioned YAML, never binaries.
+// The monitoring folders are flat. Keep named profiles and versioned YAML, never binaries.
 const slug = new RegExp(monitoring.definitions.slug.pattern);
 const version = new RegExp(release.definitions.version.pattern);
 function keep(path: string): boolean {
-  if (/^(account\.yaml|droplets\/.+|profiles\/.+)$/.test(path)) return true;
+  if (/^(account\.yaml|droplets\/.+|profiles\/.+|workers\/.+)$/.test(path)) return true;
   const file = /^(monitoring|agent-releases)\/([^/]+)\.yaml$/.exec(path);
   if (!file) return false;
   const name = file[2]!;
@@ -41,7 +41,7 @@ async function readExamples(dir: string): Promise<Record<string, string>> {
       files[rel] = await readFile(join(dir, rel), "utf8");
     }
   };
-  for (const top of ["account.yaml", "droplets", "profiles", "monitoring", "agent-releases"]) {
+  for (const top of ["account.yaml", "droplets", "profiles", "workers", "monitoring", "agent-releases"]) {
     try {
       await walk(top);
     } catch {
@@ -99,7 +99,7 @@ export async function buildData(
 ): Promise<UiData> {
   const token = env.INFRA_DATA_TOKEN;
   const repo = env.INFRA_REPO;
-  if (env.CF_PAGES_BRANCH !== "main" || !token || !repo) {
+  if (env.WORKERS_CI_BRANCH !== "main" || !token || !repo) {
     return { source: "examples", files: await readExamples(examplesDir), commit: null, snapshot: null };
   }
   // Only a 404 may be tolerated (notFoundOk); any other failure fails the build, naming the step only.

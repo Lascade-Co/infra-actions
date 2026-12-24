@@ -52,7 +52,7 @@ function infra(): InfraConfig {
     account: {
       cloudflare: { zones: ["example.com", "eu.example.com", "example.org"], tunnels: {}, service_tokens: { "infra-monitoring": tokenId },
         account_id: "synthetic-account", staff_policy_id: "", team_domain: "https://team.example.com",
-        guards: { max_deletes: 0, max_delete_fraction: 0, max_tunnel_deletes: 0, allow_emptying_tunnels: false } },
+        guards: { max_deletes: 0, max_delete_fraction: 0, max_tunnel_deletes: 0, allow_emptying_tunnels: false, max_worker_deletes: 0 }, protect_worker_previews: false },
       digitalocean: { regions: { prod: "nyc1", staging: "nyc1", internal: "nyc1" } },
       github: { infra_repo: "", ssh_config_branch: "", ssh_config_file: "", snapshot_branch: "" },
       email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ssh_config: { title: "", user: "" },
@@ -73,6 +73,7 @@ function infra(): InfraConfig {
       { source: `droplets/${blog}.yaml`, file: { ...base, name: blog, web: web([]), monitoring: { profile: "edge", mode: "live" } } },
       { source: "droplets/plain.example.com.yaml", file: { ...base, name: "plain.example.com", web: web([]) } },
     ],
+    workers: [],
   };
 }
 

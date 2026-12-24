@@ -8,12 +8,12 @@ describe("schemas", () => {
     const files = await exampleFiles();
     let n = 0;
     for (const [path, text] of Object.entries(files)) {
-      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : undefined;
+      const kind = path === "account.yaml" ? "account" : path.startsWith("droplets/") ? "droplet" : /^profiles\/[^/]+\.yaml$/.test(path) ? "profile" : path.startsWith("workers/") ? "worker" : undefined;
       if (!kind) continue;
       expect(validate(kind, parse(text)), path).toEqual([]);
       n++;
     }
-    expect(n).toBe(9); // account + 2 profiles + 6 droplets
+    expect(n).toBe(10); // account + 2 profiles + 6 droplets + 1 Worker
   });
 
   // The TypeScript model (src/core/model.ts) mirrors the schemas. When a key is added to one,
@@ -32,13 +32,35 @@ describe("schemas", () => {
     expect(Object.keys(s.definitions.monitor!.properties!).sort()).toEqual(["accept_app_404", "hostname", "path", "type"]);
   });
 
+  // schema/worker.schema.json copies these from the droplet schema (a schema file can't refer to another).
+  it("the Worker schema's copied definitions match the droplet schema's", () => {
+    type Node = Record<string, unknown>;
+    const droplet = readSchema("droplet") as { definitions: Record<string, Node> & { web: { properties: { access: Node } } } };
+    const worker = readSchema("worker") as { definitions: Record<string, Node> };
+    const copied = Object.keys(worker.definitions).filter((k) => k in droplet.definitions).sort();
+    expect(copied).toEqual(["domain", "path", "slug", "whoEntry", "whoList"]);
+    for (const k of copied) expect(worker.definitions[k], k).toEqual(droplet.definitions[k]);
+    // An access key is that domain pattern, optionally after "*.".
+    const keys = (worker.definitions.domain!.pattern as string).replace("^", "^(\\*\\.)?");
+    const access = (readSchema("worker") as { properties: { access: { propertyNames: { anyOf: Node[] } } } }).properties.access;
+    expect(access.propertyNames.anyOf[1]!.pattern).toBe(keys);
+    // pathRules is the droplet's web.access with its own wording.
+    const rules = ({ description: _d, "x-error": _e, propertyNames, ...rest }: Node) => ({ ...rest, names: (propertyNames as Node).anyOf });
+    expect(rules(worker.definitions.pathRules!)).toEqual(rules(droplet.definitions.web.properties.access));
+  });
+
   it("account keys match the TypeScript model", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "monitoring", "oneuptime", "ssh_config", "telegram"]);
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
-      ["account_id", "guards", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
+      ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
     );
     expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "project_id", "team_id", "url"]);
+  });
+
+  it("Worker file keys match the TypeScript model", () => {
+    const s = readSchema("worker") as { properties: Record<string, unknown> };
+    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "name", "owners"]);
   });
 
   it("monitoring profiles, releases and events expose only the v1 data keys", () => {

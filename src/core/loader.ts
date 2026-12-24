@@ -3,14 +3,15 @@
 //
 // What the loader checks (single-file rules):
 //   - the layout: account.yaml, droplets/<name>.yaml, profiles/<name>.yaml,
-//     profiles/user-data/<file>, monitoring/<name>.yaml and agent-releases/<version>.yaml;
-//     unexpected entries in the data directories are errors; no symlinks;
+//     profiles/user-data/<file>, workers/<name>.yaml, monitoring/<name>.yaml and
+//     agent-releases/<version>.yaml; unexpected entries in the data directories are errors (so a
+//     droplet or Worker can never silently look like it has no file); no symlinks;
 //   - YAML: one document per file, no duplicate keys;
 //   - the JSON Schema of each file kind;
 //   - rules inside one file the schema can't express: file name == name, ports, CIDRs,
 //     who-list entries (ssh, web.access, owners, allow.tunnel), allow.tunnel route only with a service token, web.access paths (the root "/" is required; no duplicates once
 //     lowercased and stripped of a trailing slash; no "*", "%" or "//"), reserved ssh-/vpc-
-//     prefixes, a profile's user_data file.
+//     prefixes, a profile's user_data file, a Worker's owners and access paths.
 //
 // What it does NOT check (cross-file and account-dependent rules belong to src/checks):
 // profile names exist, references to other droplets, group and service-token names, email
@@ -35,6 +36,8 @@ import type {
   Profile,
   ProfileFile,
   WebSpec,
+  WorkerEntry,
+  WorkerFile,
 } from "./model.js";
 import { ENV_NAMES } from "./model.js";
 import { dottedPath, validate, type SchemaKind } from "./schema.js";
@@ -53,6 +56,7 @@ export const ACCOUNT_FILE = "account.yaml";
 export const DROPLETS_DIR = "droplets";
 export const PROFILES_DIR = "profiles";
 export const USER_DATA_DIR = "profiles/user-data";
+export const WORKERS_DIR = "workers";
 export const MONITORING_DIR = "monitoring";
 export const AGENT_RELEASES_DIR = "agent-releases";
 /** Files that may sit in the data folders without being data. */
@@ -66,21 +70,28 @@ const DROPLET_FILE_RE = /^droplets\/([a-z0-9.-]+)\.yaml$/;
 const PROFILE_FILE_RE = /^profiles\/([a-z0-9][a-z0-9-]*)\.yaml$/;
 const USER_DATA_FILE_RE = /^profiles\/user-data\/([A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
-// Data-only folders: one flat folder of <identity>.yaml files, each checked against `kind`.
+// One flat folder of <identity>.yaml files, each checked against `kind`.
 const FLAT_DATA = [
+  { dir: WORKERS_DIR, re: /^workers\/([a-z0-9][a-z0-9-]*)\.yaml$/, kind: "worker", format: "<worker name>" },
   { dir: MONITORING_DIR, re: /^monitoring\/([a-z0-9][a-z0-9-]{0,62})\.yaml$/, kind: "monitoring", format: "<profile>" },
   { dir: AGENT_RELEASES_DIR, re: /^agent-releases\/((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.yaml$/, kind: "agent-release", format: "<X.Y.Z>" },
 ] as const;
 
 function flatLayout(spec: (typeof FLAT_DATA)[number], file: string): Diagnostic {
+  if (spec.kind === "worker" && file === spec.dir) {
+    // Ignored, it would make every file of the folder seem to be gone.
+    return { level: "error", code: "layout", file, message: `${spec.dir} must be a folder of ${spec.format}.yaml files, not a file: move it into ${spec.dir}/ or remove it` };
+  }
   return { level: "error", code: "layout", file, message: `${spec.dir}/ may only hold ${spec.format}.yaml files (lowercase, .yaml, no subdirectories)` };
 }
 
 // ---------- reading a directory ----------
 
 /**
- * Reads account.yaml and the data directories. The monitoring and release directories
- * must be flat. Symlinks and oversized files are reported, never followed or read.
+ * Reads account.yaml and the data directories (droplets/ and profiles/ recursively, so that stray
+ * subdirectories are reported). The Worker, monitoring and release directories must be flat.
+ * Symlinks and oversized files are reported, never followed or read: a pull request must not be
+ * able to make the tool read other files.
  */
 export async function readInfraDir(dir: string): Promise<{ files: InfraFiles; diagnostics: Diagnostic[] }> {
   const files: InfraFiles = {};
@@ -91,7 +102,7 @@ export async function readInfraDir(dir: string): Promise<{ files: InfraFiles; di
     if (st.isSymbolicLink()) {
       diagnostics.push({ level: "error", code: "layout", file: rel, message: "symlinks are not allowed in the infra repo" });
     } else if (flat && rel === flat.dir && !st.isDirectory()) {
-      diagnostics.push({ level: "error", code: "layout", file: rel, message: "not a directory" });
+      diagnostics.push(flat.kind === "worker" ? flatLayout(flat, rel) : { level: "error", code: "layout", file: rel, message: "not a directory" });
     } else if (flat && rel !== flat.dir && (st.isDirectory() || !flat.re.test(rel))) {
       if (!st.isFile() || !IGNORED_NAMES.has(rel.slice(flat.dir.length + 1))) diagnostics.push(flatLayout(flat, rel));
     } else if (st.isDirectory()) {
@@ -104,7 +115,7 @@ export async function readInfraDir(dir: string): Promise<{ files: InfraFiles; di
       files[rel] = await readFile(abs, "utf8");
     }
   };
-  for (const top of [ACCOUNT_FILE, DROPLETS_DIR, PROFILES_DIR, MONITORING_DIR, AGENT_RELEASES_DIR]) {
+  for (const top of [ACCOUNT_FILE, DROPLETS_DIR, PROFILES_DIR, WORKERS_DIR, MONITORING_DIR, AGENT_RELEASES_DIR]) {
     const flat = FLAT_DATA.find(({ dir }) => dir === top);
     try {
       await lstat(join(dir, top));
@@ -114,7 +125,7 @@ export async function readInfraDir(dir: string): Promise<{ files: InfraFiles; di
         continue;
       }
       // A missing account.yaml is reported once, by loadInfraFiles (which also sees in-memory
-      // file maps); profiles/, monitoring/ and agent-releases/ are optional.
+      // file maps); profiles/, workers/, monitoring/ and agent-releases/ are optional.
       if (top === DROPLETS_DIR) diagnostics.push({ level: "error", code: "layout", file: top, message: "missing" });
       continue;
     }
@@ -301,6 +312,9 @@ function parseYaml(file: string, text: string, out: Diagnostic[], strict = false
     for (const e of doc.errors) {
       out.push({ level: "error", code: "yaml", file, line: lines.linePos(e.pos[0]).line, message: e.message.split("\n")[0]! });
     }
+    // An unquoted * key in a Worker's access reads as a YAML alias, and the parser's message doesn't say so.
+    const star = file.startsWith(`${WORKERS_DIR}/`) ? /^\s*(\*[^\s:]*)\s*:/m.exec(text)?.[1] : undefined;
+    if (star) out[out.length - doc.errors.length]!.message += `; a name starting with * needs quotes: put quotes around it: "${star}"`;
     return undefined;
   }
   const problem = plainDataProblem(doc, lines);
@@ -416,16 +430,27 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
     }
   }
 
-  // monitoring profiles and agent releases: data only, so tags such as !include are errors
+  // workers (YAML as in a droplet file), monitoring profiles and agent releases (data only, so tags such as !include are errors)
+  const workers: WorkerEntry[] = [];
   for (const [spec, rel, identity] of flatFiles) {
     const text = files[rel]!;
     if (text.length > MAX_FILE_BYTES || new TextEncoder().encode(text).byteLength > MAX_FILE_BYTES) {
       diagnostics.push(oversizedFile(rel));
       continue;
     }
-    const parsed = parseYaml(rel, text, diagnostics, true);
+    const parsed = parseYaml(rel, text, diagnostics, spec.kind !== "worker");
     if (!parsed) continue;
     const ctx = new FileCtx(rel, diagnostics, parsed);
+    if (spec.kind === "worker") {
+      const rawName = (parsed.data as { name?: unknown } | null)?.name;
+      const nameOk = typeof rawName !== "string" || rawName === identity;
+      if (!nameOk) ctx.err(["name"], `name "${String(rawName)}" must equal the file name "${identity}"`, "file-name");
+      if (!schemaCheck("worker", ctx, parsed.data) || !nameOk) continue;
+      const before = diagnostics.length;
+      const file = toWorker(parsed.data as RawWorker, ctx);
+      if (!diagnostics.slice(before).some((d) => d.level === "error")) workers.push({ file, source: rel });
+      continue;
+    }
     if (!schemaCheck(spec.kind, ctx, parsed.data)) continue;
     if (spec.kind === "monitoring") {
       const profile = parsed.data as MonitoringProfile;
@@ -437,6 +462,7 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
       else agentReleases[identity] = release;
     }
   }
+  workers.sort((a, b) => a.file.name.localeCompare(b.file.name));
 
   // droplets
   const droplets: DropletEntry[] = [];
@@ -458,7 +484,7 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
   droplets.sort((a, b) => a.file.name.localeCompare(b.file.name));
 
   if (hasErrors(diagnostics) || !account) return { diagnostics };
-  return { config: { account, profiles, monitoringProfiles, agentReleases, droplets }, diagnostics };
+  return { config: { account, profiles, monitoringProfiles, agentReleases, droplets, workers }, diagnostics };
 }
 
 // ---------- account ----------
@@ -466,7 +492,10 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
 type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "external_people"> & {
   groups?: Record<string, string[]>;
   external_people?: string[];
-  cloudflare: Omit<AccountConfig["cloudflare"], "guards"> & { guards?: Partial<AccountConfig["cloudflare"]["guards"]> };
+  cloudflare: Omit<AccountConfig["cloudflare"], "guards" | "protect_worker_previews"> & {
+    guards?: Partial<AccountConfig["cloudflare"]["guards"]>;
+    protect_worker_previews?: boolean;
+  };
   github: { infra_repo: string; ssh_config_branch?: string; ssh_config_file?: string; snapshot_branch?: string };
   ssh_config: { title: string; user?: string };
 };
@@ -495,7 +524,9 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
         max_delete_fraction: cf.guards?.max_delete_fraction ?? 0.3,
         max_tunnel_deletes: cf.guards?.max_tunnel_deletes ?? 5,
         allow_emptying_tunnels: cf.guards?.allow_emptying_tunnels ?? false,
+        max_worker_deletes: cf.guards?.max_worker_deletes ?? 5,
       },
+      protect_worker_previews: cf.protect_worker_previews ?? false,
     },
     github: {
       infra_repo: raw.github.infra_repo,
@@ -558,6 +589,33 @@ function value<T>(ctx: FileCtx, segments: Array<string | number>, f: () => T): T
   }
 }
 
+/** The path rules of one access map (web.access, or one block of a Worker file's access). `at` is where it sits. */
+function accessRules(raw: Record<string, string[]>, at: Array<string | number>, ctx: FileCtx): AccessRule[] {
+  const access: AccessRule[] = [];
+  const seen = new Map<string, string>();
+  for (const [path, who] of Object.entries(raw)) {
+    const here = [...at, path];
+    const n = normPath(path);
+    if (path.includes("//")) ctx.err(here, `"${path}" has an empty segment (//)`, "web-access-path");
+    if (path.includes("*")) {
+      ctx.err(here, `"${path}": wildcards are not allowed (in Cloudflare Access a * changes what a path covers: /a/* does not cover /a); a path already covers everything under it`, "web-access-path");
+    }
+    if (path.includes("%")) {
+      ctx.err(here, `"${path}": percent-encoded characters are not allowed (Access compares the path as sent, without decoding it)`, "web-access-path");
+    }
+    const dup = seen.get(n);
+    if (dup !== undefined) {
+      ctx.err(here, `"${path}" is the same path as "${dup}" (paths are compared without case and without a trailing slash, as Access does)`, "web-access-duplicate");
+    } else seen.set(n, path);
+    who.forEach((w, j) => value(ctx, [...here, j], () => parseWhoEntry(w)));
+    access.push({ path, who: [...who] });
+  }
+  if (!seen.has("")) {
+    ctx.err(at, `${dottedPath(at)} needs "/": who may reach the whole site (e.g. "/": [staff] for an internal tool, "/": [everyone] for a public site)`, "web-access-root");
+  }
+  return access;
+}
+
 function toWeb(raw: NonNullable<RawDroplet["web"]>, name: string, ctx: FileCtx): WebSpec {
   const hostnames = raw.hostnames ?? [];
   hostnames.forEach((h, i) => {
@@ -565,28 +623,7 @@ function toWeb(raw: NonNullable<RawDroplet["web"]>, name: string, ctx: FileCtx):
     if (h === name) ctx.err(["web", "hostnames", i], `${h} is the droplet's own name; list only extra hostnames`);
   });
 
-  const access: AccessRule[] = [];
-  const seen = new Map<string, string>();
-  for (const [path, who] of Object.entries(raw.access)) {
-    const at = ["web", "access", path];
-    const n = normPath(path);
-    if (path.includes("//")) ctx.err(at, `"${path}" has an empty segment (//)`, "web-access-path");
-    if (path.includes("*")) {
-      ctx.err(at, `"${path}": wildcards are not allowed (in Cloudflare Access a * changes what a path covers: /a/* does not cover /a); a path already covers everything under it`, "web-access-path");
-    }
-    if (path.includes("%")) {
-      ctx.err(at, `"${path}": percent-encoded characters are not allowed (Access compares the path as sent, without decoding it)`, "web-access-path");
-    }
-    const dup = seen.get(n);
-    if (dup !== undefined) {
-      ctx.err(at, `"${path}" is the same path as "${dup}" (paths are compared without case and without a trailing slash, as Access does)`, "web-access-duplicate");
-    } else seen.set(n, path);
-    who.forEach((w, j) => value(ctx, [...at, j], () => parseWhoEntry(w)));
-    access.push({ path, who: [...who] });
-  }
-  if (!seen.has("")) {
-    ctx.err(["web", "access"], 'web.access needs "/": who may reach the whole site (e.g. "/": [staff] for an internal tool, "/": [everyone] for a public site)', "web-access-root");
-  }
+  const access = accessRules(raw.access, ["web", "access"], ctx);
 
   return {
     ...(raw.origin !== undefined ? { origin: raw.origin } : {}),
@@ -672,4 +709,28 @@ export function dropletFromData(data: unknown, source = "droplets/(in memory).ya
   if (!schemaCheck("droplet", ctx, data)) return { diagnostics };
   const file = toDroplet(data as RawDroplet, ctx);
   return hasErrors(diagnostics) ? { diagnostics } : { file, diagnostics };
+}
+
+// ---------- worker ----------
+
+interface RawWorker {
+  name: string;
+  description?: string;
+  owners: string[];
+  hostnames?: string[];
+  access?: Record<string, Record<string, string[]>>;
+  frozen?: boolean;
+}
+
+function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
+  // Syntax only, as for droplets; which kinds owners may name is checked in src/checks.
+  raw.owners.forEach((w, i) => value(ctx, ["owners", i], () => parseWhoEntry(w)));
+  return {
+    name: raw.name,
+    ...(raw.description !== undefined ? { description: raw.description } : {}),
+    owners: [...raw.owners],
+    hostnames: [...(raw.hostnames ?? [])],
+    access: Object.entries(raw.access ?? {}).map(([pattern, rules]) => ({ pattern, rules: accessRules(rules, ["access", pattern], ctx) })),
+    frozen: raw.frozen ?? false,
+  };
 }

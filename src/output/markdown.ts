@@ -28,6 +28,7 @@ import {
   PROVIDER_LABEL,
   PROVIDER_ORDER,
   reportTime,
+  WORKER_GROUP,
 } from "./common.js";
 
 /** First line of every PR comment; the workflow finds and updates its own comment by it. */
@@ -327,7 +328,7 @@ function rootRemovedNote(ops: readonly PlanOp[]): string | undefined {
   return `> **Root SSH login is removed${where}.** SSH through Cloudflare is only as ${code("ubuntu")} from now on; root only through the DigitalOcean web console.`;
 }
 
-/** Ops grouped by droplet, the shared ones last. Each droplet's SSH access change leads its group. */
+/** Ops grouped by droplet, then by Worker, the shared ones last. Each droplet's SSH access change leads its group. */
 function opsByDroplet(doc: Doc, title: string, ops: PlanOp[], opts: { action?: boolean; provider?: boolean; intro?: string } = {}) {
   if (!ops.length) return;
   doc.always("", `### ${title} (${ops.length})`);
@@ -335,7 +336,8 @@ function opsByDroplet(doc: Doc, title: string, ops: PlanOp[], opts: { action?: b
   const root = rootRemovedNote(ops);
   if (root) doc.always("", root);
   for (const [droplet, group] of byDroplet(ops)) {
-    const heading = droplet ? `#### ${code(droplet)} (${group.length})` : `#### Shared, not tied to one droplet (${group.length})`;
+    const name = droplet.startsWith(WORKER_GROUP) ? mdText(droplet) : droplet && code(droplet);
+    const heading = name ? `#### ${name} (${group.length})` : `#### Shared, not tied to one droplet (${group.length})`;
     const access = droplet ? sshAccessLine(group) : undefined;
     doc.section(`\n${heading}\n`, [...(access ? [access] : []), ...group.map((op) => opItem(op, opts))]);
   }
@@ -401,7 +403,7 @@ function firewallSection(doc: Doc, ops: PlanOp[]) {
 function reportOnlySections(doc: Doc, ops: PlanOp[]) {
   collapsed(
     doc,
-    "Frozen droplets: changes shown, never applied",
+    "Frozen droplets and Workers: changes shown, never applied",
     ops.filter(isFrozenReport).map((op) => opItem(op, { action: false })),
   );
   collapsed(doc, "Other report-only items, never applied", ops.filter(isOtherReport).map((op) => opItem(op, { action: false })));
@@ -638,7 +640,7 @@ export function renderApplySummary(r: RunReport): string {
   if (stop) doc.always("", `**${stop.partial ? "Stopped part-way" : "Nothing was applied"}:** ${mdText(stop.reason)}.`);
   oneUptimeNote(doc, r);
 
-  const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
+  const failedItems = failed.map((f) => `- **${f.op.action}** ${PROVIDER_LABEL[f.op.provider]} ${f.op.kind} ${code(f.op.key)}${f.op.droplet ? ` (${code(f.op.droplet)})` : ""}${f.op.worker ? ` (${WORKER_GROUP}${code(f.op.worker)})` : ""}: ${mdText(clip(f.error, MESSAGE_MAX))}`);
   errorsSection(doc, r, failedItems);
   monitoringSection(doc, r);
   warningsSections(doc, r);

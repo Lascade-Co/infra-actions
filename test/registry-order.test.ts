@@ -34,8 +34,8 @@ const noFetch: EngineOptions["fetch"] = async () => {
 };
 
 describe("registry order", () => {
-  it("droplets first, then firewall before cloudflare, then oneuptime, sshconfig and monitoring last", async () => {
-    expect(await realOrder()).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig", "monitoring"]);
+  it("droplets first, then firewall before cloudflare, then oneuptime, sshconfig, monitoring, and workers last", async () => {
+    expect(await realOrder()).toEqual(["firewall", "cloudflare", "oneuptime", "sshconfig", "monitoring", "workers"]);
   });
 
   it("the registered monitoring provider plans nothing for a legacy checkout and refuses every change", async () => {
@@ -44,7 +44,7 @@ describe("registry order", () => {
       mode: "apply", account: config.account, secrets: new Secrets({ MONITORING_SSH_KEY: "synthetic" }), allowWrites: true,
       fetch: async () => { throw new Error("no network"); }, now: () => new Date(0), sleep: async () => {},
     };
-    const monitoring = createModules(ctx).providers.at(-1)!;
+    const monitoring = createModules(ctx).providers.find((p) => p.module === "monitoring")!;
     const desired = buildDesired(config, config.droplets.map(({ file }, i) => observedDroplet(file.name, { id: i + 1 })));
     const observed = await monitoring.observe(desired);
     expect(monitoring.diff(desired, observed)).toEqual({ module: "monitoring", ops: [], unchanged: 0, diagnostics: [] });

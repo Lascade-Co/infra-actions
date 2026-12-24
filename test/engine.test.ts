@@ -1,8 +1,11 @@
+import { cp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { KNOWN_AFTER_CREATE } from "../src/core/constants.js";
 import * as loader from "../src/core/loader.js";
 import { DEFERRABLE_CODES, hasBlockingErrors } from "../src/core/diagnostics.js";
-import { reportPassed } from "../src/core/report.js";
+import { planOf, reportPassed } from "../src/core/report.js";
+import type { DesiredState } from "../src/core/desired.js";
 import { RunResults, type ModulePlan, type PlanOp, type Provider } from "../src/core/plan.js";
 import { freezeOps, runEngine, type EngineOptions } from "../src/engine.js";
 import { observeDrift, type MonitoringDrift } from "../src/monitoring/drift.js";
@@ -10,7 +13,7 @@ import { createMonitoringProvider } from "../src/monitoring/index.js";
 import { renderLogLine, renderTelegram } from "../src/output/index.js";
 import { renderApplySummary, renderDriftReport, renderPrComment } from "../src/output/markdown.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
-import { EXAMPLE_DIR, observedDroplet } from "./helpers.js";
+import { EXAMPLE_DIR, observedDroplet, tempDir } from "./helpers.js";
 import { config as monitoringConfig, shop } from "./monitoring/fake-transport.js";
 
 const EXISTING = [
@@ -216,6 +219,67 @@ describe("engine: apply", () => {
     ]);
     expect(report.stages.find((s) => s.stage === "apply")!.error).toBe("applying cloudflare failed; nothing after it was applied");
     expect(reportPassed(report)).toBe(false);
+  });
+
+  describe("a failed monitoring apply", () => {
+    const op = (module: "monitoring" | "workers" | "sshconfig", key: string): PlanOp => ({
+      module, provider: "cloudflare", kind: "access-app", key, action: "create", before: null, after: {}, reason: "test",
+    });
+    /** The fakes, then the given modules in order, each with one change. */
+    const withModules = async (order: Array<"monitoring" | "workers">, fails: Partial<Record<string, Error | "op">>) => {
+      const f = fakeModules({ droplets: EXISTING });
+      const applied: string[] = [];
+      const report = await runEngine({
+        mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch,
+        modules: (ctx) => {
+          const m = f.modules(ctx);
+          const extra = order.map((module): Provider<unknown> => ({
+            module,
+            observe: async () => ({}),
+            diff: () => ({ module, ops: [op(module, `${module}-change`)], unchanged: 0, diagnostics: [] }),
+            apply: async (ops) => {
+              applied.push(module);
+              const fail = fails[module];
+              if (fail instanceof Error) throw fail;
+              return fail ? { module, applied: [], failed: [{ op: ops[0]!, error: "HTTP 500" }], skipped: [] } : { module, applied: ops, failed: [], skipped: [] };
+            },
+          }));
+          return { ...m, providers: [...m.providers, ...extra] };
+        },
+        now: () => new Date("2026-11-19T00:00:00Z"),
+        sleep: async () => {},
+      });
+      return { report, applied };
+    };
+    const REASON = "applying monitoring failed; after it, only workers (which doesn't depend on it) was tried";
+
+    it.each([["an op fails", "op" as const], ["the module throws", new Error("HTTP 503")]])("still applies workers when %s, and the run fails", async (_n, fail) => {
+      const { report, applied } = await withModules(["monitoring", "workers"], { monitoring: fail });
+      expect(applied).toEqual(["monitoring", "workers"]);
+      expect(report.applied.find((a) => a.module === "workers")!.applied).toHaveLength(1);
+      expect(report.stages.filter((s) => s.stage === "apply")).toEqual([{ stage: "apply", status: "skipped", error: REASON }]);
+      expect(report.stages.find((s) => s.stage === "apply workers")).toMatchObject({ status: "ok" });
+      expect(reportPassed(report)).toBe(false);
+      const md = renderApplySummary(report);
+      expect(md).toContain("workers-change");
+      expect(md.split("\n")[0]).toBe("## infra apply: ❌ stopped part-way");
+      // A module that threw keeps its planned changes on the "not applied" list; an applied Worker change is never on it.
+      const notApplied = md.split("### Planned, not applied")[1] ?? "";
+      expect(notApplied).not.toContain("workers-change");
+      if (fail instanceof Error) expect(notApplied).toContain("monitoring-change");
+    });
+
+    it("reports one stop when workers fails too", async () => {
+      const { report, applied } = await withModules(["monitoring", "workers"], { monitoring: "op", workers: "op" });
+      expect(applied).toEqual(["monitoring", "workers"]);
+      expect(report.stages.filter((s) => s.stage === "apply").map((s) => s.error)).toEqual([REASON]);
+      expect(report.applied.flatMap((a) => a.failed.map((x) => x.op.key))).toEqual(["monitoring-change", "workers-change"]);
+    });
+
+    it("a failed workers apply lets nothing after it through", async () => {
+      const { applied } = await withModules(["workers", "monitoring"], { workers: "op" });
+      expect(applied).toEqual(["workers"]);
+    });
   });
 
   it("stops after creating droplets when the plan made again has an error", async () => {
@@ -706,6 +770,74 @@ describe("freezeOps: the SSH access exception (option b)", () => {
     ]);
     expect(out[0]!.reason).toBe("frozen: only SSH access changes are applied: r");
     expect(out[2]!.reason).toBe("frozen droplet, would update: r");
+  });
+});
+
+describe("engine: Workers", () => {
+  /** Runs with the example checkout as base and, as head, a copy whose site-web file is `head` (null: removed). */
+  async function runWorkers(baseFile: string | null, headFile: string | null, withBase = true) {
+    const t = await tempDir();
+    try {
+      const write = async (dir: string, text: string | null) => {
+        await cp(EXAMPLE_DIR, dir, { recursive: true });
+        const file = join(dir, "workers", "site-web.yaml");
+        if (text === null) await rm(file);
+        else await writeFile(file, text);
+        return dir;
+      };
+      const head = await write(join(t.dir, "head"), headFile);
+      const base = await write(join(t.dir, "base"), baseFile);
+      const f = fakeModules({ droplets: EXISTING });
+      const seen: DesiredState[] = [];
+      const report = await runEngine({
+        mode: "check",
+        infraDir: head,
+        ...(withBase ? { baseDir: base } : {}),
+        env: {},
+        fetch: noFetch,
+        modules: (ctx) => {
+          const stub: Provider<unknown> = {
+            module: "workers",
+            observe: async () => ({}),
+            diff: (desired) => {
+              seen.push(desired);
+              const op: PlanOp = { provider: "cloudflare", module: "workers", kind: "worker-domain", key: "www.example.com", action: "delete", before: {}, after: null, reason: "r", worker: "site-web" };
+              return { module: "workers", ops: [op], unchanged: 0, diagnostics: [] };
+            },
+            apply: async (ops) => ({ module: "workers", applied: ops, failed: [], skipped: [] }),
+          };
+          return { ...f.modules(ctx), providers: [stub] };
+        },
+        now: () => new Date("2026-11-19T00:00:00Z"),
+        sleep: async () => {},
+      });
+      return { desired: seen[0]!, op: planOf(report, "workers")!.ops[0]! };
+    } finally {
+      await t.cleanup();
+    }
+  }
+  const FILE = 'name: site-web\nowners: [admins]\nhostnames: [www.example.com]\naccess:\n  "*":\n    /: [everyone]\n';
+  const FROZEN = `${FILE}frozen: true\n`;
+
+  it("gives providers the base's Workers, a removed one included", async () => {
+    const { desired, op } = await runWorkers(FILE, null);
+    expect(desired.workers).toEqual([]);
+    expect(desired.baseWorkers?.map((w) => w.file.name)).toEqual(["site-web"]);
+    expect(op.action).toBe("delete");
+  });
+
+  it("has no base Workers without a base checkout", async () => {
+    const { desired } = await runWorkers(FILE, FILE, false);
+    expect(desired.baseWorkers).toBeUndefined();
+  });
+
+  it.each([
+    ["frozen in the head", FILE, FROZEN, "report"],
+    ["removed, frozen in the base", FROZEN, null, "report"],
+    ["unfrozen by the head", FROZEN, FILE, "delete"],
+  ])("freezes a Worker %s by what its file says now", async (_name, baseFile, headFile, action) => {
+    const { op } = await runWorkers(baseFile, headFile);
+    expect(op.action).toBe(action);
   });
 });
 

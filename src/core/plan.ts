@@ -18,7 +18,7 @@ import type { OneUptimeRefs, RoutingIds } from "../oneuptime/refs.js";
 export type ProviderName = "digitalocean" | "cloudflare" | "oneuptime" | "github" | "monitoring";
 
 /** Which module produced an op (a provider can be planned by more than one module). */
-export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | "sshconfig" | "monitoring";
+export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | "sshconfig" | "monitoring" | "workers";
 
 /**
  * Object kinds, per provider. `key` conventions (stable, unique per kind):
@@ -33,6 +33,7 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   dns-record        "<type> <name>"
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
+ *  cloudflare   worker-domain     hostname (a Worker's custom domain)
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId), plus :major or :minor
  *  github       ssh-config        "<repo>@<branch>:<file>"
@@ -54,6 +55,7 @@ export type ResourceKind =
   | "dns-record"
   | "waf-rule"
   | "gateway-rule"
+  | "worker-domain"
   | "team-member"
   | "on-call-policy"
   | "ssh-config"
@@ -64,7 +66,7 @@ export type ResourceKind =
 /**
  * - create / update / delete: apply performs it.
  * - report: shown in the plan, never performed (firewall rules for droplets that did not opt in,
- *   changes for a frozen droplet, anything the tool may not touch).
+ *   changes for a frozen droplet or Worker, anything the tool may not touch).
  */
 export type Action = "create" | "update" | "delete" | "report";
 
@@ -84,6 +86,8 @@ export interface PlanOp {
   reason: string;
   /** The droplet file this op stems from, if any (grouping in the PR comment, frozen droplets). */
   droplet?: string;
+  /** The Worker file this op stems from, if any (grouping in the PR comment, frozen Workers). */
+  worker?: string;
   /** Provider ids apply needs (record id, app id...). Not shown to people. */
   ids?: Record<string, string>;
   /** True while a value in `after` is KNOWN_AFTER_CREATE; apply re-plans before performing it. */
@@ -134,7 +138,7 @@ export interface ApplyResult {
   module: ModuleName;
   applied: PlanOp[];
   failed: OpFailure[];
-  /** Ops not performed: report ops, frozen droplets, steps after a failure... */
+  /** Ops not performed: report ops, frozen droplets and Workers, steps after a failure... */
   skipped: Array<{ op: PlanOp; reason: string }>;
   /**
    * Deferred errors raised during apply (Diagnostic.deferred): the engine adds them to the report, so the run fails,
@@ -220,7 +224,7 @@ export interface RunResultsWriter {
 }
 
 /**
- * Results of earlier providers' apply in this run, for the monitoring module (last in the registry)
+ * Results of earlier providers' apply in this run, for the monitoring module (after them in the registry)
  * to read. Each getter answers undefined ("unavailable") until its provider's apply in this run
  * finished with no failed op, and again as soon as that provider observes, plans or applies anew.
  * Never a value from an earlier plan, a failed apply or a partial one. Only the named provider

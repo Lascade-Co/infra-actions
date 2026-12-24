@@ -64,6 +64,17 @@ describe("renderTelegram", () => {
     expect(msg).not.toContain("⏸ <b>Not applied</b>: Droplets");
   });
 
+  it("names an op's Worker in brackets", () => {
+    const r = applyReport();
+    // The Worker's name is part of the hostname here: it is still named.
+    const domain = op({ module: "workers", kind: "worker-domain", key: "shop.example.com", worker: "shop" });
+    r.applied[1]!.applied.push(domain);
+    r.applied[1]!.skipped.push({ op: { ...domain, key: "docs.example.com" }, reason: "not done" });
+    const all = renderTelegram(r).join("\n");
+    expect(all).toContain("shop.example.com <i>(Worker shop)</i>");
+    expect(all).toContain("• docs.example.com <i>(Worker shop)</i>: <i>not done</i>");
+  });
+
   it("never cuts a tag or an entity when clipping long text", () => {
     const r = applyReport();
     r.applied[1]!.failed.push({ op: op({ kind: "dns-record", key: "A long.example.com" }), error: `bad <value> & ${"z".repeat(600)}` });

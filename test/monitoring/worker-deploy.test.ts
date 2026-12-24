@@ -1,4 +1,6 @@
 // Synthetic data only: an in-memory operator Worker and uploader; no network, wrangler or secrets.
+import { WORKER_SCRIPT } from "../../src/monitoring/bootstrap.js";
+import { MONITORING_WORKER } from "../../src/monitoring/resolve.js";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +13,7 @@ import { canonicalJson } from "../../src/monitoring/canonical.js";
 import { decodeWorkerBinding, encodeWorkerBindings } from "../../src/monitoring/worker-bindings.js";
 import { workerConfig, workerConfigJson, type ServiceConfig, type VerifierMaterial, type WorkerConfigV1 } from "../../src/monitoring/worker-config.js";
 import {
-  CLOSE_OUT_RETRY_MS, CLOSE_OUT_WAIT_MS, createWorkerDeployer, rolloutInputs, WorkerDeployError,
+  CLOSE_OUT_RETRY_MS, CLOSE_OUT_WAIT_MS, createWorkerDeployer, declaredHostnames, rolloutInputs, WorkerDeployError,
   type DeployDeps, type DeployEvent, type PendingActivation, type ServingWorker, type WorkerUpload,
 } from "../../src/monitoring/worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
@@ -50,7 +52,7 @@ function infra(mode: "shadow" | "live", frozen = false): InfraConfig {
   return {
     account: {
       cloudflare: { zones: ["example.com"], tunnels: {}, service_tokens: { "infra-monitoring": "00000000-0000-4000-8000-000000000106" },
-        account_id: "", staff_policy_id: "", team_domain: "", guards: { max_deletes: 0, max_delete_fraction: 0, max_tunnel_deletes: 0, allow_emptying_tunnels: false } },
+        account_id: "", staff_policy_id: "", team_domain: "", guards: { max_deletes: 0, max_delete_fraction: 0, max_tunnel_deletes: 0, allow_emptying_tunnels: false, max_worker_deletes: 0 }, protect_worker_previews: false },
       digitalocean: { regions: { prod: "nyc1", staging: "nyc1", internal: "nyc1" } },
       github: { infra_repo: "", ssh_config_branch: "", ssh_config_file: "", snapshot_branch: "" },
       email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ssh_config: { title: "", user: "" },
@@ -67,6 +69,7 @@ function infra(mode: "shadow" | "live", frozen = false): InfraConfig {
         monitoring: { profile: "web", mode, service: shop, workloads: ["shop/tasks"] } } },
       { source: `droplets/${blog}.yaml`, file: { ...base, name: blog, web, monitoring: { profile: "edge", mode: "live" } } },
     ],
+    workers: [],
   };
 }
 /** existing: droplets that exist now (a missing one with a profile is created by apply). */
@@ -1854,9 +1857,19 @@ describe("deployment recovery", () => {
     expect(await errorCode(deploy(next(), { declaredHostnames: ["OPERATOR.EXAMPLE.NET."] }))).toBe("origin");
     const desired = desiredOf(infra("live"));
     desired.droplets[0]!.spec.allow.tunnel.push({ route: "operator.example.net", who: [], port: { from: 443, to: 443, protocol: "tcp", raw: "443" } });
-    const { declaredHostnames } = rolloutInputs(desired, { inventory });
-    expect(declaredHostnames.has("ssh-shop.example.com")).toBe(true);
-    expect(await errorCode(deploy(next(), { declaredHostnames }))).toBe("origin");
+    const { declaredHostnames: names } = rolloutInputs(desired, { inventory });
+    expect(names.has("ssh-shop.example.com")).toBe(true);
+    // A Worker file's hostname is declared too, and one that only the base's file has: it is detached after monitoring.
+    const claimed = (name: string) => rolloutInputs({ ...desired, droplets: [], workers: [{ name, source: `workers/${name}.yaml`, frozen: false,
+      hosts: [{ hostname: "operator.example.net", zone: "example.net", access: [] }] }] }, { inventory }).declaredHostnames;
+    expect(await errorCode(deploy(next(), { declaredHostnames: claimed("site-web") }))).toBe("origin");
+    expect(WORKER_SCRIPT).toBe(MONITORING_WORKER);
+    expect(claimed(MONITORING_WORKER).has("operator.example.net")).toBe(true);
+    for (const frozen of [false, true]) {
+      const file = { name: "site-web", owners: ["owners"], hostnames: ["operator.example.net"], access: [], frozen };
+      expect(declaredHostnames({ ...desired, droplets: [], workers: [], baseWorkers: [{ source: "workers/site-web.yaml", file }] })).toEqual(new Set(["operator.example.net"]));
+    }
+    expect(await errorCode(deploy(next(), { declaredHostnames: names }))).toBe("origin");
     expect(await errorCode(deploy(next(), { mode: "check" as "apply" }))).toBe("mode");
     expect(fake.requests).toHaveLength(0);
   });

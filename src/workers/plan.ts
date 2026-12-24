@@ -1,0 +1,247 @@
+// Pure planning of the Workers' hostnames: what to attach, move and detach, and the problems that
+// stop it. The logins come from the login planner, passed in; planWorkers joins the two.
+//
+// A custom domain can't carry an ownership marker, so nothing is guessed: a hostname is detached
+// only when the base file listed it, no Worker file lists it now and it is attached to that same
+// Worker. A problem is an error on the pull request that introduces it and a warning after, since an
+// error on main would block every other change. Either way its Worker is held: it gets no op this run.
+
+import { lc } from "../cloudflare/bodies.js";
+import type { DesiredState } from "../core/desired.js";
+import type { Diagnostic } from "../core/diagnostics.js";
+import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
+import { desiredWorkers, type DesiredWorker } from "./desired.js";
+import { depsOf, refOf } from "./deps.js";
+import { servesHost } from "./hosts.js";
+import { planLogins } from "./logins.js";
+import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
+import { PHASE } from "./phase.js";
+
+/** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
+const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
+  new Set(workers.flatMap((w) => w.hosts.flatMap((h) => h.access.filter((a) => a.norm !== "" || !a.everyone).map((a) => lc(h.hostname) + a.norm))));
+
+/**
+ * Whether this pull request makes a login unneeded: an unfrozen base file wanted one at that place
+ * and the head doesn't, or it is on the workers.dev name of a Worker whose unfrozen file is removed
+ * (the Worker is gone by then, so its name is all there is to go by).
+ */
+function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
+  const base = (desired.baseWorkers ?? []).filter((w) => !w.file.frozen);
+  const before = loginPlaces(desiredWorkers({ account: desired.account, profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: base }));
+  const now = loginPlaces(desired.workers);
+  const inHead = new Set(desired.workers.map((w) => w.name));
+  const removed = new Set(base.map((w) => w.file.name).filter((name) => !inHead.has(name)));
+  return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
+}
+
+export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
+  const head = new Map(desired.workers.map((w) => [w.name, w]));
+  const base = new Map((desired.baseWorkers ?? []).map((w) => [w.file.name, w]));
+  const live = new Set(observed.workers.map((w) => w.name));
+  const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d]));
+  /** Every hostname a Worker file lists now. */
+  const listed = new Set(desired.workers.flatMap((w) => w.hosts.map((h) => lc(h.hostname))));
+
+  const headLists = (worker: string, hostname: string) => !!head.get(worker)?.hosts.some((h) => lc(h.hostname) === hostname);
+  const baseLists = (worker: string, hostname: string) => !!base.get(worker)?.file.hostnames.some((h) => lc(h) === hostname);
+  /** By its file, or by its base file when it has none any more (as the engine freezes). */
+  const isFrozen = (worker: string) => head.get(worker)?.frozen ?? base.get(worker)?.file.frozen ?? false;
+  /** New to the tool: the base has no file for it, or a frozen one. Never without a base. */
+  const isNew = (worker: string) => !!desired.baseWorkers && (base.get(worker)?.file.frozen ?? true);
+  const level = (worker: string, hostname?: string): "error" | "warning" => {
+    const h = lc(hostname);
+    const introduced = isNew(worker) || (!!desired.baseWorkers && h !== "" && headLists(worker, h) && !baseLists(worker, h));
+    return introduced && !isFrozen(worker) ? "error" : "warning";
+  };
+
+  const ops: PlanOp[] = [];
+  const diagnostics: Diagnostic[] = [];
+  const held = new Set<string>();
+  let unchanged = 0;
+
+  const hold = (worker: string, d: Diagnostic) => {
+    diagnostics.push(d);
+    held.add(worker);
+  };
+  const add = (op: Pick<PlanOp, "key" | "action" | "after" | "reason"> & { worker: string }, phase: number, domain?: WorkerDomain) => {
+    const before: Json = domain
+      ? { hostname: domain.hostname, service: domain.service, zone_id: domain.zone_id, enabled: domain.enabled, previews_enabled: domain.previews_enabled }
+      : null;
+    ops.push({ provider: "cloudflare", module: "workers", kind: "worker-domain", ...op, before, ids: { ...(domain ? { id: domain.id } : {}), phase: String(phase) } });
+  };
+
+  const previewDomain = (d: WorkerDomain) => `${lc(d.hostname)} serves previews of Worker ${d.service}; preview domains are not supported, so remove it in Cloudflare first`;
+
+  // 1. What the files ask for.
+  for (const w of desired.workers) {
+    if (!live.has(w.name)) {
+      hold(w.name, {
+        level: level(w.name),
+        code: "worker-not-found",
+        file: w.source,
+        path: "name",
+        message: `no Worker named ${w.name} exists in Cloudflare; deploy it first, or correct the name`,
+      });
+      continue;
+    }
+
+    if (!observed.workers.find((x) => x.name === w.name)?.devHost) {
+      hold(w.name, {
+        level: level(w.name),
+        code: "worker-no-dev-name",
+        file: w.source,
+        path: "name",
+        message: `Cloudflare doesn't say what the workers.dev name of Worker ${w.name} is, so its login can't be planned; nothing changes for this Worker`,
+      });
+    }
+
+    w.hosts.forEach(({ hostname, zone }, i) => {
+      const h = lc(hostname);
+      const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path: `hostnames[${i}]`, message });
+      const domain = domains.get(h);
+      // First of all: a move or an update would turn the preview domain into a production one.
+      if (domain?.previews_enabled) {
+        problem("worker-preview-domain", previewDomain(domain));
+        return;
+      }
+
+      const patterns = [...new Set(observed.workers.flatMap((x) => x.routes).filter((p) => servesHost(p, h)))];
+      if (patterns.length) {
+        problem("worker-hostname-route", `${h} is served by a Worker route (${patterns.join(", ")}); remove the route first, so that only the custom domain serves it`);
+      }
+
+      const body = (zoneId: string) => ({ hostname: h, service: w.name, zone_id: zoneId, environment: "production", enabled: true, previews_enabled: false });
+      if (!domain) {
+        const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
+        const records = observed.records[hostname];
+        if (!zoneId || !records) throw new Error(`the zone or DNS records of ${h} were not read; refusing to plan`);
+        const taken = records.filter(answersElsewhere);
+        if (taken.length) {
+          problem(
+            "hostname-taken",
+            `${h} is already used in Cloudflare by something the tool didn't create (${taken.map((r) => `DNS record ${r.type} ${h} -> ${r.content}`).join("; ")}). Pick another name, or remove that record first.`,
+          );
+        }
+        // No override_existing_origin: Cloudflare then refuses a name attached after this plan.
+        add({ key: h, action: "create", after: body(zoneId), reason: `attach ${h} to Worker ${w.name}`, worker: w.name }, PHASE.attach);
+      } else if (domain.service !== w.name) {
+        const from = domain.service;
+        if (!baseLists(from, h) || headLists(from, h) || base.get(from)?.file.frozen || isFrozen(from)) {
+          const inItsFile = head.has(from) && (headLists(from, h) || baseLists(from, h));
+          problem(
+            "worker-hostname-elsewhere",
+            `${h} is attached to Worker ${from}; detach it there in Cloudflare first${inItsFile ? `, or move it by removing it from workers/${from}.yaml in the same pull request (neither version of that file may be frozen)` : ""}`,
+          );
+          return;
+        }
+        const after = { ...body(domain.zone_id), override_existing_origin: true };
+        add({ key: h, action: "update", after, reason: `move ${h} from Worker ${from} to ${w.name}`, worker: w.name }, PHASE.attach, domain);
+      } else if (!domain.enabled) {
+        add({ key: h, action: "update", after: body(domain.zone_id), reason: `${h} is attached to Worker ${w.name} but switched off`, worker: w.name }, PHASE.attach, domain);
+      } else {
+        unchanged++;
+      }
+    });
+
+    // 2. What is attached to the Worker but not in its file.
+    for (const [h, domain] of domains) {
+      if (domain.service !== w.name || headLists(w.name, h)) continue;
+      if (domain.previews_enabled) hold(w.name, { level: level(w.name, h), code: "worker-preview-domain", file: w.source, message: previewDomain(domain) });
+      if (domain.previews_enabled && !domain.enabled) continue;
+      const unlisted: Omit<Diagnostic, "level"> = {
+        code: "worker-hostname-unlisted",
+        file: w.source,
+        message: `${h} is attached to Worker ${w.name} but is not in its file; add it to hostnames, or detach it in Cloudflare`,
+      };
+      if (mode === "drift") diagnostics.push({ level: "warning", ...unlisted });
+      else if (isNew(w.name)) hold(w.name, { level: level(w.name), ...unlisted });
+    }
+  }
+
+  // 3. What the pull request removes.
+  for (const { file, source } of base.values()) {
+    if (!head.has(file.name) && live.has(file.name)) {
+      hold(file.name, {
+        level: file.frozen ? "warning" : "error",
+        code: "removed-worker-exists",
+        file: source,
+        message: `the file is removed but Worker ${file.name} still exists; delete the Worker in Cloudflare first, or keep the file`,
+      });
+    }
+    if (file.frozen) continue;
+    for (const h of file.hostnames.map(lc)) {
+      const domain = domains.get(h);
+      if (listed.has(h) || domain?.service !== file.name) continue;
+      add({ key: h, action: "delete", after: null, reason: `${h} was removed from ${source}`, worker: file.name }, PHASE.detach, domain);
+    }
+  }
+
+  // 4. The logins, then what each op waits for.
+  const detaching = new Set(ops.filter((op) => op.action === "delete" && !held.has(op.worker!)).map((op) => op.key));
+  const login = logins({ desired, observed, detaching, level });
+  diagnostics.push(...login.diagnostics);
+  for (const worker of login.held) held.add(worker);
+  const loginRefs = new Map(login.ops.map((op) => [refOf(op), op]));
+  for (const op of ops) {
+    const waits = op.action === "delete" ? [] : (login.waitFor.get(op.key) ?? []);
+    if (!waits.length) continue;
+    op.ids = { ...op.ids, deps: JSON.stringify(waits) };
+    // Apply is given no pending op and would block the attach for the missing dep: it waits as well.
+    if (waits.some((ref) => loginRefs.get(ref)?.pending)) op.pending = true;
+  }
+
+  // 5. A held Worker's ops go, and with them any op that waits for one: apply would block it for the
+  // missing dep, so the plan shouldn't show it.
+  const all = [...login.ops, ...ops];
+  const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
+  const dropped = new Set(all.filter(isHeld).map(refOf));
+  const changesHeld: Diagnostic[] = [];
+  // An older problem is a warning, so without this the pull request would pass and its change not happen.
+  for (const op of ops) {
+    const worker = op.worker!;
+    // Detaches are planned only from the base, so one is always this pull request's.
+    const asked = op.action === "delete" ? !isFrozen(worker) : level(worker, op.key) === "error";
+    if (!asked || !isHeld(op)) continue;
+    const source = head.get(worker)?.source ?? base.get(worker)!.source;
+    const holding = diagnostics.filter((d) => d.file === source && d.code !== "worker-login-kept");
+    if (holding.some((d) => d.level === "error")) continue; // it fails the pull request already
+    const verb = op.action === "delete" ? "detached" : op.action === "create" ? "attached" : domains.get(op.key)?.service === worker ? "switched on" : "moved";
+    changesHeld.push({
+      level: "error",
+      code: "worker-change-held",
+      file: source,
+      message: `${op.key} can't be ${verb}: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first${op.action === "delete" || verb === "moved" ? ": once this is merged, no later run makes this change" : ""}`,
+    });
+  }
+  diagnostics.push(...changesHeld);
+  let kept = all.filter((op) => !isHeld(op) && !depsOf(op).some((ref) => dropped.has(ref)));
+
+  // 6. The delete guard. Only what this pull request causes can fail it: any other login delete is a
+  // leftover, planned again on every run, and an error would block every later pull request. A
+  // frozen Worker's deletes don't count: apply skips them.
+  const max = desired.account.cloudflare.guards.max_worker_deletes;
+  const isCaused = causedLoginDelete(desired);
+  const deletes = kept.filter((op) => op.action === "delete" && !(op.worker && isFrozen(op.worker)));
+  const leftovers = new Set(deletes.filter((op) => op.kind === "access-app" && !isCaused(op.key)));
+  const caused = deletes.length - leftovers.size;
+  if (caused > max) {
+    diagnostics.push({
+      level: "error",
+      code: "worker-delete-guard",
+      message: `this pull request would detach hostnames and delete logins of Workers ${caused} times in all (more than guards.max_worker_deletes=${max}); nothing is applied. If this is intended, raise cloudflare.guards.max_worker_deletes in account.yaml in its own pull request`,
+    });
+  } else if (deletes.length > max) {
+    kept = kept.map((op) =>
+      leftovers.has(op) ? { ...op, action: "report", heldAction: "delete", reason: `${op.reason}; not deleted: over guards.max_worker_deletes=${max}` } : op,
+    );
+    diagnostics.push({
+      level: "warning",
+      code: "worker-leftover-logins",
+      message: `${leftovers.size} Worker logins are no longer needed, but deleting them would go over guards.max_worker_deletes=${max}, so they are kept. An admin should delete them in Cloudflare, or raise cloudflare.guards.max_worker_deletes in account.yaml`,
+    });
+  }
+
+  const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
+  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged, diagnostics };
+}

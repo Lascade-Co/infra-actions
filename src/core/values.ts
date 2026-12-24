@@ -1,8 +1,9 @@
-// Pure parsers for values inside droplet files: ports, CIDRs, paths, `who` entries.
-// Each throws ValueError with a message that names what was wrong (never the file:
+// Pure parsers for values inside droplet and Worker files: ports, CIDRs, paths, `who` entries,
+// access rules and who-lists. A parser throws ValueError with a message that names what was wrong (never the file:
 // the loader adds the file and path).
 
-import type { PortSpec, Who, WhoEntry } from "./model.js";
+import type { DesiredAccess } from "./desired.js";
+import type { AccessRule, AccountConfig, PortSpec, Who, WhoEntry } from "./model.js";
 import { DOMAIN_RE } from "./naming.js";
 
 export class ValueError extends Error {}
@@ -201,4 +202,28 @@ export function snapshotBranchProblem(branch: string, sshConfigBranch: string): 
     return `the snapshot branch "${branch}" must not be main, master or the ssh config branch (in any case)`;
   }
   return undefined;
+}
+
+/** Access rules (web.access, a Worker file's) with their who-lists parsed, in file order. */
+export function desiredAccess(rules: readonly AccessRule[]): DesiredAccess[] {
+  return rules.map((r) => {
+    const who = parseWhoList(r.who);
+    return {
+      path: r.path,
+      norm: normPath(r.path),
+      who,
+      everyone: who.length === 1 && who[0]!.kind === "everyone",
+      needsLogin: who.some(isPersonEntry),
+    };
+  });
+}
+
+/** People in a who-list: groups expanded, emails lowercased, deduplicated, sorted. */
+export function resolvePeople(account: AccountConfig, who: readonly WhoEntry[]): string[] {
+  const out = new Set<string>();
+  for (const w of who) {
+    if (w.kind === "email") out.add(w.email.toLowerCase());
+    else if (w.kind === "group" && Object.hasOwn(account.groups, w.name)) for (const e of account.groups[w.name]!) out.add(e.toLowerCase());
+  }
+  return [...out].sort();
 }

@@ -5,7 +5,7 @@ import raw from "./generated/data.json";
 
 export interface UiData {
   source: "infra" | "examples";
-  files: InfraFiles; // account.yaml, droplets/*, profiles/** (incl. user-data), monitoring/*, agent-releases/*
+  files: InfraFiles; // account.yaml, droplets/*, profiles/** (incl. user-data), workers/*, monitoring/*, agent-releases/*
   commit: { sha: string; date: string } | null; // null for examples
   snapshot: Snapshot | null;
 }

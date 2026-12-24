@@ -46,7 +46,7 @@ import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBran
 import type { AgentArch, ReleaseManifest } from "./types.js";
 import { desiredEdgeContent, serviceContent, workerConfig, WorkerConfigError, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-config.js";
 import {
-  ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployEvent, type DeployResult, type PendingActivation, type ServingWorker,
+  ACTIVATION_WINDOW_MS, createWorkerDeployer, cohortOf, declaredHostnames, isDeclaredOrigin, parseStatus, rolloutInputs, sameContent, type ActivationJournal, type DeployDeps, type DeployEvent, type DeployResult, type PendingActivation, type ServingWorker,
   type WorkerUploader,
 } from "./worker-deploy.js";
 import { MAX_CLOCK_SKEW_MS, readyFeatures, trust, type ActivationProof } from "./worker-contract.js";
@@ -168,6 +168,7 @@ export const APPLIER_HELD = {
   results: "held: the Cloudflare zones or OneUptime routes this run verified are unavailable",
   ops: PLAN_MISMATCH,
   tokens: "held: the operator tokens do not match the Worker bootstrap record",
+  origin: "held: monitoring.worker.hostname is claimed by a droplet or Worker file (this change's or its base's), so no operator token is sent there",
   roster: "held: Monitoring state is malformed: the rollout journals do not open for this roster",
   config: "held: the Worker configuration could not be built from desired state",
   transport: "held: MONITORING_SSH_KEY, MONITORING_KNOWN_HOSTS or the Access service token is malformed",
@@ -408,6 +409,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (!source) return { held: ctx.mode === "apply" ? NO_APPROVED_RUN : NO_PROPOSED_COMMIT };
     // As the applier: in observe mode OneUptime publishes no verified routes, so no agent change can run.
     if (ctx.account.oneuptime?.mode === "observe") return { held: APPLIER_HELD.observe };
+    if (originClaimed(desired)) return { held: APPLIER_HELD.origin };
     const s = await state();
     if (!s || !(await readBootstrap(s))) return { held: `held: ${notConfigured([BOOTSTRAP_FILE])}` };
     // A first install in the apply that attaches the grant: a node whose installer grant this round's Cloudflare plan
@@ -424,6 +426,10 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     if (r.status === "held") return { held: r.reason };
     return { ops: new Map(r.intent.ops.map((op) => [op.key, op])), holds: r.intent.holds, heldServices: r.intent.heldServices,
       due: r.due(r.intent) };
+  }
+  function originClaimed(desired: DesiredState): boolean {
+    const origin = monitoringWorkerOrigin(ctx.account);
+    return origin !== undefined && isDeclaredOrigin(origin, declaredHostnames(desired));
   }
   const gate = switchOn ? { changes } : {};
 
@@ -473,6 +479,8 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
   }): Promise<BuiltApplier> {
     const { desired } = run;
     const { approvedSha, hold, now, cf } = i;
+    // Before anything is read or built, so before every request that carries an operator token.
+    if (originClaimed(desired)) return hold(APPLIER_HELD.origin);
     const s = await writable();
     const bootstrap = s && await readBootstrap(s);
     if (!s || !bootstrap) return hold(notConfigured([BOOTSTRAP_FILE]));
@@ -1216,6 +1224,7 @@ export async function resumeActivations(o: {
 }
 
 export const CLEAR_SETUP = {
+  origin: "monitoring.worker.hostname is claimed by a droplet or Worker file of the checkout, so no operator token is sent there",
   roster: "Monitoring state could not be opened (malformed, or a node enrolled in more than one service)",
 } as const;
 
@@ -1226,9 +1235,11 @@ export const CLEAR_SETUP = {
  * pending activation, see rollout-journal.ts resetService), then writes that service's journal in one CAS.
  * Never the Worker, never another service, never a node.
  */
-export async function runServiceReset(o: { service: string; account: AccountConfig; state: StateBranch; fetch: FetchFn; secrets: Secrets;
+export async function runServiceReset(o: { service: string; account: AccountConfig; declaredHostnames: Iterable<string>; state: StateBranch; fetch: FetchFn; secrets: Secrets;
   applyState: () => Promise<"idle" | "running" | "unreadable">; remote?: (options: SshRemoteOptions) => SshRemote; cloudflaredPath?: string }):
   Promise<ClearOutcome> {
+  const origin = monitoringWorkerOrigin(o.account);
+  if (origin && isDeclaredOrigin(origin, o.declaredHostnames)) return { outcome: "refused", reason: CLEAR_SETUP.origin, observed: "nothing read" };
   // Another service's journal never stops this one's reset: an unreadable one is read as empty for the roster (its
   // nodes then only miss the one-service-per-node cross-check), and only this service's journal is opened and validated.
   let own: string;
@@ -1267,7 +1278,6 @@ export async function runServiceReset(o: { service: string; account: AccountConf
     } catch { /* report the nodes as not read */ }
   }
   let status: ((service: string) => Promise<unknown>) | undefined;
-  const origin = monitoringWorkerOrigin(o.account);
   if (origin && has("MONITORING_OPERATOR_READ_TOKEN")) {
     const readToken = o.secrets.require("MONITORING_OPERATOR_READ_TOKEN");
     const bootstrap = await readBootstrap(o.state).catch(() => undefined);

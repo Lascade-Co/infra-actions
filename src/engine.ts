@@ -7,14 +7,15 @@
 //        or any error was found (checks, plan diagnostics); apply droplets; if droplets changed,
 //        re-observe them and re-plan the rest (new droplets now have IPs), stopping if that plan
 //        has errors; apply each module's changes in registry order. The first module that fails
-//        stops the run: the modules after it are skipped and reported as skipped.
+//        stops the run: the modules after it are skipped and reported as skipped, except that a failed
+//        monitoring apply doesn't stop workers (INDEPENDENT_OF). The run still fails.
 //        The one exception: a deferred error (Diagnostic.deferred, a failure contained to one node)
 //        blocks no write. It fails the run, whether found by the plan or raised by a module's apply
 //        (ApplyResult.diagnostics, added to the report), and the modules after it still apply. It
 //        stops neither the snapshot write nor a check's OneUptime invites.
 //   apply only: ctx.run names the dispatched commit and its head and base checkouts; ctx.results
 //        carries what the OneUptime and Cloudflare providers verified in their own apply, for the
-//        monitoring module (last) to read. check and drift get neither; given a full --commit they
+//        monitoring module (after them) to read. check and drift get neither; given a full --commit they
 //        get ctx.proposed instead (the commit and its checkouts, for read-only planning only).
 //   apply and drift: write the droplet snapshot (snapshot.json on the snapshot branch) from the
 //        last observed droplets: drift whenever the droplets were observed, apply only when nothing
@@ -42,7 +43,7 @@ import { traceFetch } from "./core/trace.js";
 import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
-import { isChange, RunResults, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
+import { isChange, RunResults, type ModuleName, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
 import { newReport, PublicCodeError, reportUnblocked, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
@@ -114,19 +115,33 @@ export const isFrozenSshChange = (op: PlanOp): boolean =>
   op.appliesWhenFrozen === true && op.provider === "cloudflare" && op.action === "update" && (op.kind === "infra-target" || op.kind === "access-app");
 
 /**
- * Ops for a frozen droplet become report ops: shown in the plan, never applied. The one exception
- * is its SSH access (isFrozenSshChange): applied, with the reason saying so.
+ * Ops for a frozen droplet or Worker become report ops: shown in the plan, never applied. The one
+ * exception is a frozen droplet's SSH access (isFrozenSshChange): applied, with the reason saying
+ * so. An op with `worker` set follows the Worker rule only.
  */
-export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>): ModulePlan {
-  if (!frozen.size) return plan;
+export function freezeOps(plan: ModulePlan, frozen: ReadonlySet<string>, frozenWorkers: ReadonlySet<string> = new Set()): ModulePlan {
+  if (!frozen.size && !frozenWorkers.size) return plan;
+  const report = (op: PlanOp, what: string): PlanOp => ({ ...op, action: "report", reason: `frozen ${what}, would ${op.action}: ${op.reason}` });
   return {
     ...plan,
     ops: plan.ops.map((op) => {
-      if (!op.droplet || !frozen.has(op.droplet) || op.action === "report") return op;
+      if (op.action === "report") return op;
+      if (op.worker) return frozenWorkers.has(op.worker) ? report(op, "Worker") : op;
+      if (!op.droplet || !frozen.has(op.droplet)) return op;
       if (isFrozenSshChange(op)) return { ...op, reason: `${FROZEN_SSH_REASON}: ${op.reason}` };
-      return { ...op, action: "report" as const, reason: `frozen droplet, would ${op.action}: ${op.reason}` };
+      return report(op, "droplet");
     }),
   };
+}
+
+/**
+ * The Workers that are frozen: by their head file, or, for a Worker the head has no file for, by
+ * its base file (so removing a frozen Worker's file changes nothing).
+ */
+function frozenWorkerNames(head: InfraConfig, base: InfraConfig | undefined): Set<string> {
+  const inHead = new Set(head.workers.map((w) => w.file.name));
+  const removed = (base?.workers ?? []).filter((w) => !inHead.has(w.file.name));
+  return new Set([...head.workers, ...removed].filter((w) => w.file.frozen).map((w) => w.file.name));
 }
 
 /** Reason prefix of a OneUptime change shown, but not applied, in `oneuptime.mode: observe`. */
@@ -268,6 +283,12 @@ export function inviteSettingsChange(base: AccountConfig | undefined, head: Acco
   return changed.length ? `${changed.join(", ")} changed` : undefined;
 }
 
+/**
+ * A module that still applies after the named earlier module failed, because it needs nothing from it.
+ * One stuck server agent must not hold up every Worker's logins and hostnames.
+ */
+const INDEPENDENT_OF: Partial<Record<ModuleName, ModuleName>> = { workers: "monitoring" };
+
 interface Planned {
   provider: Provider<unknown>;
   observed?: unknown;
@@ -383,11 +404,16 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     if (!obs.ok) return undefined;
     lastObserved = obs.value.droplets;
     const desired = buildDesired(config, obs.value.droplets);
-    if (base) desired.introducedHostnames = introducedHostnames(base, config);
+    if (base) {
+      desired.introducedHostnames = introducedHostnames(base, config);
+      desired.baseWorkers = base.workers;
+      desired.baseProtectsPreviews = base.account.cloudflare.protect_worker_previews;
+    }
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
+    const frozenWorkers = frozenWorkerNames(config, base);
     const droplets: Planned = { provider: modules.droplets, observed: obs.value };
     const dp = await stages.run("plan droplets", () => modules.droplets.diff(desired, obs.value));
-    if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen), config.account);
+    if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen, frozenWorkers), config.account);
     const others: Planned[] = [];
     for (const provider of modules.providers) {
       const p: Planned = { provider };
@@ -403,7 +429,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       if (o.ok) {
         p.observed = o.value;
         const d = await stages.run(`plan ${provider.module}`, () => provider.diff(desired, o.value));
-        if (d.ok) p.plan = observeModeOps(freezeOps(d.value, frozen), config.account);
+        if (d.ok) p.plan = observeModeOps(freezeOps(d.value, frozen, frozenWorkers), config.account);
       } else {
         stages.skip(`plan ${provider.module}`, "observe failed");
       }
@@ -495,7 +521,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     };
 
     // All-or-nothing, part 2: the first module that fails stops the run. The modules after it
-    // are not applied and are reported as skipped (stage "apply" says why).
+    // are not applied and are reported as skipped (stage "apply" says why), except those INDEPENDENT_OF it.
     const stop = (rest: Planned[], reason: string) => {
       stages.skip("apply", reason);
       for (const p of rest) stages.skip(`apply ${p.provider.module}`, reason);
@@ -530,10 +556,18 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       }
     }
     for (const [i, p] of state.others.entries()) {
-      if (!(await applyOne(p))) {
-        stop(state.others.slice(i + 1), `applying ${p.provider.module} failed; nothing after it was applied`);
+      if (await applyOne(p)) continue;
+      const rest = state.others.slice(i + 1);
+      const failed = p.provider.module;
+      const independent = rest.filter((x) => INDEPENDENT_OF[x.provider.module] === failed);
+      if (!independent.length) {
+        stop(rest, `applying ${failed} failed; nothing after it was applied`);
         return;
       }
+      const names = independent.map((x) => x.provider.module).join(", ");
+      stop(rest.filter((x) => !independent.includes(x)), `applying ${failed} failed; after it, only ${names} (which doesn't depend on it) was tried`);
+      for (const x of independent) await applyOne(x);
+      return;
     }
   };
   await planAndApply();
@@ -623,7 +657,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   if (mode !== "check") {
     if (config.account.telegram && secrets.has("TELEGRAM_BOT_TOKEN")) {
       await stages.run("notify telegram", async () => {
-        await modules.notifier.sendTelegram(ctx, modules.notifier.renderTelegram(report));
+        // The modules redact the errors they keep; this catches one that doesn't.
+        await modules.notifier.sendTelegram(ctx, modules.notifier.renderTelegram(report).map((m) => secrets.redact(m)));
       });
     } else {
       stages.skip("notify telegram", "no telegram chat in account.yaml or no TELEGRAM_BOT_TOKEN");

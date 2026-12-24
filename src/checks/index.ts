@@ -7,23 +7,27 @@
 import { CI_TOKEN_PREFIX, HEALTH_BYPASS_PATH, RESERVED_GROUP_NAMES } from "../core/constants.js";
 import { desiredWeb, pathUnder, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import type { Diagnostic, Level } from "../core/diagnostics.js";
-import { ACCOUNT_FILE, DROPLETS_DIR } from "../core/loader.js";
-import type { DropletEntry, DropletFile, InfraConfig, WhoEntry } from "../core/model.js";
+import { ACCOUNT_FILE, DROPLETS_DIR, WORKERS_DIR } from "../core/loader.js";
+import type { DropletEntry, DropletFile, InfraConfig, WhoEntry, WorkerEntry } from "../core/model.js";
 import { flattenName, isOneLevel } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
+import { dropletClaims, monitoringClaim, type Claim } from "./claims.js";
+import { checkWorkers } from "./workers.js";
 import { checkMonitoringChange } from "../monitoring/checks.js";
 import { resolveMonitoring } from "../monitoring/resolve.js";
 
 const fileOf = (name: string): string => `${DROPLETS_DIR}/${name}.yaml`;
 
 
-/** A droplet file entry, a desired droplet, or a removed file: anything with a source file and a droplet name. */
-type At = DropletEntry | DesiredDroplet | { source: string; name: string };
+/** A Worker file entry, or a droplet file entry, a desired droplet or a removed file (those three have a droplet name). */
+type At = DropletEntry | DesiredDroplet | WorkerEntry | { source: string; name: string };
+
+const isWorker = (at: At): at is WorkerEntry => at.source.startsWith(`${WORKERS_DIR}/`);
 
 function diag(level: Level, code: string, at: At, path: string | undefined, message: string): Diagnostic {
-  const droplet = "file" in at ? at.file.name : at.name;
-  return { level, code, file: at.source, ...(path ? { path } : {}), droplet, message };
+  const droplet = isWorker(at) ? undefined : "file" in at ? at.file.name : at.name;
+  return { level, code, file: at.source, ...(path ? { path } : {}), ...(droplet !== undefined ? { droplet } : {}), message };
 }
 
 const listNames = (names: readonly string[]): string => names.join(", ");
@@ -53,6 +57,7 @@ const listNames = (names: readonly string[]): string => names.join(", ");
  *    that answers 404 on the extra hostnames (warning).
  *  - owners: (decision 26): groups and emails only (staff, everyone, token:, ip: and droplet: are errors),
  *    checked like the other who-lists;
+ *  - Worker files: hostnames and access patterns (workers.ts); owners and access who-lists as above.
  */
 export function checkConfig(config: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
@@ -77,15 +82,8 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
   }
 
   // ---------- hostnames and tunnel routes ----------
-  // Every name a file claims: its own droplet name, its extra site hostnames, its tunnel routes.
-  interface Claim {
-    entry: DropletEntry;
-    path: string;
-    what: string;
-  }
+  // Every name a file claims (claims.ts), by name.
   const claims = new Map<string, Claim[]>();
-  for (const e of config.droplets) claims.set(e.file.name, [{ entry: e, path: "name", what: "droplet name" }]);
-  const claim = (host: string, c: Claim) => claims.set(host, [...(claims.get(host) ?? []), c]);
   const oneLevel = (e: DropletEntry, host: string, path: string, what: string) => {
     const f = flattenName(host, zones);
     if (!f.ok) {
@@ -102,23 +100,15 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
       );
     }
   };
-  for (const e of config.droplets) {
-    const spec = e.file;
-    if (spec.web) {
+  for (const c of dropletClaims(config.droplets)) {
+    const { host, entry, path, what } = c;
+    if (what === "droplet name") {
       // The droplet's own name is a site hostname only when it has a web section; a naming error was reported above.
-      if (flattenName(spec.name, zones).ok) oneLevel(e, spec.name, "name", "site hostname");
-      spec.web.hostnames.forEach((h, i) => {
-        const path = `web.hostnames[${i}]`;
-        oneLevel(e, h, path, "site hostname");
-        claim(h, { entry: e, path, what: "a site hostname" });
-      });
-    }
-    spec.allow.tunnel.forEach((t, i) => {
-      if (t.route === undefined) return;
-      const path = `allow.tunnel[${i}].route`;
-      oneLevel(e, t.route, path, "tunnel route");
-      claim(t.route, { entry: e, path, what: "a tunnel route" });
-    });
+      if (entry.file.web && flattenName(host, zones).ok) oneLevel(entry, host, path, "site hostname");
+    } else oneLevel(entry, host, path, what === "a site hostname" ? "site hostname" : "tunnel route");
+    claims.set(host, [...(claims.get(host) ?? []), c]);
+    const reserved = monitoringClaim(account, host);
+    if (reserved) out.push(diag("error", "hostname-claimed", entry, path, reserved));
   }
 
   const where = (c: Claim) => `${c.entry.source} (${c.path})`;
@@ -186,7 +176,10 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
     });
   }
 
-  // ---------- who-lists (ssh:, web.access, owners:) ----------
+  // ---------- Worker hostnames and access patterns ----------
+  out.push(...checkWorkers(config));
+
+  // ---------- who-lists (ssh:, web.access, owners:, a Worker's access) ----------
   out.push(...checkWho(config));
 
   // ---------- opted-in monitoring (owners included) ----------
@@ -262,7 +255,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   }
 
   /** Checks one who-list; `where` is "ssh" or "web" (everyone, ip: and droplet: are web only) or "owners" (groups and emails only). */
-  const checkList = (e: DropletEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web" | "owners") => {
+  const checkList = (e: DropletEntry | WorkerEntry, list: readonly string[], segs: Array<string | number>, where: "ssh" | "web" | "owners") => {
     const path = dottedPath(segs);
     if (!list.length) {
       out.push(
@@ -297,7 +290,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             e,
             p,
             where === "web"
-              ? `${outside(w.email)}; an outside address in web.access must also be in account.yaml external_people`
+              ? `${outside(w.email)}; an outside address in ${isWorker(e) ? "access" : "web.access"} must also be in account.yaml external_people`
               : outside(w.email),
           ),
         );
@@ -308,7 +301,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             "owners-not-person",
             e,
             p,
-            `${list[i]} can't own a droplet: owners are the people paged for its monitoring service, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token:, ip: or droplet:)`,
+            `${list[i]} can't own ${isWorker(e) ? "a Worker: owners are the people responsible for it" : "a droplet: owners are the people paged for its monitoring service"}, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token:, ip: or droplet:)`,
           ),
         );
       } else if (w.kind === "token" && !(w.name in tokens)) {
@@ -410,6 +403,12 @@ function checkWho(config: InfraConfig): Diagnostic[] {
           ),
         );
       }
+    }
+  }
+  for (const e of config.workers) {
+    checkList(e, e.file.owners, ["owners"], "owners");
+    for (const b of e.file.access) {
+      for (const r of b.rules) checkList(e, r.who, ["access", b.pattern, r.path], "web");
     }
   }
   return out;

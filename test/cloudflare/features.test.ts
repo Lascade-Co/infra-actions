@@ -380,7 +380,7 @@ describe("guard rails", () => {
     await run(f);
     f.droplets = f.droplets.filter((d) => d.name !== "click.example.com" && d.name !== "staging.esim.example.com");
     f.droplets.push(droplet(20, "fresh.example.com", "nyc1", "10.0.0.40", ["env-prod"]));
-    const r = await run(f, { account: testAccount({ guards: { max_deletes: 3, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false } }) });
+    const r = await run(f, { account: testAccount({ guards: { max_deletes: 3, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false, max_worker_deletes: 5 } }) });
     const reports = r.plan.ops.filter((o) => o.action === "report");
     expect(reports.length).toBeGreaterThan(3);
     expect(reports.every((o) => /not deleted this run: refusing to delete/.test(o.reason))).toBe(true);

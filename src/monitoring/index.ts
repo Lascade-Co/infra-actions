@@ -1,4 +1,4 @@
-// The monitoring module: plans agent installations last in the registry, from read-only inventory.
+// The monitoring module: plans agent installations after every droplet route and grant (only workers runs later), from read-only inventory.
 // The agent gate: while MONITORING_AGENTS_ENABLED is not "true" (or a build has no agent transport), every
 // agent change is a held report op and apply refuses any change op it is given. While it is open, the plan's
 // change ops are the approved agent plan's own (MonitoringDeps.changes), and apply builds the applier for

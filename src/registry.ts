@@ -14,6 +14,7 @@ import { renderTelegram, sendTelegram } from "./output/index.js";
 import type { Snapshot } from "./snapshot/index.js";
 import { writeSnapshot, type SnapshotWriteResult } from "./snapshot/write.js";
 import { createSshConfigProvider } from "./sshconfig/index.js";
+import { createWorkersProvider } from "./workers/index.js";
 
 export interface Checks {
   checkConfig: typeof checkConfig;
@@ -33,8 +34,10 @@ export interface Modules {
    * Planned and applied in this order, after droplets:
    * firewall (before cloudflare, so a firewall that fails to apply stops the run
    * before any route is published), cloudflare (needs the droplets' IPs), oneuptime (on-call
-   * policies, before monitoring pages them), sshconfig, monitoring (last: agent changes, held
-   * unless MONITORING_AGENTS_ENABLED is "true"; its apply builds the agent applier for the planned changes only).
+   * policies, before monitoring pages them), sshconfig, monitoring (agent changes, held
+   * unless MONITORING_AGENTS_ENABLED is "true"; its apply builds the agent applier for the planned changes only),
+   * workers (last: nothing waits for it, so a Worker change that fails stops none of the others;
+   * still applied when monitoring failed, see INDEPENDENT_OF in engine.ts).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;
@@ -68,8 +71,9 @@ export function createModules(ctx: RunContext, results?: RunResultsWriter): Modu
       }),
       createOneUptimeProvider(ctx, results && { publishOneUptime: (routes) => results.publishOneUptime(routes) }),
       createSshConfigProvider(ctx),
-      // Last, after every route and grant. Observe reads Monitoring state read-only; only apply's applier writes it.
+      // After every droplet route and grant. Observe reads Monitoring state read-only; only apply's applier writes it.
       createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, process.env, { installerReads })),
+      createWorkersProvider(ctx),
     ] as Array<Provider<unknown>>,
     checks: { checkConfig, checkDesired, checkChange },
     notifier: { renderTelegram, sendTelegram },

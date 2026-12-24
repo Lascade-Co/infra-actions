@@ -1,0 +1,150 @@
+// Reads the Workers side of the account. Read-only, with CF_API_TOKEN.
+
+import { appDomains, isOwnedWorkerApp, lc } from "../cloudflare/bodies.js";
+import { cloudflareClient } from "../cloudflare/index.js";
+import type { AccessApp, DnsRecord, ReadError, Zone } from "../cloudflare/types.js";
+import type { DesiredState } from "../core/desired.js";
+import { zoneOf } from "../core/naming.js";
+import type { RunContext } from "../core/plan.js";
+import { WorkersClient } from "./client.js";
+import { wildcardsOver } from "./hosts.js";
+
+export interface LiveWorker {
+  id: string;
+  name: string;
+  /** The workers.dev hostname, whether or not it is on. Absent when Cloudflare doesn't say. */
+  devHost?: string;
+  devOn: boolean;
+  previewsOn: boolean;
+  /** Route patterns. */
+  routes: string[];
+}
+
+/** A custom domain. */
+export interface WorkerDomain {
+  id: string;
+  hostname: string;
+  zone_id: string;
+  /** The Worker's name. */
+  service: string;
+  enabled: boolean;
+  previews_enabled: boolean;
+}
+
+export interface WorkersObserved {
+  zones: Zone[];
+  workers: LiveWorker[];
+  domains: WorkerDomain[];
+  apps: AccessApp[];
+  /**
+   * By name: the records of each hostname a file wants that has no custom domain, and of each one no
+   * file lists that has a login of the tool's and no custom domain, or one this run may detach; for
+   * the latter kind also the wildcards over it, up to the first that exists. A hostname in no zone of the
+   * account, and a workers.dev name, is left out.
+   */
+  records: Record<string, DnsRecord[]>;
+  /** Pages project names; drift only. */
+  pages?: string[] | ReadError;
+}
+
+/** Record types that send a name's traffic somewhere; MX, TXT and the rest live beside a custom domain. */
+const ADDRESS_TYPES = new Set(["A", "AAAA", "CNAME"]);
+
+/** Not a record Cloudflare keeps for a Worker's custom domain, which goes when that is detached. */
+const isNotWorkers = (r: DnsRecord): boolean => !r.meta?.origin_worker_id;
+
+/** The record sends its name's traffic to something other than a Worker's custom domain. */
+export const answersElsewhere = (r: DnsRecord): boolean => ADDRESS_TYPES.has(r.type.toUpperCase()) && isNotWorkers(r);
+
+/**
+ * The records that decide what answers on a name without a custom domain: its own or, when it has
+ * none, the closest wildcard's. undefined: they were not read.
+ */
+export function recordsBehind(records: WorkersObserved["records"], host: string): { name: string; records: DnsRecord[] } | undefined {
+  const own = records[host]?.filter(isNotWorkers);
+  if (!own) return undefined;
+  const name = own.length ? host : wildcardsOver(host).find((w) => records[w]?.length);
+  return name ? { name, records: records[name]! } : { name: host, records: [] };
+}
+
+/** There is a Worker file in the head or the base, or the previews login is on. */
+export function workersInUse(desired: DesiredState): boolean {
+  return desired.workers.length > 0 || !!desired.baseWorkers?.length || desired.account.cloudflare.protect_worker_previews;
+}
+
+/**
+ * Makes no request unless workersInUse. A failed read throws, because planning from a partial
+ * picture could remove a login; only the Pages projects (reported in drift, nothing is planned from
+ * them) are kept as { error }.
+ */
+export async function observeWorkers(ctx: RunContext, desired: DesiredState): Promise<WorkersObserved> {
+  if (!workersInUse(desired)) return { zones: [], workers: [], domains: [], apps: [], records: {} };
+  const cf = cloudflareClient(ctx);
+  const api = new WorkersClient(cf, ctx.account.cloudflare.account_id);
+  const readPages = async (): Promise<string[] | ReadError> => {
+    try {
+      return (await api.listPagesProjects()).map((p) => p.name);
+    } catch (e) {
+      return { error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) };
+    }
+  };
+  const [zones, workers, scripts, domains, apps, pages] = await Promise.all([
+    cf.listZones(true),
+    api.listWorkers(),
+    api.listScripts(),
+    api.listDomains(),
+    cf.listAccessApps(true),
+    ctx.mode === "drift" ? readPages() : undefined,
+  ]);
+  if (!zones.length) throw new Error("Cloudflare returned zero zones; refusing to plan");
+
+  const routes = new Map(scripts.map((s) => [s.id, (s.routes ?? []).map((r) => r.pattern)]));
+  const attached = new Set(domains.map((d) => lc(d.hostname)));
+  const reads = new Map<string, Promise<DnsRecord[]>>();
+  const read = (name: string, zone: string): Promise<DnsRecord[]> => {
+    const z = zones.find((x) => lc(x.name) === zone);
+    if (!z) throw new Error(`Cloudflare returned no zone ${zone}, so ${name} can't be checked; refusing to plan`);
+    const found = reads.get(name) ?? api.listRecords(z.id, name);
+    reads.set(name, found);
+    return found;
+  };
+  const hosts = desired.workers.flatMap((w) => w.hosts);
+  const listed = new Set(hosts.map((h) => lc(h.hostname)));
+  const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : b.file.hostnames.map(lc))));
+  // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
+  // that isn't attached, or that this run may detach. So what answers then is read too: the name's own
+  // records or, when it has none but the Worker's, the closest wildcard's.
+  const withLogin = new Set(apps.filter(isOwnedWorkerApp).flatMap(appDomains));
+  const zoneNames = zones.map((z) => lc(z.name));
+  const readUnlisted = async (host: string) => {
+    const zone = host.includes("*") || listed.has(host) || (attached.has(host) && !inBase.has(host)) ? undefined : zoneOf(host, zoneNames);
+    if (!zone || (await read(host, zone)).some(isNotWorkers)) return;
+    for (const wildcard of wildcardsOver(host).filter((w) => w.endsWith(`.${zone}`))) {
+      if ((await read(wildcard, zone)).length) return;
+    }
+  };
+  await Promise.all([
+    ...hosts.filter((h) => !attached.has(lc(h.hostname))).map(async (h) => read(h.hostname, h.zone)),
+    ...[...withLogin].map(readUnlisted),
+  ]);
+  const records = await Promise.all([...reads].map(async ([name, found]): Promise<[string, DnsRecord[]]> => [name, await found]));
+
+  return {
+    zones,
+    workers: workers.map((w) => {
+      const sub = w.subdomain;
+      return {
+        id: w.id,
+        name: w.name,
+        ...(sub?.url ? { devHost: new URL(sub.url).host } : {}),
+        devOn: sub?.enabled ?? false,
+        previewsOn: sub?.previews_enabled ?? false,
+        routes: routes.get(w.name) ?? [],
+      };
+    }),
+    domains,
+    apps,
+    records: Object.fromEntries(records),
+    ...(pages ? { pages } : {}),
+  };
+}

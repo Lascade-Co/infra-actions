@@ -372,3 +372,17 @@ it("reports retained recordings as information, not as a service to read or pend
   expect(monitoringDriftLines(drift)).toContain("Removed agents whose recordings were kept for manual deletion: 2 (informational)");
   expect(monitoringDriftLines(baseline).join("\n")).not.toContain("recordings");
 });
+
+it("sends the Drift credential to no hostname that a Worker file claims", async () => {
+  const desired = desiredOf(config());
+  const claim = (name: string) => { desired.workers = [{ name, source: `workers/${name}.yaml`, frozen: false, hosts: [{ hostname: new URL(origin).hostname, zone: "example.test", access: [] }] }]; };
+  const fetch = vi.fn<FetchFn>(async (url, init) => endpoint(url, init).pathname === "/v1/status" ? json(status) : json(page));
+  claim("site-web");
+  expect((await run(fetch, { desired })).drift).toMatchObject({ services: 1, statusAvailable: 0 });
+  expect(fetch).not.toHaveBeenCalled();
+  claim("monitoring-worker"); // no file is exempt, that Worker's own included (it may have none)
+  expect((await run(fetch, { desired })).drift).toMatchObject({ services: 1, statusAvailable: 0 });
+  expect(fetch).not.toHaveBeenCalled();
+  desired.workers = [];
+  expect((await run(fetch, { desired })).drift).toMatchObject({ services: 1, statusAvailable: 1 });
+});

@@ -1,0 +1,77 @@
+// Pure: what a Worker file asks for: the matching of access's host patterns, each hostname's
+// rules and who they let in. The UI runs this in the browser too, so it imports nothing Node-only.
+// core/desired.ts imports this module, so only types come back from there (no runtime cycle).
+
+import type { ResolvedWho } from "../cloudflare/bodies.js";
+import type { DesiredAccess, DesiredState } from "../core/desired.js";
+import type { InfraConfig } from "../core/model.js";
+import { zoneOf } from "../core/naming.js";
+import { desiredAccess } from "../core/values.js";
+import { dropletCallerAddresses, resolvedWho, unknownTokenProblem } from "../core/who.js";
+
+/** A pattern is "*" (every name), *.<suffix> (names under the suffix, not the suffix itself) or a hostname. */
+export function patternMatches(pattern: string, hostname: string): boolean {
+  if (pattern === "*") return true;
+  return pattern.startsWith("*.") ? hostname.endsWith(pattern.slice(1)) : pattern === hostname;
+}
+
+/** The most specific of the patterns that match: the hostname itself, then the longest suffix, then "*". */
+export function bestPattern(patterns: readonly string[], hostname: string): string | undefined {
+  const matching = patterns.filter((p) => patternMatches(p, hostname));
+  // The suffixes that match one name are nested, so the longest pattern is the narrowest.
+  return matching.find((p) => p === hostname) ?? matching.sort((a, b) => b.length - a.length)[0];
+}
+
+export interface DesiredWorkerHost {
+  hostname: string;
+  zone: string;
+  /** The rules of the one access block that applies to the hostname, in file order. */
+  access: DesiredAccess[];
+}
+
+export interface DesiredWorker {
+  name: string;
+  /** workers/<name>.yaml */
+  source: string;
+  frozen: boolean;
+  /** In file order. A hostname outside every zone or without a pattern is left out (src/checks reports it). */
+  hosts: DesiredWorkerHost[];
+}
+
+export function desiredWorkers(config: InfraConfig): DesiredWorker[] {
+  return config.workers.map(({ file, source }) => {
+    const patterns = file.access.map((b) => b.pattern);
+    const hosts = file.hostnames.flatMap((hostname) => {
+      const zone = zoneOf(hostname, config.account.cloudflare.zones);
+      const best = bestPattern(patterns, hostname);
+      const block = file.access.find((b) => b.pattern === best);
+      return zone && block ? [{ hostname, zone, access: desiredAccess(block.rules) }] : [];
+    });
+    return { name: file.name, source, frozen: file.frozen, hosts };
+  });
+}
+
+/**
+ * Who a Worker's access rule lets in, as `resolve` in cloudflare/plan.ts does for a site, except
+ * that a droplet caller with no address is a problem, not left out: a login is never built with a
+ * caller silently missing. `pending`: a caller's droplet is about to be created.
+ */
+export function resolveWorkerWho(desired: DesiredState, a: DesiredAccess): { who: ResolvedWho; pending: boolean } | { problem: string } {
+  const { account } = desired;
+  const tokens = account.cloudflare.service_tokens;
+  const unknown = unknownTokenProblem(tokens, a);
+  if (unknown) return { problem: unknown };
+
+  const ips: string[] = [];
+  let pending = false;
+  for (const w of a.who) {
+    if (w.kind !== "droplet") continue;
+    const dd = desired.droplets.find((d) => d.name === w.name);
+    const found = dd ? dropletCallerAddresses(dd) : { why: "there is no droplet file with that name" };
+    if ("why" in found) return { problem: `droplet caller ${w.name} has no public address (${found.why})` };
+    pending ||= found.pending;
+    ips.push(...found.ips);
+  }
+
+  return { who: resolvedWho(account, tokens, a, ips), pending };
+}

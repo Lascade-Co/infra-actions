@@ -32,7 +32,7 @@ export const Z_NET = "zone-net";
 export const Z_ORG = "zone-org";
 
 /** The account guard rails' defaults (src/core/loader.ts). */
-export const GUARDS: AccountConfig["cloudflare"]["guards"] = { max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false };
+export const GUARDS: AccountConfig["cloudflare"]["guards"] = { max_deletes: 20, max_delete_fraction: 0.3, max_tunnel_deletes: 5, allow_emptying_tunnels: false, max_worker_deletes: 5 };
 
 /** testAccount with the per-tunnel guard's override on (decision 37): a run may delete every route of a tunnel. */
 export const emptyingAllowed = (): AccountConfig => testAccount({ guards: { ...GUARDS, allow_emptying_tunnels: true } });
@@ -47,6 +47,7 @@ export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): Ac
       staff_policy_id: STAFF_POLICY,
       service_tokens: { "ci-staging": STAGING_TOKEN, etl: ETL_TOKEN, uptime: UPTIME_TOKEN },
       guards: { ...GUARDS },
+      protect_worker_previews: false,
       ...over,
     },
     digitalocean: { regions: { prod: "nyc1", staging: "blr1", internal: "blr1" } },
@@ -84,7 +85,7 @@ export const apiPolicyDefaults = () => ({
 });
 
 let idSeq = 0;
-const newId = (p: string) => `${p}-${(++idSeq).toString().padStart(4, "0")}`;
+export const newId = (p: string) => `${p}-${(++idSeq).toString().padStart(4, "0")}`;
 
 /** A DigitalOcean droplet as a Worker test described it: name, region, private IP, tags. */
 export interface FakeDroplet {
@@ -118,12 +119,28 @@ export interface SiteCfg {
   health_accept_app_404?: boolean;
 }
 
+export const testZones = (): Zone[] => [
+  { id: Z_COM, name: "example.com" },
+  { id: Z_NET, name: "example.net" },
+  { id: Z_ORG, name: "example.org" },
+];
+
+/** The account's reusable policies: the staff one. */
+export const testReusablePolicies = (): Record<string, any> => ({
+  [STAFF_POLICY]: { id: STAFF_POLICY, name: "staff", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], reusable: true },
+});
+
+/** Reusable policies attached as {id, precedence} come back expanded, as from the real API. */
+export function expandPolicies(ps: any[] | undefined, reusable: Record<string, any>, id: (x: any) => string): any[] {
+  return (ps ?? []).map((x: any) => {
+    const shared = x.id && !("decision" in x) ? reusable[x.id] : undefined;
+    if (shared) return { ...structuredClone(shared), precedence: x.precedence };
+    return { id: id(x), ...x };
+  });
+}
+
 export class FakeCloudflare {
-  zones: Zone[] = [
-    { id: Z_COM, name: "example.com" },
-    { id: Z_NET, name: "example.net" },
-    { id: Z_ORG, name: "example.org" },
-  ];
+  zones: Zone[] = testZones();
   targets: InfraTarget[] = [];
   apps: AccessApp[] = [];
   tunnels: Record<string, TunnelConfiguration> = {};
@@ -158,9 +175,7 @@ export class FakeCloudflare {
 
   // Account-level (reusable) Access policies. An app body may attach one as {id, precedence};
   // like the real API, the app is then returned with the policy expanded.
-  reusablePolicies: Record<string, any> = {
-    [STAFF_POLICY]: { id: STAFF_POLICY, name: "staff", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], reusable: true },
-  };
+  reusablePolicies = testReusablePolicies();
 
   constructor() {
     for (const t of [T_NYC1, T_BLR1, T_SFO3]) {
@@ -170,11 +185,7 @@ export class FakeCloudflare {
   }
 
   private appPolicies(ps: any[] | undefined, keepIds: boolean): any[] {
-    return (ps ?? []).map((x: any) => {
-      const shared = x.id && !("decision" in x) ? this.reusablePolicies[x.id] : undefined;
-      if (shared) return { ...apiPolicyDefaults(), ...structuredClone(shared), precedence: x.precedence };
-      return { ...apiPolicyDefaults(), id: keepIds ? (x.id ?? newId("pol")) : newId("pol"), ...x };
-    });
+    return expandPolicies(ps, this.reusablePolicies, (x) => (keepIds ? (x.id ?? newId("pol")) : newId("pol"))).map((p) => ({ ...apiPolicyDefaults(), ...p }));
   }
 
   writes(): Call[] {
@@ -276,7 +287,7 @@ export class FakeCloudflare {
       const recs = this.dns[zid] ?? (this.dns[zid] = []);
       if (method === "GET") {
         const prefix = u.searchParams.get("name.startswith");
-        const exact = u.searchParams.get("name");
+        const exact = u.searchParams.get("name.exact") ?? u.searchParams.get("name");
         return list(recs.filter((r) => (!prefix || r.name.startsWith(prefix)) && (!exact || r.name === exact)));
       }
       if (method === "POST") {
@@ -379,7 +390,7 @@ export function defaultDeny(precedence = 5000, traffic = "net.dst.ip in {10.0.0.
   return { id: `gw-deny-${precedence}`, name: "Block direct access to private ranges", action: "block", enabled: true, filters: ["l4"], traffic, identity: "", device_posture: "", precedence, ...over };
 }
 
-function json(body: unknown, status = 200): Response {
+export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
@@ -462,7 +473,7 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
   for (const name of f.missing) files.push({ file: fileFor(f, name, ["env-prod"]), source: `droplets/${name}.yaml` });
   files.sort((a, b) => a.file.name.localeCompare(b.file.name));
   const profiles = { "ubuntu-6": { name: "ubuntu-6", size: "s-1vcpu-1gb", image: "ubuntu-26-04-x64", user_data: "x.yaml", userDataText: "", source: "profiles/ubuntu-6.yaml" } };
-  const config: InfraConfig = { account, profiles, monitoringProfiles: {}, agentReleases: {}, droplets: files };
+  const config: InfraConfig = { account, profiles, monitoringProfiles: {}, agentReleases: {}, droplets: files, workers: [] };
   const observed: ObservedDroplet[] = f.droplets.map((d) => ({
     id: d.id,
     name: d.name,
@@ -476,7 +487,7 @@ export function desiredFor(f: FakeCloudflare, account: AccountConfig = testAccou
   return buildDesired(config, observed);
 }
 
-export function testContext(f: FakeCloudflare, account: AccountConfig = testAccount(), allowWrites = true): RunContext {
+export function testContext(f: Pick<FakeCloudflare, "fetch">, account: AccountConfig = testAccount(), allowWrites = true): RunContext {
   return {
     mode: allowWrites ? "apply" : "check",
     account,

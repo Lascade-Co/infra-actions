@@ -8,12 +8,14 @@
 // owner/name of the repository whose apply.yml runs apply); none is ever an argument, and none is printed. It refuses
 // while a run of that workflow is unfinished, or when that cannot be read. The service's name is given at run time and is never printed either: stdout gets one
 // line, "cleared ..." or "refused: <value-free reason>", with what the node and Worker reads showed, as counts.
+import { buildDesired } from "../core/desired.js";
 import { loadInfraDir } from "../core/loader.js";
 import type { FetchFn } from "../core/http.js";
 import { Secrets } from "../core/secrets.js";
 import { applyWorkflowState, validActionsRepo } from "./clear-switch.js";
 import { runServiceReset } from "./production.js";
 import { openStateBranch } from "./state-branch.js";
+import { declaredHostnames } from "./worker-deploy.js";
 
 export const CLEAR_SWITCH_USAGE = "usage: infra monitoring-clear-switch <infra-dir> --service <name> [--cloudflared <path>]";
 const NAME = "monitoring-clear-switch";
@@ -57,7 +59,7 @@ export async function runClearSwitchCli(argv: readonly string[], io: ClearSwitch
     const account = loaded.config.account;
     const state = await openStateBranch({ repo: account.github.infra_repo, token, fetch: io.fetch, writable: true });
     const applyState = () => applyWorkflowState({ repo: actionsRepo, token, fetch: io.fetch });
-    const out = await runServiceReset({ service, account, state, fetch: io.fetch, secrets: new Secrets(io.env), applyState,
+    const out = await runServiceReset({ service, account, declaredHostnames: declaredHostnames(buildDesired(loaded.config, [])), state, fetch: io.fetch, secrets: new Secrets(io.env), applyState,
       ...(cloudflared ? { cloudflaredPath: cloudflared } : {}) });
     if (out.outcome === "cleared") {
       const row = { none: "", committed: "; its landed activation recorded as committed", cleared: "; its pending activation cleared",

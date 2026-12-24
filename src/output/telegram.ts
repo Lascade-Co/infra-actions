@@ -6,7 +6,7 @@ import { formatDiagnostic } from "../core/diagnostics.js";
 import { isChange, type PlanOp, type RunContext } from "../core/plan.js";
 import { PublicCodeError, reportCounts, reportPassed, type RunReport } from "../core/report.js";
 import { monitoringDriftLines, monitoringDriftNeedsAttention } from "../monitoring/drift.js";
-import { allDiagnostics, allOps, applyStopped, shownSkip, brokenStages, byKind, credentialChecks, isInvite, isObserveHeld, KIND_LABEL, monitoringSummary, opLabel, reportTime } from "./common.js";
+import { allDiagnostics, allOps, applyStopped, shownSkip, brokenStages, byKind, credentialChecks, isInvite, isObserveHeld, KIND_LABEL, monitoringSummary, opLabel, reportTime, WORKER_GROUP } from "./common.js";
 
 export const MESSAGE_MAX = 3800; // Telegram allows 4096; leaves room for the "(1/3) " prefix
 const BLOCK_MAX = 3400;
@@ -88,7 +88,10 @@ export function packMessages(blocks: string[], max = MESSAGE_MAX): string[] {
 
 const item = (op: PlanOp): string => {
   const label = opLabel(op);
-  return `${esc(clip(label, 150))}${op.droplet && !label.includes(op.droplet) ? ` <i>(${esc(clip(op.droplet, 100))})</i>` : ""}`;
+  const droplet = op.droplet && !label.includes(op.droplet) ? ` <i>(${esc(clip(op.droplet, 100))})</i>` : "";
+  // Always named: a Worker's name is not a hostname, even when it is part of one.
+  const worker = op.worker ? ` <i>(${WORKER_GROUP}${esc(clip(op.worker, 100))})</i>` : "";
+  return `${esc(clip(label, 150))}${droplet}${worker}`;
 };
 
 /** One block list per kind of object, collapsed. */
