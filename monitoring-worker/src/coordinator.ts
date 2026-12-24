@@ -7,7 +7,7 @@ import { isDataQuality, SETTLE_MINUTES, settledEnd } from "./edge.js";
 import { createOneUptimeProvider, type DeliveryCode, type DeliveryEvent, type OneUptimeEnv, type ProviderFactory } from "./delivery.js";
 import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, sequenceOf, type Effect } from "./episodes.js";
 import { carryRuns, emptyRuns, restoreRuns } from "./runs.js";
-import { OVERLAP, runsTarget } from "./runs-collect.js";
+import { runsTarget } from "./runs-collect.js";
 import { observeQuality } from "./shadow.js";
 import { MINUTE, ordered, rank } from "./signals.js";
 import { AGENT_RESERVE, applyTransition, CapacityError, cohortBeat, counters, EDGE_RESERVE, HISTORY_BUDGET, historyBytes, OUTBOX_LIMIT,
@@ -146,10 +146,10 @@ function completeCloseOut(a: Active) {
 function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof proofMap>) {
   const d = s.candidate!;
   const c = d.config;
-  // New settings must not hide a schedule removed around the switch, nor a run that the old ones hadn't seen yet.
+  // New settings must not hide a schedule removed around the switch, nor a run that the old ones hadn't decided yet.
   const known = s.active?.state.runs;
   const runs = workerOf(c.service) === undefined ? undefined : s.active && known
-    ? carryRuns(known, Math.max(known.through ?? known.since ?? s.active.activatedAt, now - OVERLAP)) : emptyRuns();
+    ? carryRuns(known, s.active.activatedAt, now) : emptyRuns();
   const initial = initialState(c.service, c.mode, hasWeb(c), runs);
   initial.generation = s.incidentGeneration;
   const a: Active = { ...d, activatedAt: now, activationProofs, state: initial, wakeAt: null, outbox: [], links: {}, resolvedThrough: 0, shadow: counters(), outboundPages: 0 };

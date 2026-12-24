@@ -397,23 +397,40 @@ describe("schedules", () => {
     const first = judge(emptyRuns(), time("10:00"), { since, schedules: [entry(HOURLY)] });
     expect(first.signals).toEqual([]);
     const played = play(HOURLY, { runs: { "10:00": FAILED }, end: "10:09" }).state;
-    const kept = carryRuns(played);
-    expect(kept).toEqual({ at: null, through: null, readAt: null, schedules: played.schedules, jobs: {} });
+    const kept = carryRuns(played, since, time("10:09"));
+    expect(kept).toEqual({ at: null, through: null, readAt: null, schedules: played.schedules, jobs: {}, starts: { [HOURLY]: time("10:00") } });
     expect(judge(kept, time("10:10"), { since, schedules: [] }).signals).toMatchObject([{ key: `schedule_removed:${HOURLY}`, active: true, evidence: { removed: [HOURLY], added: [] } }]);
   });
 
-  it("new settings judge from the `since` they are given, though they were activated later; restored ones from the restore", () => {
-    const old = play(HOURLY, { end: "10:00" }).state, kept = carryRuns(old, time("09:57"));
-    const canary = [time("09:58"), time("09:59"), time("10:00")];
-    const raised = (state: RunsState, runs: string[]) => judge(state, time("10:03"), { since: time("10:01"), records: { from: time("09:57"), canary,
-      rows: runs.map((due) => ({ cron: HOURLY, at: time(due), status: FAILED })) } }).signals.map((x) => x.active);
-    expect(raised(kept, ["10:00"])).toEqual([true]);
-    expect(raised({ ...kept, since: time("10:00") }, ["10:00"])).toEqual([]);
-    expect(raised(carryRuns(old), ["10:00"])).toEqual([]);
-    // The state it leaves still has it.
-    expect(judge(kept, time("10:03"), { since: time("10:01") }).state.since).toBe(time("09:57"));
-    const other = { ...old, schedules: { [FIVE]: old.schedules![HOURLY]! } };
-    expect(restoreRuns({ ...old, since: 5 }, other)).toEqual({ ...old, readAt: null, schedules: other.schedules });
+  it("new settings judge each job from its last outcome, or from where the old ones started, at most 30 minutes back", () => {
+    const old = play(HOURLY, { runs: { "10:00": null }, end: "10:11" }).state, other = old.schedules![HOURLY]!;
+    const both = { ...old, schedules: { ...old.schedules, [FIVE]: other } };
+    expect(old.jobs[HOURLY]!.recent.at(-1)).toMatchObject({ due: time("10:00"), outcome: "missed" });
+    expect(carryRuns(both, time("09:50"), time("10:12")).starts).toEqual({ [HOURLY]: time("10:00"), [FIVE]: time("09:50") });
+    expect(carryRuns(both, time("08:55"), time("10:12")).starts).toEqual({ [HOURLY]: time("10:00"), [FIVE]: time("09:42") });
+    // Again within the 30 minutes, before anything was judged.
+    const again = carryRuns(carryRuns(both, time("09:50"), time("10:12")), time("10:12"), time("10:14"));
+    expect(again.starts).toEqual({ [HOURLY]: time("10:00"), [FIVE]: time("09:50") });
+    // Restored settings still hold outcomes from before they were paused. What came between was decided by others.
+    expect(carryRuns(restoreRuns(both), time("10:05"), time("10:12")).starts).toEqual({ [HOURLY]: time("10:05"), [FIVE]: time("10:05") });
+    expect(carryRuns(emptyRuns(), time("09:50"), time("10:12"))).toEqual({ ...emptyRuns(), starts: {} });
+  });
+
+  it("a start holds for its own job until its schedule goes; a new schedule is judged from the activation", () => {
+    const since = time("10:01"), canary = [time("09:58"), time("09:59"), time("10:00")];
+    const known = { seenAt: 0, modifiedAt: 0, limit: 1 as const, readable: true }, NEW = "0 10 * * *";
+    const state: RunsState = { ...emptyRuns(), schedules: { [HOURLY]: known }, starts: { [HOURLY]: time("09:57") } };
+    const records = { from: time("09:57"), canary, rows: [HOURLY, NEW].map((cron) => ({ cron, at: time("10:00"), status: FAILED })) };
+    const first = judge(state, time("10:03"), { since, records, schedules: [entry(HOURLY), entry(NEW)] });
+    expect(first.signals.map((s) => [s.key, s.active])).toEqual([[`scheduled_job:${HOURLY}`, true]]);
+    expect(first.state.starts).toEqual({ [HOURLY]: time("09:57") });
+    expect(judge(first.state, time("10:13"), { since, records, schedules: [entry(NEW)] }).state.starts).toEqual({});
+    expect(judge({ ...state, starts: { [HOURLY]: time("10:00") } }, time("10:03"), { since, records }).signals).toEqual([]);
+  });
+
+  it("restored settings start anew, with the schedules known to those they replace", () => {
+    const old = play(HOURLY, { end: "10:00" }).state, other = { ...old, schedules: { [FIVE]: old.schedules![HOURLY]! } };
+    expect(restoreRuns({ ...old, starts: { [HOURLY]: 5 } }, other)).toEqual({ ...old, readAt: null, schedules: other.schedules });
     expect(restoreRuns(old)).toEqual({ ...old, readAt: null });
     expect(restoreRuns(old, emptyRuns()).schedules).toEqual(old.schedules);
   });

@@ -1633,3 +1633,39 @@ it("runs that don't fit change nothing, and the next minute reads the same data"
     expect(c.heartbeatResponses).toHaveLength(13);
   });
 });
+
+// Every minute at which new settings can take over: before the run, while it is undecided, and after it was reported.
+it.each([["never started", null, 3], ["failed", FAILED, 3], ["failed, its record later than our own", FAILED, 6]] as const)(
+  "a daily job that %s is reported exactly once, whenever new settings take over", async (_, status, lag) => {
+    for (let to = 58; to <= 75; to++) await withWorker([worker(), worker("shadow", 2)], async (c) => {
+      daily(c.api, status);
+      c.api.lag = lag;
+      await c.activateWorker();
+      await c.run(40, to - 1);
+      const before = await would(c);
+      await c.activateWorker(2, at(to));
+      await c.run(to + 1, 90);
+      const all = [...before, ...await would(c)];
+      expect(all, `switch at ${to}`).toHaveLength(1);
+      expect(all).toMatchObject([{ checks: ["scheduled_job"], pages: 1 }]);
+    });
+  }, 60_000);
+
+it.each([["never started", null, 62, 66], ["never started", null, 58, 69], ["failed", FAILED, 61, 62], ["failed", FAILED, 64, 66]] as const)(
+  "a daily job that %s is reported once across two switches (%#)", async (_, status, first, second) => {
+    await withWorker([worker(), worker("shadow", 2)], async (c) => {
+      daily(c.api, status);
+      await c.activateWorker();
+      await c.run(40, first - 1);
+      const all = await would(c);
+      await c.activateWorker(2, at(first));
+      await c.run(first + 1, second - 1);
+      all.push(...await would(c));
+      await c.rebind(fixture([worker("shadow", 2), worker("shadow", 3)]));
+      await c.activateWorker(3, at(second));
+      await c.run(second + 1, 90);
+      all.push(...await would(c));
+      expect(all).toHaveLength(1);
+      expect(all).toMatchObject([{ checks: ["scheduled_job"], pages: 1 }]);
+    });
+  });

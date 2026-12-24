@@ -830,7 +830,7 @@ it("a stored state without `runs` reduces edge, host, heartbeat and runs observa
 });
 
 it("keeps what the runs showed when a fence drops their signals, and starts from the schedules it is given", () => {
-  const known = carryRuns(playRuns(every(0, 5, { crons: [FIVE, "0 3 * * *"] })).state.runs!);
+  const known = carryRuns(playRuns(every(0, 5, { crons: [FIVE, "0 3 * * *"] })).state.runs!, at(-120), at(5));
   const state = initialState(engine, "live", false, known);
   expect(state.runs).toEqual(known);
   expect(pagesOf(playRuns(every(10, 10), state).effects)).toEqual([["10:10", "minor", "message"]]);

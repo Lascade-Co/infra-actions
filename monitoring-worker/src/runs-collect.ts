@@ -11,7 +11,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const TIMEOUT = 4_000;
 /** Read again, because records can come late (LATE_RECORDS in runs.ts). */
-export const OVERLAP = 30 * MINUTE;
+const OVERLAP = 30 * MINUTE;
 /** After an outage, catch up at most this far. */
 const CATCH_UP = 6 * HOUR;
 const SCHEDULES_EVERY = 10 * MINUTE;
@@ -57,7 +57,9 @@ export function runsTarget(service: string, { checks }: Settings, state: RunsSta
   const stuck = now - (readAt ?? since) > HOUR && issues.some((i) => i === "schedules" || i === "worker_missing") &&
     !issues.some((i) => i === "runs" || i === "rate_limited");
   // For crashes alone the schedules are never read, and nothing waits for the records.
-  const arrived = stuck || !jobs ? now : Math.min(now, state?.through ?? since), first = state?.since ?? since;
+  const arrived = stuck || !jobs ? now : Math.min(now, state?.through ?? since);
+  // After new settings, some jobs are judged from before the activation.
+  const first = Math.min(since, ...Object.values(state?.starts ?? {}));
   return { service, worker, since, from: Math.max(first, arrived - OVERLAP, now - CATCH_UP),
     readSchedules: jobs && (readAt === null || now - readAt >= SCHEDULES_EVERY),
     crashMinutes: Math.max(MIN_CRASH_MINUTES, checks.worker_crash?.enabled ? checks.worker_crash.window_minutes : 0) };

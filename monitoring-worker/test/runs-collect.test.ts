@@ -266,9 +266,11 @@ describe("what a service needs read", () => {
     expect(want(known(null, null))!.from).toBe(time(-360));
   });
 
-  it("starts at the state's own `since`, from before the settings changed", () => {
-    expect(want({ ...known(null, null), since: time(-25) }, all, time(-10))!).toMatchObject({ since: time(-10), from: time(-25) });
-    expect(want({ ...known(time(-3), time(-3)), since: time(-25) }, all, time(-10))!.from).toBe(time(-25));
+  it("starts at the earliest start of a job, from before the settings changed", () => {
+    const starts = { [FIVE]: time(-12), "0 4 * * *": time(-25) };
+    expect(want({ ...known(null, null), starts }, all, time(-10))!).toMatchObject({ since: time(-10), from: time(-25) });
+    expect(want({ ...known(time(-3), time(-3)), starts }, all, time(-10))!.from).toBe(time(-25));
+    expect(want({ ...known(time(20), time(-3)), starts: {} }, all, time(-10))!.from).toBe(time(-10));
   });
 
   it.each(["schedules", "worker_missing"] as const)("is only the last 30 minutes when nothing but its schedules (%s) failed for over an hour", (issue) => {

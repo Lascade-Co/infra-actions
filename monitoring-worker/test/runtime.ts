@@ -62,11 +62,13 @@ export function worker(mode: "shadow" | "live" = "shadow", generation = 1, servi
     schedule_removed: { enabled: true, severity: "minor" }, worker_crash: { enabled: true, severity: "major", window_minutes: 15, min_ratio: 0.05, min_errors: 3 } } };
   return t;
 }
-/** Cloudflare's account API, where every Worker has the same schedules. Change its fields between crons. Records show up 3 minutes after a run. */
+/** Cloudflare's account API, where every Worker has the same schedules. Change its fields between crons. Records show up 3 minutes after a run, unless `lag` says otherwise. */
 export function accountApi(clock: { now: number }) {
   const iso = (ms: number) => new Date(ms).toISOString();
   const api = {
     crons: ["*/5 * * * *"], modified: start - 600 * min,
+    /** Minutes until the record of a job shows up. Our own runs' always take 3. */
+    lag: 3,
     /** The status of the run due at that minute, counted from `start`. Null: it never started. */
     status: (_minute: number, _cron: string): string | null => "success",
     /** Of 10 runs in that minute, how many crashed. */
@@ -89,7 +91,7 @@ export function accountApi(clock: { now: number }) {
         const until = Math.min(to, clock.now - 3 * min + 1);
         const row = (scriptName: string, cron: string, due: number, status: string) => ({ scriptName, cron, scheduledDatetime: iso(due + 20_000), status });
         return answer({ workersInvocationsScheduled: [...dueTimes(parseCron("* * * * *")!, from - 1, until).map((due) => row("monitoring-worker", "* * * * *", due, "success")),
-          ...variables.workers.filter((w) => w !== "monitoring-worker" && !api.gone.has(w)).flatMap((w) => api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, until) : []).flatMap((due) => {
+          ...variables.workers.filter((w) => w !== "monitoring-worker" && !api.gone.has(w)).flatMap((w) => api.crons.flatMap((cron) => (parseCron(cron) ? dueTimes(parseCron(cron)!, from - 1, Math.min(to, clock.now - api.lag * min + 1)) : []).flatMap((due) => {
             const status = api.status((due - start) / min, cron);
             return status === null ? [] : [row(w, cron, due, status)];
           })))] });

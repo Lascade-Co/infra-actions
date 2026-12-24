@@ -40,19 +40,29 @@ export interface RunsState {
   readAt: number | null;
   schedules: Record<string, KnownSchedule> | null;
   jobs: Record<string, JobState>;
-  /** Set when these settings took over from others: jobs are judged from here, where those had got to, and not from the
-   * activation. Records come minutes after a run, so a failure just before the switch was still unknown then. */
-  since?: number;
+  /** By schedule, when these settings took over from others: that job is judged after this time, not from the activation.
+   * What the old settings hadn't decided yet, because its record was still to come, is then decided here. */
+  starts?: Record<string, number>;
 }
 export interface JobEvidence { worker: string; cron: string; failed: number; missed: number; due: number; status?: string }
 export interface ScheduleEvidence { worker: string; removed: string[]; added: string[] }
 
 export const emptyRuns = (): RunsState => ({ at: null, through: null, readAt: null, schedules: null, jobs: {} });
-/** What new settings keep: the known schedules, never the outcomes. They are read again at once. */
-export const carryRuns = (s: RunsState, since?: number): RunsState => ({ ...emptyRuns(), schedules: s.schedules, ...(since === undefined ? {} : { since }) });
+/** How far before new settings a run may be due that the old ones left undecided. */
+const HAND_OVER = 30 * MINUTE;
+/** What new settings keep: the known schedules, which are read again at once, and where each job was left. Never the
+ * outcomes, so the last one marks what was decided. `began`: when the old settings started to judge; `at`: the switch. */
+export function carryRuns(s: RunsState, began: number, at: number): RunsState {
+  const starts = Object.fromEntries(Object.keys(s.schedules ?? {}).map((cron) => {
+    // After a restore the last outcome may be older than the start: what came between was decided by others.
+    const start = s.starts?.[cron] ?? began;
+    return [cron, Math.max(s.jobs[cron]?.recent.at(-1)?.due ?? start, start, at - HAND_OVER)];
+  }));
+  return { ...emptyRuns(), schedules: s.schedules, starts };
+}
 /** Restored settings judge from the restore. They go on from the schedules known to those they replace, which have already
  * reported what was removed in between. */
-export function restoreRuns({ since: _, ...s }: RunsState, replaced?: RunsState): RunsState {
+export function restoreRuns({ starts: _, ...s }: RunsState, replaced?: RunsState): RunsState {
   return { ...s, readAt: null, schedules: replaced?.schedules ?? s.schedules };
 }
 
@@ -88,7 +98,9 @@ function readSchedules(state: RunsState, at: number, entries: readonly ScheduleE
       })).values()] };
     }
   }
-  return { ...state, readAt: at, schedules, jobs };
+  // One that is gone loses its start: put back, it is a new schedule.
+  const starts = state.starts && { starts: Object.fromEntries(Object.entries(state.starts).filter(([cron]) => schedules[cron])) };
+  return { ...state, readAt: at, schedules, jobs, ...starts };
 }
 
 /** `unread`: the first due time that only a later reading of the schedules can decide. */
@@ -141,7 +153,7 @@ function judgeJob(cron: string, known: KnownSchedule, job: JobState, at: number,
 /** `active`: keys of the symptoms that a removed schedule, or the next reading of the schedules, must clear. Never changes the given state. */
 export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, settings: Settings, worker: string,
     active: readonly string[]): { state: RunsState; signals: Symptom[] } {
-  const { records } = payload, since = state.since ?? payload.since;
+  const { records, since } = payload;
   const signals: Symptom[] = [];
   const signal = (check: "scheduled_job" | "schedule_removed", key: string, on: boolean, evidence: JobEvidence | ScheduleEvidence) => {
     const rule = settings.checks[check];
@@ -171,7 +183,7 @@ export function judgeJobs(state: RunsState, at: number, payload: RunsPayload, se
   // Cloudflare can answer without its newest data. Our own newest run shows how far it has arrived.
   let arrived = Math.max(through, ...records.canary);
   for (const [cron, schedule] of Object.entries(next.schedules)) {
-    const { known, job, unread } = judgeJob(cron, schedule, next.jobs[cron] ?? { recent: [] }, at, next.readAt, since, records);
+    const { known, job, unread } = judgeJob(cron, schedule, next.jobs[cron] ?? { recent: [] }, at, next.readAt, next.starts?.[cron] ?? since, records);
     schedules[cron] = known;
     jobs[cron] = job;
     // Its records must still be there once the schedules are read.
