@@ -95,6 +95,19 @@ describe("a monitored Worker's owners and routing", () => {
     expect(p.monitoringIds(d.workers[0]!.ownerSetId!)).toBeUndefined();
   });
 
+  it.each([
+    ["with oneuptime.mode observe", (d: DesiredState) => ({ ...d.account.oneuptime!, mode: "observe" as const })],
+    ["without a oneuptime section", () => undefined],
+  ])("a live Worker %s is an error that names the plain Worker", async (_, oneuptime) => {
+    const d = await desired();
+    const off = { ...d, account: { ...d.account, oneuptime: oneuptime(d) } } as DesiredState;
+    const { plan } = await planned(off, [...ADMINS, ...OWNERS]);
+    expect(plan.diagnostics.filter((x) => x.code === "oneuptime-monitoring-disabled")).toEqual([{
+      code: "oneuptime-monitoring-disabled", level: "error", file: "workers/mail-engine.yaml",
+      message: "mail-engine: live monitoring requires OneUptime configured in apply mode",
+    }]);
+  });
+
   it("apply publishes the Worker's routing after reading the policies back", async () => {
     const d = await desired();
     const ou = setup([...ADMINS, ...OWNERS]);

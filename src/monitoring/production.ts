@@ -729,7 +729,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
         const reason = `held: ${name} is still published for ${who}` +
           (!found ? `; the journal doesn't show what ${displayName(service)} runs now, so no later apply finds this by itself: change something else in its monitoring after this apply`
             : why ? `, which ${why}; deployed by a later apply, once ${who} has let go of it`
-            : stranded ? `, which was never activated, so nothing retires it: clear or deploy ${who} first` : "; deployed by the next apply");
+            : stranded ? `, which was never activated, so nothing retires it: deploy ${who} once without ${name} first` : "; deployed by the next apply");
         heldTriggers.set(`monitoring-worker:${service}`, reason);
         leaveOut(service, reason);
       }

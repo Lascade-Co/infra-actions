@@ -3089,13 +3089,13 @@ describe("the production applier", () => {
           expect((await journalOf(h))!.committed).not.toHaveProperty("content");
         }));
 
-        it("a Worker renamed before its first deployment was activated: the row says the old name must be cleared or deployed", () => live(async (h, c) => {
+        it("a Worker renamed before its first deployment was activated: the row says to deploy the old name once without the hostname", () => live(async (h, c) => {
           h.control.dieAt = "prepare";
           await h.planApply(sha, jobs({ [mail]: { hostnames: [brand] } }), none());
           h.control.dieAt = "";
           h.control.dead = false;
           const after = jobs({ [other]: { hostnames: [brand] } });
-          const reason = `held: ${brand} is still published for ${mail}, which was never activated, so nothing retires it: clear or deploy ${mail} first`;
+          const reason = `held: ${brand} is still published for ${mail}, which was never activated, so nothing retires it: deploy ${mail} once without ${brand} first`;
           for (const base of [jobs({ [mail]: { hostnames: [brand] } }), after]) {
             expect(outcome(await h.planApply(sha2, after, base))).toEqual({ applied: [], failed: [], skipped: [[OTHER, reason]] });
           }
