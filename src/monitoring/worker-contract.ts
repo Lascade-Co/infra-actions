@@ -114,7 +114,7 @@ export function readyFeatures(diagnostics: DiagnosticsSettings, reported: string
 }
 
 const rule = { enabled: bool, severity }, minutes = integer(1, 1440), threshold = integer(1, 120);
-const settings = fields({
+export const settings = fields({
   checks: fields({}, {
     http_unavailable: fields({ ...rule, duration_minutes: minutes }),
     http_5xx: fields({ ...rule, window_minutes: minutes, min_ratio: (x) => x !== 0 && pct(1)(x), min_errors: integer(1, 1_000_000) }),
@@ -131,7 +131,7 @@ const settings = fields({
   incident: fields({ recovery_minutes: minutes }),
 });
 const cloudflareId = text(/^[a-f0-9]{32}$/, 32);
-const approved = fields({ name: domain, zoneTag: cloudflareId }, {
+export const approved = fields({ name: domain, zoneTag: cloudflareId }, {
   probeUserAgents: array(text(/^[ -~]+$/, 200), 8),
   failurePaths: array(text(/^\/(?:[a-zA-Z_][a-zA-Z0-9_-]*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)*\/?)?$/, 200), 20),
 });

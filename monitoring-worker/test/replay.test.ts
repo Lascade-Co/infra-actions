@@ -1,6 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "../../test/fixtures/monitoring/v1.json" with { type: "json" };
 import { main, replay, type ReplayInput } from "../scripts/replay.js";
@@ -34,14 +37,15 @@ beforeEach(() => { vi.stubGlobal("fetch", () => { throw new Error("unexpected ne
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe("replay", () => {
-  it("opens and pages once at a job's second failure, and says nothing more until it recovers", () => {
-    const rows = runs(start, at(10), 5 * min, FIVE, (due) => due >= at(5, 40) && due < at(7));
-    const effects = replay(job({ rows }));
+  it("over a day, opens and pages once at a job's second failure, and says nothing more until it recovers", () => {
+    const rows = runs(start, at(24), 5 * min, FIVE, (due) => due >= at(5, 40) && due < at(7));
+    const effects = replay(job({ to: at(24), rows }));
     // A record shows 3 minutes after its run, and the incident ends 30 minutes after the recovery.
     expect(seen(effects)).toEqual(["05:49 open major", "05:49 page major", "07:04 cancel -", "07:34 resolve -"]);
     expect(effects[0]!.at).toBe("2036-01-12T05:49:00.000Z");
     expect(effects[0]!.text).toContain("mail-engine: scheduled_job");
     expect(effects[1]!.text).toContain("job `*/5 * * * *` failed 2 times in a row");
+    expect(effects[1]!.text).toContain("(call at 2036-01-12T06:04:00.000Z)");
     expect(effects.map((e) => e.text).join()).not.toContain("\n");
     expect(effects.slice(2).map((e) => e.text)).toEqual(["cancelled", "healthy"]);
   });
@@ -89,6 +93,41 @@ describe("replay", () => {
     expect(effects[1]!.text).toContain("a week earlier");
   });
 
+  /** A job that fails at 00:55 and 01:00 while the site starts answering 500 at 01:01: both are seen at 01:04. */
+  const together = (edgeSeverity: "major" | "minor", jobSeverity: "critical" | "major") => {
+    const { http_unavailable: _, ...checks } = settings.checks;
+    const using: Settings = { ...settings, checks: { ...checks, http_5xx: { ...checks.http_5xx!, severity: edgeSeverity },
+      scheduled_job: { enabled: true, severity: jobSeverity } } };
+    return replay(job({ settings: using, hosts: [host], to: at(1, 10),
+      rows: runs(start, at(1, 10), 5 * min, FIVE, (due) => due === at(0, 55) || due === at(1)),
+      edge: each(start, at(1, 10)).map((m) => response(m, m >= at(1, 1) ? 500 : 200, 100)) }));
+  };
+
+  it("leaves out a page that is cancelled before it could be sent", () => {
+    // The job's success, seen at 01:09, ends the call.
+    expect(seen(together("major", "critical"))).toEqual(["01:04 open major", "01:04 page critical", "01:09 cancel -"]);
+  });
+
+  it("leaves out a Minor page that a higher one of the same minute replaces", () => {
+    const effects = together("minor", "major");
+    expect(seen(effects)).toEqual(["01:04 open minor", "01:04 page major", "01:09 cancel -"]);
+  });
+
+  it("says when a page would call", () => {
+    const edge = each(start, at(0, 30)).map((m) => response(m, m >= at(0, 10) ? 500 : 200, 100));
+    const { http_unavailable: _, ...checks } = settings.checks;
+    const using: Settings = { ...settings, checks: { ...checks, http_5xx: { ...checks.http_5xx!, severity: "minor" } } };
+    const [, page] = replay(input({ settings: using, hosts: [host], to: at(0, 30), edge }));
+    expect(page!.text).toContain("(no call)");
+  });
+
+  it("stops the traffic part where the recorded rows end, and doesn't call that a recovery", () => {
+    const edge = each(start, at(1, 5)).map((m) => response(m, m >= at(1) ? 500 : 200, 100));
+    const effects = replay(input({ hosts: [host], to: at(3), edge }));
+    expect(effects.map((e) => e.kind)).not.toContain("resolve");
+    expect(effects.at(-1)).toMatchObject({ kind: "cancel", text: "cancelled: no traffic data, not a recovery" });
+  });
+
   it("steps through 7 days of an every-minute job in under 10 seconds", () => {
     const to = start + week;
     const data = job({ to, schedules: [{ cron: "* * * * *", modifiedAt: start - day }],
@@ -103,27 +142,96 @@ describe("replay", () => {
 });
 
 describe("the command line", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "replay-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const file = (name: string, content: unknown) => {
+    writeFileSync(join(dir, name), typeof content === "string" ? content : JSON.stringify(content));
+    return join(dir, name);
+  };
   const run = (path?: string) => {
     const out: string[] = [], errors: string[] = [];
     return { code: main(path === undefined ? [] : [path], (l) => out.push(l), (l) => errors.push(l)), out, errors };
   };
+  const refused = (path: string | undefined, sentence: RegExp) => {
+    const bad = run(path);
+    expect(bad, path).toMatchObject({ code: 1, out: [] });
+    expect(bad.errors).toHaveLength(1);
+    expect(bad.errors[0]).toMatch(sentence);
+  };
+  const missed = () => job({ to: at(5), rows: runs(start, at(4), 5 * min, FIVE) });
+  const site = (change: Partial<ReplayInput> = {}) => job({ hosts: [host], to: at(2), rows: runs(start, at(2), 5 * min, FIVE),
+    edge: each(start, at(2)).map((m) => response(m, 200, 10)), ...change });
 
-  it("prints one line per effect, and one sentence for a file it can't use", () => {
-    const dir = mkdtempSync(join(tmpdir(), "replay-"));
-    try {
-      const file = (name: string, content: string) => { writeFileSync(join(dir, name), content); return join(dir, name); };
-      const good = run(file("good.json", JSON.stringify(job({ rows: runs(start, at(5), 5 * min, FIVE) }))));
-      expect(good).toMatchObject({ code: 0, errors: [] });
-      expect(good.out).toHaveLength(2);
-      expect(good.out[0]).toMatch(/^2036-01-12T05:20:00\.000Z open major mail-engine: scheduled_job \| /);
-      for (const path of [undefined, join(dir, "none.json"), file("text.json", "not json"), file("part.json", '{"worker":"mail-engine"}'),
-        file("row.json", JSON.stringify(job({ rows: [{ cron: FIVE } as never] }))),
-        file("long.json", JSON.stringify(input({ to: start + 400 * day, canary: [] })))]) {
-        const bad = run(path);
-        expect(bad.code, path).toBe(1);
-        expect(bad.out).toEqual([]);
-        expect(bad.errors).toHaveLength(1);
-      }
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+  it("prints one line per effect, and what it used on the other stream", () => {
+    const good = run(file("good.json", missed()));
+    expect(good.code).toBe(0);
+    expect(good.out).toHaveLength(2);
+    expect(good.out[0]).toMatch(/^2036-01-12T04:20:00\.000Z open major mail-engine: scheduled_job \| /);
+    expect(good.errors).toEqual(["used: 2036-01-12T00:00:00.000Z to 2036-01-12T05:00:00.000Z",
+      "runs of `*/5 * * * *`: 49", "monitoring Worker: its own run in 300 of 300 minutes", "crash data: 0 minutes"]);
+  });
+
+  it("says so when nothing would alert, with the traffic it read", () => {
+    const good = run(file("quiet.json", site()));
+    expect(good).toMatchObject({ code: 0, out: ["no alerts"] });
+    expect(good.errors).toContain("traffic of api.example.test: 120 rows");
+    expect(good.errors).toContain("last week's traffic for the 4xx check: no");
+    const back = each(start - week - 10 * min, at(2) - week).map((m) => response(m, 200, 10));
+    expect(run(file("week.json", site({ edge: [...back, ...site().edge] }))).errors).toContain("last week's traffic for the 4xx check: yes");
+  });
+
+  it("warns about a Worker without runs or crashes, and about traffic rows that end early", () => {
+    const empty = run(file("empty.json", input({ to: at(2) })));
+    expect(empty).toMatchObject({ code: 0, out: ["no alerts"] });
+    expect(empty.errors.at(-1)).toMatch(/^warning: no run and no crash data/);
+    const short = run(file("short.json", site({ edge: each(start, at(1)).map((m) => response(m, 200, 10)) })));
+    expect(short.code).toBe(0);
+    expect(short.errors.at(-1)).toMatch(/^warning: the traffic rows end at 2036-01-12T01:00:00\.000Z/);
+  });
+
+  it("refuses data that would rehearse something else", () => {
+    refused(undefined, /Give one JSON file/);
+    refused(join(dir, "none.json"), /could not be read/);
+    refused(file("text.json", "not json"), /not valid JSON/);
+    refused(file("part.json", '{"worker":"mail-engine"}'), /"settings"/);
+    refused(file("row.json", job({ rows: [{ cron: FIVE } as never] })), /"rows"/);
+    refused(file("long.json", input({ to: start + 400 * day, canary: [] })), /"to"/);
+    refused(file("canary.json", { ...missed(), canary: [] }), /monitoring Worker/);
+    refused(file("edge.json", site({ edge: [] })), /no traffic rows/);
+    refused(file("cron.json", job({ rows: runs(start, at(1), 5 * min, "*/10 * * * *") })), /`\*\/10 \* \* \* \*`/);
+    refused(file("host.json", site({ hosts: [{ ...host, name: "www.example.test" }] })), /api\.example\.test/);
+  });
+
+  it("refuses settings and hosts that production would refuse", () => {
+    const using = (checks: object) => ({ ...missed(), settings: { ...settings, checks: { ...settings.checks, ...checks } } });
+    const { min_ratio: _, ...partial } = settings.checks.worker_crash!;
+    refused(file("typo.json", using({ scheduled_jobs: { enabled: true, severity: "major" } })), /"settings"/);
+    refused(file("types.json", using({ scheduled_job: { enabled: "yes", severity: "Major" } })), /"settings"/);
+    refused(file("ratio.json", using({ worker_crash: partial })), /"settings"/);
+    refused(file("zone.json", site({ hosts: [{ ...host, zoneTag: "zone" }] })), /"hosts"/);
+  });
+
+  it("refuses times that aren't epoch milliseconds of this century", () => {
+    const seconds = (ms: number) => ms / 1000;
+    const data = missed();
+    refused(file("s.json", { ...data, from: seconds(data.from), to: seconds(data.to) }), /"from"/);
+    refused(file("rows.json", { ...data, rows: data.rows.map((r) => ({ ...r, at: seconds(r.at) })) }), /"rows"/);
+    refused(file("canary.json", { ...data, canary: data.canary.map(seconds) }), /"canary"/);
+    refused(file("modified.json", { ...data, schedules: [{ cron: FIVE, modifiedAt: seconds(start) }] }), /"schedules"/);
+    refused(file("late.json", { ...data, canary: [Date.UTC(2101, 0, 1)] }), /"canary"/);
+    refused(file("crash.json", { ...data, crashes: [{ minute: seconds(start), runs: 1, crashes: 0, interval: 1,
+      variance: { runs: 0, crashes: 0 } }] }), /"crashes"/);
+    refused(file("traffic.json", site({ edge: [response(seconds(start), 200, 1)] })), /"edge"/);
+  });
+
+  it("runs when it is started through a symlinked path", () => {
+    const bundle = join(dir, "replay.mjs");
+    buildSync({ entryPoints: [fileURLToPath(new URL("../scripts/replay.ts", import.meta.url))], bundle: true, platform: "node",
+      format: "esm", outfile: bundle, logLevel: "silent" });
+    symlinkSync(bundle, join(dir, "link.mjs"));
+    const out = execFileSync(process.execPath, [join(dir, "link.mjs"), file("good.json", missed())], { encoding: "utf8", stdio: "pipe" });
+    expect(out).toContain("open major mail-engine");
   });
 });
