@@ -1249,9 +1249,9 @@ describe("deployment recovery", () => {
   it.each([
     // One shared rule with the uploader: the paging secrets are reserved even when no slot is live, since
     // the serving version may already carry them and every upload inherits what it carries.
-    { active: "shadow", candidate: "shadow", count: 69, fixed: 13 },
-    { active: "live", candidate: "shadow", count: 69, fixed: 13 },
-    { active: "shadow", candidate: "live", count: 69, fixed: 13 },
+    { active: "shadow", candidate: "shadow", count: 67, fixed: 14 },
+    { active: "live", candidate: "shadow", count: 67, fixed: 14 },
+    { active: "shadow", candidate: "live", count: 67, fixed: 14 },
   ] as const)("reserves all fixed bindings for $active → $candidate before any change", async ({ active, candidate, count, fixed }) => {
     // Each generation fits alone. Together the valid, chunked payload leaves exactly one fewer
     // binding than the new runtime needs. No agent or verifier lookup is needed for these roots.

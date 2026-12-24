@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { FetchFn } from "../core/http.js";
 import { canonicalJson } from "./canonical-json.js";
 import {
-  encodeWorkerBindings, isWorkerBindingName, WORKER_FIXED_SECRETS, WORKER_PAGING_SECRETS, WORKER_RESERVED_BINDINGS,
+  encodeWorkerBindings, isWorkerBindingName, WORKER_FIXED_SECRETS, WORKER_OPTIONAL_SECRETS, WORKER_PAGING_SECRETS, WORKER_RESERVED_BINDINGS,
 } from "./worker-bindings.js";
 import { trust, type WorkerConfigV1 } from "./worker-contract.js";
 import { createPropagation, type Propagation } from "./worker-propagation.js";
@@ -20,6 +20,7 @@ const DIGEST = /^[a-f0-9]{64}$/;
 // Secrets the deployment keeps across versions. Values are never read back.
 const FIXED: readonly string[] = WORKER_FIXED_SECRETS;
 const PAGING: readonly string[] = WORKER_PAGING_SECRETS;
+const OPTIONAL: readonly string[] = WORKER_OPTIONAL_SECRETS;
 const MAX_RESPONSE = 2 * 1024 * 1024;
 const MAX_MODULE = 64 * 1024 * 1024;
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -48,6 +49,8 @@ export interface WorkerUploaderDeps {
   /** The Worker's OneUptime login, for live paging. Given, every upload sets all six values, so a changed one takes
    * effect with the next upload. Absent, a new version inherits whatever the serving one carries. */
   paging?: Readonly<Record<(typeof WORKER_PAGING_SECRETS)[number], string>>;
+  /** The token the Worker sends its site metrics to OneUptime with. As `paging`: given, set anew; absent, inherited. */
+  telemetryToken?: string;
   /** The run's window for answers from before a promotion, shared with the deployer. Default: its own, on real time. */
   propagation?: Propagation;
 }
@@ -121,12 +124,14 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
   const propagation = deps.propagation ?? createPropagation();
   const bundle = { ...deps.bundle }, operators = { ...deps.operatorDigests };
   const paging: Record<string, string> | undefined = deps.paging && { ...deps.paging };
+  const optional: Record<string, string> = deps.telemetryToken === undefined ? {} : { TELEMETRY_OTLP_TOKEN: deps.telemetryToken };
   if (mode !== "apply" || !matches(accountId, ID) || !matches(namespaceId, ID) || !matches(apiToken, /^[A-Za-z0-9._~-]{16,512}$/) ||
       !matches(operators.read, DIGEST) || !matches(operators.write, DIGEST) || operators.read === operators.write ||
       typeof fetch !== "function" || typeof preflight !== "function" ||
       !matches(bundle.source, SHA) || typeof bundle.module !== "string" || !bundle.module ||
       Buffer.byteLength(bundle.module) > MAX_MODULE || sha256(bundle.module) !== bundle.sha256 ||
       (bundle.bindingFormat !== "legacy" && bundle.bindingFormat !== "chunks-v1") ||
+      !Object.values(optional).every((v) => matches(v, /^[\x21-\x7e]{1,4096}$/)) ||
       (paging && (Object.keys(paging).length !== PAGING.length || !PAGING.every((name) => matches(paging[name], /^[\x21-\x7e]{1,4096}$/))))) throw failure("configuration");
 
   const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers`;
@@ -176,7 +181,7 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
     const env = { ...values, OPERATOR_READ_SHA256: operators.read, OPERATOR_WRITE_SHA256: operators.write };
     const checked = trust(env);
     // Live delivery needs the private provider inputs carried by the serving version.
-    check(!checked.deployments.some((d) => d.mode === "live") || inherited.length === FIXED.length + PAGING.length);
+    check(!checked.deployments.some((d) => d.mode === "live") || PAGING.every((name) => inherited.includes(name)));
     check(preflight(env) === true);
     return values;
   }
@@ -203,7 +208,7 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
     check(coordinator?.type === "durable_object_namespace" && coordinator.class_name === "Coordinator" &&
       coordinator.namespace_id === namespaceId && (coordinator.script_name == null || coordinator.script_name === WORKER) &&
       coordinator.environment == null && coordinator.dispatch_namespace == null);
-    const inherited = PAGING.some((name) => seen.has(name)) ? [...FIXED, ...PAGING] : [...FIXED];
+    const inherited = [...FIXED, ...(PAGING.some((name) => seen.has(name)) ? PAGING : []), ...OPTIONAL.filter((name) => seen.has(name))];
     // Secret values are never returned. Check exact names and types against the private
     // manifest; the coordinator's protected slot hashes prove the loaded verifiers later.
     for (const name of inherited) check(seen.get(name)?.type === "secret_text");
@@ -246,7 +251,7 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
     compatibleWith = undefined;
     pair = undefined;
     uncertain.clear();
-    let manifest: WorkerVersionManifest, prior: CheckedVersion;
+    let manifest: WorkerVersionManifest, prior: CheckedVersion, carried: string[];
     let sent = false;
     try {
       check(expected && input.source === bundle.source && typeof input.config === "string" && Array.isArray(input.verifiers));
@@ -255,8 +260,10 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
       prior = await inspect(expected);
       // The deployer's preflight rule: reserve the namespace and every fixed and paging secret, even when the
       // serving version carries fewer, so both sides accept exactly the same new payloads.
-      const kept = paging ? FIXED : prior.inherited;
-      const values = bindings(draft, paging ? [...FIXED, ...PAGING] : kept, WORKER_RESERVED_BINDINGS);
+      const given = { ...paging, ...optional };
+      const kept = prior.inherited.filter((name) => !Object.hasOwn(given, name));
+      carried = [...kept, ...Object.keys(given)];
+      const values = bindings(draft, carried, WORKER_RESERVED_BINDINGS);
       // An older bundle that cannot decode chunks must never receive them.
       check(bundle.bindingFormat === "chunks-v1" || Object.keys(values).length === 2);
       const meta = {
@@ -266,7 +273,7 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
           { name: "COORDINATORS", type: "durable_object_namespace", class_name: "Coordinator" },
           // Name each retained secret. Unnamed old bindings (such as stale chunks) are dropped.
           ...kept.map((name) => ({ name, type: "inherit" })),
-          ...PAGING.flatMap((name) => paging ? [{ name, type: "secret_text", text: paging[name]! }] : []),
+          ...[...PAGING, ...OPTIONAL].flatMap((name) => Object.hasOwn(given, name) ? [{ name, type: "secret_text", text: given[name as keyof typeof given]! }] : []),
           ...Object.entries(values).map(([name, text]) => ({ name, text,
             type: isWorkerBindingName("MONITORING_VERIFIERS", name) ? "secret_text" : "plain_text" })),
         ],
@@ -295,7 +302,7 @@ export function createWorkerUploader(deps: WorkerUploaderDeps): BundledUploader 
       throw failure("journal");
     }
     pair = { prior, next: manifest.versionId, commitment: workerManifestCommitment(manifest),
-      secrets: paging ? FIXED.length + PAGING.length : prior.inherited.length };
+      secrets: carried.length };
     return manifest.versionId;
   }
   async function staged(id: string) {

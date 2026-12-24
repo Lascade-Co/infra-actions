@@ -526,6 +526,14 @@ or if it is new and untuned, add it with `mode: shadow`, and later go live like 
    on: to stop paging, put the service back in shadow (see "Rollback").
 4. Start the next service only once this one is healthy, with its own pull request.
 
+## Site metrics for dashboards
+
+Each minute the monitoring Worker also sends OneUptime what it read from Cloudflare: `site.requests`, `site.errors` (5xx) and
+`site.rejected` (4xx), per hostname (`site.host`) of each service (`resource.service.name`). OneUptime dashboards chart them.
+This makes no extra Cloudflare request. A minute that could not be read or sent is a gap in the graph: checks, incidents and
+the heartbeat never depend on it. The Worker sends with the agents' telemetry key (its `TELEMETRY_OTLP_TOKEN` secret, set by
+apply from `MONITORING_OTLP_TOKEN`), and a service in shadow is sent too.
+
 ## Monitoring Cloudflare Workers
 
 A Worker's file opts in with `monitoring:` (see "Monitoring a Worker" in the [README](../README.md#monitoring-a-worker)).

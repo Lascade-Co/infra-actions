@@ -441,7 +441,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     try {
       return { uploader: createWorkerUploader({ mode: "apply", accountId: ctx.account.cloudflare.account_id, namespaceId: bootstrap.namespaceId,
         apiToken: secrets.require("MONITORING_WORKER_TOKEN"), fetch: ctx.fetch, operatorDigests: bootstrap.operatorDigests, bundle,
-        journal: versionJournal(s), preflight: workerPreflight, ...(propagation ? { propagation } : {}), ...(paging ? { paging } : {}) }) };
+        journal: versionJournal(s), preflight: workerPreflight, telemetryToken: secrets.require("MONITORING_OTLP_TOKEN"), ...(propagation ? { propagation } : {}), ...(paging ? { paging } : {}) }) };
     } catch {
       return { hold: APPLIER_HELD.uploader };
     }

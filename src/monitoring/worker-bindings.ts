@@ -7,13 +7,15 @@ export const WORKER_FIXED_SECRETS = ["OPERATOR_READ_SHA256", "OPERATOR_WRITE_SHA
 /** Private OneUptime inputs a version carries for live delivery. Apply sets them when the run has them. */
 export const WORKER_PAGING_SECRETS = ["ONEUPTIME_ORIGIN", "ONEUPTIME_PROJECT_ID", "ONEUPTIME_VERSION", "ONEUPTIME_API_KEY",
   "ONEUPTIME_ACCESS_CLIENT_ID", "ONEUPTIME_ACCESS_CLIENT_SECRET"] as const;
+/** Private inputs a version may carry or not: the token its site metrics are sent to OneUptime with. */
+export const WORKER_OPTIONAL_SECRETS = ["TELEMETRY_OTLP_TOKEN"] as const;
 /**
  * The one budget rule for a new version, shared by the deployer's preflight and the uploader: the Durable
- * Object namespace plus every fixed and every paging secret, whatever the slots' modes and whether the
+ * Object namespace plus every fixed, paging and optional secret, whatever the slots' modes and whether the
  * serving version already carries paging inputs (an upload inherits whatever it carries). The bindings a
  * version really inherits are never more, so a proposal that passes preflight also fits the upload.
  */
-export const WORKER_RESERVED_BINDINGS = 1 + WORKER_FIXED_SECRETS.length + WORKER_PAGING_SECRETS.length;
+export const WORKER_RESERVED_BINDINGS = 1 + WORKER_FIXED_SECRETS.length + WORKER_PAGING_SECRETS.length + WORKER_OPTIONAL_SECRETS.length;
 const PART_BYTES = 4800;
 const LIMITS = { MONITORING_CONFIG: 512 * 1024, MONITORING_VERIFIERS: 128 * 1024 } as const;
 const invalid = () => new Error("Invalid Worker bindings");
