@@ -2,15 +2,17 @@
 #
 # Started by infra's dispatch-apply workflow on every push to main (repository_dispatch
 # infra-apply, payload sha and before) or by an admin by hand. Runs this repo's main only, one
-# apply at a time, never cancelled. The tool is all-or-nothing and sends the Telegram summary
-# itself.
+# apply at a time, never cancelled: the others wait their turn, and each applies its own merge.
+# A merge during an apply doesn't stop it. The tool is all-or-nothing and sends the Telegram
+# summary itself.
 #
 # Two gates before infra is fetched or any secret is used (the seal step runs first, with only the
 # job token, contents: read):
 #   - the switch: the repository variable INFRA_APPLY_ENABLED must be exactly "true". Until the
 #     switch-over (phase E) it is unset, so a push or merge to infra's main applies nothing;
-#   - the tip: the dispatched commit must be the current head of infra's main (checked again
-#     right before the apply), so a stale or out-of-order dispatch never applies an older state.
+#   - the turn: the dispatched commit must be on infra's main and not older than the last applied
+#     one (checked again right before the apply), so a re-run or an out-of-order dispatch never
+#     goes back to an older state.
 #
 # Decision 7: the public log shows nothing of a run. Its sealed log (https://ci.lascade.com/?repo=infra-actions) has the
 # counts, pass/fail and, from the Apply step, why anything failed or was held (--sealed-log). The report stays in
@@ -42,6 +44,9 @@ defaults:
 concurrency:
   group: infra-apply
   cancel-in-progress: false
+  # Up to 100 runs wait. GitHub's default keeps only the newest waiting run, and a removal (a hostname, a droplet file)
+  # is seen only by the run of the merge that made it.
+  queue: max
 
 jobs:
   apply:
@@ -129,7 +134,7 @@ jobs:
 
       # A short-lived token of the infra GitHub App, for the infra repo alone. The App has its own API limit and
       # belongs to nobody, so a person's usage or departure can't stop a run. Apply writes the ssh-config, snapshot
-      # and monitoring-state branches.
+      # and monitoring-state branches, and the ref of the last applied commit.
       - name: Mint the infra token
         id: infra
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -140,11 +145,11 @@ jobs:
           repositories: infra
           permission-contents: write
 
-      - name: The commit must be the head of infra's main
+      - name: It must be this commit's turn
         env:
           GH_TOKEN: ${{ steps.infra.outputs.token }}
           SHA: ${{ steps.in.outputs.sha }}
-        run: .github/scripts/infra-main-head.sh "$SHA"
+        run: .github/scripts/infra-apply-turn.sh "$SHA"
 
       - name: Fetch the commit
         id: fetch
@@ -178,12 +183,12 @@ jobs:
             exit 1
           fi
 
-      # Again, right before the first write: main may have moved while this run waited or built.
-      - name: Still the head of infra's main
+      # Again, right before the first write, and from here on no older commit can be applied.
+      - name: Record this commit as the last applied
         env:
           GH_TOKEN: ${{ steps.infra.outputs.token }}
           SHA: ${{ steps.in.outputs.sha }}
-        run: .github/scripts/infra-main-head.sh "$SHA"
+        run: .github/scripts/infra-apply-turn.sh "$SHA" record
 
       - name: Apply
         id: apply

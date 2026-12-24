@@ -2,7 +2,9 @@
 // main from writing anything must stay where they are.
 
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -21,6 +23,7 @@ interface Step {
 
 interface Workflow {
   on: Record<string, unknown>;
+  concurrency?: Record<string, unknown>;
   defaults?: { run?: { shell?: string } };
   permissions?: Record<string, string>;
   jobs: Record<string, {
@@ -221,13 +224,17 @@ describe("apply.yml", () => {
     expect(gate.if).toBeUndefined();
   });
 
-  it("checks that the commit is the head of infra's main before fetching and again right before applying", async () => {
+  it("runs one apply at a time and lets every other one wait: no run is cancelled or replaced", async () => {
+    // Without queue: max GitHub drops a waiting run when a newer one arrives, and with it the removals only it can see.
+    expect((await workflow("apply.yml")).concurrency).toEqual({ group: "infra-apply", "cancel-in-progress": false, queue: "max" });
+  });
+
+  it("checks that it is this commit's turn before fetching, and again, recording it, right before applying", async () => {
     const all = await steps("apply.yml");
     const names = all.map((s) => s.name ?? s.uses);
-    const heads = all.flatMap((s, i) => (s.run?.includes("infra-main-head.sh") ? [i] : []));
-    expect(heads).toHaveLength(2);
-    expect(heads[0]!).toBeLessThan(names.indexOf("Fetch the commit"));
-    expect(heads[1]!).toBe(names.indexOf("Apply") - 1);
+    const turns = all.flatMap((s, i) => (s.run?.includes("infra-apply-turn.sh") ? [i] : []));
+    expect(turns).toEqual([names.indexOf("Fetch the commit") - 1, names.indexOf("Apply") - 1]);
+    expect(turns.map((i) => all[i]!.run)).toEqual(['.github/scripts/infra-apply-turn.sh "$SHA"', '.github/scripts/infra-apply-turn.sh "$SHA" record']);
   });
 
   it("validates with only the Telegram token and chat (both secrets: step env is printed in the log), and asks for the load alert", async () => {
@@ -364,7 +371,7 @@ describe("the infra token", () => {
   // Each workflow mints its own short-lived App token: a person's token shares that person's API limit with
   // everything else they run, and an exhausted limit once stopped an apply part way.
   it.each([
-    ["apply.yml", { contents: "write" }, "The commit must be the head of infra's main"],
+    ["apply.yml", { contents: "write" }, "It must be this commit's turn"],
     ["check.yml", { contents: "read", "pull-requests": "write", statuses: "write" }, "The base branch must not be apply-owned"],
     ["drift.yml", { contents: "write" }, "Fetch infra's main"],
   ] as const)("%s mints an App token for the infra repo alone, with only what it needs, right before its first use", async (file, permissions, first) => {
@@ -385,5 +392,61 @@ describe("the infra token", () => {
   it("finds its earlier plan comment by the App's bot account", async () => {
     const comment = (await steps("check.yml")).find((s) => s.name === "Plan comment")!;
     expect(comment.env?.["COMMENT_AUTHOR"]).toBe("\${{ steps.infra.outputs.app-slug }}[bot]");
+  });
+});
+
+describe("infra-apply-turn.sh", () => {
+  const [a, b, c, other] = ["a", "b", "c", "f"].map((x) => x.repeat(40)) as [string, string, string, string];
+  const script = fileURLToPath(new URL("../.github/scripts/infra-apply-turn.sh", import.meta.url));
+  /** main is a, b, c in that order; `other` is no longer on it. `gh` answers from that history. */
+  async function turn(sha: string, applied: string | null, args: string[] = [], main = c) {
+    const dir = await mkdtemp(join(tmpdir(), "turn-"));
+    try {
+      await writeFile(join(dir, "gh"), `#!/usr/bin/env node
+const args = process.argv.slice(2), line = "abc", at = (s) => line.indexOf(s[0]);
+const path = args.find((x) => x.startsWith("repos/")), rest = path.split("/").slice(3).join("/");
+if (args.includes("-X")) { require("fs").appendFileSync(${JSON.stringify(join(dir, "writes"))}, args.filter((x) => x !== "--silent").join(" ") + "\\n"); process.exit(0); }
+if (rest === "git/ref/heads/main") console.log(${JSON.stringify(main)});
+else if (rest === "git/matching-refs/infra/applied") console.log(${JSON.stringify(applied ?? "")});
+else {
+  const [from, to] = rest.replace(/^compare\\//, "").split("?")[0].split("...");
+  console.log(from === to ? "identical" : at(from) < 0 || at(to) < 0 ? "diverged" : at(to) > at(from) ? "ahead" : "behind");
+}
+`, { mode: 0o755 });
+      let ok = true, out = "";
+      try {
+        out = execFileSync("bash", [script, sha, ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, INFRA_REPO: "example/infra" } });
+      } catch (e) { ok = false; out = String((e as { stdout: string }).stdout); }
+      return { ok, out, writes: await readFile(join(dir, "writes"), "utf8").catch(() => "") };
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+
+  it("lets a run that waited apply its own commit, although main has moved on", async () => {
+    expect(await turn(b, a)).toMatchObject({ ok: true, writes: "" });
+    expect(await turn(c, b)).toMatchObject({ ok: true });
+    expect(await turn(b, b)).toMatchObject({ ok: true }); // A failed run, run again before the next one.
+  });
+
+  it("never goes back to an older commit than the last applied one", async () => {
+    const r = await turn(a, b, ["record"]);
+    expect(r).toMatchObject({ ok: false, writes: "" });
+    expect(r.out).toContain("newer commit was already applied");
+  });
+
+  it("refuses a commit that is not on main, and, with nothing recorded yet, any but the newest", async () => {
+    expect((await turn(other, a)).out).toContain("not on infra's main");
+    expect(await turn(b, null)).toMatchObject({ ok: false });
+    expect(await turn(c, null)).toMatchObject({ ok: true });
+  });
+
+  it("after main was rewritten, starts again from its newest commit only", async () => {
+    expect(await turn(c, other)).toMatchObject({ ok: true });
+    expect(await turn(b, other)).toMatchObject({ ok: false });
+  });
+
+  it("records the commit before it is applied", async () => {
+    expect((await turn(c, null, ["record"])).writes).toBe(`api -X POST repos/example/infra/git/refs -f ref=refs/infra/applied -f sha=${c}\n`);
+    expect((await turn(c, b, ["record"])).writes).toBe(`api -X PATCH repos/example/infra/git/refs/infra/applied -f sha=${c} -F force=true\n`);
+    expect((await turn(c, c, ["record"])).writes).toBe("");
   });
 });
