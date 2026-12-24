@@ -838,3 +838,11 @@ it("keeps what the runs showed when a fence drops their signals, and starts from
   expect(fenced.effects).toEqual([]);
   expect(fenced.state.runs!.jobs[FIVE]!.recent.at(-1)).toMatchObject({ due: at(10), outcome: "failed" });
 });
+
+it("says which page a new Minor incident makes itself, and leaves the others to alerts", () => {
+  const minor: Settings = { ...defaults, checks: { ...defaults.checks, memory_high: { enabled: true, severity: "minor" } } };
+  const [open, page] = replay([memory(1, true)], undefined, minor).effects;
+  expect([open!.kind, page!.kind]).toEqual(["open", "page"]);
+  expect(open).toMatchObject({ severity: "minor", pageId: page!.id });
+  expect(replay([memory(1, true)]).effects[0]).not.toHaveProperty("pageId");
+});

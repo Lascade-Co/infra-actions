@@ -374,9 +374,9 @@ it.each<MonitoringMode>(["live", "shadow"])("a Worker file's hourly job fails an
       const [open, page] = c.calls;
       expect(open).toMatchObject({ severity: "major", service: engine, signals: [{ check: "scheduled_job", active: true,
         evidence: { worker: "mail-engine", cron: "0 * * * *", failed: 1, status: "scriptThrewException" } }] });
-      expect(incidentTitle(open!)).toBe("mail-engine: scheduled_job");
+      expect(incidentTitle(open!)).toBe("mail-engine: job 0 * * * * failed");
       expect(page).toMatchObject({ severity: "major" });
-      expect(alertTitle(page!)).toBe("mail-engine: major failure (scheduled_job)");
+      expect(alertTitle(page!)).toBe("mail-engine (major): job 0 * * * * failed");
       expect(requests.find((r) => r.effect?.kind === "page")?.context.routing?.major).toEqual(
         { policyId: "shop-team-major", severityId: "incident-major", alertSeverityId: "alert-major" });
     }

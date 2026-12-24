@@ -12,7 +12,8 @@ const MAX_PAGE_SIGNALS = 3;
 
 type Reason = "recurrence" | "promotion" | "symptoms" | "recovered" | "idle" | "unknown" | "late" | "recovery_unconfirmed" | CloseOutReason;
 type Operation =
-  | { kind: "open"; severity: Severity; signals: Symptom[] }
+  /** `pageId`: the page this incident makes itself. Only of a Minor one, which messages once and has nothing to cancel. */
+  | { kind: "open"; severity: Severity; signals: Symptom[]; pageId?: string }
   | { kind: "note"; reason: Reason; severity: Severity | null; peak: Severity; signals: Symptom[] }
   /** `signals`: what is wrong at this severity, so the message says so without opening the incident. Absent in old state. */
   | { kind: "page"; severity: Severity; callAt: number | null; signals?: Symptom[] }
@@ -384,6 +385,8 @@ function failing(s: ServiceState, out: Effect[], settings: Settings, severity: S
   const callAt = severity === "minor" ? null : severity === "critical" ? s.now : s.now + 15 * MINUTE;
   const worst = Object.values(s.active).filter((a) => a.severity === severity && !a.uncertain).slice(0, MAX_PAGE_SIGNALS);
   const id = emit(s, out, { kind: "page", severity, callAt, ...(worst.length ? { signals: worst } : {}) });
+  const opened = out.find((e) => e.kind === "open" && e.generation === s.generation);
+  if (opened?.kind === "open" && severity === "minor") opened.pageId = id;
   // ACK correlation outlives cancellation, including for one-shot Minor notifications.
   s.notifications = [...s.notifications, { id, severity }].slice(-128);
   if (callAt !== null) s.pending = { id, severity, callAt };

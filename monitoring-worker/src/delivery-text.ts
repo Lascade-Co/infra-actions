@@ -1,9 +1,9 @@
 // Correlation markers and bounded, Markdown-inert text for the OneUptime delivery adapter (src/delivery.ts).
-import { displayName } from "../../src/monitoring/worker-contract.js";
+import { displayName, workerOf } from "../../src/monitoring/worker-contract.js";
 import type { CrashEvidence } from "./crashes.js";
 import type { Effect } from "./episodes.js";
 import type { JobEvidence, ScheduleEvidence } from "./runs.js";
-import type { Symptom } from "./signals.js";
+import { rank, type Symptom } from "./signals.js";
 import type { EdgeDetails } from "./types.js";
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
@@ -106,14 +106,82 @@ function signalLines(signals: Symptom[]): string[] {
   return lines;
 }
 
+// ---------- titles: all that OneUptime's own chat messages and calls say about a problem ----------
+
+function requests(ev: Record<string, unknown>, bad: unknown, verb: string): string {
+  const d = ev["details"] as EdgeDetails | undefined;
+  const top = d?.routes[0];
+  return `${ev["estimated"] === true ? "about " : ""}${bad} of ${ev["responses"]} requests ${verb} in ${ev["minutes"]} min${
+    top ? `, mostly ${top.status} on ${top.route.slice(0, 60)}` : ""}`;
+}
+
+/** One problem in plain words, for a title. Empty when there is nothing better than the check's name. */
+function headline(s: Symptom): string {
+  const ev = s.evidence as unknown as Record<string, unknown>;
+  const counted = typeof ev["responses"] === "number" && typeof ev["minutes"] === "number";
+  switch (s.check) {
+    case "http_4xx_spike": return counted ? requests(ev, ev["app4xx"], "rejected") : "";
+    case "http_5xx": return counted ? requests(ev, ev["failures"], "failed") : "";
+    case "http_unavailable": return counted ? `down, ${requests(ev, ev["failures"], "failed")}` : "";
+    case "brand_unreachable": return counted ? `${(ev["hosts"] as string[] | undefined)?.[0] ?? "a brand"} down, ${requests(ev, ev["failures"], "failed")}` : "";
+    case "container_restart": return `${ev["workload"]} stopped unexpectedly${ev["oom"] === true ? " (out of memory)"
+      : typeof ev["exitCode"] === "number" ? ` (exit code ${ev["exitCode"]})` : ""}`;
+    case "restart_loop": return `${ev["workload"]} keeps restarting`;
+    case "memory_high": return `memory high on ${ev["workload"] === "host" ? ev["node"] : ev["workload"]}${
+      typeof ev["memoryPct"] === "number" ? ` (${ev["memoryPct"]}%)` : ""}`;
+    case "agent_silent": return `${ev["node"]} stopped reporting`;
+    case "scheduled_job": return jobText(s.evidence as JobEvidence, true).replace(/, (last )?due .*$/, "");
+    case "worker_crash": return crashText(s.evidence as CrashEvidence);
+    case "schedule_removed": return scheduleText(s.evidence as ScheduleEvidence, true);
+    default: return "";
+  }
+}
+
+/** The worst problem, and how many others there are. */
 function named(signals: readonly Symptom[]): string {
-  const checks = [...new Set(signals.map((s) => s.check))];
-  return checks.slice(0, 3).join(", ") + (checks.length > 3 ? ` (+${checks.length - 3} more)` : "");
+  const worst = [...signals].sort((a, b) => Number(b.active) - Number(a.active) || rank(b.severity) - rank(a.severity))[0];
+  if (!worst) return "";
+  return `${(headline(worst) || worst.check).replaceAll("`", "")}${signals.length > 1 ? ` (+${signals.length - 1} more)` : ""}`;
 }
 export const incidentTitle = (e: Of<"open">) => clip(`${displayName(e.service)}: ${named(e.signals) || `${e.severity} failure`}`, 200);
 
-export function incidentDescription(e: Of<"open">, marker: string, generation: string): string {
+// ---------- links to the logs and traces around a problem ----------
+
+const AROUND_MS = 30 * 60_000, LOOK_BACK_MS = 2 * 3_600_000;
+/** What infra-agent sets on every log line and span: one name for all servers of a service. */
+const SERVICE_ATTRIBUTE = "resource.service.name";
+type Told = Of<"open"> | Of<"page">;
+
+/** From half an hour before the first sign of the problem to half an hour after it was reported. */
+function around(e: Told): { start: string; end: string } {
+  const first = Math.max(Math.min(e.at, ...(e.signals ?? []).map((s) => s.at)) - AROUND_MS, e.at - LOOK_BACK_MS);
+  return { start: new Date(first).toISOString(), end: new Date(e.at + AROUND_MS).toISOString() };
+}
+
+/** Links that open OneUptime's Logs and Traces pages on this service and time. `dashboard` is the project's address there.
+ * A Worker has no server that logs. */
+function links(e: Told, dashboard: string): string[] {
+  if (workerOf(e.service)) return [];
+  const { start, end } = around(e);
+  const url = (page: string, filter: Record<string, string>) =>
+    `${dashboard}/${page}?${new URLSearchParams({ ...filter, range: "Custom", start, end })}`;
+  return [`[Logs](${url("logs", { filters: JSON.stringify([[`attributes.${SERVICE_ATTRIBUTE}`, [e.service]]]) })})`,
+    `[Traces](${url("traces", { search: `@${SERVICE_ATTRIBUTE}:${e.service}` })})`];
+}
+
+/** OneUptime shows this query's logs on the page of the incident or alert that carries it, with tabs for the traces and
+ * exceptions of the same service and time. */
+export function telemetryQuery(e: Told) {
+  if (workerOf(e.service)) return null;
+  const { start, end } = around(e);
+  return { telemetryType: "Log", metricViewData: null, telemetryQuery: {
+    attributes: { [SERVICE_ATTRIBUTE]: e.service }, time: { _type: "InBetween", startValue: start, endValue: end } } };
+}
+
+export function incidentDescription(e: Of<"open">, marker: string, generation: string, dashboard: string): string {
+  const linked = links(e, dashboard);
   return [
+    ...(linked.length ? [linked.join(" | "), ""] : []),
     `Grouped incident for ${code(displayName(e.service))}, opened by the infra monitoring coordinator at ${iso(e.at)} with severity **${e.severity}** (incident generation ${e.generation}).`,
     "",
     "Evidence:",
@@ -122,6 +190,7 @@ export function incidentDescription(e: Of<"open">, marker: string, generation: s
     "Private timeline: internal notes only, no status page or subscriber notice. Paging uses linked notification alerts:",
     "acknowledge the alert you were paged for. Acknowledging or resolving this incident also stops them, within about a minute.",
     "",
+    ...(e.pageId ? [`page: ${e.pageId}`] : []),
     `Correlation: ${marker} ${generation}`,
   ].join("\n");
 }
@@ -143,11 +212,13 @@ export function noteText(e: Of<"note">, marker: string): string {
 }
 
 export const alertTitle = (e: Of<"page">) =>
-  clip(`${displayName(e.service)}: ${e.severity} failure${e.signals?.length ? ` (${named(e.signals)})` : ""}`, 200);
+  clip(`${displayName(e.service)} (${e.severity}): ${named(e.signals ?? []) || "failure"}`, 200);
 
-export function alertDescription(e: Of<"page">, incidentId: string, tag: string, marker: string): string {
+export function alertDescription(e: Of<"page">, incidentId: string, tag: string, marker: string, dashboard: string): string {
   return [
     ...(e.signals?.length ? [...signalLines(e.signals), ""] : []),
+    [`[Open the incident](${dashboard}/incidents/${incidentId})`, ...links(e, dashboard)].join(" | "),
+    "",
     `Notification for OneUptime incident ${code(incidentId)} (${code(displayName(e.service))}), severity **${e.severity}**. Acknowledge to stop this notification's escalation; the incident timeline holds the evidence.`,
     "",
     `page: ${e.id}`,

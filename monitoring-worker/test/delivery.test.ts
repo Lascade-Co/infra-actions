@@ -234,7 +234,12 @@ function harness(options: DeliveryOptions = {}, env: OneUptimeEnv = fixture.env)
     effect({ kind: "note", reason, severity, peak, signals: severity ? [symptom("http_unavailable", severity)] : [] });
   const cancel = (notificationId: string) => effect({ kind: "cancel", notificationId });
   const resolve = () => effect({ kind: "resolve", reason: "healthy" });
-  return { fake, events, factory, links, receipts, provider, run, effect, open, page, note, cancel, resolve };
+  /** An incident that starts as Minor, and the page the coordinator says it makes itself. */
+  const minor = () => {
+    const opened = open("minor"), paged = page("minor");
+    return { open: { ...opened, pageId: paged.id } as Effect, page: paged };
+  };
+  return { fake, events, factory, links, receipts, provider, run, effect, open, page, note, cancel, resolve, minor };
 }
 
 const leaks = (value: unknown) => SECRETS.filter((s) => JSON.stringify(value).includes(s));
@@ -310,9 +315,10 @@ describe("one private incident timeline", () => {
     expect(data).toMatchObject({ incidentSeverityId: "isev-major", isVisibleOnStatusPage: false,
       shouldStatusPageSubscribersBeNotifiedOnIncidentCreated: false, declaredAt: new Date(T0).toISOString() });
     expect(Object.keys(data).sort()).toEqual(["declaredAt", "description", "incidentSeverityId", "isVisibleOnStatusPage",
-      "shouldStatusPageSubscribersBeNotifiedOnIncidentCreated", "title"]);
+      "shouldStatusPageSubscribersBeNotifiedOnIncidentCreated", "telemetryQuery", "title"]);
     expect(String(data.title)).toContain(SERVICE);
-    expect(String(data.title)).toContain("http_unavailable");
+    expect(String(data.title)).toContain("12 of 40 requests failed");
+    expect(String(data.description)).toContain(`](${ORIGIN}/dashboard/${fixture.env.ONEUPTIME_PROJECT_ID}/logs?`);
     expect(String(data.description)).toMatch(/infra-monitoring:incident:[0-9a-f]{32}/);
     // The lookup ran before the create, with the same marker.
     const lookup = h.fake.requests[0]!;
@@ -738,6 +744,38 @@ describe("authoritative ACK and closure", () => {
     h.fake.humanAcknowledgesIncident("i1");
     expect(await h.run(h.page("major"))).toEqual({ disposition: "confirmed", incidentId: "i1", ack: { severity: "major" } });
     expect(h.fake.alerts.map((a) => a.currentAlertStateId)).toEqual(["astate-resolved", "astate-resolved"]);
+  });
+
+  it("sends the first Minor message from the incident itself, once", async () => {
+    const h = harness();
+    const { open, page } = h.minor();
+    await h.run(open);
+    expect(h.fake.incidents[0]!.onCallDutyPolicies).toEqual([{ _id: ROUTING.minor.policyId }]);
+    expect(await h.run(page)).toEqual({ disposition: "confirmed", incidentId: "i1" });
+    expect(h.fake.alerts).toEqual([]);
+    // Anything after it is an alert as before: a repeat, or something worse.
+    await h.run(h.page("minor"));
+    await h.run(h.page("major"));
+    expect(h.fake.alerts.map((a) => a.alertSeverityId)).toEqual(["asev-minor", "asev-major"]);
+  });
+
+  it("takes an ACK of such an incident as an ACK of the Minor problem only", async () => {
+    const h = harness();
+    const { open, page } = h.minor();
+    await h.run(open);
+    await h.run(page);
+    h.fake.now += MINUTE;
+    h.fake.humanAcknowledgesIncident("i1");
+    expect(await h.run(h.page("minor"))).toEqual({ disposition: "confirmed", incidentId: "i1", ack: { severity: "minor" } });
+    expect(h.fake.alerts).toEqual([]);
+    await h.run(h.page("major"));
+    expect(h.fake.alerts.map((a) => a.alertSeverityId)).toEqual(["asev-major"]);
+  });
+
+  it("never pages from an incident above Minor, whose pending call could not be stopped", async () => {
+    const h = harness();
+    await h.run({ ...h.open("major"), pageId: "x:1:2:page" } as Effect);
+    expect(h.fake.incidents[0]).not.toHaveProperty("onCallDutyPolicies");
   });
 
   it("holds rather than guessing when the current ACK has no unique, ordered timeline evidence", async () => {
