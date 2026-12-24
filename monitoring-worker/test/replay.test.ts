@@ -52,6 +52,13 @@ describe("replay", () => {
     expect(effects[1]!.text).toContain("did not start 2 times in a row");
   });
 
+  it("calls a job that never starts missed, once its schedule has been known for a while", () => {
+    // Nothing due in the 15 minutes after the first read is judged: the due times of 00:20 and 00:25 are the first two.
+    const effects = replay(job({ to: at(2) }));
+    expect(seen(effects)).toEqual(["00:35 open major", "00:35 page major"]);
+    expect(effects[1]!.text).toContain("did not start 2 times in a row, last due 2036-01-12T00:25:00.000Z");
+  });
+
   it("opens on crashes once their minutes are settled", () => {
     const crashes = each(start, at(3)).map((minute) => ({ minute, runs: 100, crashes: minute >= at(1) ? 20 : 0,
       interval: 1, variance: { runs: 0, crashes: 0 } }));
