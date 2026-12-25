@@ -1,6 +1,13 @@
 # Infra UI
 
-A staff web page that reads the `infra` files and the droplet snapshot, runs the tool's loader and checks in the browser, and shows the map, droplets, profiles and account. It edits nothing: changes go out as GitHub links, one file per pull request. The page makes no third-party requests (system fonts only).
+A staff site that shows how the servers and Workers are doing and edits the `infra` files.
+
+- **Overview, droplet and Worker pages, and the map** show live traffic, errors, incidents, logs, traces and server load. They ask `/api/*`, this site's own backend, once a minute while the page is in view.
+- **The editor** reads the `infra` files and the droplet snapshot as they were at build time and runs the tool's loader and checks in the browser. **Create pull request** sends one changed file to `/api/pull-request`, which opens the pull request in the `infra` repo. The site changes nothing else, and an admin still merges.
+
+The page makes no third-party requests (system fonts only).
+
+`src/` is the page, `worker/` the backend, and `src/live/types.ts` what they say to each other.
 
 ## Local dev
 
@@ -12,7 +19,7 @@ npm test
 npm run typecheck
 ```
 
-Locally there is no `WORKERS_CI_BRANCH`, so the page shows `examples/infra` and a visible "examples" badge.
+Locally there is no `WORKERS_CI_BRANCH`, so the page shows `examples/infra` and a visible "examples" badge. `npm run dev` runs no backend, so the live panels say that live data is not available.
 
 Adding a dependency to `ui/` needs `npm install --before=2026-11-17`: npm 10.9.3 crashes on an unpublished vitest peer. `npm ci` is unaffected.
 
@@ -28,7 +35,7 @@ Otherwise it reads `examples/infra` and the page shows the "examples" badge. Wit
 
 ## The Worker (owner's setup)
 
-The page is served by a Cloudflare Worker named `infra-ui` that has static assets only (`wrangler.jsonc`), built by Workers Builds with `infra-actions` connected:
+The page and its backend are one Cloudflare Worker named `infra-ui` (`wrangler.jsonc`): static assets, and `worker/index.ts` for `/api/*`. It is built by Workers Builds with `infra-actions` connected:
 
 | Setting | Value |
 |---|---|
@@ -49,6 +56,23 @@ The build command installs the root dependencies first because `ui/` resolves `a
 
 Set `INFRA_REPO` (`owner/infra`), `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY` in the production build settings only, and only at step 4 of the go-live gate. Store the private key as an encrypted secret, not a plain variable: it can mint tokens that write to the `infra` repo. It is the App `apply.yml` uses, so a new key must be put in both places. Workers Builds sets `WORKERS_CI_BRANCH` to the branch being built.
 
+### Runtime secrets
+
+The backend reads these from the Worker's own **Settings > Variables and Secrets**, not from the build settings. Add each with the type **Secret**: a deploy removes plain variables that are not in `wrangler.jsonc`. Each source works on its own; without its secret, its panels say that it is not connected yet.
+
+| Secret | What it is | Least access |
+|---|---|---|
+| `ACCESS_AUD` | The Application Audience (AUD) tag of this site's Access application. Without it, every `/api/*` request is refused | Not a credential |
+| `ONEUPTIME_API_KEY` | OneUptime project API key: traffic, logs, traces, incidents | Read telemetry and incidents only |
+| `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | An Access service token that OneUptime's own Access application lets in | That application only |
+| `DIGITALOCEAN_TOKEN` | CPU, memory, disk and network of every droplet | Custom scopes: `monitoring:read` |
+| `CLOUDFLARE_ANALYTICS_TOKEN` | Worker requests, errors and CPU time. Its own token: the query limit is per user, and the monitoring Worker uses most of its own | Account Analytics: Read |
+| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_PRIVATE_KEY` | The App that opens pull requests | Installed on the `infra` repo only: Contents and Pull requests, read and write |
+
+The App's key can push to any branch of `infra` that has no protection. The backend only ever creates `ui/...` branches, but protect `main` (require a pull request and an admin's review) so that this does not rest on the backend's code alone. Use an App of its own, not the one `apply.yml` uses.
+
+Every `/api/*` request has its Access login checked by the backend itself (signature, audience, expiry), and what it asks for has to be a droplet or Worker that this build knows. Pull requests name the person who asked for them. Answers from the sources are kept for a short time, so many open pages cost no more than one.
+
 ### Hostname and login
 
 `wrangler.jsonc` names no hostname, and turns off the `workers.dev` name and the version URLs: every production build holds real `infra` data. The hostname (`infra.<main zone>`) and the staff login are added by a Worker file in the `infra` repo (`workers/infra-ui.yaml`), not by hand and not in this repo.
@@ -66,6 +90,7 @@ Do these in order. Do not skip ahead.
 3. Add the hostname and staff login through `workers/infra-ui.yaml` in the `infra` repo. From a browser with no session, check that the page asks for a login.
 4. Only then add `INFRA_REPO`, `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY` to the production build settings.
 5. Create a deploy hook for `main`, store its URL in the `UI_DEPLOY_HOOK` secret, trigger it, and check that the build log says `data: infra`.
+6. Add the runtime secrets above. Then open the Overview, a droplet and a Worker, and check that no panel says "not connected".
 
 ## Owner's steps
 
