@@ -99,6 +99,18 @@ describe("the API", () => {
     expect(w.calls.map((c) => c.headers.get("x-rate-limit-type"))).toEqual(["account-based"]);
   });
 
+  it("without a Cloudflare token, takes a Worker's numbers from what the monitoring Worker sent", async () => {
+    const l = login();
+    const row = (v: number) => ({ value: v, timestamp: new Date(clock - 3_600_000).toISOString(), attributes: { "resource.service.name": "site-web", "site.host": "www.example.com" } });
+    const w = world(l.certs, (c) => (c.url.includes("/metrics/aggregate") ? { body: { data: [row(c.body.aggregateBy.query.name === "site.errors" ? 6 : 300)] } } : undefined));
+    const on = env({ ONEUPTIME_API_KEY: "sekret" });
+    expect(await (await handleApi(ask("/api/workers", l.token), on, site, w.out, w.store)).json()).toMatchObject({ ok: true, data: [{ name: "site-web", perMinute: 20, errors24: 6 }] });
+    expect(await (await handleApi(ask("/api/worker?name=site-web&range=24h", l.token), on, site, w.out, w.store)).json()).toMatchObject({ ok: true, data: { runs: null } });
+    const quiet = world(l.certs, () => ({ body: { data: [] } }));
+    expect(await (await handleApi(ask("/api/workers", l.token), on, site, quiet.out, quiet.store)).json()).toEqual({ ok: true, data: [] });
+    expect(await (await handleApi(ask("/api/worker?name=site-web&range=24h", l.token), on, site, quiet.out, quiet.store)).json()).toMatchObject({ ok: false });
+  });
+
   it("says what is connected, never a credential", async () => {
     const l = login();
     const w = world(l.certs);

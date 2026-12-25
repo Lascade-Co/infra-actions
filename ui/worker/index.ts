@@ -88,6 +88,9 @@ export async function handleApi(request: Request, env: Env, site: Site, out: Out
   };
   const longer = (r: Range) => (r === "1h" ? 60 : r === "7d" ? 600 : 180);
 
+  // Cloudflare knows more about a Worker, but only with a token of its own. The monitoring Worker's numbers need nothing.
+  const workers = cloud.on ? { name: "Cloudflare", from: cloud } : { name: "OneUptime", from: one };
+
   switch (url.pathname) {
     case "/api/status":
       return json({ email, oneuptime: one.on, digitalocean: ocean.on, cloudflare: cloud.on, github: github.on } satisfies Status);
@@ -96,13 +99,13 @@ export async function handleApi(request: Request, env: Env, site: Site, out: Out
       return send(text);
     }
     case "/api/workers":
-      return panel("workers", 180, "Cloudflare", cloud.on, () => cloud.workers());
+      return panel("workers", 180, workers.name, workers.from.on, () => workers.from.workers());
     case "/api/traffic":
       if (!isDroplet && !isWorker) break;
       return panel("traffic", longer(range), "OneUptime", one.on, () => one.traffic(name, range));
     case "/api/worker":
       if (!isWorker) break;
-      return panel("worker", longer(range), "Cloudflare", cloud.on, () => cloud.worker(name, range));
+      return panel("worker", longer(range), workers.name, workers.from.on, () => workers.from.worker(name, range));
   }
   if (isDroplet) {
     const id = droplet;

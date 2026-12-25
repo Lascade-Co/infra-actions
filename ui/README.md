@@ -66,10 +66,11 @@ Only the DigitalOcean token is new. The rest are values that already exist, put 
 |---|---|---|
 | `ACCESS_AUD` | The Application Audience (AUD) tag of this site's Access application. Not a credential, but without it every `/api/*` request is refused | |
 | `INFRA_APP_CLIENT_ID`, `INFRA_APP_PRIVATE_KEY` | The same infra GitHub App as in the build settings | Contents and Pull requests, read and write, which it has |
-| `ANALYTICS_TOKEN` | The monitoring Worker's token of the same name. This site's queries ask for Cloudflare's per-account budget, so they don't use up the monitoring Worker's | Account Analytics: Read |
 | `ONEUPTIME_API_KEY` | `MONITORING_PAGING_API_KEY`, the monitoring Worker's OneUptime key | Add read access to telemetry (metrics, logs, traces) and incidents. The value stays the same |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | `MONITORING_PAGING_ACCESS_ID` and `MONITORING_PAGING_ACCESS_SECRET` | |
 | `DIGITALOCEAN_TOKEN` | A new token: DigitalOcean can't add scopes to an existing one, and `DO_TOKEN` can create droplets, which this site never needs | `monitoring:read`, and the read scopes DigitalOcean adds with it |
+
+What the Workers do comes from the monitoring Worker too, for each Worker whose file has `monitoring:`: requests and 5xx answers of its hostnames. To add CPU time, crashes and calls to other services, also set `ANALYTICS_TOKEN`, a Cloudflare token with Account Analytics: Read. The site works without it. Its queries ask for Cloudflare's per-account budget, so the monitoring Worker's own token can serve here without losing any of its own.
 
 The backend asks GitHub for a token limited to the `infra` repo, contents and pull requests, and only ever creates `ui/...` branches. The App's key itself can do more, so where the plan allows it, protect `main` of `infra`.
 

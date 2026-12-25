@@ -60,11 +60,13 @@ export class Cloudflare {
     return {
       requests: rate((r) => r.sum?.requests),
       errors: rate((r) => r.sum?.errors),
-      subrequests: rate((r) => r.sum?.subrequests),
-      // Microseconds.
-      cpuTypical: toSeries(of((r) => (r.quantiles?.cpuTimeP50 ?? NaN) / 1000), w, mean),
-      cpuSlow: toSeries(of((r) => (r.quantiles?.cpuTimeP99 ?? NaN) / 1000), w, mean),
-      outcomes: outcomes.map((r) => ({ status: r.dimensions?.status ?? "unknown", requests: r.sum?.requests ?? 0 })).sort((a, b) => b.requests - a.requests),
+      runs: {
+        subrequests: rate((r) => r.sum?.subrequests),
+        // Microseconds.
+        cpuTypical: toSeries(of((r) => (r.quantiles?.cpuTimeP50 ?? NaN) / 1000), w, mean),
+        cpuSlow: toSeries(of((r) => (r.quantiles?.cpuTimeP99 ?? NaN) / 1000), w, mean),
+        outcomes: outcomes.map((r) => ({ status: r.dimensions?.status ?? "unknown", requests: r.sum?.requests ?? 0 })).sort((a, b) => b.requests - a.requests),
+      },
     };
   }
 

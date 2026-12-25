@@ -54,19 +54,23 @@ export function WorkerPage({ name, range, onRange }: { name: string; range: Rang
       </div>
       <div class="cards two">
         <Chart title="Requests per minute" live={live} lines={[{ name: "Requests", series: w?.requests }]} />
-        <Chart title="Errors per minute" live={live} lines={[{ name: "Errors", series: w?.errors, color: 2 }]} />
-        <Chart title="CPU time per request" live={live} unit="ms" lines={[{ name: "Typical", series: w?.cpuTypical, color: 1 }, { name: "Slowest 1%", series: w?.cpuSlow, color: 2 }]} />
-        <Chart title="Calls to other services per minute" live={live} lines={[{ name: "Calls", series: w?.subrequests }]} />
+        <Chart title={w?.runs ? "Crashes per minute" : "Failed requests (5xx) per minute"} live={live} lines={[{ name: "Errors", series: w?.errors, color: 2 }]} />
+        {w?.runs ? (
+          <>
+            <Chart title="CPU time per request" live={live} unit="ms" lines={[{ name: "Typical", series: w.runs.cpuTypical, color: 1 }, { name: "Slowest 1%", series: w.runs.cpuSlow, color: 2 }]} />
+            <Chart title="Calls to other services per minute" live={live} lines={[{ name: "Calls", series: w.runs.subrequests }]} />
+          </>
+        ) : null}
       </div>
       <div class="cards two">
-        <Card title={`How runs ended, last ${range}`}>
-          {w?.outcomes.length ? (
+        {w?.runs ? <Card title={`How runs ended, last ${range}`}>
+          {w.runs.outcomes.length ? (
             <table class="table">
               <thead><tr><th scope="col">Outcome</th><th scope="col" class="num">Runs</th></tr></thead>
-              <tbody>{w.outcomes.map((x) => <tr key={x.status}><th scope="row">{OUTCOME[x.status] ?? x.status}</th><td class="num">{amount(x.requests)}</td></tr>)}</tbody>
+              <tbody>{w.runs.outcomes.map((x) => <tr key={x.status}><th scope="row">{OUTCOME[x.status] ?? x.status}</th><td class="num">{amount(x.requests)}</td></tr>)}</tbody>
             </table>
           ) : <Waiting live={live} empty="It did not run in this time." />}
-        </Card>
+        </Card> : null}
         <Card title="Access and owners">
           <dl class="kv">
             <dt>owners</dt><dd>{file.owners.join(", ")}</dd>

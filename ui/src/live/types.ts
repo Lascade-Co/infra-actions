@@ -127,20 +127,23 @@ export interface HostNow {
   memory: number | null;
 }
 export interface WorkerStats {
-  /** Requests per minute. */
+  /** Per minute, from the monitoring Worker: errors are 5xx answers. With `runs`: every run, and runs that crashed. */
   requests: Series;
   errors: Series;
-  /** ms */
-  cpuTypical: Series;
-  cpuSlow: Series;
-  /** Subrequests per minute. */
-  subrequests: Series;
-  outcomes: Array<{ status: string; requests: number }>;
+  /** Only Cloudflare itself knows these: null when this site has no token to ask it. */
+  runs: {
+    /** ms */
+    cpuTypical: Series;
+    cpuSlow: Series;
+    /** Subrequests per minute. */
+    subrequests: Series;
+    outcomes: Array<{ status: string; requests: number }>;
+  } | null;
 }
 export interface WorkerSummary {
   name: string;
   perMinute: number;
-  /** Failed runs in the last 24 hours. */
+  /** Failed runs, or 5xx answers, in the last 24 hours. */
   errors24: number;
   trend: Array<number | null>;
 }

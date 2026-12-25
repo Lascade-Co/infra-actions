@@ -6,7 +6,7 @@
 //     (monitoring-worker/src/traffic.ts). A minute with no point could not be read.
 //   - infra.http.requests / errors / duration (ms, summed): deltas by http.route, from the droplet's agent.
 //   - logs: masked error lines from the agent. Spans: a sample of slow and failed requests.
-import type { AppStats, Incident, IncidentSummary, LogCounts, LogGroup, LogLine, Logs, Overview, Range, RouteStats, Series, ServiceStats, SlowTrace, Traffic } from "../src/live/types";
+import type { AppStats, Incident, IncidentSummary, LogCounts, LogGroup, LogLine, Logs, Overview, Range, RouteStats, Series, ServiceStats, SlowTrace, Traffic, WorkerStats, WorkerSummary } from "../src/live/types";
 import { RANGES } from "../src/live/types";
 import type { Env, Outside } from "./env";
 import { mean, round, shrink, sum, toSeries, windowFor, type Window } from "./series";
@@ -214,6 +214,31 @@ export class OneUptime {
       rejected: series(rejected),
       hosts: [...hosts].map(([host, n]) => ({ host, perMinute: round(n / minutes) })).sort((a, b) => b.perMinute - a.perMinute),
     };
+  }
+
+  /** The Workers the monitoring Worker watches. It sends their hostnames' traffic under the Worker's name. */
+  async workers(): Promise<WorkerSummary[]> {
+    const { interval, step } = RANGES["24h"];
+    const now = this.out.now();
+    const w = windowFor(RANGES["24h"], now);
+    const [trend, recent, errors] = (await Promise.all([
+      this.sumMetric("site.requests", w, interval, [SERVICE]),
+      this.sumMetric("site.requests", windowFor({ ms: 15 * MINUTE, step: MINUTE }, now), "Total", [SERVICE]),
+      this.sumMetric("site.errors", w, "Total", [SERVICE]),
+    ])) as [Row[], Row[], Row[]];
+    return [...this.site.workers].sort().flatMap((name): WorkerSummary[] => {
+      const own = (rows: Row[]) => rows.filter((r) => attribute(r, SERVICE) === name);
+      const total = (rows: Row[]) => sum(own(rows).map((r) => Number(r.value)));
+      if (!own(trend).length) return [];
+      const points = own(trend).map((r) => [time(r.timestamp), Number(r.value)] as const);
+      return [{ name, perMinute: round(total(recent) / 15), errors24: Math.round(total(errors)), trend: shrink(toSeries(points, w, (v) => sum(v) / (step / MINUTE)).values, 32) }];
+    });
+  }
+
+  async worker(name: string, range: Range): Promise<WorkerStats> {
+    const { requests, errors, hosts } = await this.traffic(name, range);
+    if (!hosts.length) throw new SourceError("The monitoring Worker has sent nothing about this Worker in this time. Its file turns that on.");
+    return { requests, errors, runs: null };
   }
 
   /** null when the droplet's app reports no routes. */
