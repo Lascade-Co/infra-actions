@@ -204,9 +204,10 @@ A new droplet name or site hostname must not already be in use in Cloudflare by 
 | `everyone` | anyone, no login | **no** (error) | yes: no app on `/`, a Bypass app on any other path; must stand alone | **no** (error) |
 | `token:<name>` | a machine with that Access service token (`account.yaml` `cloudflare.service_tokens`) | yes: Service Auth on the droplet's `ssh-` route (it still logs in with its own key); never in the infrastructure app | yes: Service Auth | written `service-token:<name>`: Service Auth on the entry's `route:` |
 | `ip:<address or CIDR>` | callers from that range | **no** (error) | yes: a Bypass for that range | **no** (error: use `allow.ip`) |
+| `ip:<name>` | callers from the ranges listed under that name in `account.yaml` `ip_groups` | **no** (error) | yes: the same Bypass, with every range of the group | **no** (error) |
 | `droplet:<name>` | a **droplet caller**: another droplet file, by its public addresses (decision 39) | **no** (error) | yes: a Bypass for its public IPv4 (/32) and, when it has one, IPv6 (/128) | **no** (error) |
 
-A group can't be named `staff` or `everyone`. The checks fail on an unknown group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone`, `ip:` or `droplet:` in `ssh:`, a `droplet:` that names no droplet file (`unknown-droplet`), and `everyone`, `ip:`, `droplet:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
+A group can't be named `staff` or `everyone`. The checks fail on an unknown group, IP group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone`, `ip:` or `droplet:` in `ssh:`, a `droplet:` that names no droplet file (`unknown-droplet`), and `everyone`, `ip:`, `droplet:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
 
 ### Web access rules
 

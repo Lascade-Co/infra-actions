@@ -94,9 +94,9 @@
       "description": "Lowercase letters, digits and dashes."
     },
     "whoEntry": {
-      "description": "A who-list entry: a group name from account.yaml groups (lowercase letters, digits and dashes, starting with a letter; not staff or everyone), an email address, staff (anyone with a staff login), everyone (no login; web only), token:<name> (a key of cloudflare.service_tokens), ip:<address or CIDR> (web only) or droplet:<name> (another droplet file, by its public addresses; web only).",
+      "description": "A who-list entry: a group name from account.yaml groups (lowercase letters, digits and dashes, starting with a letter; not staff or everyone), an email address, staff (anyone with a staff login), everyone (no login; web only), token:<name> (a key of cloudflare.service_tokens), ip:<address or CIDR> (web only), ip:<name> (a key of account.yaml ip_groups; web only) or droplet:<name> (another droplet file, by its public addresses; web only).",
       "type": "string",
-      "pattern": "^(staff|everyone|token:[a-z0-9][a-z0-9_-]*|ip:[0-9A-Fa-f.:]+(/[0-9]{1,3})?|droplet:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?|[a-z][a-z0-9-]*|[^@\\s:]+@[a-z0-9.-]+\\.[a-z]{2,})$"
+      "pattern": "^(staff|everyone|token:[a-z0-9][a-z0-9_-]*|ip:[0-9A-Fa-f.:]+(/[0-9]{1,3})?|ip:[a-z][a-z0-9-]*|droplet:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?|[a-z][a-z0-9-]*|[^@\\s:]+@[a-z0-9.-]+\\.[a-z]{2,})$"
     },
     "whoList": {
       "type": "array",

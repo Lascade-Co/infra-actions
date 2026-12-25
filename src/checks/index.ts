@@ -48,7 +48,7 @@ const listNames = (names: readonly string[]): string => names.join(", ");
  *    (they can't enroll WARP); everyone, ip: and token: are refused by the loader;
  *  - swarm: at least one manager per cluster; members agree on encrypted_overlay;
  *  - who-lists (ssh: and web.access, decisions 18 and 19): every group is in account.yaml groups,
- *    every token in cloudflare.service_tokens, every email (also in groups) in email_domain; no
+ *    every ip:<name> in ip_groups, every token in cloudflare.service_tokens, every email (also in groups) in email_domain; no
  *    empty list or group (the schema rejects those first; checked again for configs built in
  *    code); everyone stands alone; everyone, ip: and droplet: are web only; a droplet: caller names
  *    a droplet file (decision 39); no group is named staff or everyone;
@@ -226,6 +226,8 @@ function checkWho(config: InfraConfig): Diagnostic[] {
   const tokens = account.cloudflare.service_tokens;
   const knownTokens = Object.keys(tokens).sort();
   const tokenHint = knownTokens.length ? `known: ${listNames(knownTokens)}` : "account.yaml lists none";
+  const ipGroups = Object.keys(account.ip_groups).sort();
+  const ipGroupHint = ipGroups.length ? `known: ${listNames(ipGroups)}` : "account.yaml lists none";
   const names = new Set(config.droplets.map((d) => d.file.name));
   const outside = (email: string) => `${email} is not an @${domain} address: only ${domain} addresses (account.yaml email_domain) may be listed`;
   const external = new Set(account.external_people);
@@ -306,7 +308,9 @@ function checkWho(config: InfraConfig): Diagnostic[] {
         );
       } else if (w.kind === "token" && !(w.name in tokens)) {
         out.push(diag("error", "unknown-service-token", e, p, `service token "${w.name}" is not in account.yaml cloudflare.service_tokens (${tokenHint})`));
-      } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip" || w.kind === "droplet")) {
+      } else if (where === "web" && w.kind === "ip-group" && !Object.hasOwn(account.ip_groups, w.name)) {
+        out.push(diag("error", "unknown-ip-group", e, p, `IP group "${w.name}" is not in account.yaml ip_groups (${ipGroupHint})`));
+      } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip" || w.kind === "ip-group" || w.kind === "droplet")) {
         out.push(
           diag(
             "error",
@@ -315,7 +319,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             p,
             w.kind === "everyone"
               ? "everyone is web only: SSH always needs a login (a group, an email or staff) or a service token"
-              : w.kind === "ip"
+              : w.kind === "ip" || w.kind === "ip-group"
                 ? `${list[i]}: an IP range is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`
                 : `${list[i]}: a droplet caller is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`,
           ),

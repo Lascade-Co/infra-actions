@@ -333,6 +333,27 @@ describe("SSH access (decision 18)", () => {
     expect(ds[0]!.message).toContain("ip:192.0.2.0/24: an IP range is web only");
   });
 
+  describe("ip_groups (named address ranges, web.access only)", () => {
+    const acct = async (groups: string) => `${(await exampleWith({}))[ACCOUNT]!.trimEnd()}\nip_groups:\n${groups}`;
+    const site = (who: string) => `name: app.example.com\nssh: [admins]\nweb: {access: {/: [staff], /hook: ${who}}}\n`;
+    const office = "  office: [192.0.2.0/24, 2001:db8::1]\n";
+
+    it("passes a known name in web.access", async () => {
+      expect(checkConfig(await config({ [ACCOUNT]: await acct(office), "droplets/app.example.com.yaml": site("[staff, ip:office]") }))).toEqual([]);
+    });
+
+    it("rejects an unknown name, with the known ones", async () => {
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct(office), "droplets/app.example.com.yaml": site("[ip:ofice]") }));
+      expect(pick(ds)).toEqual([{ level: "error", code: "unknown-ip-group", file: f("app.example.com"), path: 'web.access["/hook"][0]', droplet: "app.example.com" }]);
+      expect(ds[0]!.message).toContain("known: office");
+    });
+
+    it("rejects one in ssh and owners, as it does an address", async () => {
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct(office), "droplets/app.example.com.yaml": "name: app.example.com\nssh: [admins, ip:office]\nowners: [admins, ip:office]\n" }));
+      expect(ds.map((d) => d.code).sort()).toEqual(["owners-not-person", "ssh-web-only"]);
+    });
+  });
+
   it("rejects droplet: in ssh (a droplet caller is web only)", async () => {
     const ds = checkConfig(await config({ "droplets/app.example.com.yaml": shop("[admins, droplet:shop.example.com]") }));
     expect(pick(ds)).toEqual([{ level: "error", code: "ssh-web-only", file: f("app.example.com"), path: "ssh[1]", droplet: "app.example.com" }]);

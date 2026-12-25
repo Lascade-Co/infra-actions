@@ -51,7 +51,7 @@ describe("schemas", () => {
 
   it("account keys match the TypeScript model", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
-    expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "monitoring", "oneuptime", "ssh_config", "telegram"]);
+    expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "ip_groups", "monitoring", "oneuptime", "ssh_config", "telegram"]);
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
       ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
     );
@@ -160,10 +160,11 @@ describe("schemas", () => {
       ["token:uptime"],
       ["ip:192.0.2.1", "ip:198.51.100.0/24", "ip:2001:db8::/32"],
       ["droplet:worker-1.example.com", "ip:192.0.2.1"],
+      ["staff", "ip:partner-office"],
     ]) {
       expect(validate("droplet", d(who)), JSON.stringify(who)).toEqual([]);
     }
-    for (const who of [[], ["Admins"], ["token:"], ["ip:example.com"], ["staff", "staff"], ["droplet:"], ["droplet:Worker.example.com"], ["droplet:worker"]]) {
+    for (const who of [[], ["Admins"], ["token:"], ["ip:example.com"], ["ip:Partner"], ["ip:"], ["staff", "staff"], ["droplet:"], ["droplet:Worker.example.com"], ["droplet:worker"]]) {
       expect(validate("droplet", d(who)), JSON.stringify(who)).toHaveLength(1);
     }
     // ssh takes the same entries (everyone and ip: are refused later, by src/checks).

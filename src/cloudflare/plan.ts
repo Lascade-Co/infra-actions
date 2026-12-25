@@ -25,7 +25,7 @@ import { pathUnder, type DesiredAccess, type DesiredDroplet, type DesiredState, 
 import type { AccountConfig, EnvName, Who } from "../core/model.js";
 import { flattenName } from "../core/naming.js";
 import { normPath } from "../core/values.js";
-import { dropletCallerAddresses, resolvedWho, unknownTokenProblem } from "../core/who.js";
+import { dropletCallerAddresses, resolvedWho, whoProblem } from "../core/who.js";
 import { couldBeInstaller, installerDecision, provenSshGate, suspectInstaller, type InstallerAuthority, type InstallerBinding } from "./installer-access.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import {
@@ -1505,7 +1505,7 @@ export function planWeb(
     // before a gating app.
     let callerPending = false;
     const resolve = (a: DesiredAccess): ResolvedWho | string => {
-      const unknown = unknownTokenProblem(cfg.serviceTokens, a);
+      const unknown = whoProblem(cfg.account, cfg.serviceTokens, a);
       if (unknown) return unknown;
       const callers = callerAddresses(a);
       // A list left with nobody (its only callers have no address) is still built: accessPolicies

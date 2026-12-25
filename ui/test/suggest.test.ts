@@ -42,6 +42,13 @@ describe("suggestWho", () => {
     expect(s.find((x) => x.value === "shop-team")!.detail).toBe("1 person");
   });
 
+  it("offers each named address range in web only", () => {
+    const named = { ...account, ip_groups: { office: ["192.0.2.0/24", "198.51.100.7/32"] } };
+    const s = suggestWho("web", named, "");
+    expect(s.find((x) => x.value === "ip:office")!.detail).toBe("2 address ranges");
+    for (const ctx of ["ssh", "owners", "tunnel"] as const) expect(suggestWho(ctx, named, "").some((x) => x.value.startsWith("ip:"))).toBe(false);
+  });
+
   it("token suggestions come from service_tokens", () => {
     const tokens = values("web").filter((x) => x.startsWith("token:"));
     expect(tokens).toEqual(Object.keys(account.cloudflare.service_tokens).map((n) => `token:${n}`));

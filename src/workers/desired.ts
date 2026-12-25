@@ -7,7 +7,7 @@ import type { DesiredAccess, DesiredState } from "../core/desired.js";
 import type { InfraConfig } from "../core/model.js";
 import { peopleSetId, zoneOf } from "../core/naming.js";
 import { desiredAccess, parseWhoList, resolvePeople } from "../core/values.js";
-import { dropletCallerAddresses, resolvedWho, unknownTokenProblem } from "../core/who.js";
+import { dropletCallerAddresses, resolvedWho, whoProblem } from "../core/who.js";
 import type { EffectiveNode } from "../monitoring/resolve.js";
 import { workerService } from "../monitoring/worker-contract.js";
 
@@ -83,7 +83,7 @@ export function frozenWorkerNames(head: InfraConfig, base: InfraConfig | undefin
 export function resolveWorkerWho(desired: DesiredState, a: DesiredAccess): { who: ResolvedWho; pending: boolean } | { problem: string } {
   const { account } = desired;
   const tokens = account.cloudflare.service_tokens;
-  const unknown = unknownTokenProblem(tokens, a);
+  const unknown = whoProblem(account, tokens, a);
   if (unknown) return { problem: unknown };
 
   const ips: string[] = [];

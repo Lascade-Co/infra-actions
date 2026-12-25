@@ -56,6 +56,7 @@ export function testAccount(over: Partial<AccountConfig["cloudflare"]> = {}): Ac
     email_domain: "example.com",
     groups: { admins: [...ADMINS] },
     external_people: [],
+    ip_groups: {},
   };
 }
 

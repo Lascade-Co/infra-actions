@@ -41,7 +41,7 @@ import type {
 } from "./model.js";
 import { ENV_NAMES } from "./model.js";
 import { dottedPath, validate, type SchemaKind } from "./schema.js";
-import { normPath, parseCidr, parsePort, parseWho, parseWhoEntry, snapshotBranchProblem, ValueError } from "./values.js";
+import { canonicalCidr, normPath, parseCidr, parsePort, parseWho, parseWhoEntry, snapshotBranchProblem, ValueError } from "./values.js";
 
 export interface LoadResult {
   /** Present only when there are no error diagnostics. */
@@ -489,9 +489,10 @@ export function loadInfraFiles(files: InfraFiles): LoadResult {
 
 // ---------- account ----------
 
-type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "external_people"> & {
+type RawAccount = Omit<AccountConfig, "cloudflare" | "github" | "ssh_config" | "groups" | "external_people" | "ip_groups"> & {
   groups?: Record<string, string[]>;
   external_people?: string[];
+  ip_groups?: Record<string, string[]>;
   cloudflare: Omit<AccountConfig["cloudflare"], "guards" | "protect_worker_previews"> & {
     guards?: Partial<AccountConfig["cloudflare"]["guards"]>;
     protect_worker_previews?: boolean;
@@ -544,6 +545,11 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
         .map(([name, emails]) => [name, emails.map((e) => e.toLowerCase())]),
     ),
     external_people: (raw.external_people ?? []).map((e) => e.toLowerCase()),
+    ip_groups: Object.fromEntries(
+      Object.entries(raw.ip_groups ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, ranges]) => [name, ranges.map((r, i) => value(ctx, ["ip_groups", name, i], () => canonicalCidr(r))).filter((r) => r !== undefined)]),
+    ),
   };
 }
 

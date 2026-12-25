@@ -43,7 +43,10 @@ export function suggestWho(context: WhoContext, account: AccountConfig, typed: s
     if (context === "web") add("everyone", "no login");
     for (const [name, members] of groups) add(name, people(members.length));
     if (context !== "owners") for (const t of tokens) add(`token:${t}`, "service token");
-    if (context === "web") add("ip:", "an address or CIDR");
+    if (context === "web") {
+      for (const [name, ranges] of Object.entries(account.ip_groups ?? {})) add(`ip:${name}`, ranges.length === 1 ? "1 address range" : `${ranges.length} address ranges`);
+      add("ip:", "an address or CIDR");
+    }
     if (context === "web") add("droplet:", "another droplet, by its public address");
     for (const e of emails) add(e);
     if (context === "web") for (const e of account.external_people ?? []) if (!emails.includes(e)) add(e, "outside address");
