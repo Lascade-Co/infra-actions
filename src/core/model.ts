@@ -97,6 +97,8 @@ export interface AccountConfig {
    * order. [] when the file has none. Each is listed on purpose: an outside person is a reviewed change.
    */
   external_people: string[];
+  /** Named outside address ranges web.access may list as ip:<name>: name -> normalised CIDRs, in file order. {} when the file has none. */
+  ip_groups: Record<string, string[]>;
   ssh_config: {
     /** First comment line of the generated file, e.g. "Example Co droplets". Keeps org names out of this repo. */
     title: string;
@@ -134,6 +136,7 @@ export interface Profile extends ProfileFile {
  *  - everyone: no login at all (web only);
  *  - token:    a named Access service token (a key of account.cloudflare.service_tokens);
  *  - ip:       a fixed address range, normalised CIDR (web only);
+ *  - ip-group: named address ranges (a key of account.yaml ip_groups), written ip:<name> (web only);
  *  - droplet:  a droplet caller (decision 39): another droplet file, by its public addresses (web only).
  */
 export type WhoEntry =
@@ -143,6 +146,7 @@ export type WhoEntry =
   | { kind: "everyone" }
   | { kind: "token"; name: string }
   | { kind: "ip"; cidr: string }
+  | { kind: "ip-group"; name: string }
   | { kind: "droplet"; name: string };
 
 /** One web.access rule: a path and who may reach everything under it. */

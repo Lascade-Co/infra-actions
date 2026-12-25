@@ -53,6 +53,7 @@ ssh_config:
 
 # Who-lists (`ssh:` and `web.access` in droplet files) name these groups, single emails, staff,
 # everyone (web only), token:<name> and ip:<cidr> (web only). Every email must be in email_domain.
+# Address ranges used in several files can be named in an ip_groups map and listed as ip:<name>.
 # A group can't be named staff or everyone. SSH login is always as ubuntu.
 email_domain: example.com
 groups:

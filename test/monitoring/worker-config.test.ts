@@ -55,7 +55,7 @@ function infra(): InfraConfig {
         guards: { max_deletes: 0, max_delete_fraction: 0, max_tunnel_deletes: 0, allow_emptying_tunnels: false, max_worker_deletes: 0 }, protect_worker_previews: false },
       digitalocean: { regions: { prod: "nyc1", staging: "nyc1", internal: "nyc1" } },
       github: { infra_repo: "", ssh_config_branch: "", ssh_config_file: "", snapshot_branch: "" },
-      email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ssh_config: { title: "", user: "" },
+      email_domain: "example.com", groups: { owners: ["person@example.com"] }, external_people: [], ip_groups: {}, ssh_config: { title: "", user: "" },
       monitoring: { agent: { version: "1.2.3" } },
       oneuptime: { mode: "apply", url: "https://status.example.com", project_id: "synthetic-project", team_id: "" },
     },

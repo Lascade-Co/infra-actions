@@ -15,7 +15,7 @@ _Avoid_: droplet config, droplet yaml
 A recipe for creating a droplet, not for changing an existing one.
 
 **Who-list**:
-A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`, `droplet:<name>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone`, `ip:` or `droplet:`).
+A list of who may do something (`ssh`, `web.access` values, `owners`, `allow.tunnel[].who`): groups, emails, `staff`, `everyone`, `token:<name>`, `ip:<cidr>`, `ip:<name>` (an `account.yaml` `ip_groups` entry), `droplet:<name>` (`allow.tunnel` writes a token `service-token:<name>` and takes no `everyone`, `ip:` or `droplet:`).
 
 **Droplet caller** (`droplet:<name>`):
 A `web.access` entry that lets another droplet in by its addresses, as `ip:` does for a fixed range. It names a **Droplet file**, never a droplet the tool doesn't manage (use `ip:` for those). Web only.

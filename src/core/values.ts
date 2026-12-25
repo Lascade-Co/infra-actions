@@ -131,7 +131,7 @@ const EMAIL_RE = /^[^@\s]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
 const TOKEN_RE = /^token:([a-z0-9][a-z0-9_-]*)$/;
 
 /**
- * One who-list entry: `staff`, `everyone`, `token:<name>`, `ip:<address or CIDR>`,
+ * One who-list entry: `staff`, `everyone`, `token:<name>`, `ip:<address or CIDR>`, `ip:<name>` (account.yaml ip_groups),
  * `droplet:<droplet file name>` (decision 39), an email address or a group name. Throws ValueError for anything else. References (does the group or
  * token exist, is the email in the domain) are checked in src/checks.
  */
@@ -140,7 +140,11 @@ export function parseWhoEntry(v: string): WhoEntry {
   if (v === "everyone") return { kind: "everyone" };
   const t = TOKEN_RE.exec(v);
   if (t) return { kind: "token", name: t[1]! };
-  if (v.startsWith("ip:")) return { kind: "ip", cidr: parseCidr(v.slice(3)) };
+  if (v.startsWith("ip:")) {
+    // A name has no dot or colon and every address has one, so the two can't be confused.
+    const rest = v.slice("ip:".length);
+    return GROUP_RE.test(rest) ? { kind: "ip-group", name: rest } : { kind: "ip", cidr: parseCidr(rest) };
+  }
   if (v.startsWith("droplet:")) {
     const name = v.slice("droplet:".length);
     if (!DOMAIN_RE.test(name)) throw new ValueError(`"${v}": droplet: takes the name of a droplet file, a lowercase domain`);
@@ -151,7 +155,7 @@ export function parseWhoEntry(v: string): WhoEntry {
     return { kind: "email", email: v.toLowerCase() };
   }
   if (GROUP_RE.test(v)) return { kind: "group", name: v };
-  throw new ValueError(`"${v}" must be a group name, an email, staff, everyone, token:<name>, ip:<address> or droplet:<name>`);
+  throw new ValueError(`"${v}" must be a group name, an email, staff, everyone, token:<name>, ip:<address or ip_groups name> or droplet:<name>`);
 }
 
 /** The entry as written in a file (an ip: entry with its normalised CIDR). */
@@ -165,6 +169,8 @@ export function formatWhoEntry(w: WhoEntry): string {
       return `token:${w.name}`;
     case "ip":
       return `ip:${w.cidr}`;
+    case "ip-group":
+      return `ip:${w.name}`;
     case "droplet":
       return `droplet:${w.name}`;
     default:

@@ -35,19 +35,27 @@ export function dropletCallerAddresses(dd: DesiredDroplet): { ips: string[]; pen
   return { ips: v6 ? [v4, v6] : [v4], pending: false };
 }
 
-/** Why a who-list can't be resolved: it names a service token account.yaml doesn't list. */
-export function unknownTokenProblem(tokens: Readonly<Record<string, string>>, a: DesiredAccess): string | undefined {
-  const unknown = [...new Set(a.who.flatMap((w) => (w.kind === "token" && !(Object.hasOwn(tokens, w.name) && tokens[w.name]) ? [w.name] : [])))];
-  return unknown.length ? `service token ${unknown.join(", ")} is not in account.cloudflare.service_tokens` : undefined;
+/** Why a who-list can't be resolved: it names a service token or an IP group account.yaml doesn't list. */
+export function whoProblem(account: AccountConfig, tokens: Readonly<Record<string, string>>, a: DesiredAccess): string | undefined {
+  const names = (kind: "token" | "ip-group", known: Readonly<Record<string, unknown>>) =>
+    [...new Set(a.who.flatMap((w) => (w.kind === kind && !(Object.hasOwn(known, w.name) && known[w.name]) ? [w.name] : [])))].join(", ");
+  const token = names("token", tokens);
+  const group = names("ip-group", account.ip_groups);
+  const problems = [
+    ...(token ? [`service token ${token} is not in account.cloudflare.service_tokens`] : []),
+    ...(group ? [`IP group ${group} is not in account.ip_groups`] : []),
+  ];
+  return problems.length ? problems.join("; ") : undefined;
 }
 
-/** A who-list resolved, with its droplet callers' addresses. Its tokens must all be known (above). */
+/** A who-list resolved, with its droplet callers' addresses. Its tokens and IP groups must all be known (above). */
 export function resolvedWho(account: AccountConfig, tokens: Readonly<Record<string, string>>, a: DesiredAccess, callerIps: readonly string[]): ResolvedWho {
+  const ranges = a.who.flatMap((w) => (w.kind === "ip" ? [w.cidr] : w.kind === "ip-group" ? account.ip_groups[w.name]! : []));
   return {
     everyone: a.everyone,
     staff: a.who.some((w) => w.kind === "staff"),
     emails: resolvePeople(account, a.who),
-    ips: [...new Set([...a.who.flatMap((w) => (w.kind === "ip" ? [canonicalCidr(w.cidr)] : [])), ...callerIps])].sort(),
+    ips: [...new Set([...ranges.map(canonicalCidr), ...callerIps])].sort(),
     tokenIds: [...new Set(a.who.flatMap((w) => (w.kind === "token" ? [tokens[w.name]!.toLowerCase()] : [])))].sort(),
   };
 }
