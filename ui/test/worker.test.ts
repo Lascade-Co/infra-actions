@@ -91,6 +91,14 @@ describe("the API", () => {
     expect(w.calls).toHaveLength(0);
   });
 
+  it("counts its Cloudflare queries against the account, not the monitoring Worker's token", async () => {
+    const l = login();
+    const w = world(l.certs, () => ({ body: { data: { viewer: { accounts: [{ rows: [] }] } }, errors: null } }));
+    const res = await handleApi(ask("/api/workers", l.token), env({ ANALYTICS_TOKEN: "sekret" }), site, w.out, w.store);
+    expect(await res.json()).toMatchObject({ ok: true });
+    expect(w.calls.map((c) => c.headers.get("x-rate-limit-type"))).toEqual(["account-based"]);
+  });
+
   it("says what is connected, never a credential", async () => {
     const l = login();
     const w = world(l.certs);
@@ -168,7 +176,7 @@ describe("the API", () => {
 
 describe("pull requests", () => {
   const app = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
-  const github = env({ GITHUB_APP_CLIENT_ID: "app", GITHUB_APP_PRIVATE_KEY: app.privateKey.replace(/\n/g, "\\n") });
+  const github = env({ INFRA_APP_CLIENT_ID: "app", INFRA_APP_PRIVATE_KEY: app.privateKey.replace(/\n/g, "\\n") });
   const path = "droplets/shop.example.com.yaml";
   const change = { path, original: "name: é\n", text: "name: shop\n", reason: "more memory, @someone\nfixes #3" };
   const main = (content: string | null, pulls = 201) => (c: Call) => {

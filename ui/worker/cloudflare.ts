@@ -1,5 +1,6 @@
 // Cloudflare's GraphQL analytics: how the account's own Workers run. The API allows 300 queries per five minutes for
-// each token's user; the monitoring Worker uses most of its own, so this site has its own token.
+// each token or user, and the monitoring Worker, whose token this is, uses most of that. So this site asks to be counted
+// against the account's own budget instead, and leaves the monitoring Worker's alone.
 import type { Range, WorkerStats, WorkerSummary } from "../src/live/types";
 import { RANGES } from "../src/live/types";
 import type { Env, Outside } from "./env";
@@ -23,13 +24,13 @@ export class Cloudflare {
     private readonly out: Outside,
   ) {}
   get on(): boolean {
-    return !!(this.env.CLOUDFLARE_ANALYTICS_TOKEN && this.site.accountId);
+    return !!(this.env.ANALYTICS_TOKEN && this.site.accountId);
   }
 
   private async query(fields: string, variables: Record<string, unknown>): Promise<Record<string, Row[]>> {
     const answer = (await ask(NAME, this.out, "https://api.cloudflare.com/client/v4/graphql", {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${this.env.CLOUDFLARE_ANALYTICS_TOKEN}` },
+      headers: { "content-type": "application/json", "x-rate-limit-type": "account-based", authorization: `Bearer ${this.env.ANALYTICS_TOKEN}` },
       body: JSON.stringify({
         query: `query InfraUi($account: string!, $workers: [string!], $from: string!, $to: string!) { viewer { accounts(filter: { accountTag: $account }) { ${fields} } } }`,
         variables: { account: this.site.accountId, ...variables },

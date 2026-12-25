@@ -83,7 +83,7 @@ export class GitHub {
     private readonly out: Outside,
   ) {}
   get on(): boolean {
-    return !!(this.env.GITHUB_APP_CLIENT_ID && this.env.GITHUB_APP_PRIVATE_KEY && this.site.infraRepo);
+    return !!(this.env.INFRA_APP_CLIENT_ID && this.env.INFRA_APP_PRIVATE_KEY && this.site.infraRepo);
   }
 
   private call(token: string, method: string, path: string, body?: unknown): Promise<unknown> {
@@ -98,7 +98,7 @@ export class GitHub {
     if (!this.on) throw new Refused(503, "Creating pull requests is not connected yet. Use Open on GitHub instead.");
     const { path, original, text, reason } = change;
     const repo = `/repos/${this.site.infraRepo}`;
-    const jwt = await appJwt(this.env.GITHUB_APP_CLIENT_ID!, this.env.GITHUB_APP_PRIVATE_KEY!, this.out.now());
+    const jwt = await appJwt(this.env.INFRA_APP_CLIENT_ID!, this.env.INFRA_APP_PRIVATE_KEY!, this.out.now());
     const { id } = (await this.call(jwt, "GET", `${repo}/installation`)) as { id: number };
     // For this repo and these two things only, whatever else the App may do.
     const { token } = (await this.call(jwt, "POST", `/app/installations/${id}/access_tokens`, {

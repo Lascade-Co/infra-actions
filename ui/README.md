@@ -60,16 +60,18 @@ Set `INFRA_REPO` (`owner/infra`), `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_K
 
 The backend reads these from the Worker's own **Settings > Variables and Secrets**, not from the build settings. Add each with the type **Secret**: a deploy removes plain variables that are not in `wrangler.jsonc`. Each source works on its own; without its secret, its panels say that it is not connected yet.
 
-| Secret | What it is | Least access |
-|---|---|---|
-| `ACCESS_AUD` | The Application Audience (AUD) tag of this site's Access application. Without it, every `/api/*` request is refused | Not a credential |
-| `ONEUPTIME_API_KEY` | OneUptime project API key: traffic, logs, traces, incidents | Read telemetry and incidents only |
-| `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | An Access service token that OneUptime's own Access application lets in | That application only |
-| `DIGITALOCEAN_TOKEN` | CPU, memory, disk and network of every droplet | Custom scopes: `monitoring:read` |
-| `CLOUDFLARE_ANALYTICS_TOKEN` | Worker requests, errors and CPU time. Its own token: the query limit is per user, and the monitoring Worker uses most of its own | Account Analytics: Read |
-| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_PRIVATE_KEY` | The App that opens pull requests | Installed on the `infra` repo only: Contents and Pull requests, read and write |
+Only the DigitalOcean token is new. The rest are values that already exist, put here as well: a Worker can't read another Worker's secrets, or its own build settings, while it runs.
 
-The App's key can push to any branch of `infra` that has no protection. The backend only ever creates `ui/...` branches, but protect `main` (require a pull request and an admin's review) so that this does not rest on the backend's code alone. Use an App of its own, not the one `apply.yml` uses.
+| Secret | Where the value comes from | What it needs |
+|---|---|---|
+| `ACCESS_AUD` | The Application Audience (AUD) tag of this site's Access application. Not a credential, but without it every `/api/*` request is refused | |
+| `INFRA_APP_CLIENT_ID`, `INFRA_APP_PRIVATE_KEY` | The same infra GitHub App as in the build settings | Contents and Pull requests, read and write, which it has |
+| `ANALYTICS_TOKEN` | The monitoring Worker's token of the same name. This site's queries ask for Cloudflare's per-account budget, so they don't use up the monitoring Worker's | Account Analytics: Read |
+| `ONEUPTIME_API_KEY` | `MONITORING_PAGING_API_KEY`, the monitoring Worker's OneUptime key | Add read access to telemetry (metrics, logs, traces) and incidents. The value stays the same |
+| `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | `MONITORING_PAGING_ACCESS_ID` and `MONITORING_PAGING_ACCESS_SECRET` | |
+| `DIGITALOCEAN_TOKEN` | A new token: DigitalOcean can't add scopes to an existing one, and `DO_TOKEN` can create droplets, which this site never needs | `monitoring:read`, and the read scopes DigitalOcean adds with it |
+
+The backend asks GitHub for a token limited to the `infra` repo, contents and pull requests, and only ever creates `ui/...` branches. The App's key itself can do more, so where the plan allows it, protect `main` of `infra`.
 
 Every `/api/*` request has its Access login checked by the backend itself (signature, audience, expiry), and what it asks for has to be a droplet or Worker that this build knows. Pull requests name the person who asked for them. Answers from the sources are kept for a short time, so many open pages cost no more than one.
 

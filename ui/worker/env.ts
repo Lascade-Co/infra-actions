@@ -9,9 +9,9 @@ export interface Env {
   ONEUP_ACCESS_CLIENT_ID?: string;
   ONEUP_ACCESS_CLIENT_SECRET?: string;
   DIGITALOCEAN_TOKEN?: string;
-  CLOUDFLARE_ANALYTICS_TOKEN?: string;
-  GITHUB_APP_CLIENT_ID?: string;
-  GITHUB_APP_PRIVATE_KEY?: string;
+  ANALYTICS_TOKEN?: string;
+  INFRA_APP_CLIENT_ID?: string;
+  INFRA_APP_PRIVATE_KEY?: string;
 }
 
 /** The parts of the outside world the code uses, so that tests can stand in for them. */
