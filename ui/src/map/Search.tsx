@@ -1,4 +1,4 @@
-// The map's search box: matches names, descriptions and site hostnames; arrow keys and Enter pick,
+// The map's search box: matches names, descriptions, site hostnames and tunnel connectors ("tunnel", "tunnel nyc1"); arrow keys and Enter pick,
 // Esc clears. MapView focuses it on "/".
 
 import type { RefObject } from "preact";
@@ -13,7 +13,7 @@ export function Search({ nodes, inputRef, onPick }: { nodes: MapNode[]; inputRef
   const hits = useMemo(() => {
     if (!s) return [];
     const match = (n: MapNode): boolean =>
-      n.name.toLowerCase().includes(s) || (n.file?.description ?? "").toLowerCase().includes(s) || (n.file?.web?.hostnames ?? []).some((h) => h.toLowerCase().includes(s));
+      n.name.toLowerCase().includes(s) || (n.file?.description ?? "").toLowerCase().includes(s) || (n.file?.web?.hostnames ?? []).some((h) => h.toLowerCase().includes(s)) || (!!n.file?.tunnel && `tunnel ${n.file.tunnel}`.includes(s));
     const rank = (n: MapNode): number => (n.name.startsWith(s) ? 0 : 1);
     return nodes
       .filter(match)
@@ -31,7 +31,7 @@ export function Search({ nodes, inputRef, onPick }: { nodes: MapNode[]; inputRef
     reset();
     onPick(n.name);
   };
-  const note = (n: MapNode): string => (n.file ? `${n.file.env ?? "no env"}${n.file.swarm ? " · swarm" : ""}` : "no file");
+  const note = (n: MapNode): string => (n.file ? `${n.file.env}${n.file.swarm ? " · swarm" : ""}${n.file.tunnel ? ` · tunnel ${n.file.tunnel}` : ""}` : "no file");
   return (
     <div class="search">
       <svg viewBox="0 0 16 16" stroke-width="1.8" aria-hidden="true">

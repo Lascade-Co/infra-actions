@@ -1,6 +1,6 @@
 // Where everything sits on the map (Zones layout), in world units. Pure: no DOM.
-// Ported from the approved prototype's flow packing: per zone, swarm clusters first, then loose
-// droplets grouped by env; zones side by side (landscape) or stacked (portrait).
+// Ported from the approved prototype's flow packing: per zone, swarm clusters first, then tunnel
+// connectors, then the other loose droplets grouped by env; zones side by side (landscape) or stacked (portrait).
 
 import { ENV_NAMES, type AccountConfig, type EnvName } from "../../../src/core/model.js";
 import { inboundByPort, type Edge, type MapModel, type MapNode, type WebEdge } from "../model/graph";
@@ -13,7 +13,7 @@ const GAP = 14;
 const HEAD = 58;
 const ENV_GAP = 22;
 
-export type ZoneKind = "region" | "nofile" | "noenv";
+export type ZoneKind = "region" | "nofile";
 export interface Zone {
   key: string;
   title: string;
@@ -43,12 +43,11 @@ export interface Layout {
   clusters: ClusterBox[];
 }
 
-/** What a card shows: short name, outside-IP count, and whether the "env not set" dot is drawn. */
+/** What a card shows: short name and outside-IP count. */
 export interface Card {
   label: string;
   /** e.g. "ip·2", or "" */
   extra: string;
-  envNotSet: boolean;
   w: number;
 }
 
@@ -56,9 +55,8 @@ export function card(n: MapNode, account: AccountConfig): Card {
   const label = shortName(n.name, account);
   const ips = n.file?.allow.ip.length ?? 0;
   const extra = ips ? `ip·${ips}` : "";
-  const envNotSet = !!n.file && !n.file.env;
-  const w = Math.round(30 + label.length * CHAR_W + (extra ? (extra.length + 1) * 6.1 + 4 : 0) + (envNotSet ? 10 : 0));
-  return { label, extra, envNotSet, w };
+  const w = Math.round(30 + label.length * CHAR_W + (extra ? (extra.length + 1) * 6.1 + 4 : 0));
+  return { label, extra, w };
 }
 /** x of the outside-IP count, from the card's left edge. */
 export const extraX = (c: Card): number => 23 + c.label.length * CHAR_W + 4;
@@ -66,8 +64,7 @@ export const extraX = (c: Card): number => 23 + c.label.length * CHAR_W + 4;
 const plural = (n: number, one: string): string => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 function zoneKey(n: MapNode): string {
-  if (!n.managed) return "nofile";
-  return n.region ?? "noenv";
+  return n.managed ? n.region : "nofile";
 }
 
 export function layoutZones(m: MapModel, account: AccountConfig, portrait: boolean): Layout {
@@ -82,11 +79,11 @@ export function layoutZones(m: MapModel, account: AccountConfig, portrait: boole
     members.get(k)!.push(n);
   }
   const mapped = [...new Set(envRegions.map(([, r]) => r))];
-  const regions = [...members.keys()].filter((k) => k !== "nofile" && k !== "noenv");
+  const regions = [...members.keys()].filter((k) => k !== "nofile");
   const order = [
     ...mapped.filter((r) => members.has(r)),
     ...regions.filter((r) => !mapped.includes(r)).sort(),
-    ...["noenv", "nofile"].filter((k) => members.has(k)),
+    ...["nofile"].filter((k) => members.has(k)),
   ];
 
   const pos = new Map<string, Pos>();
@@ -106,7 +103,8 @@ export function layoutZones(m: MapModel, account: AccountConfig, portrait: boole
       here.forEach((n) => seen.add(n));
       items.push({ cluster, names: here, w: Math.max(...here.map((n) => cards.get(n)!.w)) + 24, h: 30 + here.length * (NODE_H + 8) + 4 });
     }
-    const envRank = (n: MapNode): number => (n.file?.env ? ENV_NAMES.indexOf(n.file.env) : ENV_NAMES.length);
+    // Tunnel connectors come before every env, in a row of their own.
+    const envRank = (n: MapNode): number => (!n.file ? ENV_NAMES.length : n.file.tunnel ? -1 : ENV_NAMES.indexOf(n.file.env));
     const loose = inZone
       .filter((n) => !seen.has(n.name))
       .sort((a, b) => envRank(a) - envRank(b) || (b.file?.web ? 1 : 0) - (a.file?.web ? 1 : 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -156,7 +154,6 @@ export function layoutZones(m: MapModel, account: AccountConfig, portrait: boole
 function zoneText(key: string, count: number, envRegions: Array<[EnvName, string]>): Pick<Zone, "title" | "subtitle" | "kind"> {
   const n = plural(count, "droplet");
   if (key === "nofile") return { kind: "nofile", title: "No file", subtitle: `${n} · in DigitalOcean with no droplet file; Adopt one to manage it` };
-  if (key === "noenv") return { kind: "noenv", title: "env not set", subtitle: `${n} · region unknown from the files; set env to place these` };
   const envs = envRegions.filter(([, r]) => r === key).map(([e]) => e);
   const title = key.toUpperCase() + (envs.length ? ` · ${envs.join(" + ")}` : "");
   const subtitle = envs.length ? `${n} · new droplets with env: ${envs.join(" or ")} go here` : `${n} · no env maps to this region`;

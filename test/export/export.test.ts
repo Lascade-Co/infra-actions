@@ -56,13 +56,13 @@ const BASE = {
 const DROPLETS = [
   observedDroplet("shop.example.com", { id: 1, privateIpv4: "10.0.0.11", tags: ["env-prod", "ci-deploy", "web-public", "production"] }),
   observedDroplet("tools.example.net", { id: 2, region: "blr1", privateIpv4: "10.0.0.12", tags: ["env-internal", "web-staff"] }),
-  observedDroplet("db.example.com", { id: 3, privateIpv4: "10.0.0.13", tags: ["production"] }),
+  observedDroplet("db.example.com", { id: 3, privateIpv4: "10.0.0.13", tags: ["env-prod", "production"] }),
   observedDroplet("worker.example.com", { id: 4, privateIpv4: "10.0.0.14", tags: ["env-prod"] }),
   observedDroplet("legacy.example.com", { id: 5, privateIpv4: "10.0.0.15", tags: ["env-prod", "ci-deploy"] }),
   observedDroplet("quiet.example.com", { id: 6, privateIpv4: "10.0.0.16", tags: [] }),
   observedDroplet("far.example.com", { id: 7, region: "sgp1", privateIpv4: "10.0.0.17", tags: ["env-prod"] }),
   observedDroplet("build-box", { id: 8, tags: ["dev"] }),
-  observedDroplet("both.example.com", { id: 9, privateIpv4: "10.0.0.19", tags: ["web-staff", "web-public"] }),
+  observedDroplet("both.example.com", { id: 9, privateIpv4: "10.0.0.19", tags: ["env-prod", "web-staff", "web-public"] }),
 ];
 
 const DRAFTS = {
@@ -164,8 +164,7 @@ describe("buildExport", () => {
     // no web tag: no web, even with a web-config.json entry; ci-deploy without a site: the token only
     expect(doc(files, "droplets/legacy.example.com.yaml")).toEqual({ name: "legacy.example.com", env: "prod", ssh: ["admins", "token:ci-prod"] });
     for (const f of Object.keys(files)) expect(doc(files, f)).not.toHaveProperty("deploy");
-    expect(doc(files, "droplets/db.example.com.yaml")).toMatchObject({ name: "db.example.com", frozen: true, ssh: ["admins"] });
-    expect(doc(files, "droplets/db.example.com.yaml")).not.toHaveProperty("env");
+    expect(doc(files, "droplets/db.example.com.yaml")).toMatchObject({ name: "db.example.com", env: "prod", frozen: true, ssh: ["admins"] });
     expect(doc(files, "droplets/both.example.com.yaml")).not.toHaveProperty("web");
     expect(files["droplets/db.example.com.yaml"]).toMatch(/^# yaml-language-server: \$schema=/);
   });
@@ -180,11 +179,12 @@ describe("buildExport", () => {
     expect(notes.warnings).toContain("tools.example.net: protected_paths on a web-staff site (the Worker ignores them too): not written");
   });
 
-  it("includes untagged droplets when asked, with ssh: [admins] only", () => {
+  it("includes untagged droplets when asked, with ssh: [admins] only, and says their env is missing", () => {
     const { files, notes } = buildExport(input({ includeUntagged: true }));
     expect(notes.written).toContain("quiet.example.com");
     expect(notes.leftOut).toEqual([]);
     expect(doc(files, "droplets/quiet.example.com.yaml")).toEqual({ name: "quiet.example.com", ssh: ["admins"] });
+    expect(notes.warnings).toContain("quiet.example.com: no environment tag; env left out: add it by hand, the file does not load without it");
   });
 
   it("adds drafts under a DRAFT comment and drops the entries the checks reject", () => {
@@ -288,9 +288,11 @@ describe("buildExport: the droplet file format (web.access, ssh tokens)", () => 
   });
 
   it("ci-deploy without one env tag: no token, with a note", () => {
-    const { spec, notes } = one(["ci-deploy"]);
-    expect(spec).toEqual({ name: APP, ssh: ["admins"] });
-    expect(notes.warnings).toEqual([expect.stringMatching(/^app\.example\.com: tagged ci-deploy without one environment tag/)]);
+    const { files, notes } = buildExport(
+      input({ droplets: [observedDroplet(APP, { id: 20, privateIpv4: "10.0.0.20", tags: ["ci-deploy"] })], webConfig: { sites: {} }, base: BASE_TOKENS, drafts: undefined, frozen: [] }),
+    );
+    expect(doc(files, `droplets/${APP}.yaml`)).toEqual({ name: APP, ssh: ["admins"] });
+    expect(notes.warnings).toEqual([expect.stringContaining("no environment tag"), expect.stringMatching(/^app\.example\.com: tagged ci-deploy without one environment tag/)]);
   });
 
   // A base domain other than SSH_ADMIN_EMAILS' (example.com) shows the domain really comes from the base.

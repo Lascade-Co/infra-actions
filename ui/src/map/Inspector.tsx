@@ -8,10 +8,12 @@ import type { UiData } from "../data";
 import { MonitoringDetails } from "../Monitoring";
 import type { MonitoringView } from "../model/monitoring";
 import {
+  connectorsFor,
   inboundByPort,
   nothingReachesIt,
   outbound,
   portVerdict,
+  servedBy,
   webInbound,
   webOutbound,
   type Caller,
@@ -59,7 +61,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
   const files = m.nodes.filter((n) => n.file);
   const nothing = files.filter((n) => nothingReachesIt(m, n.name));
   const monitored = files.filter((n) => n.file!.monitoring !== undefined);
-  const noEnv = files.filter((n) => !n.file!.env);
+  const tunnels = files.filter((n) => n.file!.tunnel);
   const noFile = m.nodes.filter((n) => !n.file);
   const webCount = m.webEdges.filter((e) => e.from !== e.to).length;
   const list = (nodes: MapNode[], note: (n: MapNode) => string) => (
@@ -72,7 +74,7 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
       ))}
     </div>
   );
-  const envNote = (n: MapNode) => n.file?.env ?? "no env";
+  const envNote = (n: MapNode) => n.file!.env;
   return (
     <>
       <header>
@@ -119,10 +121,12 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
             </b>
             <span>opted in to monitoring</span>
           </div>
-          <div class="stat w">
-            <b>{noEnv.length}</b>
-            <span>env not set</span>
-          </div>
+          {tunnels.length > 0 && (
+            <div class="stat">
+              <b>{tunnels.length}</b>
+              <span>tunnel connector{tunnels.length === 1 ? "" : "s"}</span>
+            </div>
+          )}
           {data.snapshot && (
             <div class="stat w">
               <b>{noFile.length}</b>
@@ -137,12 +141,12 @@ function Overview({ m, account, data, onGo }: InspectorProps) {
           <p class="desc">{NOTE}</p>
           {list(nothing, envNote)}
         </div>
-        {noEnv.length > 0 && (
+        {tunnels.length > 0 && (
           <div class="sec">
             <h3>
-              env not set <em>{noEnv.length}</em>
+              Tunnel connectors <em>{tunnels.length}</em>
             </h3>
-            {list(noEnv, () => "no env")}
+            {list(tunnels, (n) => n.file!.tunnel!.toUpperCase())}
           </div>
         )}
         <div class="callout info">
@@ -172,14 +176,14 @@ function Who({ list, account }: { list: string[]; account: AccountConfig }) {
 function Droplet(p: InspectorProps & { node: MapNode }) {
   const { node } = p;
   const file = node.file;
-  const region = node.region?.toUpperCase();
+  const region = node.region.toUpperCase();
   const tags: Array<[string, string]> = [];
   if (!file) tags.push(["w", "no file"]);
-  else if (file.env) tags.push(["a", `${file.env}${region ? ` · ${region}` : ""}`]);
-  else tags.push(["w", `env not set${region ? (node.snap ? ` · in ${region}` : ` · shown in ${region} via swarm`) : ""}`]);
-  if (!file && region) tags.push(["", region]);
+  else tags.push(["a", `${file.env} · ${region}`]);
+  if (!file) tags.push(["", region]);
+  if (file?.tunnel) tags.push(["tn", `tunnel connector · ${file.tunnel.toUpperCase()}`]);
   if (file?.swarm) tags.push(["sw", `swarm ${file.swarm.cluster} · ${file.swarm.role}`]);
-  if (file) tags.push(["", file.web ? (desiredWeb(file)!.rootOpen ? "public site" : "staff site") : "no site"]);
+  if (file && (file.web || !file.tunnel)) tags.push(["", file.web ? (desiredWeb(file)!.rootOpen ? "public site" : "staff site") : "no site"]);
   if (file?.profile) tags.push(["", `profile ${file.profile}`]);
   if (file?.frozen) tags.push(["w", "frozen"]);
 
@@ -323,6 +327,33 @@ function WebCallers({ m, node, account, onGo }: InspectorProps & { node: MapNode
   );
 }
 
+/** What a droplet with `tunnel: <region>` does: the way in from Cloudflare for every droplet of that region. */
+function Connector({ m, node, account, region, onGo }: InspectorProps & { node: MapNode; region: string }) {
+  const served = servedBy(m, node.name);
+  const sites = served.filter((n) => n.file!.web).length;
+  const others = connectorsFor(m, region).filter((n) => n !== node.name);
+  return (
+    <div class="sec">
+      <h3>Tunnel connector</h3>
+      <p class="desc">
+        Runs the Cloudflare tunnel for {region.toUpperCase()}. Sites, SSH and tunnel routes of the {served.length} other droplet
+        {served.length === 1 ? "" : "s"} there ({sites} with a site) come in through it.{" "}
+        {others.length ? "These connectors share the work:" : "It is the only connector for this region."}
+      </p>
+      {others.length > 0 && (
+        <div class="list">
+          {others.map((n) => (
+            <button key={n} onClick={() => onGo(n)}>
+              {shortName(n, account)}
+              <span>{region.toUpperCase()}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
   const { m, node, file, account, port, onGo, onPort } = p;
   const onMap = (n: string) => m.nodes.some((x) => x.name === n);
@@ -351,6 +382,23 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
           c.name
         )}
         {c.kind === "swarm" ? <small>{(c.peers ?? []).map((n) => shortName(n, account)).join(", ")}</small> : c.note && <small>{c.note}</small>}
+        {c.via && (
+          <small>
+            via{" "}
+            {c.via.map((n, j) => (
+              <Fragment key={n}>
+                {j > 0 && ", "}
+                {n === node.name ? (
+                  "this connector"
+                ) : (
+                  <button class="go" onClick={() => onGo(n)}>
+                    {shortName(n, account)}
+                  </button>
+                )}
+              </Fragment>
+            ))}
+          </small>
+        )}
       </span>
     </li>
   );
@@ -371,6 +419,7 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
           <b>Nothing reaches it.</b> No site, not in a swarm, no inbound rule, and no other droplet or site lists it as a caller. Only SSH reaches it. {NOTE}
         </div>
       )}
+      {file.tunnel && <Connector {...p} region={file.tunnel} />}
       <div class="sec">
         <h3>
           Inbound by port <em>tap a port to see callers</em>
@@ -424,7 +473,8 @@ function FileDetails(p: InspectorProps & { node: MapNode; file: DropletFile }) {
           </dl>
         ) : (
           <p class="desc">
-            No <span class="mono">web:</span>. Not reachable through the tunnel.
+            No <span class="mono">web:</span>.{" "}
+            {file.tunnel ? "A connector carries traffic to other droplets' sites; it has none of its own." : "Not reachable through the tunnel."}
           </p>
         )}
       </div>

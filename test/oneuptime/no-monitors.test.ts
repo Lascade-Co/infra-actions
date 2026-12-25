@@ -11,7 +11,7 @@ import { exampleWith, observedDroplet } from "../helpers.js";
 import { desiredService, fakeOneUptimeAll } from "./fake-all.js";
 import { SECRETS_ENV } from "./fake-oneuptime.js";
 
-const SITE = "name: plain.example.com\nssh: [admins]\nowners: [admins]\nweb:\n  hostnames: [plain.example.net]\n  access:\n    /: [everyone]\n";
+const SITE = "name: plain.example.com\nenv: prod\nssh: [admins]\nowners: [admins]\nweb:\n  hostnames: [plain.example.net]\n  access:\n    /: [everyone]\n";
 
 /** The examples plus an ordinary website, none of them opted in to `monitoring:` (so without the monitored Worker). */
 async function notOptedIn(): Promise<DesiredState> {

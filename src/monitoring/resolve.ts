@@ -253,7 +253,7 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
   const links: DropletEntry[] = [];
 
   function resolve({ file: spec, source }: DropletEntry) {
-    const { name, ssh, monitoring } = spec;
+    const { name, env, ssh, monitoring } = spec;
     if (monitoring === undefined) return;
     let invalid = false;
     const report: Report = (code, path, message, level = "error") => {
@@ -262,7 +262,7 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     };
     // Reuse the loader's schema for in-memory callers as well. Other file fields
     // (e.g. web.access) are already normalized and no longer in their YAML shape.
-    for (const issue of validate("droplet", { name, ssh, monitoring })) report("monitoring-input", issue.path, issue.message);
+    for (const issue of validate("droplet", { name, env, ssh, monitoring })) report("monitoring-input", issue.path, issue.message);
     // Explicit monitoring.service already uses the v1 domain schema. Legacy
     // droplet names (also the implicit service) and web targets do not.
     if (!monitoringDomain.test(name)) report("monitoring-domain", "name", "Monitoring requires a canonical node domain with a final label starting with a letter");

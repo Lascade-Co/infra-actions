@@ -76,7 +76,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
   const pos = useMemo(() => new Map([...layout.pos].map(([k, p]) => [k, { ...p }])), [layout]);
   const cards = useMemo(() => new Map(m.nodes.map((n) => [n.name, card(n, account)])), [m, account]);
   const nothing = useMemo(() => m.nodes.filter((n) => nothingReachesIt(m, n.name)).map((n) => n.name), [m]);
-  const noEnv = useMemo(() => m.nodes.filter((n) => n.file && !n.file.env).map((n) => n.name), [m]);
+  const tunnels = useMemo(() => m.nodes.filter((n) => n.file?.tunnel).map((n) => n.name), [m]);
   const shown = useMemo(() => (sel ? lit(m, sel, port) : null), [m, sel, port]);
   const edges = m.edges.filter((e) => e.from !== e.to && pos.has(e.from) && pos.has(e.to));
   const webEdges = m.webEdges.filter((e) => e.from !== e.to && pos.has(e.from) && pos.has(e.to));
@@ -318,17 +318,18 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
           >
             <b>{nothing.length}</b> Nothing reaches it
           </button>
-          <button
-            class="chip warn"
-            onClick={() => {
-              clear();
-              showPanel();
-              if (noEnv.length) fitTo(boundsOf(layout, pos, noEnv), 1.4);
-              else fitAll();
-            }}
-          >
-            <b>{noEnv.length}</b> env not set
-          </button>
+          {tunnels.length > 0 && (
+            <button
+              class="chip tunnel"
+              onClick={() => {
+                clear();
+                showPanel();
+                fitTo(boundsOf(layout, pos, tunnels), 1.4);
+              }}
+            >
+              <b>{tunnels.length}</b> tunnel connector{tunnels.length === 1 ? "" : "s"}
+            </button>
+          )}
         </div>
       </div>
       <div class="stage" ref={stageRef}>
@@ -415,6 +416,7 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
                     nothing.includes(n.name) && "nothing",
                     !n.file && "nofile",
                     n.file?.swarm?.role === "manager" && "mgr",
+                    n.file?.tunnel && "tunnel",
                     shown?.nodes.has(n.name) && "hl",
                     shown?.out.has(n.name) && "out",
                     sel === n.name && "sel",
@@ -453,8 +455,8 @@ function MapScreen({ config, m, focus, onEdit, onAdopt, onSelect }: MapViewProps
             Nothing reaches it
           </span>
           <span>
-            <i class="le" />
-            env not set
+            <i class="lt" />
+            tunnel connector
           </span>
           <span>→ allowed to call</span>
           <span>⇢ calls the site via Cloudflare</span>
@@ -496,7 +498,13 @@ function Card({ n, c, p, cls }: { n: MapNode; c: ReturnType<typeof card>; p?: { 
   return (
     <g class={["node", ...cls].filter(Boolean).join(" ")} data-name={n.name} transform={`translate(${p.x - p.w / 2},${p.y - mid})`}>
       <rect class="b" width={p.w} height={NODE_H} rx="7" />
-      {web ? <circle class={web.rootOpen ? "dot-pub" : "dot-staff"} cx="13" cy={mid} r="4" /> : <circle class="dot-none" cx="13" cy={mid} r="2.2" />}
+      {n.file?.tunnel ? (
+        <path class="dot-tunnel" d={`M13 ${mid - 5}l5 5l-5 5l-5 -5z`} />
+      ) : web ? (
+        <circle class={web.rootOpen ? "dot-pub" : "dot-staff"} cx="13" cy={mid} r="4" />
+      ) : (
+        <circle class="dot-none" cx="13" cy={mid} r="2.2" />
+      )}
       <text class="l" x="23" y={mid + 4}>
         {c.label}
       </text>
@@ -505,8 +513,7 @@ function Card({ n, c, p, cls }: { n: MapNode; c: ReturnType<typeof card>; p?: { 
           {c.extra}
         </text>
       )}
-      {c.envNotSet && <circle class="envq" cx={p.w - 7} cy="7" r="2.6" />}
-      <title>{n.name}</title>
+      <title>{n.file?.tunnel ? `${n.name} (tunnel connector for ${n.file.tunnel.toUpperCase()})` : n.name}</title>
     </g>
   );
 }

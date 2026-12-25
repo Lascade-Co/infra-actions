@@ -1226,8 +1226,10 @@ describe("deployment recovery", () => {
     if (!environment) config.droplets = config.droplets.filter((d) => d.file.name !== worker);
     const initial = build(desiredOf(config), 1);
     fake.seed(initial);
-    for (const d of config.droplets) if (d.file.swarm) d.file.env = environment;
+    for (const d of config.droplets) if (d.file.swarm && environment) d.file.env = environment;
     const proposal = build(desiredOf(config), 2);
+    // No file can leave env out, but a configuration published before env was required can.
+    if (!environment) delete proposal.services[1]!.environment;
     expect(proposal.services[1]!.nodes).toEqual(initial.services[1]!.nodes); // no local hash change
     expect(proposal.services[1]!.environment).toBe(environment);
     const result = await deploy(proposal);

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { loadInfraFiles, type InfraFiles } from "../../src/core/loader.js";
 import type { InfraConfig } from "../../src/core/model.js";
 import type { Snapshot } from "../../src/snapshot/index.js";
-import { buildMap, dropletCallers, inboundByPort, nothingReachesIt, outbound, portVerdict, webInbound, webOutbound } from "../src/model/graph";
+import { buildMap, connectorsFor, dropletCallers, inboundByPort, nothingReachesIt, outbound, portVerdict, servedBy, webInbound, webOutbound } from "../src/model/graph";
 
 const EXAMPLES = fileURLToPath(new URL("../../examples/infra", import.meta.url));
 const base: InfraFiles = {};
@@ -64,7 +64,7 @@ describe("buildMap", () => {
   });
 
   it("nothing reaches a droplet with only ssh", () => {
-    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nssh: [admins]\n" });
+    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nenv: prod\nssh: [admins]\n" });
     expect(nothingReachesIt(buildMap(c, null), "lonely.example.com")).toBe(true);
   });
 
@@ -75,7 +75,7 @@ describe("buildMap", () => {
     expect(outbound(m, "worker.example.com").map((e) => e.to)).toContain("shop.example.com");
     // a droplet that only calls another is not "nothing reaches it" either
     const c = load({
-      "droplets/caller.example.com.yaml": "name: caller.example.com\nssh: [admins]\n",
+      "droplets/caller.example.com.yaml": "name: caller.example.com\nenv: prod\nssh: [admins]\n",
       [SHOP]: base[SHOP]!.replace("from: worker.example.com", "from: caller.example.com"),
     });
     expect(nothingReachesIt(buildMap(c, null), "caller.example.com")).toBe(false);
@@ -106,10 +106,48 @@ describe("buildMap", () => {
     expect(nothingReachesIt(m, "stray.example.com")).toBe(false);
   });
 
-  it("region comes from env, or from a swarm member with an env", () => {
-    const c = load({ "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nssh: [admins]\nswarm:\n  cluster: jobs\n  role: worker\n" });
+  it("region comes from env without a snapshot", () => {
+    const c = load({ "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nenv: prod\nssh: [admins]\nswarm:\n  cluster: jobs\n  role: worker\n" });
     const m = buildMap(c, null);
     expect(m.nodes.find((n) => n.name === "worker-2.example.com")!.region).toBe(c.account.digitalocean.regions.prod);
+  });
+});
+
+describe("tunnel connectors", () => {
+  const files = {
+    "droplets/tunnel-1.example.com.yaml": "name: tunnel-1.example.com\nenv: prod\nssh: [admins]\ntunnel: nyc1\n",
+    "droplets/tunnel-2.example.com.yaml": "name: tunnel-2.example.com\nenv: prod\nssh: [admins]\ntunnel: nyc1\n",
+  };
+  const BOTH = ["tunnel-1.example.com", "tunnel-2.example.com"];
+
+  it("are the droplets whose file names the region, and are never Nothing reaches it", () => {
+    const m = buildMap(load(files), null);
+    expect(connectorsFor(m, "nyc1")).toEqual(BOTH);
+    expect(connectorsFor(m, "blr1")).toEqual([]);
+    for (const n of BOTH) expect(nothingReachesIt(m, n)).toBe(false);
+  });
+
+  it("serve the other droplets with a file in their region, by real region when there is a snapshot", () => {
+    const names = (m: ReturnType<typeof buildMap>) => servedBy(m, BOTH[0]!).map((n) => n.name);
+    const m = buildMap(load(files), null);
+    expect(names(m)).toContain("shop.example.com");
+    expect(names(m)).toContain(BOTH[1]);
+    expect(names(m)).not.toContain(BOTH[0]);
+    expect(names(m)).not.toContain("tools.example.net"); // internal: blr1
+    expect(servedBy(m, "shop.example.com")).toEqual([]);
+    const moved = { id: 1, name: "tools.example.net", region: "nyc1", private_ipv4: null, public_ipv4: null, size: null, tags: [], managed: true };
+    const stray = { ...moved, id: 2, name: "stray.example.com", managed: false };
+    const real = names(buildMap(load(files), { version: 1, taken_at: "2026-11-30T08:00:00Z", infra_commit: null, droplets: [moved, stray] }));
+    expect(real).toContain("tools.example.net");
+    expect(real).not.toContain("stray.example.com");
+  });
+
+  it("are what a droplet's site and SSH come in through; nothing is claimed when no file declares one", () => {
+    const via = (m: ReturnType<typeof buildMap>, name: string) => inboundByPort(m, name).flatMap(([, c]) => c.filter((x) => x.via).map((x) => [x.kind, x.via]));
+    const m = buildMap(load(files), null);
+    expect(via(m, "shop.example.com")).toEqual(expect.arrayContaining([["ssh", BOTH], ["site", BOTH]]));
+    expect(via(m, "tools.example.net")).toEqual([]);
+    expect(via(buildMap(load(), null), "shop.example.com")).toEqual([]);
   });
 });
 
@@ -203,7 +241,7 @@ describe("portVerdict", () => {
 
 describe("droplet callers (web edges)", () => {
   const CALLER = "droplets/caller.example.com.yaml";
-  const caller = "name: caller.example.com\nssh: [admins]\n";
+  const caller = "name: caller.example.com\nenv: prod\nssh: [admins]\n";
   // The examples' shop without its own droplet caller (/api/jobs), so these fixtures stand alone.
   const shop = base[SHOP]!.replace(/^ {4}\/api\/jobs:.*\n/m, "");
   // shop names caller.example.com on two paths and a droplet with no file.

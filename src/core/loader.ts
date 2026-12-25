@@ -559,7 +559,7 @@ interface RawDroplet {
   name: string;
   description?: string;
   profile?: string;
-  env?: EnvName;
+  env: EnvName;
   frozen?: boolean;
   ssh: string[];
   owners?: string[];
@@ -689,7 +689,7 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
     name: raw.name,
     ...(raw.description !== undefined ? { description: raw.description } : {}),
     ...(raw.profile !== undefined ? { profile: raw.profile } : {}),
-    ...(raw.env !== undefined ? { env: raw.env } : {}),
+    env: raw.env,
     frozen: raw.frozen ?? false,
     ssh: [...raw.ssh],
     ...(raw.owners ? { owners: [...raw.owners] } : {}),

@@ -67,7 +67,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
     [--drafts <allow/swarm drafts.yaml>] [--frozen <name,...>] [--include-untagged] --out <notes.md>
   ```
 
-  Each file gets `env` from the `env-*` tag and `ssh: [admins]` (the group holding `SSH_ADMIN_EMAILS`), and [`src/export/convert.ts`](src/export/convert.ts) writes the rest so that the plan shows no web change:
+  Each file gets `env` from the `env-*` tag (without exactly one such tag, add `env` by hand: the file doesn't load without it) and `ssh: [admins]` (the group holding `SSH_ADMIN_EMAILS`), and [`src/export/convert.ts`](src/export/convert.ts) writes the rest so that the plan shows no web change:
 
   | The Worker's | becomes |
   |---|---|
@@ -188,7 +188,7 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name` and `ssh` are required. A minimal adopted droplet is `name: build.example.com` and `ssh: [admins]`. `env` matters only for a droplet the tool creates (its region, and the old firewall tag `production` / `staging` / `internal` if not using `firewall: enforce`). The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` is deprecated: files that still have it load, and it is ignored.
+Only `name`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region, and the old firewall tag `production` / `staging` / `internal` if not using `firewall: enforce`. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` is deprecated: files that still have it load, and it is ignored.
 
 A new droplet name or site hostname must not already be in use in Cloudflare by something the tool didn't create: an Access app, or a DNS record other than one pointing at the droplet itself (an A/AAAA record to its public IP, or a CNAME to its own name or site hostnames). Otherwise the check fails with `hostname-taken`, but only for names the pull request introduces. A droplet about to be created has no IP yet, so any such record counts, with or without a site. The name of an existing droplet without a site isn't checked at all: the tool writes nothing there, so adopting it never fails. Wildcard records never count. Names already on `main` only warn, so a change made in the dashboard can't block applies. The block lasts only for the push that introduces the name: a later push no longer counts it as new, so the name then gets today's warning and is skipped. The check also can't fire without a base: an apply with no `before`, a base that doesn't load, or an apply run superseded by a newer push (that run applies nothing, and the newer push's base already has the name). In those cases nothing is blocked.
 

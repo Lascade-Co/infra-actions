@@ -314,14 +314,6 @@ describe("who-lists in ssh:", () => {
     expect(JSON.stringify(infra(f)[0]!.policies)).not.toMatch(/service_token/);
   });
 
-  it("a droplet with no env names the token policy without one", async () => {
-    const f = new FakeCloudflare();
-    f.droplets = [droplet(1, "a.example.com", "nyc1", "10.0.0.2", [])];
-    f.ssh["a.example.com"] = ["admins", "token:etl"];
-    await run(f, { account: account() });
-    expect(appPolicies(f, "ssh-a.example.com")[0]![0]).toBe("infra-sync: ci-deploy");
-  });
-
   it("staff lets in every address in email_domain, on the infrastructure app and the ssh- app; its set differs from the people's", async () => {
     const f = new FakeCloudflare();
     f.droplets = [droplet(1, "a.example.com", "nyc1", "10.0.0.2", ["env-prod"]), droplet(2, "b.example.com", "nyc1", "10.0.0.3", ["env-prod"])];

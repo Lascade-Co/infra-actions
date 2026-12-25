@@ -149,9 +149,10 @@ describe("fieldAt", () => {
   it("required is the unconditional set: properties' required and allOf", () => {
     expect(fieldAt("droplet", ["name"])?.required).toBe(true);
     expect(fieldAt("droplet", ["ssh"])?.required).toBe(true);
-    expect(fieldAt("droplet", ["env"])?.required).toBe(false);
+    expect(fieldAt("droplet", ["env"])?.required).toBe(true);
     expect(fieldAt("droplet", ["web", "access"])?.required).toBe(true);
     expect(fieldAt("droplet", ["allow", "tunnel", 0, "who"])?.required).toBe(true);
+    expect(fieldAt("droplet", ["profile"])?.required).toBe(false);
   });
 
   it("unknown paths are undefined", () => {

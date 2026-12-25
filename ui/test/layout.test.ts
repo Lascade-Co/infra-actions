@@ -44,7 +44,7 @@ const zoneOf = (l: Layout, name: string): Zone => {
   expect(hits.length, name).toBe(1);
   return hits[0]!;
 };
-const DROPLET = (name: string, rest = ""): [string, string] => [`droplets/${name}.yaml`, `name: ${name}\nssh: [admins]\n${rest}`];
+const DROPLET = (name: string, rest = ""): [string, string] => [`droplets/${name}.yaml`, `name: ${name}\n${/^env:/m.test(rest) ? "" : "env: prod\n"}ssh: [admins]\n${rest}`];
 
 describe("layoutZones", () => {
   it("zones follow snapshot regions", () => {
@@ -80,20 +80,15 @@ describe("layoutZones", () => {
   });
 
   it("layout without snapshot uses env zones", () => {
-    // A profile needs env, so this member has neither.
-    const worker2 = base["droplets/worker-2.example.com.yaml"]!.replace(/^env: prod\n/m, "").replace(/^profile: .*\n/m, "");
-    expect(worker2).not.toContain("env:");
-    // Another worker with a different env sorts before the manager by name: the manager's env still wins.
+    // Each member goes by its own env, so a cluster can be split across zones.
     const c = load({
-      "droplets/worker-2.example.com.yaml": worker2,
-      ...Object.fromEntries([DROPLET("lone.example.com"), DROPLET("a-worker.example.com", "env: staging\nswarm:\n  cluster: jobs\n")]),
+      ...Object.fromEntries([DROPLET("a-worker.example.com", "env: staging\nswarm:\n  cluster: jobs\n")]),
     });
     const m = buildMap(c, null);
     const l = layoutZones(m, c.account, false);
     expect(l.zones.map((z) => [z.key, z.kind])).toEqual([
       ["nyc1", "region"],
       ["blr1", "region"],
-      ["noenv", "noenv"],
     ]);
     expect(l.zones[1]!.subtitle).toContain("staging");
     expect(l.zones[1]!.subtitle).toContain("internal");
@@ -101,9 +96,17 @@ describe("layoutZones", () => {
     expect(zoneOf(l, "worker.example.com").key).toBe("nyc1");
     expect(zoneOf(l, "a-worker.example.com").key).toBe("blr1");
     expect(zoneOf(l, "tools.example.net").key).toBe("blr1");
-    expect(zoneOf(l, "lone.example.com").key).toBe("noenv");
     // The swarm is drawn as one cluster box per zone its members are in.
     expect(l.clusters.map((b) => b.cluster)).toEqual(["jobs", "jobs"]);
+  });
+
+  it("tunnel connectors get a row of their own above the other loose droplets", () => {
+    const c = load(Object.fromEntries([DROPLET("tunnel-1.example.com", "tunnel: nyc1\n"), DROPLET("tunnel-2.example.com", "tunnel: nyc1\n")]));
+    const m = buildMap(c, null);
+    const l = layoutZones(m, c.account, false);
+    const y = (n: string): number => l.pos.get(n)!.y;
+    expect(y("tunnel-1.example.com")).toBe(y("tunnel-2.example.com"));
+    for (const n of ["shop.example.com", "db.example.com"]) expect(y(n)).toBeGreaterThan(y("tunnel-1.example.com"));
   });
 
   it("every node gets a position", () => {
@@ -127,7 +130,7 @@ describe("layoutZones", () => {
       const name = `n${String(i).padStart(2, "0")}${"x".repeat(i % 7)}.example.com`;
       const env = ["prod", "staging", "internal"][i % 3];
       const swarm = i < 6 ? `swarm:\n  cluster: big\n${i === 0 ? "  role: manager\n" : ""}` : "";
-      const [path, text] = DROPLET(name, `${i % 5 === 4 ? "" : `env: ${env}\n`}${swarm}`);
+      const [path, text] = DROPLET(name, `env: ${env}\n${swarm}`);
       extra[path] = text;
     }
     const c = load(extra);
@@ -195,7 +198,7 @@ describe("lit", () => {
   it("droplet callers light up with no port picked, never on a port", () => {
     const SHOP = "droplets/shop.example.com.yaml";
     const shop = base[SHOP]!.replace(/^ {4}\/api\/jobs:.*\n/m, "").replace("/internal: [staff]", "/internal: [staff, droplet:caller.example.com]");
-    const m2 = buildMap(load({ [SHOP]: shop, "droplets/caller.example.com.yaml": "name: caller.example.com\nssh: [admins]\n" }), null);
+    const m2 = buildMap(load({ [SHOP]: shop, "droplets/caller.example.com.yaml": "name: caller.example.com\nenv: prod\nssh: [admins]\n" }), null);
     const web = m2.webEdges.find((e) => e.from === "caller.example.com")!;
     const c = lit(m2, "caller.example.com", null);
     expect(c.web).toEqual([web]);

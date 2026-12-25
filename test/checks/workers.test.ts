@@ -78,6 +78,7 @@ describe("checkConfig on Worker files", () => {
   ])("reports a hostname that is %s", async (_what, host, where) => {
     const droplet = [
       "name: claim.example.com",
+      "env: prod",
       "ssh: [admins]",
       "web:",
       "  hostnames: [brand.example.net]",
