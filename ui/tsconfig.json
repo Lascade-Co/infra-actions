@@ -19,5 +19,5 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["src", "scripts", "test", "../src"]
+  "include": ["src", "worker", "scripts", "test", "../src"]
 }
