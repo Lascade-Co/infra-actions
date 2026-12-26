@@ -1,6 +1,6 @@
 // The network map: which way requests go, how many, and where they fail. Connections come from the files; line
 // thickness and colour from live traffic.
-import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { builtConfig, data } from "../data";
 import { NOT_MONITORED, serviceHealth, workerHealth } from "../live/health";
 import { amount } from "../live/format";
@@ -12,8 +12,12 @@ import { serviceOf, servicesOf } from "../model/services";
 import { shortName } from "../names";
 import { toHash } from "../route";
 import { buildTopology, CLOUDFLARE, pathOf, thickness, VISITORS, type Measured, type TopoEdge, type Topology, type TopoNode } from "./topology";
+import { between, fitView, reveal, zoomAt, type Box, type View } from "./viewport";
 
 const tone = (e: TopoEdge): string => (e.kind !== "traffic" ? e.kind : e.rate === null ? "unmeasured" : e.health.tone);
+
+/** Below this width the panel is a sheet along the bottom (live.css). */
+const NARROW = 720;
 
 const exact = (n: number): string => n.toLocaleString("en-US", { maximumFractionDigits: n < 10 ? 2 : 0 });
 
@@ -53,59 +57,127 @@ export function MapPage({ focus, range, onRange, onSelect }: { focus?: string; r
   }, [config, model, services, o, w, open]);
 
   const stage = useRef<HTMLDivElement>(null);
-  const [scale, setScale] = useState(1);
+  const canvas = useRef<HTMLDivElement>(null);
+  const view = useRef<View>({ x: 0, y: 0, k: 1 });
+  const anim = useRef(0);
   /** The connection whose value is shown: the one under the mouse, or the one last clicked. */
   const [tip, setTip] = useState<(Spot & { id: string; pinned: boolean }) | null>(null);
   const spot = (ev: MouseEvent): Spot => {
-    const s = stage.current!, box = s.getBoundingClientRect(), size = s.querySelector(".map-size")!.getBoundingClientRect();
-    return { x: ev.clientX - size.left, y: ev.clientY - size.top, left: ev.clientX > box.left + s.clientWidth - 280, up: ev.clientY > box.top + s.clientHeight - 130 };
+    const r = stage.current!.getBoundingClientRect(), v = view.current, [x, y] = [ev.clientX - r.left, ev.clientY - r.top];
+    return { x: (x - v.x) / v.k, y: (y - v.y) / v.k, left: x > r.width - 280, up: y > r.height - 130 };
   };
-  /** Keeps the middle of what is in view where it is. */
-  const zoom = (to: number) => {
-    const s = stage.current!, next = Math.min(2, Math.max(0.3, to)), k = next / scale;
-    const [x, y] = [(s.scrollLeft + s.clientWidth / 2) * k - s.clientWidth / 2, (s.scrollTop + s.clientHeight / 2) * k - s.clientHeight / 2];
-    setScale(next);
-    setTip(null);
-    requestAnimationFrame(() => s.scrollTo(x, y));
+
+  // The view is set on the element itself: a render for every frame of a pan would be slow.
+  const setView = (v: View) => {
+    view.current = v;
+    const s = canvas.current;
+    if (!s) return;
+    s.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.k})`;
+    s.style.setProperty("--k", String(v.k));
   };
-  const started = useRef(false);
+  const moveTo = (to: View | null) => {
+    cancelAnimationFrame(anim.current);
+    if (!to || to === view.current) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return setView(to);
+    const from = view.current, t0 = performance.now();
+    const step = (now: number) => {
+      const t = Math.min(1, Math.max(0, (now - t0) / 420));
+      setView(between(from, to, t));
+      if (t < 1) anim.current = requestAnimationFrame(step);
+    };
+    anim.current = requestAnimationFrame(step);
+  };
+  const zoomBy = (f: number, x: number, y: number) => {
+    cancelAnimationFrame(anim.current);
+    setView(zoomAt(view.current, f, x, y));
+  };
+  /** The part of the map that the selected box's panel leaves free. */
+  const area = (): Box => {
+    const { clientWidth: w, clientHeight: h } = stage.current!;
+    if (focus === undefined) return { x: 0, y: 0, w, h };
+    return w < NARROW ? { x: 0, y: 0, w, h: h / 2 } : { x: 0, y: 0, w: w - 352, h };
+  };
+  const named = (): TopoNode | undefined => (focus === undefined ? undefined : (topo?.nodes.get(focus) ?? topo?.nodes.get(`worker:${focus}`)));
+
   // Start as wide as the screen, with what the address names, or the way in, in view.
+  const started = useRef(false);
   useLayoutEffect(() => {
     const s = stage.current;
     // Live numbers reorder the rows: what the address names is brought back into view once.
     if (!s || !topo || (o && focus === undefined && started.current)) return;
     started.current = true;
-    const first = s.clientWidth < 700 ? 1 : Math.min(1.5, Math.max(0.8, s.clientWidth / topo.w));
-    setScale(first);
-    const n = topo.nodes.get(focus ?? VISITORS) ?? topo.nodes.get(`worker:${focus}`);
-    if (!n) return;
-    requestAnimationFrame(() => {
-      if ((n.y + n.h) * first > s.clientHeight || s.clientWidth < 700) s.scrollTop = n.y * first - Math.min(48, s.clientHeight / 3);
-      if ((n.x + n.w) * first > s.clientWidth) s.scrollLeft = n.x * first - s.clientWidth / 3;
-    });
+    const { clientWidth: w, clientHeight: h } = s;
+    const k = w < NARROW ? 1 : Math.min(1.5, Math.max(0.8, w / topo.w));
+    const n = named() ?? topo.nodes.get(VISITORS);
+    const x = Math.max(0, (w - topo.w * k) / 2);
+    setView(n ? { k, x: (n.x + n.w) * k > w ? w / 3 - n.x * k : x, y: (n.y + n.h) * k > h || w < NARROW ? Math.min(48, h / 3) - n.y * k : 0 } : { k, x, y: 0 });
   }, [!!o]);
-  // A mouse drags the map from any empty spot; touch and trackpads scroll it already.
-  const drag = (ev: PointerEvent) => {
-    const s = stage.current!;
-    if (ev.pointerType !== "mouse" || ev.button !== 0 || (ev.target as Element).closest("button")) return;
-    const box = s.getBoundingClientRect();
-    if (ev.clientX - box.left > s.clientWidth || ev.clientY - box.top > s.clientHeight) return; // a scrollbar
-    const [x, y] = [s.scrollLeft + ev.clientX, s.scrollTop + ev.clientY];
-    const move = (e: PointerEvent) => {
-      // Captured only once it moves, so that a click still reaches the connection under it.
-      if (!s.hasPointerCapture(e.pointerId)) {
-        if (Math.hypot(e.clientX - ev.clientX, e.clientY - ev.clientY) < 5) return;
-        s.setPointerCapture(e.pointerId);
-        s.classList.add("dragging");
-      }
-      s.scrollTo(x - e.clientX, y - e.clientY);
+  // A box picked from the panel's lists can be out of view.
+  useLayoutEffect(() => {
+    const n = named();
+    if (started.current && stage.current && n) moveTo(reveal(view.current, n, area()));
+  }, [focus]);
+  useEffect(() => () => cancelAnimationFrame(anim.current), []);
+
+  // Trackpad and wheel: scroll or pinch to zoom where the pointer is.
+  const loaded = topo !== null;
+  useEffect(() => {
+    const s = stage.current;
+    if (!s) return;
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      const r = s.getBoundingClientRect();
+      const lines = ev.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1;
+      zoomBy(Math.exp(-ev.deltaY * lines * (ev.ctrlKey ? 0.01 : 0.0018)), ev.clientX - r.left, ev.clientY - r.top);
     };
-    const end = () => {
-      s.removeEventListener("pointermove", move);
-      s.classList.remove("dragging");
-    };
-    s.addEventListener("pointermove", move);
-    for (const name of ["pointerup", "pointercancel"]) window.addEventListener(name, end, { once: true });
+    s.addEventListener("wheel", onWheel, { passive: false });
+    return () => s.removeEventListener("wheel", onWheel);
+  }, [loaded]);
+
+  // Drag anywhere to pan; two fingers on a touch screen pan and zoom.
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const moved = useRef(false);
+  const onPointerDown = (ev: PointerEvent) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    if (!pointers.current.size) moved.current = false;
+    pointers.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    cancelAnimationFrame(anim.current);
+  };
+  const onPointerMove = (ev: PointerEvent) => {
+    const all = pointers.current, was = all.get(ev.pointerId), s = stage.current!;
+    if (!was) return;
+    // Released outside the window, before the drag had begun.
+    if (ev.pointerType === "mouse" && !(ev.buttons & 1)) return onPointerEnd(ev);
+    // Nothing is captured until it moves, so that a click still reaches the box or connection under it.
+    if (!moved.current && Math.hypot(ev.clientX - was.x, ev.clientY - was.y) < 5) return;
+    moved.current = true;
+    s.setPointerCapture(ev.pointerId);
+    s.classList.add("dragging");
+    const other = [...all].find(([id]) => id !== ev.pointerId)?.[1];
+    const now = { x: ev.clientX, y: ev.clientY };
+    all.set(ev.pointerId, now);
+    const v = view.current;
+    if (!other) return setView({ ...v, x: v.x + now.x - was.x, y: v.y + now.y - was.y });
+    const r = s.getBoundingClientRect();
+    const f = Math.hypot(now.x - other.x, now.y - other.y) / (Math.hypot(was.x - other.x, was.y - other.y) || 1);
+    const [dx, dy] = [(now.x - was.x) / 2, (now.y - was.y) / 2];
+    setView(zoomAt({ ...v, x: v.x + dx, y: v.y + dy }, f || 1, (now.x + other.x) / 2 - r.left, (now.y + other.y) / 2 - r.top));
+  };
+  const onPointerEnd = (ev: PointerEvent) => {
+    pointers.current.delete(ev.pointerId);
+    if (!pointers.current.size) stage.current?.classList.remove("dragging");
+  };
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const step = ({ ArrowLeft: [80, 0], ArrowRight: [-80, 0], ArrowUp: [0, 80], ArrowDown: [0, -80] } as Record<string, [number, number]>)[ev.key];
+    if (step) {
+      ev.preventDefault();
+      cancelAnimationFrame(anim.current);
+      setView({ ...view.current, x: view.current.x + step[0], y: view.current.y + step[1] });
+    } else if (ev.key === "Escape") {
+      setTip(null);
+      if (focus !== undefined) onSelect(null);
+    }
   };
 
   if (!config || !model || !topo) return <p class="map-error">The infra files don't load, so there is no map. Open a file to see what is wrong.</p>;
@@ -132,51 +204,69 @@ export function MapPage({ focus, range, onRange, onSelect }: { focus?: string; r
       {overview.state === "off" || overview.state === "failed" ? <p class="notice">{overview.message} The map shows connections only.</p> : null}
       {o && !o.traffic.ok ? <p class="notice">{o.traffic.message} The map shows connections only.</p> : null}
       <div class={`map-split${selected ? " picked" : ""}`}>
-        <div class="map-stage" ref={stage} tabIndex={0} role="region" aria-label="Network map" onPointerDown={drag} onClick={(ev) => { if (!(ev.target as Element).closest(".link-hit, button")) setTip(null); }}>
-          <div class="map-size" style={{ width: `${topo.w * scale}px`, height: `${topo.h * scale}px` }}>
-            <div class="map-canvas" style={{ width: `${topo.w}px`, height: `${topo.h}px`, transform: `scale(${scale})` }}>
-              {topo.frames.map((f) => (
-                <div key={f.title} class="map-frame" style={{ left: `${f.x}px`, top: `${f.y}px`, width: `${f.w}px`, height: `${f.h}px` }}>
-                  <b>{f.title}</b> {f.note}
-                </div>
+        <div
+          class="map-stage"
+          ref={stage}
+          tabIndex={0}
+          role="region"
+          aria-label="Network map"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerEnd}
+          onPointerCancel={onPointerEnd}
+          onKeyDown={onKeyDown}
+          // The browser scrolls a focused box into view; the map moves instead.
+          onScroll={(ev) => ev.currentTarget.scrollTo(0, 0)}
+          onClickCapture={(ev) => {
+            if (moved.current && ev.detail) ev.stopPropagation();
+          }}
+          onClick={(ev) => {
+            if (!(ev.target as Element).closest(".link-hit, button")) setTip(null);
+          }}
+        >
+          <div class="map-canvas" ref={canvas} style={{ width: `${topo.w}px`, height: `${topo.h}px` }}>
+            {topo.frames.map((f) => (
+              <div key={f.title} class="map-frame" style={{ left: `${f.x}px`, top: `${f.y}px`, width: `${f.w}px`, height: `${f.h}px` }}>
+                <b>{f.title}</b> {f.note}
+              </div>
+            ))}
+            <svg width={topo.w} height={topo.h} viewBox={`0 0 ${topo.w} ${topo.h}`} aria-hidden="true">
+              {edges.map((e) => (
+                <path key={e.id} class={`link ${tone(e)}${lit ? (lit.edges.has(e.id) ? " lit" : " dim") : ""}${tip?.id === e.id ? " on" : ""}`} d={e.d} stroke-width={e.kind === "traffic" ? thickness(e.rate) : 1.5} />
               ))}
-              <svg width={topo.w} height={topo.h} viewBox={`0 0 ${topo.w} ${topo.h}`} aria-hidden="true">
-                {edges.map((e) => (
-                  <path key={e.id} class={`link ${tone(e)}${lit ? (lit.edges.has(e.id) ? " lit" : " dim") : ""}${tip?.id === e.id ? " on" : ""}`} d={e.d} stroke-width={e.kind === "traffic" ? thickness(e.rate) : 1.5} />
-                ))}
-                {edges.map((e) => (
-                  <path
-                    key={`hit ${e.id}`}
-                    class="link-hit"
-                    d={e.d}
-                    stroke-width={Math.max(14, thickness(e.kind === "traffic" ? e.rate : null))}
-                    onPointerMove={(ev) => ev.pointerType === "mouse" && !tip?.pinned && setTip({ id: e.id, pinned: false, ...spot(ev) })}
-                    onPointerLeave={() => setTip((t) => (t?.pinned ? t : null))}
-                    onClick={(ev) => setTip(tip?.pinned && tip.id === e.id ? null : { id: e.id, pinned: true, ...spot(ev) })}
-                  />
-                ))}
-              </svg>
-              {[...topo.nodes.values()].map((n) => {
-                const big = n.h > 40;
-                return (
-                  <button
-                    key={n.id}
-                    type="button"
-                    class={`map-node ${n.kind}${big ? " big" : ""}${lit && !lit.nodes.has(n.id) ? " dim" : ""}`}
-                    style={{ left: `${n.x}px`, top: `${n.y}px`, width: `${n.w}px`, height: `${n.h}px` }}
-                    title={n.kind === "droplet" ? n.id : undefined}
-                    aria-pressed={n.kind === "group" ? undefined : n.id === id}
-                    aria-expanded={n.kind === "group" ? open.has(n.id) : undefined}
-                    onClick={() => press(n)}
-                  >
-                    {big || n.kind === "group" ? null : <ToneIcon tone={n.health.tone} />}
-                    <b>{n.label}</b>
-                    {n.kind === "group" ? <span>{open.has(n.id) ? "Fold" : "Show"}</span> : n.rate !== null ? <span>{amount(n.rate)}/min</span> : null}
-                    {big && n.note ? <span>{n.note}</span> : null}
-                  </button>
-                );
-              })}
-            </div>
+              {edges.map((e) => (
+                <path
+                  key={`hit ${e.id}`}
+                  class="link-hit"
+                  d={e.d}
+                  stroke-width={Math.max(14, thickness(e.kind === "traffic" ? e.rate : null))}
+                  onPointerMove={(ev) => ev.pointerType === "mouse" && !tip?.pinned && setTip({ id: e.id, pinned: false, ...spot(ev) })}
+                  onPointerLeave={() => setTip((t) => (t?.pinned ? t : null))}
+                  onClick={(ev) => setTip(tip?.pinned && tip.id === e.id ? null : { id: e.id, pinned: true, ...spot(ev) })}
+                />
+              ))}
+            </svg>
+            {[...topo.nodes.values()].map((n) => {
+              const big = n.h > 40;
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  class={`map-node ${n.kind}${big ? " big" : ""}${lit && !lit.nodes.has(n.id) ? " dim" : ""}`}
+                  style={{ left: `${n.x}px`, top: `${n.y}px`, width: `${n.w}px`, height: `${n.h}px` }}
+                  title={n.kind === "droplet" ? n.id : undefined}
+                  aria-pressed={n.kind === "group" ? undefined : n.id === id}
+                  aria-expanded={n.kind === "group" ? open.has(n.id) : undefined}
+                  onClick={() => press(n)}
+                  onFocus={(ev) => ev.currentTarget.matches(":focus-visible") && moveTo(reveal(view.current, n, area()))}
+                >
+                  {big || n.kind === "group" ? null : <ToneIcon tone={n.health.tone} />}
+                  <b>{n.label}</b>
+                  {n.kind === "group" ? <span>{open.has(n.id) ? "Fold" : "Show"}</span> : n.rate !== null ? <span>{amount(n.rate)}/min</span> : null}
+                  {big && n.note ? <span>{n.note}</span> : null}
+                </button>
+              );
+            })}
             {tip && tipped ? <LinkTip edge={tipped} topology={topo} at={tip} /> : null}
           </div>
         </div>
@@ -185,9 +275,9 @@ export function MapPage({ focus, range, onRange, onSelect }: { focus?: string; r
           <label><input type="checkbox" role="switch" checked={directOn} onChange={() => setDirect(!directOn)} /> Direct links</label>
         </div>
         <div class="map-zoom">
-          <button type="button" class="btn" aria-label="Zoom in" onClick={() => zoom(scale * 1.2)}>+</button>
-          <button type="button" class="btn" aria-label="Zoom out" onClick={() => zoom(scale / 1.2)}>−</button>
-          <button type="button" class="btn" title="Show the whole map" onClick={() => { const s = stage.current!; zoom(Math.min(s.clientWidth / topo.w, s.clientHeight / topo.h)); }}>Fit</button>
+          <button type="button" class="btn" aria-label="Zoom in" onClick={() => zoomBy(1.25, stage.current!.clientWidth / 2, stage.current!.clientHeight / 2)}>+</button>
+          <button type="button" class="btn" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.25, stage.current!.clientWidth / 2, stage.current!.clientHeight / 2)}>−</button>
+          <button type="button" class="btn" title="Show the whole map" onClick={() => moveTo(fitView({ x: 0, y: 0, w: topo.w, h: topo.h }, area(), 1.2))}>Fit</button>
         </div>
         {selected ? <Side node={selected} topology={topo} shown={shown} range={range} onRange={onRange} onSelect={onSelect} overview={overview} /> : null}
       </div>
@@ -195,6 +285,7 @@ export function MapPage({ focus, range, onRange, onSelect }: { focus?: string; r
   );
 }
 
+/** A point on the map, in the map's own units. */
 interface Spot {
   x: number;
   y: number;
