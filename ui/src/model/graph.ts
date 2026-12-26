@@ -41,7 +41,7 @@ export interface MapNode {
   name: string;
   file?: DropletFile;
   snap?: SnapshotDroplet;
-  region: string | null;
+  region: string;
   managed: boolean;
 }
 export interface MapModel {
@@ -91,19 +91,7 @@ export function buildMap(config: InfraConfig, snapshot: Snapshot | null): MapMod
   const snaps = new Map<string, SnapshotDroplet>();
   for (const s of snapshot?.droplets ?? []) if (!snaps.has(s.name)) snaps.set(s.name, s);
 
-  const regionOf = (file: DropletFile, snap?: SnapshotDroplet): string | null => {
-    if (snap) return snap.region;
-    const regions = config.account.digitalocean.regions;
-    if (file.env) return regions[file.env];
-    // No env: a swarm member with one places the whole cluster, as the prototype did.
-    if (file.swarm) {
-      for (const n of clusters.get(file.swarm.cluster) ?? []) {
-        const env = files.get(n)?.env;
-        if (env) return regions[env];
-      }
-    }
-    return null;
-  };
+  const regionOf = (file: DropletFile, snap?: SnapshotDroplet): string => snap?.region ?? config.account.digitalocean.regions[file.env];
 
   const nodes: MapNode[] = [];
   for (const { file } of config.droplets) {
@@ -195,7 +183,7 @@ export function webInbound(m: MapModel, name: string): WebEdge[] {
 
 /**
  * Nothing the files declare reaches this droplet but SSH: no site, no swarm, no allow
- * entry, and no other droplet or site it calls (allow.droplet or a droplet caller in web.access). From
+ * entry, not a tunnel connector, and no other droplet or site it calls (allow.droplet or a droplet caller in web.access). From
  * the files, not live traffic. A droplet with no file has nothing declared either way, so it is never reported.
  */
 export function nothingReachesIt(m: MapModel, name: string): boolean {
@@ -203,6 +191,7 @@ export function nothingReachesIt(m: MapModel, name: string): boolean {
   if (!f) return false;
   return (
     !f.web &&
+    !f.tunnel &&
     !f.swarm &&
     !f.allow.droplet.length &&
     !f.allow.ip.length &&

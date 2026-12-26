@@ -226,13 +226,14 @@ interface Planned {
   drafts: Drafts;
 }
 
-function renderDroplet(p: Planned, date: string): string {
+/** `env` fills in for a droplet whose tags gave none, only to let its file load for the checks; never written. */
+function renderDroplet(p: Planned, date: string, env?: EnvName): string {
   const head = [
     `# yaml-language-server: $schema=${SCHEMA_URL_BASE}/droplet.schema.json`,
     `# Exported from the live state on ${date} (phase D): tags, the Worker's web-config.json and SSH_ADMIN_EMAILS.`,
   ];
   if (p.spec.frozen) head.push("# frozen: plans show its changes, apply skips them, except its SSH access (decision 18, option b).");
-  let text = `${head.join("\n")}\n${stringify(p.spec, { lineWidth: 0 })}`;
+  let text = `${head.join("\n")}\n${stringify(env && !p.spec.env ? { ...p.spec, env } : p.spec, { lineWidth: 0 })}`;
   const draft: Record<string, unknown> = {};
   const allow = Object.fromEntries(Object.entries(p.drafts.allow ?? {}).filter(([, l]) => l.length));
   if (Object.keys(allow).length) draft.allow = allow;
@@ -306,7 +307,8 @@ export function buildExport(input: ExportInput): ExportResult {
       continue;
     }
     const envs = ENV_NAMES.filter((e) => d.tags.includes(ENV_TAGS[e]));
-    if (envs.length > 1) notes.warnings.push(`${name}: several environment tags (${envs.join(", ")}); env left out (it only picks the region of a droplet the tool creates)`);
+    if (envs.length > 1) notes.warnings.push(`${name}: several environment tags (${envs.join(", ")}); env left out: add it by hand, the file does not load without it`);
+    else if (!envs.length) notes.warnings.push(`${name}: no environment tag; env left out: add it by hand, the file does not load without it`);
     const staff = d.tags.includes(WEB_STAFF_TAG);
     const pub = d.tags.includes(WEB_PUBLIC_TAG);
     const site = sites[name];
@@ -340,14 +342,14 @@ export function buildExport(input: ExportInput): ExportResult {
   for (const name of drafts.keys()) notes.draftsDropped.push({ name, reason: "drafts for a droplet that gets no file" });
 
   // Render, then drop draft entries the schema or the checks reject, until none is left.
-  const render = (): InfraFiles => {
+  const render = (env?: EnvName): InfraFiles => {
     const files: InfraFiles = { [ACCOUNT_FILE]: renderAccount(account, input.date) };
-    for (const p of planned) files[`droplets/${p.name}.yaml`] = renderDroplet(p, input.date);
+    for (const p of planned) files[`droplets/${p.name}.yaml`] = renderDroplet(p, input.date, env);
     return files;
   };
   const byFile = new Map(planned.map((p) => [`droplets/${p.name}.yaml`, p]));
   for (let round = 0; round < 20; round++) {
-    const res = loadInfraFiles(render());
+    const res = loadInfraFiles(render("prod"));
     let diags = res.diagnostics;
     if (res.config) {
       diags = [...diags, ...checkConfig(res.config)];

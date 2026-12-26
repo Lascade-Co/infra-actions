@@ -111,8 +111,8 @@ describe("loader: droplet files", () => {
   });
 
   it("names unknown keys with their path and line", async () => {
-    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nweb:\n  access:\n    /: [staff]\n  colour: blue\nssh: [admins]\n" });
-    expect(only(res.diagnostics)).toMatchObject({ code: "schema", path: "web.colour", line: 5, message: 'unknown key "colour"' });
+    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nweb:\n  access:\n    /: [staff]\n  colour: blue\nssh: [admins]\n" });
+    expect(only(res.diagnostics)).toMatchObject({ code: "schema", path: "web.colour", line: 6, message: 'unknown key "colour"' });
   });
 
   it("explains enum errors with the allowed values", async () => {
@@ -121,14 +121,15 @@ describe("loader: droplet files", () => {
   });
 
   it("rejects a name that is not a lowercase domain", async () => {
-    const res = await loadWith({ [D("x.example.com")]: "name: X.example.com\nssh: [admins]\n" });
+    const res = await loadWith({ [D("x.example.com")]: "name: X.example.com\nenv: prod\nssh: [admins]\n" });
     const errs = res.diagnostics.filter((d) => d.level === "error");
     expect(errs.some((d) => d.path === "name" && d.message.includes("lowercase domain"))).toBe(true);
   });
 
-  it("requires env with a profile", async () => {
-    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nprofile: ubuntu-4\n" });
-    expect(only(res.diagnostics).message).toContain("env is required when a profile is set");
+  it("requires env, with or without a profile", async () => {
+    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\n" });
+    expect(res.config).toBeUndefined();
+    expect(only(res.diagnostics)).toMatchObject({ code: "schema", file: D("x.example.com"), message: 'missing required key "env": prod, staging or internal' });
   });
 
   it("rejects the removed deploy key (CI is a token:<name> in ssh)", async () => {
@@ -137,71 +138,71 @@ describe("loader: droplet files", () => {
   });
 
   it("accepts staff and token:<name> in ssh, and reports an entry that doesn't parse", async () => {
-    let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [staff, token:ci-prod, admins, someone@example.com]\n" });
+    let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [staff, token:ci-prod, admins, someone@example.com]\n" });
     expect(res.diagnostics).toEqual([]);
     expect(res.config!.droplets.find((d) => d.file.name === "x.example.com")!.file.ssh).toEqual(["staff", "token:ci-prod", "admins", "someone@example.com"]);
-    res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins, ip:999.1.1.1]\n" });
-    expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: "ssh[1]", line: 2, message: expect.stringContaining("IP address or CIDR") });
+    res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins, ip:999.1.1.1]\n" });
+    expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: "ssh[1]", line: 3, message: expect.stringContaining("IP address or CIDR") });
   });
 
   it("accepts a minimal adopted droplet", async () => {
-    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\n" });
+    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\n" });
     expect(res.diagnostics).toEqual([]);
     const x = res.config!.droplets.find((d) => d.file.name === "x.example.com")!.file;
-    expect(x).toEqual({ name: "x.example.com", frozen: false, ssh: ["admins"], allow: { droplet: [], tunnel: [], ip: [] } });
+    expect(x).toEqual({ name: "x.example.com", env: "prod", frozen: false, ssh: ["admins"], allow: { droplet: [], tunnel: [], ip: [] } });
   });
 
   it("rejects ports without protocol and reversed ranges", async () => {
-    let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nallow:\n  droplet:\n    - from: shop.example.com\n      ports: [8443]\nssh: [admins]\n" });
-    expect(only(res.diagnostics)).toMatchObject({ path: "allow.droplet[0].ports[0]", line: 5 });
-    res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nallow:\n  ip:\n    - from: 192.0.2.1\n      ports: [9001-9000/tcp]\nssh: [admins]\n" });
+    let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nallow:\n  droplet:\n    - from: shop.example.com\n      ports: [8443]\nssh: [admins]\n" });
+    expect(only(res.diagnostics)).toMatchObject({ path: "allow.droplet[0].ports[0]", line: 6 });
+    res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nallow:\n  ip:\n    - from: 192.0.2.1\n      ports: [9001-9000/tcp]\nssh: [admins]\n" });
     expect(only(res.diagnostics)).toMatchObject({ path: "allow.ip[0].ports[0]", message: expect.stringContaining("range end") });
   });
 
   it("rejects a tunnel route with a port range or a bad who", async () => {
     let res = await loadWith({
-      [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  tunnel:\n    - port: 80-81/tcp\n      who: [staff]\n",
+      [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nallow:\n  tunnel:\n    - port: 80-81/tcp\n      who: [staff]\n",
     });
     expect(only(res.diagnostics)).toMatchObject({ path: "allow.tunnel[0].port", message: expect.stringContaining("one port") });
     res = await loadWith({
-      [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  tunnel:\n    - port: 80/tcp\n      who: [everyone]\n",
+      [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nallow:\n  tunnel:\n    - port: 80/tcp\n      who: [everyone]\n",
     });
     expect(only(res.diagnostics)).toMatchObject({ path: "allow.tunnel[0].who[0]", message: expect.stringContaining("can't reach a private port") });
   });
 
   it("rejects invalid addresses", async () => {
-    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  ip:\n    - from: 300.0.113.1\n      ports: [22/tcp]\n" });
+    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nallow:\n  ip:\n    - from: 300.0.113.1\n      ports: [22/tcp]\n" });
     expect(only(res.diagnostics)).toMatchObject({ path: "allow.ip[0].from", message: expect.stringContaining("IP address or CIDR") });
   });
 
   it("rejects a droplet listing itself as a caller", async () => {
-    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nallow:\n  droplet:\n    - from: x.example.com\n      ports: [22/tcp]\n" });
+    const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: x.example.com\n      ports: [22/tcp]\n" });
     expect(only(res.diagnostics).path).toBe("allow.droplet[0].from");
   });
 
   describe("owners (decision 26)", () => {
     it("loads owners as written, in file order", async () => {
-      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nowners: [shop-team, Tools-Owner@example.com]\n" });
+      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nowners: [shop-team, Tools-Owner@example.com]\n" });
       expect(res.diagnostics).toEqual([]);
       const x = res.config!.droplets.find((d) => d.file.name === "x.example.com")!.file;
       expect(x.owners).toEqual(["shop-team", "Tools-Owner@example.com"]);
     });
 
     it("rejects an empty owners list and an entry that doesn't parse", async () => {
-      let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nowners: []\n" });
+      let res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nowners: []\n" });
       expect(only(res.diagnostics)).toMatchObject({ code: "schema", path: "owners", message: expect.stringContaining("owners must list at least one") });
-      res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nowners: [admins, ip:999.1.1.1]\n" });
-      expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: "owners[1]", line: 3 });
+      res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nowners: [admins, ip:999.1.1.1]\n" });
+      expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: "owners[1]", line: 4 });
     });
 
     it("health: is gone: an unknown key", async () => {
-      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\nhealth: { tcp: 5432 }\n" });
+      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\nhealth: { tcp: 5432 }\n" });
       expect(only(res.diagnostics)).toMatchObject({ code: "schema", path: "health", message: 'unknown key "health"' });
     });
   });
 
   describe("web", () => {
-    const web = (body: string) => ({ [D("x.example.com")]: `name: x.example.com\nssh: [admins]\nweb:\n${body}` });
+    const web = (body: string) => ({ [D("x.example.com")]: `name: x.example.com\nenv: prod\nssh: [admins]\nweb:\n${body}` });
 
     const ACCESS = "  access:\n    /: [staff]\n";
 
@@ -222,13 +223,13 @@ describe("loader: droplet files", () => {
 
     it('requires "/" in web.access', async () => {
       const res = await loadWith(web("  access:\n    /admin: [staff]\n"));
-      expect(only(res.diagnostics)).toMatchObject({ code: "web-access-root", file: D("x.example.com"), path: "web.access", line: 5 });
+      expect(only(res.diagnostics)).toMatchObject({ code: "web-access-root", file: D("x.example.com"), path: "web.access", line: 6 });
       expect(only(res.diagnostics).message).toContain('web.access needs "/"');
     });
 
     it("rejects the same path twice once lowercased and stripped of a trailing slash", async () => {
       const res = await loadWith(web("  access:\n    /: [staff]\n    /Admin: [staff]\n    /admin/: [admins]\n"));
-      expect(only(res.diagnostics)).toMatchObject({ code: "web-access-duplicate", path: 'web.access["/admin/"]', line: 7 });
+      expect(only(res.diagnostics)).toMatchObject({ code: "web-access-duplicate", path: 'web.access["/admin/"]', line: 8 });
       expect(only(res.diagnostics).message).toContain('"/admin/" is the same path as "/Admin"');
     });
 
@@ -244,7 +245,7 @@ describe("loader: droplet files", () => {
 
     it("rejects a who-list entry that doesn't parse, at its place in web.access", async () => {
       const res = await loadWith(web("  access:\n    /: [staff]\n    /hook: [token:uptime, ip:999.1.1.1]\n"));
-      expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: 'web.access["/hook"][1]', line: 6, message: expect.stringContaining("IP address or CIDR") });
+      expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: 'web.access["/hook"][1]', line: 7, message: expect.stringContaining("IP address or CIDR") });
     });
 
     it("rejects the removed keys exposure, protected_paths and exceptions", async () => {
@@ -273,8 +274,8 @@ describe("loader: droplet files", () => {
 
   describe("YAML", () => {
     it.each([
-      ["YAML 1.1 implicit", "%YAML 1.1\n---\nname: x.example.com\n<<: { ssh: [staff] }\n"],
-      ["explicit tag", "name: x.example.com\n!!merge <<: { ssh: [staff] }\n"],
+      ["YAML 1.1 implicit", "%YAML 1.1\n---\nname: x.example.com\nenv: prod\n<<: { ssh: [staff] }\n"],
+      ["explicit tag", "name: x.example.com\nenv: prod\n!!merge <<: { ssh: [staff] }\n"],
     ])("keeps the %s merge for a legacy-only droplet", async (_kind, text) => {
       const res = await loadWith({ [D("x.example.com")]: text });
       expect(res.diagnostics).toEqual([]);
@@ -282,11 +283,11 @@ describe("loader: droplet files", () => {
     });
 
     it.each([
-      ["YAML 1.1 merge", "%YAML 1.1\n---\nname: x.example.com\n<<: { ssh: [staff] }\ndescription: monitoring\n"],
-      ["explicit merge", "name: x.example.com\n!!merge <<: { ssh: [staff] }\ndescription: monitoring\n"],
-      ["unknown tag", "name: x.example.com\nssh: [staff]\ndescription: !label monitoring\n"],
-      ["merged sequence key", "name: x.example.com\n!!merge <<: { [ssh]: [staff], description: monitoring }\n"],
-      ["shared merge sequence", "%YAML 1.1\n---\nname: x.example.com\n<<: [{ <<: &s [{ ssh: [staff] }] }, { <<: *s, description: monitoring }]\n"],
+      ["YAML 1.1 merge", "%YAML 1.1\n---\nname: x.example.com\nenv: prod\n<<: { ssh: [staff] }\ndescription: monitoring\n"],
+      ["explicit merge", "name: x.example.com\nenv: prod\n!!merge <<: { ssh: [staff] }\ndescription: monitoring\n"],
+      ["unknown tag", "name: x.example.com\nenv: prod\nssh: [staff]\ndescription: !label monitoring\n"],
+      ["merged sequence key", "name: x.example.com\nenv: prod\n!!merge <<: { [ssh]: [staff], description: monitoring }\n"],
+      ["shared merge sequence", "%YAML 1.1\n---\nname: x.example.com\nenv: prod\n<<: [{ <<: &s [{ ssh: [staff] }] }, { <<: *s, description: monitoring }]\n"],
     ])("does not opt in via a description with a legacy %s", async (_kind, text) => {
       const res = await loadWith({ [D("x.example.com")]: text });
       expect(res.diagnostics).toEqual([]);
@@ -301,7 +302,7 @@ describe("loader: droplet files", () => {
       "description: &k !!binary bW9uaXRvcmluZw==\n*k : django\n",
     ])("does not treat a key that converts to a different name as monitoring: %s", async (body) => {
       // Conversion should report the unresolved alias, not a monitoring-only tag error.
-      const res = await loadWith({ [D("x.example.com")]: `name: x.example.com\nssh: *missing\n${body}` });
+      const res = await loadWith({ [D("x.example.com")]: `name: x.example.com\nenv: prod\nssh: *missing\n${body}` });
       expect(only(res.diagnostics)).toMatchObject({ code: "yaml", message: expect.stringContaining("Unresolved alias") });
     });
 
@@ -337,7 +338,7 @@ describe("loader: droplet files", () => {
       expect(only(res.diagnostics)).toMatchObject({ code: "yaml", file: D("x.example.com"), line: 3 });
     });
     it("rejects several documents in one file", async () => {
-      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nssh: [admins]\n---\nname: y.example.com\n" });
+      const res = await loadWith({ [D("x.example.com")]: "name: x.example.com\nenv: prod\nssh: [admins]\n---\nname: y.example.com\n" });
       expect(only(res.diagnostics)).toMatchObject({ code: "yaml", message: expect.stringContaining("2 YAML documents") });
     });
     it("rejects an empty file and a non-object", async () => {
@@ -355,7 +356,7 @@ describe("loader: droplet files", () => {
       ["droplets/sub/x.example.com.yaml"],
       ["profiles/ubuntu-8.yml"],
     ])("rejects %s", async (path) => {
-      const res = await loadWith({ [path]: "name: x.example.com\nssh: [admins]\n" });
+      const res = await loadWith({ [path]: "name: x.example.com\nenv: prod\nssh: [admins]\n" });
       expect(only(res.diagnostics)).toMatchObject({ code: "layout", file: path });
     });
     it("ignores README.md and .gitkeep in data folders, and anything outside them", async () => {
@@ -410,6 +411,7 @@ describe("loader: opt-in firewall and tunnel connector", () => {
   it("dropletFromData keeps both keys too", () => {
     const { file, diagnostics } = dropletFromData({
       name: "x.example.com",
+      env: "prod",
       ssh: ["admins"],
       firewall: "enforce",
       tunnel: "blr1",

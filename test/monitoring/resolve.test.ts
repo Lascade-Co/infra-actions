@@ -304,7 +304,7 @@ describe("service membership", () => {
     const invalid: Array<(c: InfraConfig) => void> = [
       (c) => { delete root(c).monitoring; }, (c) => { delete root(c).web; },
       (c) => { member(c).swarm!.cluster = "other"; }, (c) => { delete root(c).swarm; },
-      (c) => { member(c).env = "staging"; }, (c) => { delete member(c).env; delete root(c).env; },
+      (c) => { member(c).env = "staging"; },
       (c) => { root(c).monitoring = { profile: "web", service: "other.example.com" }; },
       (c) => { root(c).monitoring = { profile: "web", service: worker }; },
     ];

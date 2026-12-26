@@ -108,7 +108,7 @@ describe("schemas", () => {
   });
 
   it("rejects unknown keys at every level", () => {
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], tags: ["web-staff"] })).toEqual([
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], tags: ["web-staff"] })).toEqual([
       { segments: ["tags"], path: "tags", message: 'unknown key "tags"' },
     ]);
     expect(validate("profile", { name: "p", size: "s", image: "i", user_data: "u", region: "nyc1" })).toEqual([
@@ -117,8 +117,8 @@ describe("schemas", () => {
   });
 
   it("rejects the removed keys deploy, web.exposure and cloudflare.ci_deploy_tokens", () => {
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], deploy: true }).map((i) => i.path)).toEqual(["deploy"]);
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], web: { exposure: "staff", access: { "/": ["staff"] } } }).map((i) => i.path)).toEqual([
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], deploy: true }).map((i) => i.path)).toEqual(["deploy"]);
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: { exposure: "staff", access: { "/": ["staff"] } } }).map((i) => i.path)).toEqual([
       "web.exposure",
     ]);
     expect(validate("account", { cloudflare: { ci_deploy_tokens: {} } }).map((i) => i.path)).toContain("cloudflare.ci_deploy_tokens");
@@ -151,7 +151,7 @@ describe("schemas", () => {
   });
 
   it("accepts the documented who-list entries", () => {
-    const d = (who: unknown[]) => ({ name: "x.example.com", ssh: ["admins"], web: { access: { "/": ["staff"], "/a": who } } });
+    const d = (who: unknown[]) => ({ name: "x.example.com", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"], "/a": who } } });
     for (const who of [
       ["staff"],
       ["everyone"],
@@ -168,23 +168,23 @@ describe("schemas", () => {
       expect(validate("droplet", d(who)), JSON.stringify(who)).toHaveLength(1);
     }
     // ssh takes the same entries (everyone and ip: are refused later, by src/checks).
-    expect(validate("droplet", { name: "x.example.com", ssh: ["staff", "token:ci-prod", "admins", "someone@example.com"] })).toEqual([]);
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["staff", "token:ci-prod", "admins", "someone@example.com"] })).toEqual([]);
   });
 
   it('requires web.access, and keys that are "/" or a path', () => {
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], web: {} })).toEqual([
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: {} })).toEqual([
       { segments: ["web"], path: "web", message: 'missing required key "access"' },
     ]);
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], web: { access: {} } }).map((i) => i.path)).toEqual(["web.access"]);
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"], web: { access: { "/": ["staff"], admin: ["staff"] } } })).toEqual([
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: { access: {} } }).map((i) => i.path)).toEqual(["web.access"]);
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"], admin: ["staff"] } } })).toEqual([
       { segments: ["web", "access"], path: "web.access", message: 'a web.access key must be "/" or a path such as /admin' },
     ]);
   });
 
   it("firewall takes exactly the scalar enforce", () => {
-    const d = (firewall: unknown) => validate("droplet", { name: "x.example.com", ssh: ["admins"], firewall });
+    const d = (firewall: unknown) => validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], firewall });
     expect(d("enforce")).toEqual([]);
-    expect(validate("droplet", { name: "x.example.com", ssh: ["admins"] })).toEqual([]);
+    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"] })).toEqual([]);
     for (const bad of ["report", "Enforce", "", { mode: "enforce" }, { mode: "enforce", droplet_id: 123456 }, true, 1, [], null]) {
       expect(d(bad).map((i) => i.path), JSON.stringify(bad)).toEqual(["firewall"]);
     }
@@ -192,7 +192,7 @@ describe("schemas", () => {
   });
 
   it("tunnel takes a DigitalOcean region slug", () => {
-    const d = (tunnel: unknown) => validate("droplet", { name: "x.example.com", ssh: ["admins"], tunnel });
+    const d = (tunnel: unknown) => validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], tunnel });
     expect(d("nyc1")).toEqual([]);
     expect(d("blr1")).toEqual([]);
     for (const bad of ["NYC1", "nyc", "nyc12", "", 1, {}, null]) {

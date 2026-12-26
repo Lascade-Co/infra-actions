@@ -227,7 +227,7 @@ export interface DropletFile {
   description?: string;
   /** Droplet profile. Set only for droplets the tool creates; adopted existing droplets have none. */
   profile?: string;
-  env?: EnvName;
+  env: EnvName;
   /**
    * The plan shows this droplet's changes, but apply skips them (e.g. a droplet that needs an
    * owner's go-ahead), except its SSH access: the ssh-access tag on its existing Cloudflare target

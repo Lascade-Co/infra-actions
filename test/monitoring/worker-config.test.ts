@@ -230,12 +230,11 @@ describe("workerConfig", () => {
 
   it("publishes only the reviewed root environment and never invents one", () => {
     const input = infra();
-    // Standalone roots can omit env. Linked deployments get their identity from the reviewed root.
-    delete input.droplets.find((d) => d.file.name === blog)!.file.env;
+    // Linked deployments get their identity from the reviewed root.
     for (const d of input.droplets) if (d.file.swarm) d.file.env = "staging";
     const parsed = trusted(workerConfig(desiredOf(input), verified, inputs()));
     expect(parsed.deployments.find((d) => d.service === shop)).toMatchObject({ environment: "staging" });
-    expect(parsed.deployments.find((d) => d.service === blog)).not.toHaveProperty("environment");
+    expect(parsed.deployments.find((d) => d.service === blog)).toMatchObject({ environment: "prod" });
     input.droplets.find((d) => d.file.name === blog)!.file.env = "internal";
     const live = trusted(workerConfig(desiredOf(input), verified, inputs())).deployments.find((d) => d.service === blog);
     expect(live).toMatchObject({ environment: "internal" });

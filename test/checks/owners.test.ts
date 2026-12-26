@@ -24,7 +24,7 @@ async function config(changes: Record<string, string | null> = {}, opts: { gated
   return r.config;
 }
 
-const site = (name: string, ...lines: string[]) => [`name: ${name}`, "ssh: [admins]", ...lines].join("\n") + "\n";
+const site = (name: string, ...lines: string[]) => [`name: ${name}`, "env: prod", "ssh: [admins]", ...lines].join("\n") + "\n";
 
 describe("owners (decision 26)", () => {
   it("accepts groups and emails in the account's domain", async () => {

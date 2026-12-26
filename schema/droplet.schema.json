@@ -23,7 +23,7 @@
       "$ref": "#/definitions/slug"
     },
     "env": {
-      "description": "Environment: prod, staging or internal. Picks the region a droplet the tool creates goes to (and the old firewall tag it is created with). Required with a profile; optional otherwise.",
+      "description": "Environment: prod, staging or internal. Picks the region a droplet the tool creates goes to (and the old firewall tag it is created with). Required. It can't change on a droplet that is monitored: remove its monitoring first, then add it back in a later change.",
       "enum": [
         "prod",
         "staging",
@@ -98,17 +98,10 @@
       "x-error": "missing required key \"ssh\": list who may SSH into this droplet as ubuntu (groups from account.yaml groups, emails, staff, token:<name>)"
     },
     {
-      "if": {
-        "required": [
-          "profile"
-        ]
-      },
-      "then": {
-        "required": [
-          "env"
-        ],
-        "x-error": "env is required when a profile is set (the region follows the environment)"
-      }
+      "required": [
+        "env"
+      ],
+      "x-error": "missing required key \"env\": prod, staging or internal"
     }
   ],
   "definitions": {

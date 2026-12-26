@@ -67,7 +67,7 @@ describe("firewallRules", () => {
 
   it("uses the caller's public IP across regions and flags it", async () => {
     const { rules } = firewallRules(
-      await desired({ "droplets/db.example.com.yaml": "name: db.example.com\nssh: [admins]\nallow:\n  droplet:\n    - from: tools.example.net\n      ports: [5432/tcp]\n" }),
+      await desired({ "droplets/db.example.com.yaml": "name: db.example.com\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: tools.example.net\n      ports: [5432/tcp]\n" }),
     );
     expect(rules.filter((r) => r.droplet === "db.example.com")).toEqual([
       {
@@ -108,7 +108,7 @@ describe("firewallRules", () => {
 
   it("never throws: skips unknown callers and droplets that are missing", async () => {
     const d = await desired(
-      { "droplets/db.example.com.yaml": "name: db.example.com\nssh: [admins]\nallow:\n  droplet:\n    - from: ghost.example.com\n      ports: [5432/tcp]\n    - from: shop.example.com\n      ports: [5432/tcp]\n" },
+      { "droplets/db.example.com.yaml": "name: db.example.com\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: ghost.example.com\n      ports: [5432/tcp]\n    - from: shop.example.com\n      ports: [5432/tcp]\n" },
       EXISTING.filter((x) => x.name !== "shop.example.com"),
     );
     // shop is missing (no droplet, no profile); ghost has no file. Neither yields a rule; shop's own rules are gone too.
@@ -140,7 +140,7 @@ describe("planFirewall (report-only)", () => {
 
   it("flags cross-region callers in the reason", async () => {
     const plan = planFirewall(
-      await desired({ "droplets/db.example.com.yaml": "name: db.example.com\nssh: [admins]\nallow:\n  droplet:\n    - from: tools.example.net\n      ports: [5432/tcp]\n" }),
+      await desired({ "droplets/db.example.com.yaml": "name: db.example.com\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: tools.example.net\n      ports: [5432/tcp]\n" }),
       { firewalls: [] },
     );
     const op = plan.ops.find((o) => o.droplet === "db.example.com")!;
@@ -211,7 +211,7 @@ describe("planFirewall (report-only)", () => {
   });
 
   it("counts a rule already granted by a kept rule as unchanged", async () => {
-    const plan = planFirewall(await desired({ "droplets/db.example.com.yaml": "name: db.example.com\nssh: [admins]\nallow:\n  ip:\n    - from: 0.0.0.0/0\n      ports: [5432/tcp]\n  droplet:\n    - from: shop.example.com\n      ports: [5432/tcp]\n" }), {
+    const plan = planFirewall(await desired({ "droplets/db.example.com.yaml": "name: db.example.com\nenv: prod\nssh: [admins]\nallow:\n  ip:\n    - from: 0.0.0.0/0\n      ports: [5432/tcp]\n  droplet:\n    - from: shop.example.com\n      ports: [5432/tcp]\n" }), {
       firewalls: [fw({ name: "fw-db", droplet_ids: [1], inbound_rules: [{ protocol: "tcp", ports: "5432", sources: { addresses: ["0.0.0.0/0"] } }] })],
     });
     expect(plan.ops.filter((o) => o.droplet === "db.example.com")).toEqual([]);

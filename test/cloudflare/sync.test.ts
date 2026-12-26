@@ -161,18 +161,11 @@ describe("ownership and conflicts", () => {
 
   it("reports droplets that flatten to the same hostname and manages neither", async () => {
     const f = exampleFixture();
-    f.droplets.push(droplet(8, "a.b.example.com", "nyc1", "10.0.0.40", []), droplet(9, "a-b.example.com", "nyc1", "10.0.0.41", []));
+    f.droplets.push(droplet(8, "a.b.example.com", "nyc1", "10.0.0.40", ["env-prod"]), droplet(9, "a-b.example.com", "nyc1", "10.0.0.41", ["env-prod"]));
     const r = await run(f);
     expect(diags(r, "cloudflare-conflict").map((d) => d.droplet).sort()).toEqual(["a-b.example.com", "a.b.example.com"]);
     expect(f.writes().some((c) => c.body?.domain === "ssh-a-b.example.com")).toBe(false);
     expect(f.writes().some((c) => c.body?.hostname === "a.b.example.com" || c.body?.hostname === "a-b.example.com")).toBe(false);
-  });
-
-  it("a ci-deploy droplet with no env gets no CI token (the Worker added no service-token policy either)", async () => {
-    const f = exampleFixture();
-    f.droplets.push(droplet(10, "deploy.example.com", "nyc1", "10.0.0.50", ["ci-deploy"]));
-    await run(f);
-    expect(f.apps.find((a) => a.domain === "ssh-deploy.example.com")?.policies?.map((p) => p.decision)).toEqual(["allow"]);
   });
 
   it("droplets with no file are left alone: nothing created, nothing of theirs deleted", async () => {

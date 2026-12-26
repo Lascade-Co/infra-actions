@@ -106,7 +106,7 @@ describe("monitoring preview", () => {
     const input = files(false);
     input["account.yaml"] = input["account.yaml"].replace("infra-monitoring:", "independent:");
     const loaded = loader.loadInfraFiles({ ...input, "droplets/a.example.com.yaml": stringify({
-      name: "a.example.com", ssh: ["admins", "token:independent"], owners: ["shop-team"], web: { access: { "/": ["everyone"] } }, monitoring: "web",
+      name: "a.example.com", env: "prod", ssh: ["admins", "token:independent"], owners: ["shop-team"], web: { access: { "/": ["everyone"] } }, monitoring: "web",
     }) });
     expect(loaded.diagnostics).toEqual([]);
     const explicit = loaded.config!;
@@ -210,7 +210,7 @@ describe("monitoring preview", () => {
 
   it("keeps an unresolved previous opt-in visible after its block or file disappears", () => {
     const old = files(false);
-    const { config: base, diagnostics } = loader.loadInfraFiles({ ...old, "droplets/a.example.com.yaml": "name: a.example.com\nssh: [admins]\nmonitoring: missing\n" });
+    const { config: base, diagnostics } = loader.loadInfraFiles({ ...old, "droplets/a.example.com.yaml": "name: a.example.com\nenv: prod\nssh: [admins]\nmonitoring: missing\n" });
     expect(diagnostics).toEqual([]);
     const head = config();
     delete first(head).monitoring;

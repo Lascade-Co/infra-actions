@@ -64,7 +64,7 @@ describe("buildMap", () => {
   });
 
   it("nothing reaches a droplet with only ssh", () => {
-    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nssh: [admins]\n" });
+    const c = load({ "droplets/lonely.example.com.yaml": "name: lonely.example.com\nenv: prod\nssh: [admins]\n" });
     expect(nothingReachesIt(buildMap(c, null), "lonely.example.com")).toBe(true);
   });
 
@@ -75,7 +75,7 @@ describe("buildMap", () => {
     expect(outbound(m, "worker.example.com").map((e) => e.to)).toContain("shop.example.com");
     // a droplet that only calls another is not "nothing reaches it" either
     const c = load({
-      "droplets/caller.example.com.yaml": "name: caller.example.com\nssh: [admins]\n",
+      "droplets/caller.example.com.yaml": "name: caller.example.com\nenv: prod\nssh: [admins]\n",
       [SHOP]: base[SHOP]!.replace("from: worker.example.com", "from: caller.example.com"),
     });
     expect(nothingReachesIt(buildMap(c, null), "caller.example.com")).toBe(false);
@@ -106,8 +106,13 @@ describe("buildMap", () => {
     expect(nothingReachesIt(m, "stray.example.com")).toBe(false);
   });
 
-  it("region comes from env, or from a swarm member with an env", () => {
-    const c = load({ "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nssh: [admins]\nswarm:\n  cluster: jobs\n  role: worker\n" });
+  it("a tunnel connector is never Nothing reaches it", () => {
+    const c = load({ "droplets/tunnel-1.example.com.yaml": "name: tunnel-1.example.com\nenv: prod\nssh: [admins]\ntunnel: nyc1\n" });
+    expect(nothingReachesIt(buildMap(c, null), "tunnel-1.example.com")).toBe(false);
+  });
+
+  it("region comes from env without a snapshot", () => {
+    const c = load({ "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nenv: prod\nssh: [admins]\nswarm:\n  cluster: jobs\n  role: worker\n" });
     const m = buildMap(c, null);
     expect(m.nodes.find((n) => n.name === "worker-2.example.com")!.region).toBe(c.account.digitalocean.regions.prod);
   });
@@ -203,7 +208,7 @@ describe("portVerdict", () => {
 
 describe("droplet callers (web edges)", () => {
   const CALLER = "droplets/caller.example.com.yaml";
-  const caller = "name: caller.example.com\nssh: [admins]\n";
+  const caller = "name: caller.example.com\nenv: prod\nssh: [admins]\n";
   // The examples' shop without its own droplet caller (/api/jobs), so these fixtures stand alone.
   const shop = base[SHOP]!.replace(/^ {4}\/api\/jobs:.*\n/m, "");
   // shop names caller.example.com on two paths and a droplet with no file.

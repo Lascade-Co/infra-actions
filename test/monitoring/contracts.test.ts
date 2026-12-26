@@ -18,7 +18,7 @@ import { exampleWith, tempDir } from "../helpers.js";
 const PROFILE = "monitoring/django.yaml";
 const RELEASE = "agent-releases/1.2.3.yaml";
 const DROPLET = "droplets/demo.example.com.yaml";
-const DROPLET_HEAD = "name: demo.example.com\nssh: [staff]\n";
+const DROPLET_HEAD = "name: demo.example.com\nenv: prod\nssh: [staff]\n";
 const MANIFEST = { version: "1.2.3", sha256: { "linux-amd64": "a".repeat(64), "linux-arm64": "b".repeat(64) } };
 
 const profileText = stringify({ name: "django", description: "Example Django profile", ...v1.settings });
@@ -52,12 +52,12 @@ describe("monitoring contracts", () => {
       [PROFILE]: profileText,
       [RELEASE]: stringify(MANIFEST),
       [DROPLET]:
-        `${DROPLET_HEAD}profile: ubuntu-4\nenv: staging\n` +
+        `${DROPLET_HEAD}profile: ubuntu-4\n` +
         "monitoring:\n  profile: django\n  mode: live\n  service: shop.example.com\n  agent: { version: 1.2.3 }\n  workloads: [shop/web, shop/tasks]\n" +
         "  diagnostics: { host_metrics: false, traces: { slow_request_seconds: 130 } }\n  checks: { http_5xx: { min_ratio: 0.1 } }\n",
-      "droplets/short.example.com.yaml": "name: short.example.com\nssh: [staff]\nmonitoring: django\n",
+      "droplets/short.example.com.yaml": "name: short.example.com\nenv: prod\nssh: [staff]\nmonitoring: django\n",
       // Explicit core tags that yield plain JSON data stay usable.
-      "droplets/tagged.example.com.yaml": "name: tagged.example.com\nssh: [staff]\nmonitoring: !!map { profile: !!str django, workloads: !!seq [ !!str shop/web ] }\n",
+      "droplets/tagged.example.com.yaml": "name: tagged.example.com\nenv: prod\nssh: [staff]\nmonitoring: !!map { profile: !!str django, workloads: !!seq [ !!str shop/web ] }\n",
     });
     files["account.yaml"] += "\nmonitoring:\n  agent: { version: 1.2.3 }\n";
 
@@ -87,8 +87,8 @@ describe("monitoring contracts", () => {
     // The same payload read from disk gives the same result: the directory reader finds both new folders.
     expect(await onDisk(files, loadInfraDir)).toEqual(result);
     // A droplet given as data keeps the block as written too.
-    expect(dropletFromData({ name: "x.example.com", ssh: ["staff"], monitoring: "django" }).file?.monitoring).toBe("django");
-    expect(dropletFromData({ name: "x.example.com", ssh: ["staff"], monitoring: { mode: "shadow" } }).file?.monitoring).toEqual({ mode: "shadow" });
+    expect(dropletFromData({ name: "x.example.com", env: "prod", ssh: ["staff"], monitoring: "django" }).file?.monitoring).toBe("django");
+    expect(dropletFromData({ name: "x.example.com", env: "prod", ssh: ["staff"], monitoring: { mode: "shadow" } }).file?.monitoring).toEqual({ mode: "shadow" });
   });
 
   // Shallow YAML, but the links between distinct anchors can exceed the JS call stack.
@@ -298,7 +298,7 @@ describe("monitoring contracts", () => {
 });
 
 it("accepts recursive overrides without weakening complete profiles or effective settings", () => {
-  const asDroplet = (monitoring: unknown) => validate("droplet", { name: "x.example.com", ssh: ["staff"], monitoring });
+  const asDroplet = (monitoring: unknown) => validate("droplet", { name: "x.example.com", env: "prod", ssh: ["staff"], monitoring });
   expect(validateMonitoringSettings(v1.settings)).toEqual([]);
   for (const settings of v1.rejectedSettings) expect(validateMonitoringSettings(settings)).not.toEqual([]);
   const web: Settings = { checks: { brand_unreachable: { enabled: false, severity: "major" } }, diagnostics: {}, incident: { recovery_minutes: 30 } };
@@ -315,6 +315,7 @@ it("requires plain JSON in monitoring data supplied directly", () => {
   expect(validateMonitoringSettings({ checks, diagnostics: {}, incident: { recovery_minutes: 30 } }).map((i) => i.path)).toEqual(["checks"]);
   const result = dropletFromData({
     name: "x.example.com",
+    env: "prod",
     ssh: ["staff"],
     monitoring: { diagnostics: new Map([["exporter", "synthetic"]]) },
   });
@@ -325,7 +326,7 @@ it("requires plain JSON in monitoring data supplied directly", () => {
 });
 
 it("takes a profile name as shorthand, and no other scalar", () => {
-  const asDroplet = (monitoring: unknown) => validate("droplet", { name: "x.example.com", ssh: ["staff"], monitoring });
+  const asDroplet = (monitoring: unknown) => validate("droplet", { name: "x.example.com", env: "prod", ssh: ["staff"], monitoring });
   expect(asDroplet("django")).toEqual([]);
   expect(asDroplet({ profile: "django" })).toEqual([]);
   for (const bad of ["", "Django", "../django", "a/b", "constructor", "x".repeat(64), 7, true, [], ["django"]]) expect(asDroplet(bad), JSON.stringify(bad)).not.toEqual([]);

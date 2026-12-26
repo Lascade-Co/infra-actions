@@ -98,7 +98,7 @@ describe("schema help", () => {
   });
 
   it("ajv accepts x-enum-descriptions and ignores it for validation", () => {
-    expect(validate("droplet", { name: "a.example.com", ssh: ["staff"], swarm: { cluster: "c", role: "manager" } })).toEqual([]);
+    expect(validate("droplet", { name: "a.example.com", env: "prod", ssh: ["staff"], swarm: { cluster: "c", role: "manager" } })).toEqual([]);
   });
 
   it("a bad account_id error says the expected format", () => {

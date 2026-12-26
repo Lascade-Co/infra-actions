@@ -652,11 +652,11 @@ describe("approved agent intent", () => {
     expect(result.ops).toEqual([]);
   });
 
-  it("allows an unenrolled node to add its environment for its first monitoring link", () => {
+  it("allows an unenrolled node to change its environment for its first monitoring link", () => {
     const f = fixture(2);
     const worker = f.base.droplets[1]!.file;
     delete worker.monitoring;
-    delete worker.env;
+    worker.env = "staging";
     const result = ready(f);
     expect(result.ops.map((op) => op.key)).toEqual([shop, workerName(1)]);
     expect(result.heldServices.size).toBe(0);
