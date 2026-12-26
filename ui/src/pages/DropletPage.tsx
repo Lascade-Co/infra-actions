@@ -4,7 +4,7 @@ import { useMemo, useState } from "preact/hooks";
 import { builtConfig, data } from "../data";
 import { amount, percent, took, when } from "../live/format";
 import { NOT_MONITORED, serviceHealth } from "../live/health";
-import { Card, Chart, Choice, OutLink, Pill, RangePicker, Waiting } from "../live/ui";
+import { Card, Chart, Choice, FoldCard, OutLink, Pill, RangePicker, Waiting } from "../live/ui";
 import type { AppStats, HostStats, IncidentSummary, Logs, Overview, Range, SlowTrace, Traffic } from "../live/types";
 import { dataOf, panel, pick, useLive, usePanel, type Live } from "../live/use";
 import { buildMap } from "../model/graph";
@@ -204,8 +204,9 @@ function AppSections({ name, service, isRoot, range, onRange }: { name: string; 
           ) : <Waiting live={traces} empty="No traces in this time." />}
         </Card>
       </div>
-      <Card
+      <FoldCard
         title="Errors in logs"
+        count={l ? `${amount(l.read)}${l.more ? "+" : ""}` : undefined}
         side={
           <div class="page-tools">
             <Choice label="Log view" value={view} onPick={(v) => setView(v)} options={[["groups", "Grouped"], ["latest", "Latest"]]} />
@@ -245,7 +246,7 @@ function AppSections({ name, service, isRoot, range, onRange }: { name: string; 
             </table>
           </div>
         ) : <Waiting live={logs} empty="No errors in the last 24 hours." />}
-      </Card>
+      </FoldCard>
     </>
   );
 }

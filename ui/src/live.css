@@ -65,6 +65,10 @@ small.bad, td.bad { color: var(--bad); }
 /* cards */
 .card { min-width: 0; box-sizing: border-box; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .card-head { margin-bottom: 8px; }
+.fold:not(.open) .card-head { margin-bottom: 0; }
+.fold h2 button { display: flex; align-items: center; gap: 8px; min-height: 44px; margin: -8px 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.fold h2 .icon { color: var(--muted); }
+.fold.open h2 .icon { transform: rotate(90deg); }
 .cards, .figures { display: grid; gap: 16px; align-items: start; }
 .cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: stretch; }
 .cards.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); }
