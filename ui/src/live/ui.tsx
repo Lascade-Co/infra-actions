@@ -14,6 +14,7 @@ const PATHS = {
   search: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9ZM10.5 10.5l3 3",
   pull: "M4 1.9a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM4 10.9a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM12 10.9a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM4 5.1v5.8M12 10.9V6.5a2 2 0 0 0-2-2H7.5",
   close: "m4 4 8 8M12 4l-8 8",
+  fold: "m6 3.5 4.5 4.5L6 12.5",
 } as const;
 export function Icon({ name, size = 16 }: { name: keyof typeof PATHS; size?: number }) {
   return (
@@ -47,6 +48,26 @@ export const Card = ({ title, side, children, class: cls = "" }: { title?: Compo
     {children}
   </section>
 );
+
+/** A card that shows only its title, and how many things are in it, until it is opened. It starts closed each time the page opens. */
+export function FoldCard({ title, count, side, children }: { title: string; count?: string; side?: ComponentChildren; children: ComponentChildren }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section class={`card fold ${open ? "open" : ""}`}>
+      <div class="card-head">
+        <h2>
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <Icon name="fold" />
+            {title}{" "}
+            {count ? <span class="count">{count}</span> : null}
+          </button>
+        </h2>
+        {open ? side : null}
+      </div>
+      {open ? children : null}
+    </section>
+  );
+}
 
 export const OutLink = ({ href, children, button }: { href: string; children: ComponentChildren; button?: boolean }) => (
   <a class={button ? "btn" : "out-link"} href={href} target="_blank" rel="noopener noreferrer">
