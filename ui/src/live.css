@@ -131,7 +131,6 @@ small.bad, td.bad { color: var(--bad); }
 .map-page h2 { margin: 0; font: 600 17px/1.3 var(--f-ui); }
 .map-page h3 { margin: 0; font: 600 14px/1.3 var(--f-ui); }
 .map-page > .notice { border-radius: 0; padding-block: 8px; }
-.map-size { position: relative; margin: 0 auto; }
 .map-tools { position: absolute; left: 16px; top: 16px; display: grid; padding: 4px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); font-size: 13px; }
 .map-tools label { display: flex; align-items: center; gap: 9px; min-height: 32px; cursor: pointer; }
 .map-tools input { appearance: none; flex: none; width: 32px; height: 18px; margin: 0; border-radius: 9px; background: var(--line-strong); cursor: pointer; position: relative; transition: background .15s; }
@@ -141,11 +140,11 @@ small.bad, td.bad { color: var(--bad); }
 .map-zoom .btn { min-height: 40px; box-shadow: var(--shadow); }
 .link-hit { fill: none; stroke: transparent; pointer-events: stroke; cursor: pointer; }
 .link.on { stroke: var(--accent); opacity: 1; }
-.map-tip { position: absolute; z-index: 3; transform: translate(14px, 14px); display: grid; gap: 3px; width: max-content; max-width: 250px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); font-size: 13px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; pointer-events: none; }
+.map-tip { position: absolute; z-index: 3; --unscale: scale(calc(1 / var(--k, 1))); transform-origin: 0 0; transform: var(--unscale) translate(14px, 14px); display: grid; gap: 3px; width: max-content; max-width: 250px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); font-size: 13px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; pointer-events: none; }
 .map-tip b { color: var(--fg); font-size: 14px; }
-.map-tip.left { transform: translate(calc(-100% - 14px), 14px); }
-.map-tip.up { transform: translate(14px, calc(-100% - 14px)); }
-.map-tip.left.up { transform: translate(calc(-100% - 14px), calc(-100% - 14px)); }
+.map-tip.left { transform: var(--unscale) translate(calc(-100% - 14px), 14px); }
+.map-tip.up { transform: var(--unscale) translate(14px, calc(-100% - 14px)); }
+.map-tip.left.up { transform: var(--unscale) translate(calc(-100% - 14px), calc(-100% - 14px)); }
 .map-zoom { position: absolute; left: 16px; bottom: calc(20px + env(safe-area-inset-bottom, 0px)); display: grid; gap: 4px; }
 .map-zoom .btn { min-width: 44px; padding: 0 8px; }
 .link { fill: none; stroke: var(--link-off); stroke-linecap: butt; }
@@ -155,11 +154,9 @@ small.bad, td.bad { color: var(--bad); }
 .link.direct { stroke: var(--c2); stroke-dasharray: 2 4; }
 .link.dim { opacity: .12; }
 .map-split { position: relative; flex: 1 1 0; min-height: 0; }
-.map-stage { position: absolute; inset: 0; overflow: auto; box-sizing: border-box; background: var(--surface); cursor: grab; }
-.map-stage.dragging { cursor: grabbing; user-select: none; }
-/* Room to scroll what stands under the panel out from it. */
-.map-split.picked .map-size { padding-right: 352px; }
-.map-canvas { position: relative; transform-origin: 0 0; }
+.map-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; box-sizing: border-box; background: var(--surface); cursor: grab; }
+.map-stage.dragging, .map-stage.dragging * { cursor: grabbing; }
+.map-canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .map-canvas svg { position: absolute; inset: 0; }
 .map-canvas .tone svg { position: static; }
 .map-frame { position: absolute; box-sizing: border-box; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); padding: 9px 14px; font-size: 13px; color: var(--muted); }
@@ -219,7 +216,6 @@ small.bad, td.bad { color: var(--bad); }
   .find { flex-basis: 100%; max-width: none; order: 3; }
   .top-commit { display: none; }
   .map-side { inset: auto 0 0; width: auto; max-height: 50%; border-radius: 12px 12px 0 0; }
-  .map-split.picked .map-size { padding: 0 0 50vh; }
   .map-split.picked .map-zoom { display: none; }
   .map-tools { left: 12px; top: 12px; }
   .popup-link { flex-direction: column; }
