@@ -39,6 +39,10 @@ A clickable prototype of the map, with real data, was reviewed and the Zones lay
 
 ## Non-goals
 
+> Two of these were dropped on 2026-12-25: the site now creates pull requests itself and shows live traffic,
+> through a backend in the same Worker. The Zones map gave way to one that follows requests from the
+> internet to each service. `ui/README.md` says how it works now.
+
 - Writing to GitHub: no OAuth, no API calls, no branch creation. The person pastes and opens the PR.
 - Several files in one change. **One file per PR.** When an edit implies a change in another file (a new
   group, or an `allow.droplet` entry that belongs on the callee), the editor says so and links to

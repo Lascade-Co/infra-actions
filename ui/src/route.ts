@@ -1,15 +1,20 @@
-// Hash routes, so views can be linked: #map, #map/{droplet}, #droplets, #droplets/{name},
-// #droplets/new, #profiles, #monitoring (same list/edit/new forms), #account. Anything else is the map.
+// Hash routes, so views can be linked: #overview, #map, #map/{droplet or Worker}, #droplet/{name}, #worker/{name}, and
+// the files: #droplets, #droplets/{name}, #droplets/new, #profiles, #monitoring (same list/edit/new forms), #account.
+// Anything else is the overview.
 // No query strings: Adopt is #droplets/new plus in-memory state (`adopt`), never in the hash.
 
 export type Section = "droplets" | "profiles" | "monitoring";
 
 export type Route =
+  | { view: "overview" }
   | { view: "map"; focus?: string }
+  /** Live details; the droplet's file is `edit`. */
+  | { view: "droplet"; name: string }
+  | { view: "worker"; name: string }
   | { view: "list"; section: Section }
   | { view: "edit"; section: Section | "account"; name?: string; isNew: boolean; adopt?: string };
 
-const MAP: Route = { view: "map" };
+const HOME: Route = { view: "overview" };
 
 const decode = (s: string): string | undefined => {
   try {
@@ -19,27 +24,33 @@ const decode = (s: string): string | undefined => {
   }
 };
 
-/** Never throws: an unknown or malformed hash is the map. */
+/** Never throws: an unknown or malformed hash is the overview. */
 export function parseRoute(hash: string): Route {
   const raw = hash.replace(/^#/, "").replace(/\/$/, "");
-  if (raw.includes("?")) return MAP;
+  if (raw.includes("?")) return HOME;
   const [head, ...rest] = raw.split("/");
-  if (rest.length > 1) return MAP;
+  if (rest.length > 1) return HOME;
   const arg = rest.length === 1 ? decode(rest[0]!) : undefined;
-  if (rest.length === 1 && !arg) return MAP;
+  if (rest.length === 1 && !arg) return HOME;
 
-  if (head === "map") return arg ? { view: "map", focus: arg } : MAP;
-  if (head === "account") return arg ? MAP : { view: "edit", section: "account", isNew: false };
+  if (head === "map") return arg ? { view: "map", focus: arg } : { view: "map" };
+  if (head === "droplet" || head === "worker") return arg && !/[/\\]/.test(arg) ? { view: head, name: arg } : HOME;
+  if (head === "account") return arg ? HOME : { view: "edit", section: "account", isNew: false };
   if (head === "droplets" || head === "profiles" || head === "monitoring") {
     if (!arg) return { view: "list", section: head };
-    if (/[/\\]/.test(arg)) return MAP;
+    if (/[/\\]/.test(arg)) return HOME;
     return rest[0] === "new" ? { view: "edit", section: head, isNew: true } : { view: "edit", section: head, name: arg, isNew: false };
   }
-  return MAP;
+  return HOME;
 }
 
 export function toHash(r: Route): string {
   switch (r.view) {
+    case "overview":
+      return "#overview";
+    case "droplet":
+    case "worker":
+      return `#${r.view}/${encodeURIComponent(r.name)}`;
     case "map":
       return r.focus ? `#map/${encodeURIComponent(r.focus)}` : "#map";
     case "list":

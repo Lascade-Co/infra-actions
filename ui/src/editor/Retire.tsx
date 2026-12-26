@@ -1,11 +1,12 @@
 // Retiring a droplet: the tool never deletes one, so this lists what has to happen, in order:
-// the two steps, the other files to change first (one PR each), then GitHub's delete link. The other files come from the tool's own checks run without this file.
+// the two steps, the other files to change first (one PR each), then the PR that removes the file. The other files come from the tool's own checks run without this file.
 import { useMemo } from "preact/hooks";
 import type { Diagnostic } from "../../../src/core/diagnostics.js";
 import type { InfraFiles } from "../../../src/core/loader.js";
 import { checkEdit } from "../model/validate";
 import { fileRoute, toHash } from "../route";
 import { deleteFileUrl } from "./links";
+import { CreatePullRequest } from "./PullRequest";
 
 /** Diagnostics grouped by file, each file linking to its editor. */
 export function FileProblems({ list }: { list: Diagnostic[] }) {
@@ -100,15 +101,16 @@ export function Retire({ name, path, files, repo, onBack }: RetireProps) {
 
       <section>
         <h3>Remove the file</h3>
+        <p class="out-note">The pull request removes {path}. An admin merges it only after the steps above.</p>
+        <CreatePullRequest
+          ask={{ path, original: files[path] ?? null, text: null }}
+          danger
+          blocked={blocked ? "The files don't load, so what this breaks can't be checked." : removed.elsewhere.length ? "Change the files above first." : null}
+        />
         {repo ? (
-          <>
-            <div class="out-actions">
-              <a class="out-btn primary" href={deleteFileUrl(repo, path)} target="_blank" rel="noopener noreferrer">
-                Delete the file on GitHub
-              </a>
-            </div>
-            <p class="out-note">GitHub opens a pull request that removes {path}. Merge it only after the steps above.</p>
-          </>
+          <p class="out-note">
+            Or <a href={deleteFileUrl(repo, path)} target="_blank" rel="noopener noreferrer">delete the file on GitHub</a> yourself.
+          </p>
         ) : (
           <p class="out-note">The infra repo is not known, so there is no GitHub link.</p>
         )}

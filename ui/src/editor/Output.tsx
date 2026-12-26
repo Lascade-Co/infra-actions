@@ -1,5 +1,4 @@
-// The editor's output side: status, the YAML, the diff against main, Copy / Open on GitHub, what
-// happens next, and the draft notice. EditorPanes is the phone tab switch for Form and Output.
+// The editor's output side: status, Create pull request, the diff against main, the YAML to copy, what happens next, and the draft notice. EditorPanes is the phone tab switch for Form and Output.
 import { diffLines, type Change } from "diff";
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -9,6 +8,7 @@ import { utc } from "../names";
 import { browserStorage, clearDraft, draftAction, saveDraft, type Draft } from "./drafts";
 import type { Hint } from "./hints";
 import { editFileUrl, historyUrl, newFileUrl } from "./links";
+import { CreatePullRequest } from "./PullRequest";
 import { FileProblems } from "./Retire";
 
 export interface OutputProps {
@@ -132,17 +132,11 @@ export function Output({ path, text, original, check, config, hints, commit, hol
         </p>
       ))}
 
-      <h3>{isNew ? "New file" : "Edited file"}</h3>
-      <pre class="out-yaml mono" ref={yamlRef} tabIndex={0}>{text}</pre>
-      <div class="out-actions">
-        <button type="button" class="out-btn" onClick={copy}>Copy</button>
-        {open ? <a class="out-btn primary" href={open.url} target="_blank" rel="noopener noreferrer">Open on GitHub</a> : <span class="out-note">The infra repo is not known, so there is no GitHub link.</span>}
-        <span class="out-note" role="status">
-          {copied === "done" ? "Copied." : copied === "manual" ? "Couldn't copy. The text is selected: copy it yourself." : ""}
-        </span>
-      </div>
-      {open && isNew && !open.prefilled ? <p class="out-note">This file is too long for the link to carry. Copy it, then paste it into the GitHub editor that opens.</p> : null}
-      {open && !isNew ? <p class="out-note">GitHub opens the current file: paste the copied text over it.</p> : null}
+      <CreatePullRequest
+        ask={{ path, original, text }}
+        blocked={check.status !== "file-checks-pass" ? "Fix the problems above first." : changed ? null : "Nothing has changed yet."}
+        onMade={() => clearDraft(browserStorage(), path)}
+      />
 
       <h3>Diff against main</h3>
       {changed ? (
@@ -150,6 +144,18 @@ export function Output({ path, text, original, check, config, hints, commit, hol
       ) : (
         <p class="out-note">No changes from main.</p>
       )}
+
+      <h3>{isNew ? "New file" : "Edited file"}</h3>
+      <pre class="out-yaml mono" ref={yamlRef} tabIndex={0}>{text}</pre>
+      <div class="out-actions">
+        <button type="button" class="out-btn" onClick={copy}>Copy</button>
+        {open ? <a class="out-btn" href={open.url} target="_blank" rel="noopener noreferrer">Open on GitHub</a> : <span class="out-note">The infra repo is not known, so there is no GitHub link.</span>}
+        <span class="out-note" role="status">
+          {copied === "done" ? "Copied." : copied === "manual" ? "Couldn't copy. The text is selected: copy it yourself." : ""}
+        </span>
+      </div>
+      {open && isNew && !open.prefilled ? <p class="out-note">This file is too long for the link to carry. Copy it, then paste it into the GitHub editor that opens.</p> : null}
+      {open && !isNew ? <p class="out-note">GitHub opens the current file: paste the copied text over it.</p> : null}
 
       {!isNew && commit && repo ? (
         <p class="out-note">
@@ -160,8 +166,8 @@ export function Output({ path, text, original, check, config, hints, commit, hol
 
       <h3>What happens next</h3>
       <ol class="out-next">
-        <li>GitHub opens a pull request. The plan runs and comments on it with the live changes.</li>
-        <li>An admin reads the plan and merges.</li>
+        <li>The plan runs on the pull request and comments on it with the live changes.</li>
+        <li>You send the link to an admin, who reads the plan and merges. Nothing changes before that.</li>
       </ol>
     </div>
   );
