@@ -58,9 +58,14 @@ Set `INFRA_REPO` (`owner/infra`), `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_K
 
 ### Runtime secrets
 
-The backend reads these from the Worker's own **Settings > Variables and Secrets**, not from the build settings. Add each with the type **Secret**: a deploy removes plain variables that are not in `wrangler.jsonc`. Each source works on its own; without its secret, its panels say that it is not connected yet.
+The backend reads these from the Worker's own **Settings > Variables and Secrets**, not from the build settings. Don't add them there by hand: they live in the Infisical folder `/infra-ui` (Infra project, `prod`), and the secret sync `infra-ui-worker` copies that folder to the Worker with the type **Secret**. Each source works on its own; without its secret, its panels say that it is not connected yet.
 
-Only the DigitalOcean token is new. The rest are values that already exist, put here as well: a Worker can't read another Worker's secrets, or its own build settings, while it runs.
+- **Add or change one** in `/infra-ui`, under the name in the table. Everything in that folder goes to the Worker, so keep nothing else there.
+- **Values that already exist** are references to the originals in `/actions`, such as `${prod.actions.MONITORING_PAGING_API_KEY}`. Rotate the original, then check in Infisical that the sync ran, and start it by hand if it didn't.
+- **Remove one** in both places: the sync never deletes a secret from the Worker.
+- **The sync signs in to Cloudflare** with the Infisical app connection `cloudflare-workers`, which holds its own copy of `CF_WORKERS_TOKEN`. When that token is rotated, update the connection too.
+
+Only the DigitalOcean token is this site's own. The rest are values that already exist, sent here as well: a Worker can't read another Worker's secrets, or its own build settings, while it runs.
 
 | Secret | Where the value comes from | What it needs |
 |---|---|---|
@@ -68,9 +73,9 @@ Only the DigitalOcean token is new. The rest are values that already exist, put 
 | `INFRA_APP_CLIENT_ID`, `INFRA_APP_PRIVATE_KEY` | The same infra GitHub App as in the build settings | Contents and Pull requests, read and write, which it has |
 | `ONEUPTIME_API_KEY` | `MONITORING_PAGING_API_KEY`, the monitoring Worker's OneUptime key | Add read access to telemetry (metrics, logs, traces) and incidents. The value stays the same |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | `MONITORING_PAGING_ACCESS_ID` and `MONITORING_PAGING_ACCESS_SECRET` | |
-| `DIGITALOCEAN_TOKEN` | A new token: DigitalOcean can't add scopes to an existing one, and `DO_TOKEN` can create droplets, which this site never needs | `monitoring:read`, and the read scopes DigitalOcean adds with it |
+| `DIGITALOCEAN_TOKEN` | Its own token, `infra-ui-readonly`, stored in `/infra-ui`: DigitalOcean can't add scopes to an existing one, and `DO_TOKEN` can create droplets, which this site never needs | `monitoring:read`, and the read scopes DigitalOcean adds with it |
 
-What the Workers do comes from the monitoring Worker too, for each Worker whose file has `monitoring:`: requests and 5xx answers of its hostnames. To add CPU time, crashes and calls to other services, also set `ANALYTICS_TOKEN`, a Cloudflare token with Account Analytics: Read. The site works without it. Its queries ask for Cloudflare's per-account budget, so the monitoring Worker's own token can serve here without losing any of its own.
+What the Workers do comes from the monitoring Worker too, for each Worker whose file has `monitoring:`: requests and 5xx answers of its hostnames. To add CPU time, crashes and calls to other services, also add `ANALYTICS_TOKEN` to `/infra-ui`, a Cloudflare token with Account Analytics: Read. The site works without it. Its queries ask for Cloudflare's per-account budget, so the monitoring Worker's own token can serve here without losing any of its own.
 
 The backend asks GitHub for a token limited to the `infra` repo, contents and pull requests, and only ever creates `ui/...` branches. The App's key itself can do more, so where the plan allows it, protect `main` of `infra`.
 
@@ -93,7 +98,7 @@ Do these in order. Do not skip ahead.
 3. Add the hostname and staff login through `workers/infra-ui.yaml` in the `infra` repo. From a browser with no session, check that the page asks for a login.
 4. Only then add `INFRA_REPO`, `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY` to the production build settings.
 5. Create a deploy hook for `main`, store its URL in the `UI_DEPLOY_HOOK` secret, trigger it, and check that the build log says `data: infra`.
-6. Add the runtime secrets above. Then open the Overview, a droplet and a Worker, and check that no panel says "not connected".
+6. Fill the Infisical folder `/infra-ui` and check that its sync succeeded (see Runtime secrets). Then open the Overview, a droplet and a Worker, and check that no panel says "not connected".
 
 ## Owner's steps
 
