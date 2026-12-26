@@ -49,8 +49,6 @@ export interface Topology {
   frames: Frame[];
   w: number;
   h: number;
-  /** Droplets on no line at all: DigitalOcean has them, no file does. */
-  noFile: string[];
 }
 
 export interface Measured {
@@ -301,7 +299,7 @@ export function buildTopology({ model, account, workers, measure, open = new Set
 
   const w = gutter + Math.min(lane, 8) * 7 + 12;
   for (const f of frames) if (!f.w) f.w = w - f.x;
-  return { nodes, edges, frames, w: w + 12, h: Math.max(top, below + 16), noFile: model.nodes.filter((n) => !n.file).map((n) => n.name) };
+  return { nodes, edges, frames, w: w + 12, h: Math.max(top, below + 16) };
 }
 
 /** What a selected box lights up: the way its traffic comes in from the visitors, and everything it links to. */
