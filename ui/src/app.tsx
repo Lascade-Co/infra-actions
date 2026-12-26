@@ -1,19 +1,28 @@
-// The app shell: the top bar (sections, data source and commit)
-// and the view for the current hash route.
+// The app shell: the top bar (sections, search, data source and commit) and the view for the current hash route.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { builtConfig, data } from "./data";
 import { EditorPage } from "./editor/EditorPage";
 import { FileList } from "./editor/FileList";
-import { MapView } from "./map/MapView";
+import { Find } from "./Find";
+import { MapPage } from "./map/MapPage";
+import type { Range } from "./live/types";
 import { utc } from "./names";
+import { DropletPage } from "./pages/DropletPage";
+import { OverviewPage } from "./pages/OverviewPage";
+import { WorkerPage } from "./pages/WorkerPage";
 import { parseRoute, toHash, type Route } from "./route";
 
+const isFile = (r: Route): r is Extract<Route, { section: unknown }> => r.view === "list" || r.view === "edit";
 const NAV: Array<{ label: string; route: Route; active(r: Route): boolean }> = [
+  { label: "Overview", route: { view: "overview" }, active: (r) => r.view === "overview" || r.view === "droplet" || r.view === "worker" },
   { label: "Map", route: { view: "map" }, active: (r) => r.view === "map" },
-  { label: "Droplets", route: { view: "list", section: "droplets" }, active: (r) => r.view !== "map" && r.section === "droplets" },
-  { label: "Profiles", route: { view: "list", section: "profiles" }, active: (r) => r.view !== "map" && r.section === "profiles" },
-  { label: "Monitoring", route: { view: "list", section: "monitoring" }, active: (r) => r.view !== "map" && r.section === "monitoring" },
-  { label: "Account", route: { view: "edit", section: "account", isNew: false }, active: (r) => r.view === "edit" && r.section === "account" },
+  { label: "Files", route: { view: "list", section: "droplets" }, active: isFile },
+];
+const FILES: Array<{ label: string; route: Extract<Route, { section: unknown }> }> = [
+  { label: "Droplets", route: { view: "list", section: "droplets" } },
+  { label: "Profiles", route: { view: "list", section: "profiles" } },
+  { label: "Monitoring", route: { view: "list", section: "monitoring" } },
+  { label: "Account", route: { view: "edit", section: "account", isNew: false } },
 ];
 
 /** Which page a route shows: a new map selection is the same page, any other change is not. */
@@ -21,6 +30,8 @@ const pageOf = (r: Route): string => (r.view === "map" ? "map" : `${toHash(r)}\u
 
 export function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute(location.hash));
+  // One time range for every page, so moving from the overview to a droplet compares like with like.
+  const [range, setRange] = useState<Range>("24h");
   // The route as last set, so a hashchange this page caused itself is not parsed again (that would
   // drop the in-memory Adopt name, which the hash doesn't carry).
   const current = useRef(route);
@@ -66,6 +77,7 @@ export function App() {
             </a>
           ))}
         </nav>
+        <Find />
         <div class="top-meta">
           {data.source === "examples" ? (
             <span class="badge" title="Built from examples/infra, not the infra repo">
@@ -79,14 +91,24 @@ export function App() {
           ) : null}
         </div>
       </header>
-      <main class={route.view === "map" ? "main map-main" : "main"} ref={mainRef}>
-        {route.view === "map" ? (
-          <MapView
-            focus={route.focus}
-            onSelect={(name) => navigate(name ? { view: "map", focus: name } : { view: "map" }, true)}
-            onEdit={(name) => navigate({ view: "edit", section: "droplets", name, isNew: false })}
-            onAdopt={(name) => navigate({ view: "edit", section: "droplets", isNew: true, adopt: name })}
-          />
+      <main class="main" ref={mainRef}>
+        {isFile(route) ? (
+          <nav class="sub-nav" aria-label="Files">
+            {FILES.map((f) => (
+              <a key={f.label} href={toHash(f.route)} aria-current={f.route.section === route.section ? "page" : undefined}>
+                {f.label}
+              </a>
+            ))}
+          </nav>
+        ) : null}
+        {route.view === "overview" ? (
+          <OverviewPage range={range} onRange={setRange} />
+        ) : route.view === "droplet" ? (
+          <DropletPage key={page} name={route.name} range={range} onRange={setRange} onAdopt={(name) => navigate({ view: "edit", section: "droplets", isNew: true, adopt: name })} />
+        ) : route.view === "worker" ? (
+          <WorkerPage key={page} name={route.name} range={range} onRange={setRange} />
+        ) : route.view === "map" ? (
+          <MapPage focus={route.focus} range={range} onRange={setRange} onSelect={(id) => navigate(id ? { view: "map", focus: id } : { view: "map" }, true)} />
         ) : route.view === "list" ? (
           <FileList key={route.section} section={route.section} files={data.files} releases={route.section === "monitoring" ? builtConfig()?.agentReleases : undefined} />
         ) : (

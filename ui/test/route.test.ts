@@ -5,6 +5,9 @@ import { sectionNames } from "../src/editor/FileList";
 
 // Every hash route in the plan's Global Constraints, with the route it stands for.
 const ROUTES: Array<[string, Route]> = [
+  ["#overview", { view: "overview" }],
+  ["#droplet/shop.example.com", { view: "droplet", name: "shop.example.com" }],
+  ["#worker/site", { view: "worker", name: "site" }],
   ["#map", { view: "map" }],
   ["#map/shop.example.com", { view: "map", focus: "shop.example.com" }],
   ["#droplets", { view: "list", section: "droplets" }],
@@ -30,10 +33,10 @@ describe("hash routes", () => {
     expect(parseRoute("#droplets/new")).not.toHaveProperty("adopt");
   });
 
-  it.each(["", "#", "#nowhere", "#account/x", "#droplets/a/b", "#map/a/b", "#droplets/%E0%A4%A", "#droplets/new?adopt=a.example.com", "#settings"])(
-    "unknown or malformed %j goes to the map",
+  it.each(["", "#", "#nowhere", "#account/x", "#droplets/a/b", "#map/a/b", "#droplets/%E0%A4%A", "#droplets/new?adopt=a.example.com", "#settings", "#droplet", "#worker/a/b"])(
+    "unknown or malformed %j goes to the overview",
     (hash) => {
-      expect(parseRoute(hash)).toEqual({ view: "map" });
+      expect(parseRoute(hash)).toEqual({ view: "overview" });
     },
   );
 
@@ -73,8 +76,8 @@ describe("fileRoute", () => {
 
   it("never opens a release manifest or nested file for editing", () => {
     expect(fileRoute("agent-releases/1.0.0.yaml")).toBeUndefined();
-    expect(parseRoute("#agent-releases/1.0.0")).toEqual({ view: "map" });
-    expect(parseRoute("#monitoring/extra%2Fbad")).toEqual({ view: "map" });
+    expect(parseRoute("#agent-releases/1.0.0")).toEqual({ view: "overview" });
+    expect(parseRoute("#monitoring/extra%2Fbad")).toEqual({ view: "overview" });
   });
 
   it("has no editor for other files", () => {

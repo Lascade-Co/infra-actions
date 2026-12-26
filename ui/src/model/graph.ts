@@ -14,8 +14,6 @@ export interface Caller {
   note?: string;
   known?: boolean;
   peers?: string[];
-  /** The tunnel connectors this traffic comes in through (see connectorsFor). Absent when no file declares one. */
-  via?: string[];
 }
 export interface Edge {
   from: string;
@@ -114,17 +112,6 @@ function originPort(file: DropletFile): string {
   return `${m ? m[1] : origin.startsWith("https") ? "443" : "80"}/tcp`;
 }
 
-/** The tunnel connectors of a region: droplets whose file says `tunnel: <region>`, by name. */
-export function connectorsFor(m: MapModel, region: string): string[] {
-  return m.nodes.filter((n) => n.file?.tunnel === region).map((n) => n.name);
-}
-
-/** The droplets with a file that a connector carries Cloudflare traffic to: the others in the region its file names. */
-export function servedBy(m: MapModel, name: string): MapNode[] {
-  const region = fileOf(m, name)?.tunnel;
-  return region ? m.nodes.filter((n) => n.file && n.region === region && n.name !== name) : [];
-}
-
 const hasFile = (m: MapModel, name: string): boolean => m.nodes.some((n) => n.name === name && n.file);
 
 /** "8000-8010/tcp" or "22/tcp" (as formatPort writes them) -> the range and protocol. */
@@ -140,8 +127,6 @@ const portOrder = (p: string): number => parseInt(p, 10) + (p.endsWith("/udp") ?
 export function inboundByPort(m: MapModel, name: string): Array<[port: string, callers: Caller[]]> {
   const file = fileOf(m, name);
   if (!file) return [];
-  const connectors = connectorsFor(m, m.nodes.find((n) => n.name === name)!.region);
-  const via = connectors.length ? { via: connectors } : {};
   const P = new Map<string, Caller[]>();
   const add = (p: string, c: Caller): void => {
     const l = P.get(p) ?? [];
@@ -152,17 +137,16 @@ export function inboundByPort(m: MapModel, name: string): Array<[port: string, c
     for (const p of a.ports) add(formatPort(p), { kind: "droplet", name: a.from, note: a.note, known: hasFile(m, a.from) });
   }
   for (const a of file.allow.ip) for (const p of a.ports) add(formatPort(p), { kind: "ip", name: a.from, note: a.note });
-  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route ?? "WARP (private address)", note: a.who.map(formatWho).join(", "), ...via });
+  for (const a of file.allow.tunnel) add(formatPort(a.port), { kind: "tunnel", name: a.route ?? "WARP (private address)", note: a.who.map(formatWho).join(", ") });
   const web = desiredWeb(file);
   if (web) {
     add(originPort(file), {
       kind: "site",
       name: "Cloudflare tunnel → site",
       note: file.web!.access.map((r) => `${r.path} ${r.who.join(", ")}`).join(" · "),
-      ...via,
     });
   }
-  add("22/tcp", { kind: "ssh", name: "Cloudflare SSH", note: file.ssh.join(", "), ...via });
+  add("22/tcp", { kind: "ssh", name: "Cloudflare SSH", note: file.ssh.join(", ") });
   if (file.swarm) {
     const peers = (m.clusters.get(file.swarm.cluster) ?? []).filter((n) => n !== name);
     if (file.swarm.role === "manager") add("2377/tcp", { kind: "swarm", name: `swarm ${file.swarm.cluster} members`, peers });
