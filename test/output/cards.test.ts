@@ -44,8 +44,18 @@ describe("cards", () => {
   it("makes one card of the same SSH change on many servers, and names them all", () => {
     const access = CHANGES.target.sshAccess!;
     const c = one(["shop", "db", "worker"].map((x) => ({ ...CHANGES.target, key: `${x}.example.com`, droplet: `${x}.example.com`, sshAccess: access })));
-    expect(c.title).toBe("Ben loses SSH to 3 servers, and Dana gets it");
-    expect(c.facts).toEqual([["Servers", "db, shop and worker"]]);
+    expect(c.title).toBe("Ben loses SSH to db, shop and worker, and Dana gets it");
+    expect(c.picture).toMatchObject({ right: { name: "3 servers" } });
+    expect(c.facts).toBeUndefined();
+  });
+
+  it("names five servers in a title, and from six on four with the rest on the card", () => {
+    const wall = (x: string) => ({ ...CHANGES.firewall, key: `infra-${x}`, droplet: `${x}.example.com` });
+    expect(one(["a", "b", "c", "d", "e"].map(wall)).title).toBe("worker-3 can reach a, b, c, d and e on port 5432, and tools no longer can");
+    expect(one(["a", "b", "c", "d", "e", "f"].map(wall))).toMatchObject({
+      title: "worker-3 can reach a, b, c, d and 2 more servers on port 5432, and tools no longer can",
+      picture: { right: { name: "6 servers" } }, facts: [["Servers", "a, b, c, d, e and f"]],
+    });
   });
 
   it("says when root login goes, and when nobody is left", () => {
@@ -91,7 +101,7 @@ describe("cards", () => {
     ];
     const config = { ...CHANGES.sshConfig, after: { hosts: 11, added: [], removed: ["old.mail.example.com"] } };
     expect(one([...its("old"), config])).toMatchObject({ tone: "gone", title: "The SSH route to old.mail is removed", ops: { length: 5 } });
-    expect(one(["a", "b", "c"].flatMap(its))).toMatchObject({ title: "The SSH route to 3 servers is removed", ops: { length: 12 } });
+    expect(one(["a", "b", "c"].flatMap(its))).toMatchObject({ title: "The SSH route to a.mail, b.mail and c.mail is removed", ops: { length: 12 } });
   });
 
   it("makes one card of the same change on three or more servers or paths, and names them", () => {
@@ -99,9 +109,9 @@ describe("cards", () => {
     expect(one(["/a", "/b", "/c"].map((x) => open(`shop.example.com${x}`)))).toMatchObject({ title: "Anyone can open 3 paths on shop.example.com, with no login", facts: [["Addresses", "shop.example.com/a, shop.example.com/b and shop.example.com/c"]] });
     expect(one(["a", "b", "c"].map((x) => open(`${x}.example.com/ping`))).title).toBe("Anyone can open /ping on 3 sites, with no login");
     const wall = (x: string) => ({ ...CHANGES.firewall, key: `infra-${x}`, droplet: `${x}.example.com` });
-    expect(one(["shop", "db", "cache"].map(wall))).toMatchObject({ title: "worker-3 can reach 3 servers on port 5432, and tools no longer can", facts: [["Servers", "shop, db and cache"]] });
+    expect(one(["shop", "db", "cache"].map(wall))).toMatchObject({ title: "worker-3 can reach shop, db and cache on port 5432, and tools no longer can" });
     const agent = (x: string) => op({ kind: "access-app", key: `ssh-${x}.example.com`, droplet: `${x}.example.com`, action: "update", reason: "SSH: add infra-monitoring (needed by monitoring)", before: people("asha"), after: app({ id: "p" }, { decision: "allow", include: [{ email: { email: "asha@example.com" } }] }) });
-    expect(one(["shop", "db", "cache"].map(agent)).title).toBe("infra-monitoring token can SSH to 3 servers");
+    expect(one(["shop", "db", "cache"].map(agent)).title).toBe("infra-monitoring token can SSH to shop, db and cache");
   });
 
   it("knows the staff policy by name, though the plan has only its id", () => {
@@ -141,7 +151,7 @@ describe("cards", () => {
   it("puts three or more private names on one card", () => {
     const name = (n: string, ip: string) => op({ key: `A vpc-${n}.example.com`, kind: "dns-record", droplet: `${n}.example.com`, after: { content: ip } });
     const c = one([name("cache", "10.0.0.2"), name("shop", "10.0.0.3"), name("tools", "10.0.0.4")]);
-    expect(c.title).toBe("The private names of 3 servers are created");
+    expect(c.title).toBe("The private names of cache, shop and tools are created");
     expect(c.after).toBe("Their private addresses");
   });
 
@@ -164,7 +174,7 @@ describe("cards", () => {
     expect(one([CHANGES.checks], [delta(quiet)])).toMatchObject({ after: "Alert on 4xx spikes: Off", ops: [{ name: "shop.example.com" }] });
     expect(one([], [delta({ settings: { "checks.http_4xx_spike.enabled": { before: true, after: false } } })])).toMatchObject({ title: "shop stops alerting on 4xx spikes", preview: true });
     const c = one([], ["shop", "db", "worker"].map((x) => delta({ node: `${x}.example.com`, service: `${x}.example.com`, oldService: `${x}.example.com`, oldPin: "1.2.0", newPin: "1.3.0" })));
-    expect(c).toMatchObject({ title: "3 servers get monitoring agent 1.3.0", facts: [["Servers", "shop, db and worker"]] });
+    expect(c).toMatchObject({ title: "shop, db and worker get monitoring agent 1.3.0" });
     expect(one([], [delta({ oldMode: "shadow", newMode: "live" })]).title).toBe("Problems on shop start telling people");
     expect(one([], [delta({ kind: "added", installer: "add" })]).note).toMatch(/infra-monitoring token is added/);
   });

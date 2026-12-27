@@ -14,6 +14,8 @@ const CITY: Record<string, string> = {
 export const and = (xs: readonly string[]): string => (xs.length < 2 ? (xs[0] ?? "") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
 /** At most n of them, then how many more. */
 export const few = (xs: readonly string[], n = 4): string => (xs.length <= n + 1 ? and(xs) : `${xs.slice(0, n).join(", ")} and ${xs.length - n} more`);
+/** Servers by name, for a title: all of them up to five, else four and how many more. */
+export const fewServers = (xs: readonly string[]): string => few(xs) + (xs.length > 5 ? " servers" : "");
 export const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** "shop.example.com" -> "shop". */
