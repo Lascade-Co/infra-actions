@@ -28,7 +28,7 @@ const policyCreate = (setId: string, held = false): PlanOp =>
   });
 
 describe("PR comment: OneUptime section", () => {
-  it("shows invites sent and not sent, policies in short form, and the people warnings there only", () => {
+  it("shows invites sent and not sent, policies in short form, and people's warnings with the others", () => {
     const r = checkReport();
     const invite = ou({ kind: "team-member", key: "dev@example.com", after: { email: "dev@example.com" }, reason: "owns shop" });
     const failed = ou({ kind: "team-member", key: "new@example.com", after: { email: "new@example.com" }, reason: "owns tools" });
@@ -39,17 +39,16 @@ describe("PR comment: OneUptime section", () => {
     );
     r.oneuptime = { mode: "apply", invites: { module: "oneuptime", applied: [invite], failed: [{ op: failed, error: "HTTP 500" }], skipped: [] } };
     const md = renderPrComment(r);
-    const section = md.slice(md.indexOf("### OneUptime\n"));
+    const section = md.slice(md.indexOf("<b>OneUptime</b></summary>"));
     expect(section).toContain("- **Invited by this check (1):** `dev@example.com`.");
     expect(section).toContain("- `new@example.com`: **failed**: HTTP 500");
     expect(section).toContain("- **Invited, not accepted yet (1):**");
     expect(section).toContain("- **create** on-call-policy `0123456789ab`: owner set of a.example.com has no on-call policy<br>`→ 1. Owners: dev@example.com; 2. Admins: admin@example.com, ops@example.com; next level or repeat after 15 min, 3 repeats`");
     expect(section).not.toContain("#### Monitors");
-    expect(section).toContain("#### People (1)");
-    expect(section).toContain("<details><summary>People notes (1)</summary>");
-    // People diagnostics appear in the section only; invites aren't changes the apply makes.
-    expect(md.slice(0, md.indexOf("### OneUptime\n"))).not.toContain("has not accepted");
-    expect(md).toContain("Merging this applies the 8 change(s) below");
+    expect(md.split("has not accepted")).toHaveLength(2);
+    expect(md).toContain("- This check invited dev@\u200bexample.com to OneUptime. They are paged once they accept.");
+    // Invites aren't changes the apply makes.
+    expect(md).toContain("<b>8 exact changes</b>");
     expect(md).not.toContain(OBSERVE_MODE_LABEL);
     expect(renderLogLine(r)).toContain("| invites sent 1 failed 1 not sent 0");
   });
@@ -63,10 +62,10 @@ describe("PR comment: OneUptime section", () => {
     );
     r.oneuptime = { mode: "observe" };
     const md = renderPrComment(r);
-    expect(md).toContain(`### OneUptime (${OBSERVE_MODE_LABEL})`);
+    expect(md).toContain(`<b>OneUptime</b> (${OBSERVE_MODE_LABEL})</summary>`);
     expect(md).toContain("- **Would be invited (1):** `dev@example.com`. Nobody is invited in observe mode.");
     expect(md).toContain("- **would create** on-call-policy `0123456789ab`: owner set of a.example.com has no on-call policy");
-    expect(md).toContain("OneUptime is in observe mode: nothing will be written: 2 of those are what it would do");
+    expect(md).toContain("- OneUptime is in observe mode: nothing is written there and nobody is invited.");
     for (const text of [renderApplySummary({ ...r, mode: "apply" }), renderDriftReport({ ...r, mode: "drift" })]) {
       expect(text).toContain(`**OneUptime: ${OBSERVE_MODE_LABEL}.** 2 planned change(s)`);
     }

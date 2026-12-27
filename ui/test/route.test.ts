@@ -10,6 +10,8 @@ const ROUTES: Array<[string, Route]> = [
   ["#worker/site", { view: "worker", name: "site" }],
   ["#map", { view: "map" }],
   ["#map/shop.example.com", { view: "map", focus: "shop.example.com" }],
+  ["#plans", { view: "plans" }],
+  ["#plan/42", { view: "plan", number: 42 }],
   ["#droplets", { view: "list", section: "droplets" }],
   ["#droplets/shop.example.com", { view: "edit", section: "droplets", name: "shop.example.com", isNew: false }],
   ["#droplets/new", { view: "edit", section: "droplets", isNew: true }],
@@ -33,7 +35,7 @@ describe("hash routes", () => {
     expect(parseRoute("#droplets/new")).not.toHaveProperty("adopt");
   });
 
-  it.each(["", "#", "#nowhere", "#account/x", "#droplets/a/b", "#map/a/b", "#droplets/%E0%A4%A", "#droplets/new?adopt=a.example.com", "#settings", "#droplet", "#worker/a/b"])(
+  it.each(["", "#", "#nowhere", "#account/x", "#droplets/a/b", "#map/a/b", "#droplets/%E0%A4%A", "#droplets/new?adopt=a.example.com", "#settings", "#droplet", "#worker/a/b", "#plan", "#plan/0", "#plan/x", "#plan/1e3", "#plan/4/2", "#plans/4"])(
     "unknown or malformed %j goes to the overview",
     (hash) => {
       expect(parseRoute(hash)).toEqual({ view: "overview" });

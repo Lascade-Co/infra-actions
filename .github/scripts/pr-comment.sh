@@ -28,7 +28,7 @@ if [ -s "$report" ]; then
   if [ "$(head -n 1 "$report")" != "$marker" ]; then printf '%s\n' "$marker" >"$body"; fi
   cat "$report" >>"$body"
 else
-  printf '%s\n## What happens when this is merged\n\n❌ **The check of %s did not finish**, so there is no plan for it. Push again or ask an infra admin to look at the run in infra-actions. Don'"'"'t merge this until a plan shows here.\n' \
+  printf '%s\n## No plan yet\n\n❌ **The check of %s did not finish**, so nothing here says what merging does. Push again or ask an infra admin to look at the run in infra-actions. Don'"'"'t merge this until a plan shows here.\n' \
     "$marker" "$sha" >"$body"
 fi
 

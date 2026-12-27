@@ -141,16 +141,27 @@ export const isInvite = (op: PlanOp): boolean => op.provider === "oneuptime" && 
 export const isObserveHeld = (op: PlanOp): boolean => op.provider === "oneuptime" && op.action === "report" && !!op.heldAction && op.reason.startsWith("observe mode:");
 
 /**
- * Diagnostic codes about OneUptime people (members, invites, policy users). The PR
- * comment shows them in its OneUptime section instead of the general warnings and notes.
+ * Warnings people must act on, each under its own heading and never cut for size in the comment (there is at
+ * most one per droplet or route). The cloudflare module's codes (src/cloudflare/plan.ts).
  */
-export const ONEUPTIME_PEOPLE_CODES: ReadonlySet<string> = new Set([
-  "oneuptime-invite-pending",
-  "oneuptime-member-unneeded",
-  "oneuptime-members-unreadable",
-  "oneuptime-policies-blocked",
-  "oneuptime-policy-user-missing",
-]);
+export const WARNING_GROUPS: ReadonlyArray<{ title: string; codes: readonly string[]; intro: string }> = [
+  {
+    title: "Awaiting cutover",
+    codes: ["cloudflare-awaiting-cutover"],
+    intro: "A record the tool doesn't own still holds these names, so their site isn't routed through the tunnel yet. The cutover swaps each one in place; until then the tool leaves it alone.",
+  },
+  {
+    title: "Held or skipped: not managed this run",
+    codes: ["cloudflare-skipped", "cloudflare-conflict"],
+    intro:
+      "The tool creates and changes nothing in Cloudflare for these droplets or names until the reason given is fixed, and keeps the objects they have. One exception, as in the Worker: a droplet in a region with no tunnel is skipped, not held, so objects the tool owns for it can be deleted.",
+  },
+  {
+    title: "Tunnel routes not built: add them by hand",
+    codes: ["cloudflare-route-not-built"],
+    intro: "A route carries one TCP port for service tokens: UDP and port ranges with a `service-token:` in `allow.tunnel` are not built (people reach any port over WARP instead).",
+  },
+];
 
 /** Report-only ops split the way people read them. */
 export const isFirewallReport = (op: PlanOp): boolean => op.action === "report" && op.module === "firewall" && op.kind === "firewall-rule";

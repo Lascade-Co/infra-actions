@@ -1,7 +1,9 @@
-// Opens a pull request on the infra repo with one changed file. It only ever writes to a branch it has just made: the
-// checks, the plan and an admin's merge come after, exactly as for a pull request made by hand.
-import type { PullRequestAsk, PullRequestMade } from "../src/live/types";
+// Opens a pull request on the infra repo with one changed file, and reads the plans the tool leaves on pull requests.
+// It only ever writes to a branch it has just made: the checks, the plan and an admin's merge come after, exactly as
+// for a pull request made by hand.
+import type { OpenPull, PullPlan, PullRequestAsk, PullRequestMade } from "../src/live/types";
 import { parse } from "yaml";
+import { readPlan } from "./plan";
 import { fromBase64, toBase64, toBase64Url, utf8 } from "./encoding";
 import type { Env, Outside } from "./env";
 import type { Site } from "./site";
@@ -73,6 +75,11 @@ export async function appJwt(clientId: string, pem: string, now: number): Promis
   return `${body}.${toBase64Url(new Uint8Array(await crypto.subtle.sign(algorithm, key, utf8(body))))}`;
 }
 
+/** First line of the tool's plan comment (../../src/output/markdown.ts PR_COMMENT_MARKER). */
+const PLAN_MARKER = "<!-- infra-actions:plan -->";
+/** The plan comment is posted within minutes of the pull request, so it is among the first ones. */
+const COMMENT_PAGES = 5;
+
 /** What a person typed, as a quote that can't ping anyone or close an issue. */
 const quoted = (s: string): string => s.replace(/@/g, "@\u200b").replace(/#(?=\d)/g, "#\u200b").split(/\r?\n/).map((l) => `> ${l}`).join("\n");
 
@@ -94,17 +101,49 @@ export class GitHub {
     });
   }
 
+  /** A token for this repo and these things only, whatever else the App may do; and the name the App writes comments under. */
+  private async enter(permissions: Record<string, "read" | "write">): Promise<{ token: string; bot: string }> {
+    const jwt = await appJwt(this.env.INFRA_APP_CLIENT_ID!, this.env.INFRA_APP_PRIVATE_KEY!, this.out.now());
+    const { id, app_slug } = (await this.call(jwt, "GET", `/repos/${this.site.infraRepo}/installation`)) as { id: number; app_slug: string };
+    const { token } = (await this.call(jwt, "POST", `/app/installations/${id}/access_tokens`, { repositories: [this.site.infraRepo.split("/")[1]], permissions })) as { token: string };
+    return { token, bot: `${app_slug}[bot]` };
+  }
+
+  /** The open pull requests, newest change first. */
+  async pulls(): Promise<OpenPull[]> {
+    const { token } = await this.enter({ pull_requests: "read" });
+    const list = (await this.call(token, "GET", `/repos/${this.site.infraRepo}/pulls?state=open&sort=updated&direction=desc&per_page=50`)) as Array<{ number: number; title: string; updated_at: string; draft?: boolean; user: { login: string } | null }>;
+    return list.map((p) => ({ number: p.number, title: p.title, author: p.user?.login ?? "", updatedAt: p.updated_at, draft: !!p.draft }));
+  }
+
+  /** The plan on one pull request: only from the comment the App itself wrote, never from one that looks like it. */
+  async plan(number: number): Promise<PullPlan> {
+    const { token, bot } = await this.enter({ pull_requests: "read" });
+    const repo = `/repos/${this.site.infraRepo}`;
+    const pull = (await this.call(token, "GET", `${repo}/pulls/${number}`).catch((e: unknown) => {
+      throw e instanceof SourceError && e.status === 404 ? new SourceError(`There is no pull request ${number}.`, 404) : e;
+    })) as { title: string; state: string; merged_at: string | null; head: { sha: string } };
+    let found: { body: string; updated_at: string } | undefined;
+    for (let page = 1; !found && page <= COMMENT_PAGES; page++) {
+      const comments = (await this.call(token, "GET", `${repo}/issues/${number}/comments?per_page=100&page=${page}`)) as Array<{ body?: string; updated_at: string; user: { login: string } | null }>;
+      const own = comments.find((c) => c.user?.login === bot && c.body?.startsWith(PLAN_MARKER));
+      if (own) found = { body: own.body!, updated_at: own.updated_at };
+      if (comments.length < 100) break;
+    }
+    const plan = found ? await readPlan(found.body) : null;
+    return {
+      number, title: pull.title, state: pull.merged_at ? "merged" : pull.state === "open" ? "open" : "closed",
+      // Built here, so that no address on the page comes from an answer.
+      url: `https://github.com/${this.site.infraRepo}/pull/${number}`,
+      commented: !!found, plan, plannedAt: found?.updated_at ?? null, stale: !!plan?.commit && plan.commit !== pull.head.sha,
+    };
+  }
+
   async open(change: PullRequestAsk, email: string): Promise<PullRequestMade> {
     if (!this.on) throw new Refused(503, "Creating pull requests is not connected yet. Use Open on GitHub instead.");
     const { path, original, text, reason } = change;
     const repo = `/repos/${this.site.infraRepo}`;
-    const jwt = await appJwt(this.env.INFRA_APP_CLIENT_ID!, this.env.INFRA_APP_PRIVATE_KEY!, this.out.now());
-    const { id } = (await this.call(jwt, "GET", `${repo}/installation`)) as { id: number };
-    // For this repo and these two things only, whatever else the App may do.
-    const { token } = (await this.call(jwt, "POST", `/app/installations/${id}/access_tokens`, {
-      repositories: [this.site.infraRepo.split("/")[1]],
-      permissions: { contents: "write", pull_requests: "write" },
-    })) as { token: string };
+    const { token } = await this.enter({ contents: "write", pull_requests: "write" });
     const api = (method: string, p: string, body?: unknown) => this.call(token, method, repo + p, body);
 
     const head = ((await api("GET", "/git/ref/heads/main")) as { object: { sha: string } }).object.sha;

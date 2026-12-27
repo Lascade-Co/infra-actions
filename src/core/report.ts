@@ -65,8 +65,20 @@ export interface RunReport {
   monitoring?: MonitoringDelta[];
   /** Set when account.yaml has a oneuptime section. */
   oneuptime?: OneUptimeRunInfo;
+  /** What the plan calls things: the servers' addresses and the service tokens' names, for the PR comment and the plan page. */
+  names?: ReportNames;
+  /** check only: where the plan page is, from the base checkout's Worker file for the Infra UI. */
+  infraUi?: string;
   /** The run's diagnostic lines (--sealed-log only). For the sealed log, never a comment or Telegram. */
   trace?: string[];
+}
+
+export interface ReportNames {
+  droplets: Array<{ name: string; id?: number; privateIp?: string; publicIp?: string }>;
+  /** Service token id -> its name in account.yaml. The ids are never shown. */
+  tokens: Record<string, string>;
+  /** The reusable Access policy that lets staff in. */
+  staffPolicy?: string;
 }
 
 export interface OneUptimeRunInfo {

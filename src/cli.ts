@@ -23,6 +23,8 @@
 //   --base <dir>   a checkout to compare with (checkChange): the PR's base for check, the commit
 //                  main was at before the push for apply.
 //   --commit <sha> the infra commit this run is pinned to.
+//   --pr <number>  check only: the infra pull request. The comment then links to its plan page in the Infra UI
+//                  (when the base has a Worker file for it) and carries the plan that page draws.
 //   --notify <apply|drift>  validate only: the run this validation guards. If the checkout
 //                  doesn't load, post the load-failure alert to Telegram (counts and error codes
 //                  only) as that run would. Needs TELEGRAM_BOT_TOKEN; no other secret is read.
@@ -54,7 +56,7 @@ import { runBootstrapCli } from "./monitoring/bootstrap.js";
 import { runClearSwitchCli } from "./monitoring/clear-switch-cli.js";
 
 export const USAGE =
-  "usage: infra <validate|check|apply|drift> <infra-dir> [--out <file>] [--json <file>] [--commit <sha>] [--base <dir>] [--notify <apply|drift>] [--sealed-log]";
+  "usage: infra <validate|check|apply|drift> <infra-dir> [--out <file>] [--json <file>] [--commit <sha>] [--base <dir>] [--pr <number>] [--notify <apply|drift>] [--sealed-log]";
 const COMMANDS = ["validate", "check", "apply", "drift"] as const;
 type Command = (typeof COMMANDS)[number];
 
@@ -67,6 +69,7 @@ export interface CliArgs {
   json?: string;
   commit?: string;
   base?: string;
+  pr?: number;
   notify?: "apply" | "drift";
   /** Print the diagnostics to stdout too. Only for a step whose whole output is sealed. */
   sealedLog?: boolean;
@@ -83,7 +86,7 @@ export function parseArgs(argv: readonly string[]): CliArgs | { error: string } 
     if (a === "--sealed-log") sealedLog = true;
     else if (a.startsWith("--")) {
       const name = a.slice(2);
-      if (!["out", "json", "commit", "base", "notify"].includes(name)) return { error: `unknown option --${name}\n${USAGE}` };
+      if (!["out", "json", "commit", "base", "pr", "notify"].includes(name)) return { error: `unknown option --${name}\n${USAGE}` };
       const v = rest[++i];
       if (v === undefined) return { error: `--${name} needs a value\n${USAGE}` };
       flags[name] = v;
@@ -91,6 +94,8 @@ export function parseArgs(argv: readonly string[]): CliArgs | { error: string } 
   }
   if (positional.length !== 1) return { error: USAGE };
   if (flags.base && command !== "check" && command !== "apply") return { error: `--base is only for check and apply\n${USAGE}` };
+  if (flags.pr !== undefined && command !== "check") return { error: `--pr is only for check\n${USAGE}` };
+  if (flags.pr !== undefined && !/^[1-9][0-9]{0,8}$/.test(flags.pr)) return { error: "--pr must be a pull request number" };
   if (flags.commit && !/^[0-9a-f]{7,40}$/.test(flags.commit)) return { error: "--commit must be a git sha" };
   if (flags.notify !== undefined) {
     if (command !== "validate") return { error: `--notify is only for validate\n${USAGE}` };
@@ -103,6 +108,7 @@ export function parseArgs(argv: readonly string[]): CliArgs | { error: string } 
     ...(flags.json ? { json: flags.json } : {}),
     ...(flags.commit ? { commit: flags.commit } : {}),
     ...(flags.base ? { base: flags.base } : {}),
+    ...(flags.pr ? { pr: Number(flags.pr) } : {}),
     ...(flags.notify ? { notify: flags.notify as "apply" | "drift" } : {}),
     ...(sealedLog ? { sealedLog } : {}),
   };
@@ -144,7 +150,7 @@ export async function main(argv: readonly string[], io: CliIO): Promise<number> 
       ...(io.now ? { now: io.now } : {}),
       ...(io.sleep ? { sleep: io.sleep } : {}),
     });
-    if (args.out) await writeFile(args.out, secrets.redact(renderDetail(report)));
+    if (args.out) await writeFile(args.out, secrets.redact(renderDetail(report, { ...(args.pr ? { pr: args.pr } : {}), redact: (s) => secrets.redact(s) })));
     if (args.json) await writeFile(args.json, secrets.redact(JSON.stringify(report, null, 2)) + "\n");
     io.stdout(secrets.redact(renderLogLine(report)));
     if (args.sealedLog) for (const line of renderSealedLog(report)) io.stdout(secrets.redact(line));

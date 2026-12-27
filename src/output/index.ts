@@ -8,7 +8,7 @@ import { formatDiagnostic, NotImplementedError } from "../core/diagnostics.js";
 import type { PlanOp } from "../core/plan.js";
 import { reportCounts, reportPassed, type RunReport } from "../core/report.js";
 import { allDiagnostics, opName } from "./common.js";
-import { renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
+import { renderApplySummary, renderDriftReport, renderPrComment, type PrCommentOptions } from "./markdown.js";
 
 export { PR_COMMENT_MARKER, PR_COMMENT_MAX, renderApplySummary, renderDriftReport, renderPrComment } from "./markdown.js";
 export { EXPIRY_WARN_DAYS } from "./common.js";
@@ -99,9 +99,9 @@ export function renderBasicDetail(r: RunReport): string {
 }
 
 /** The detail file for a run: B7's renderer for the mode, or renderBasicDetail until it exists. */
-export function renderDetail(r: RunReport): string {
+export function renderDetail(r: RunReport, opts: PrCommentOptions = {}): string {
   try {
-    if (r.mode === "check") return renderPrComment(r);
+    if (r.mode === "check") return renderPrComment(r, opts);
     if (r.mode === "apply") return renderApplySummary(r);
     if (r.mode === "drift") return renderDriftReport(r);
   } catch (e) {

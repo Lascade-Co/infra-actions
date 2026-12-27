@@ -10,12 +10,14 @@ import { utc } from "./names";
 import { DropletPage } from "./pages/DropletPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { WorkerPage } from "./pages/WorkerPage";
+import { PlanPage, PlansPage } from "./plan/PlanPage";
 import { parseRoute, toHash, type Route } from "./route";
 
 const isFile = (r: Route): r is Extract<Route, { section: unknown }> => r.view === "list" || r.view === "edit";
 const NAV: Array<{ label: string; route: Route; active(r: Route): boolean }> = [
   { label: "Overview", route: { view: "overview" }, active: (r) => r.view === "overview" || r.view === "droplet" || r.view === "worker" },
   { label: "Map", route: { view: "map" }, active: (r) => r.view === "map" },
+  { label: "Plans", route: { view: "plans" }, active: (r) => r.view === "plans" || r.view === "plan" },
   { label: "Files", route: { view: "list", section: "droplets" }, active: isFile },
 ];
 const FILES: Array<{ label: string; route: Extract<Route, { section: unknown }> }> = [
@@ -109,6 +111,10 @@ export function App() {
           <WorkerPage key={page} name={route.name} range={range} onRange={setRange} />
         ) : route.view === "map" ? (
           <MapPage focus={route.focus} range={range} onRange={setRange} onSelect={(id) => navigate(id ? { view: "map", focus: id } : { view: "map" }, true)} />
+        ) : route.view === "plans" ? (
+          <PlansPage />
+        ) : route.view === "plan" ? (
+          <PlanPage key={page} number={route.number} />
         ) : route.view === "list" ? (
           <FileList key={route.section} section={route.section} files={data.files} releases={route.section === "monitoring" ? builtConfig()?.agentReleases : undefined} />
         ) : (

@@ -93,7 +93,7 @@ Base `account.oneuptime.url` + `/api`. Every request carries `CF-Access-Client-I
 
 ## Output
 
-The PR comment has one OneUptime section (`src/output/markdown.ts`): invites (sent by this check, not sent with the reason, would be or still to be invited, not accepted yet), on-call policies, then the people warnings and notes (`ONEUPTIME_PEOPLE_CODES` in `src/output/common.ts`). In observe mode its heading says "observe mode: nothing will be written" and each item reads "would create" / "would update". The apply summary, the drift report and Telegram note observe mode and invites still to send; the log line adds `oneuptime observe` and, after a check's invite step, `invites sent N failed N not sent N`. Invites are never counted as changes the apply makes or as hand-made drift.
+The PR comment has one folded OneUptime section (`src/output/markdown.ts`): invites (sent by this check, not sent with the reason, would be or still to be invited, not accepted yet) and on-call policies. Warnings about people are with the other warnings. In observe mode its summary says "observe mode: nothing will be written" and each item reads "would create" / "would update". The apply summary, the drift report and Telegram note observe mode and invites still to send; the log line adds `oneuptime observe` and, after a check's invite step, `invites sent N failed N not sent N`. Invites are never counted as changes the apply makes or as hand-made drift.
 
 ## OneUptime 11.6.2: what to know
 

@@ -15,6 +15,7 @@ const PATHS = {
   pull: "M4 1.9a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM4 10.9a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM12 10.9a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM4 5.1v5.8M12 10.9V6.5a2 2 0 0 0-2-2H7.5",
   close: "m4 4 8 8M12 4l-8 8",
   fold: "m6 3.5 4.5 4.5L6 12.5",
+  arrow: "M2 8h12M9.5 3.5 14 8l-4.5 4.5",
 } as const;
 export function Icon({ name, size = 16 }: { name: keyof typeof PATHS; size?: number }) {
   return (

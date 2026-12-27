@@ -190,19 +190,20 @@ describe("cli", () => {
 
 describe("parseArgs", () => {
   it("parses commands and options", () => {
-    expect(parseArgs(["check", "infra", "--out", "c.md", "--base", "base", "--commit", "abcdef1"])).toEqual({
+    expect(parseArgs(["check", "infra", "--out", "c.md", "--base", "base", "--commit", "abcdef1", "--pr", "7"])).toEqual({
       command: "check",
       infraDir: "infra",
       out: "c.md",
       base: "base",
       commit: "abcdef1",
+      pr: 7,
     });
     // No default report path: files are written only where the command line says.
     expect(parseArgs(["apply", "infra"])).toEqual({ command: "apply", infraDir: "infra" });
     expect(parseArgs(["apply", "infra", "--sealed-log", "--base", "before"])).toEqual({ command: "apply", infraDir: "infra", base: "before", sealedLog: true });
     expect(parseArgs(["apply", "infra", "--base", "before"])).toEqual({ command: "apply", infraDir: "infra", base: "before" });
   });
-  it.each([[[]], [["plan", "x"]], [["check"]], [["check", "a", "b"]], [["check", "a", "--nope", "1"]], [["check", "a", "--out"]], [["drift", "a", "--base", "b"]], [["check", "a", "--commit", "main"]]])(
+  it.each([[[]], [["plan", "x"]], [["check"]], [["check", "a", "b"]], [["check", "a", "--nope", "1"]], [["check", "a", "--out"]], [["drift", "a", "--base", "b"]], [["check", "a", "--commit", "main"]], [["check", "a", "--pr", "7; x"]], [["check", "a", "--pr", "0"]], [["apply", "a", "--pr", "7"]]])(
     "rejects %j",
     (argv) => {
       expect(parseArgs(argv)).toHaveProperty("error");

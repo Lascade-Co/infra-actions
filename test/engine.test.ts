@@ -749,6 +749,30 @@ describe("engine: real registry without credentials", () => {
   });
 });
 
+describe("engine: what the plan page needs", () => {
+  it("takes the page's address from main's Worker file only, and names the servers it plans", async () => {
+    const t = await tempDir();
+    try {
+      const withUi = async (name: string, host: string) => {
+        const dir = join(t.dir, name);
+        await cp(EXAMPLE_DIR, dir, { recursive: true });
+        await writeFile(join(dir, "workers", "infra-ui.yaml"), `name: infra-ui\nowners: [admins]\nhostnames: [${host}]\naccess: { "*": { "/": [staff] } }\n`);
+        return dir;
+      };
+      const head = await withUi("head", "elsewhere.example.com"), base = await withUi("base", "infra.example.com");
+      const f = fakeModules({ droplets: EXISTING });
+      const run = (over: object) => runEngine({ mode: "check", infraDir: head, env: {}, fetch: noFetch, modules: f.modules, ...over });
+      const report = await run({ baseDir: base });
+      expect(report.infraUi).toBe("https://infra.example.com/");
+      expect(report.names!.droplets.length).toBeGreaterThan(0);
+      expect((await run({})).infraUi).toBeUndefined();
+      expect((await run({ baseDir: EXAMPLE_DIR })).infraUi).toBeUndefined();
+    } finally {
+      await t.cleanup();
+    }
+  });
+});
+
 describe("freezeOps: the SSH access exception (option b)", () => {
   const op = (over: Partial<PlanOp> & Pick<PlanOp, "kind" | "key">): PlanOp => ({
     provider: "cloudflare",
