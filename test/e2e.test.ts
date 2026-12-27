@@ -473,7 +473,7 @@ describe("end to end: OneUptime (F1.3)", () => {
     const code = await main(["check", dir, "--base", dir, "--out", out], { stdout: () => {}, stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} });
     expect(code).toBe(0);
     const md = await readFile(out, "utf8");
-    expect(md).toContain(`### OneUptime (${OBSERVE_MODE_LABEL})`);
+    expect(md).toContain(`<b>OneUptime</b> (${OBSERVE_MODE_LABEL})`);
     expect(md).toContain("- **Would be invited (3):** `dev@example.com`, `ops@example.com`, `tools-owner@example.com`.");
     expect(md).toMatch(/- \*\*would create\*\* on-call-policy `[0-9a-f]{12}`: owner set of /);
 
@@ -508,7 +508,7 @@ describe("end to end: OneUptime (F1.3)", () => {
     const io = { stdout: (l: string) => stdout.push(l), stderr: () => {}, env: ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {} };
     expect(await main(["check", dir, "--out", out], io)).toBe(0);
     const md = await readFile(out, "utf8");
-    expect(md).not.toContain("### OneUptime");
+    expect(md).not.toContain("<b>OneUptime</b>");
     expect(stdout[0]).not.toMatch(/oneuptime|invites/);
     const apply = await run(w, "apply", dir);
     expect(reportPassed(apply)).toBe(true);

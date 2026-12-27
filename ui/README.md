@@ -3,6 +3,7 @@
 A staff site that shows how the servers and Workers are doing and edits the `infra` files.
 
 - **Overview, droplet and Worker pages, and the map** show live traffic, errors, incidents, logs, traces and server load. They ask `/api/*`, this site's own backend, once a minute while the page is in view.
+- **Plans** lists the open pull requests of the `infra` repo and shows what each would do: one card and one drawing per change, with the warnings and the exact changes folded. The plan is the tool's own, packed into the comment its check leaves on the pull request (`../src/output/README.md`), which links here. The backend reads only the comment the App itself wrote, with a token that can only read pull requests, and works nothing out again.
 - **The editor** reads the `infra` files and the droplet snapshot as they were at build time and runs the tool's loader and checks in the browser. **Create pull request** sends one changed file to `/api/pull-request`, which opens the pull request in the `infra` repo. The site changes nothing else, and an admin still merges.
 
 The page makes no third-party requests (system fonts only).
@@ -72,9 +73,9 @@ Only the DigitalOcean token is new. The rest are values that already exist, put 
 
 What the Workers do comes from the monitoring Worker too, for each Worker whose file has `monitoring:`: requests and 5xx answers of its hostnames. To add CPU time, crashes and calls to other services, also set `ANALYTICS_TOKEN`, a Cloudflare token with Account Analytics: Read. The site works without it. Its queries ask for Cloudflare's per-account budget, so the monitoring Worker's own token can serve here without losing any of its own.
 
-The backend asks GitHub for a token limited to the `infra` repo, contents and pull requests, and only ever creates `ui/...` branches. The App's key itself can do more, so where the plan allows it, protect `main` of `infra`.
+To open a pull request, the backend asks GitHub for a token limited to the `infra` repo, contents and pull requests, and only ever creates `ui/...` branches. To show plans, it asks for one that can only read pull requests. The App's key itself can do more, so where the plan allows it, protect `main` of `infra`.
 
-Every `/api/*` request has its Access login checked by the backend itself (signature, audience, expiry), and what it asks for has to be a droplet or Worker that this build knows. Pull requests name the person who asked for them. Answers from the sources are kept for a short time, so many open pages cost no more than one.
+Every `/api/*` request has its Access login checked by the backend itself (signature, audience, expiry), and what it asks for has to be a droplet or Worker that this build knows, or a pull request by its number. Pull requests name the person who asked for them. Answers from the sources are kept for a short time, so many open pages cost no more than one.
 
 ### Hostname and login
 

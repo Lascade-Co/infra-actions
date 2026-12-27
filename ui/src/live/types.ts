@@ -1,6 +1,8 @@
 // What the site's backend (../../worker) answers and the pages read. Types and small pure tables
 // only: both sides import this file.
 
+import type { PlanView } from "../../../src/output/plan-view.js";
+
 export const RANGES = {
   "1h": { ms: 3_600_000, step: 60_000, interval: "Minute", label: "1 hour" },
   "6h": { ms: 21_600_000, step: 300_000, interval: "FiveMinutes", label: "6 hours" },
@@ -167,4 +169,27 @@ export interface PullRequestAsk {
 export interface PullRequestMade {
   url: string;
   number: number;
+}
+
+/** One open pull request on the infra repo. */
+export interface OpenPull {
+  number: number;
+  title: string;
+  author: string;
+  updatedAt: string;
+  draft: boolean;
+}
+/** A pull request with the plan its check left on it. */
+export interface PullPlan {
+  number: number;
+  title: string;
+  state: "open" | "closed" | "merged";
+  url: string;
+  /** Its check has written the plan comment. */
+  commented: boolean;
+  /** null: no comment yet, or one without the plan's data (an older one, or one too long to hold it). */
+  plan: PlanView | null;
+  plannedAt: string | null;
+  /** Planned at an older commit than the pull request's last. */
+  stale: boolean;
 }

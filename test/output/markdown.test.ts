@@ -21,12 +21,16 @@ const count = (s: string, sub: string) => s.split(sub).length - 1;
 const balanced = (s: string) => expect(count(s, "<details>")).toBe(count(s, "</details>"));
 
 describe("renderPrComment", () => {
-  it("starts with the marker and the heading, then the verdict and counts per provider", () => {
+  it("starts with the marker, what merging does and one row per outcome; the counts are with the exact changes", () => {
     const md = renderPrComment(checkReport());
     const lines = md.split("\n");
     expect(lines[0]).toBe(PR_COMMENT_MARKER);
-    expect(lines[1]).toBe("## What happens when this is merged");
-    expect(md).toContain("✅ **Checks passed.** Merging this applies the 7 change(s) below to the live accounts. 3 report-only item(s)");
+    expect(lines[1]).toBe("## Merging this changes 5 things");
+    expect(lines[3]).toBe("✅ **Checks passed.**");
+    expect(md).toContain("| 🟢 shop.example.com goes live on 203.0.113.11 | Nothing answers | Served by 203.0.113.11 |");
+    // Everything but the outcomes is folded.
+    expect(md.slice(0, md.indexOf("<details>"))).not.toMatch(/warning|dns-record|infra-app/i);
+    expect(md).toContain("<details><summary><b>7 exact changes</b> in the live accounts</summary>");
     expect(md).toContain("| DigitalOcean | 1 | 0 | 0 | 2 |");
     expect(md).toContain("| Cloudflare | 2 | 2 | 1 | 0 |");
     expect(md).toContain("| OneUptime | 0 | 0 | 0 | 1 |");
@@ -104,7 +108,7 @@ describe("renderPrComment", () => {
     expect(md).toContain("<details><summary>Frozen droplets and Workers: changes shown, never applied (1)</summary>");
     // OneUptime's report-only items are in its own section, not under "Other report-only items".
     expect(md).not.toContain("<details><summary>Other report-only items");
-    const ou = md.indexOf("### OneUptime");
+    const ou = md.indexOf("<details><summary><b>OneUptime</b></summary>");
     expect(md.indexOf("- **report** on-call-policy `aaaaaaaaaaaa`: no monitored service has this owner set")).toBeGreaterThan(ou);
     // The firewall report is last, so truncation only ever cuts firewall detail.
     const frozen = md.indexOf("<details><summary>Frozen droplets and Workers");
@@ -153,6 +157,7 @@ describe("renderPrComment", () => {
             ...p,
             diagnostics: [
               ...p.diagnostics,
+              warn("cloudflare-awaiting-cutover", "blog.example.com: awaiting cutover (an A record not managed by the tool still holds the name)", "db.example.com"),
               warn("cloudflare-awaiting-cutover", "shop.example.com: awaiting cutover (an A record not managed by the tool still holds the name)", "shop.example.com"),
               warn("cloudflare-skipped", "db.example.com: no private IPv4 yet", "db.example.com"),
               warn("cloudflare-conflict", "tools.example.net: another droplet has the same name", "tools.example.net"),
@@ -166,11 +171,12 @@ describe("renderPrComment", () => {
     r.plans.push({ module: "cloudflare", ops: filler, unchanged: 0, diagnostics: [] });
     const md = renderPrComment(r);
     expect(md).toContain("**Detail truncated:**");
-    expect(md).toContain("### ⚠️ Warnings (5)");
+    expect(md).toContain("⚠️ <b>6 warnings</b>, 1 about what this changes");
+    expect(md).toContain("#### About what this pull request changes (1)");
     expect(md).toContain("#### Awaiting cutover (1)");
     expect(md).toContain("#### Held or skipped: not managed this run (2)");
     expect(md).toContain("#### Tunnel routes not built: add them by hand (1)");
-    expect(md).toContain("#### Other warnings (1)");
+    expect(md).toContain("#### Everything else (1)");
     expect(md).toContain("shop.example.com: awaiting cutover");
     expect(md).toContain("ch.example.com: 5000/udp");
     expect(md.indexOf("#### Awaiting cutover")).toBeLessThan(md.indexOf("### Changes the apply will make"));
@@ -198,11 +204,13 @@ describe("renderPrComment", () => {
     r.stages.push({ stage: "observe oneuptime", status: "failed", error: "ApiError: oneuptime GET /monitor: HTTP 503" });
     r.stages.push({ stage: "plan firewall", status: "not-implemented", error: "firewall.diff is not implemented yet" });
     const md = renderPrComment(r);
-    expect(md).toContain("❌ **Checks failed. Don't merge this yet:** fix the errors below first.");
+    expect(md).toContain("## Don't merge yet: 3 problems to fix");
+    expect(md).toContain("❌ **Checks failed.** GitHub won't stop the merge.");
+    expect(md).toContain("### Once fixed, merging this changes");
     expect(md).toContain("The apply after it repeats these checks and writes nothing while one fails");
     const errs = md.indexOf("### ❌ Errors (3)");
     expect(errs).toBeGreaterThan(0);
-    expect(errs).toBeLessThan(md.indexOf("### ⚠️ Warnings"));
+    expect(errs).toBeLessThan(md.indexOf("⚠️ <b>1 warning</b>"));
     expect(errs).toBeLessThan(md.indexOf("### Changes the apply will make"));
     expect(md).toContain("- `droplets/bad.example.com.yaml:3` `web.origin`: must be a URL");
     expect(md).toContain("- observe oneuptime: **failed**: ApiError: oneuptime GET /monitor: HTTP 503");
@@ -316,8 +324,7 @@ describe("renderPrComment", () => {
 
   it("says when merging changes nothing", () => {
     const md = renderPrComment(cleanReport("check"));
-    expect(md).toContain("Merging this changes nothing in the live accounts");
-    expect(md).toContain("No changes. 13 object(s) already match the droplet files.");
+    expect(md).toContain("## Merging this changes nothing\n\n✅ **Checks passed.** The live accounts already match the files.");
     expect(md).not.toContain("<details>");
   });
 

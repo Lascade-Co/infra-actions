@@ -4,6 +4,9 @@
 import type { Diagnostic } from "../core/diagnostics.js";
 import { countOps, isChange, type PlanOp } from "../core/plan.js";
 import { installerReview, onlyDeferredErrors, PR_COMMENT_MAX, reportCounts, reportPassed, type RunReport } from "../core/report.js";
+import { fitPlan, PLAN_DATA_MAX } from "./plan-data.js";
+import { count, headline, type PlanCard, type PlanView, type Remark } from "./plan-view.js";
+import { planView } from "./view.js";
 import { monitoringDriftLines, monitoringDriftNeedsAttention } from "../monitoring/drift.js";
 import type { MonitoringDelta } from "../monitoring/preview.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -24,9 +27,9 @@ import {
   isOtherReport,
   monitoringSummary,
   shownSkip,
-  ONEUPTIME_PEOPLE_CODES,
   PROVIDER_LABEL,
   PROVIDER_ORDER,
+  WARNING_GROUPS,
   reportTime,
   WORKER_GROUP,
   opName,
@@ -190,31 +193,8 @@ function errorsSection(doc: Doc, r: RunReport, extra: string[] = []) {
   }
 }
 
-/**
- * Warnings people must act on, each under its own heading and never cut for size (there is at
- * most one per droplet or route). The cloudflare module's codes (src/cloudflare/plan.ts).
- */
-export const WARNING_GROUPS: ReadonlyArray<{ title: string; codes: readonly string[]; intro: string }> = [
-  {
-    title: "Awaiting cutover",
-    codes: ["cloudflare-awaiting-cutover"],
-    intro: "A record the tool doesn't own still holds these names, so their site isn't routed through the tunnel yet. The cutover swaps each one in place; until then the tool leaves it alone.",
-  },
-  {
-    title: "Held or skipped: not managed this run",
-    codes: ["cloudflare-skipped", "cloudflare-conflict"],
-    intro:
-      "The tool creates and changes nothing in Cloudflare for these droplets or names until the reason given is fixed, and keeps the objects they have. One exception, as in the Worker: a droplet in a region with no tunnel is skipped, not held, so objects the tool owns for it can be deleted.",
-  },
-  {
-    title: "Tunnel routes not built: add them by hand",
-    codes: ["cloudflare-route-not-built"],
-    intro: "A route carries one TCP port for service tokens: UDP and port ranges with a `service-token:` in `allow.tunnel` are not built (people reach any port over WARP instead).",
-  },
-];
-
-function warningsSections(doc: Doc, r: RunReport, opts: { except?: ReadonlySet<string> } = {}) {
-  const ds = allDiagnostics(r).filter((d) => !opts.except?.has(d.code));
+function warningsSections(doc: Doc, r: RunReport) {
+  const ds = allDiagnostics(r);
   const warnings = ds.filter((d) => d.level === "warning");
   const infos = ds.filter((d) => d.level === "info");
   const grouped = new Set(WARNING_GROUPS.flatMap((g) => g.codes));
@@ -267,10 +247,10 @@ function installerLabel(d: MonitoringDelta): string {
   return `SSH: ${intent}${d.frozen ? "; **frozen: held**" : ""}`;
 }
 
-function monitoringSection(doc: Doc, r: RunReport, compact = false) {
+function monitoringSection(doc: Doc, r: RunReport, compact = false, folded = false) {
   const summary = monitoringSummary(r);
   if (!summary || !r.monitoring) return;
-  doc.always("", `### ${summary}`, "", "Configuration preview and installer SSH intent only. These are not grants, installation results or measured drift.");
+  doc.always("", folded ? foldOpen(summary) : `### ${summary}\n`, "Configuration preview and installer SSH intent only. These are not grants, installation results or measured drift.");
   if (r.monitoring.some((d) => d.pending)) doc.always("", "App tracing pending: owners must enable instrumentation in a separately reviewed application deployment.");
   // Every changed principal has a reserved place (or the check fails). Retention
   // and settings are detail; neither can displace a later addition or revocation.
@@ -330,11 +310,11 @@ function rootRemovedNote(ops: readonly PlanOp[]): string | undefined {
 }
 
 /** Ops grouped by droplet, then by Worker, the shared ones last. Each droplet's SSH access change leads its group. */
-function opsByDroplet(doc: Doc, title: string, ops: PlanOp[], opts: { action?: boolean; provider?: boolean; intro?: string } = {}) {
+function opsByDroplet(doc: Doc, title: string, ops: PlanOp[], opts: { action?: boolean; provider?: boolean; intro?: string; root?: false } = {}) {
   if (!ops.length) return;
   doc.always("", `### ${title} (${ops.length})`);
   if (opts.intro) doc.always("", opts.intro);
-  const root = rootRemovedNote(ops);
+  const root = opts.root === false ? undefined : rootRemovedNote(ops);
   if (root) doc.always("", root);
   for (const [droplet, group] of byDroplet(ops)) {
     const name = droplet.startsWith(WORKER_GROUP) ? mdText(droplet) : droplet && code(droplet);
@@ -457,16 +437,16 @@ const ouItem = (op: PlanOp): string => {
 
 /**
  * The PR comment's OneUptime section: invites (sent by this check, not sent, would be sent),
- * on-call policies, and the people warnings and notes. All OneUptime
- * ops appear here and nowhere else in the comment (except errors, which are never cut).
+ * and on-call policies. All OneUptime ops
+ * appear here and nowhere else in the exact changes; warnings about people are with the other warnings.
  */
 function oneUptimeSection(doc: Doc, r: RunReport) {
   const info = r.oneuptime;
   const ops = allOps(r).filter((op) => op.provider === "oneuptime");
-  const people = allDiagnostics(r).filter((d) => ONEUPTIME_PEOPLE_CODES.has(d.code) && d.level !== "error");
-  if (!info && !ops.length && !people.length) return;
+  const pending = allDiagnostics(r).filter((d) => d.code === "oneuptime-invite-pending");
+  if (!info && !ops.length) return;
   const observe = info?.mode === "observe";
-  doc.always("", `### OneUptime${observe ? ` (${OBSERVE_MODE_LABEL})` : ""}`);
+  doc.always("", foldOpen(`<b>OneUptime</b>${observe ? ` (${OBSERVE_MODE_LABEL})` : ""}`));
   if (observe) {
     doc.always(
       "",
@@ -483,7 +463,6 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
   ];
   const tried = new Set([...sent, ...(info?.invites?.failed ?? []).map((f) => f.op), ...(info?.invites?.skipped ?? []).map((x) => x.op)].map((op) => op.key));
   const waiting = invites.filter((op) => !tried.has(op.key));
-  const pending = people.filter((d) => d.code === "oneuptime-invite-pending");
   const inviteLines = [
     ...(sent.length ? [`- **Invited by this check (${sent.length}):** ${emails(sent)}. The apply after the merge puts them on their on-call policies; they are paged once they accept.`] : []),
     ...(waiting.length
@@ -493,7 +472,7 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
             : `- **To invite (${waiting.length}):** ${emails(waiting)}. Only a passing check in \`mode: apply\` sends invites; the apply never does.`,
         ]
       : []),
-    ...(pending.length ? [`- **Invited, not accepted yet (${pending.length}):** they aren't paged until they accept (see People below).`] : []),
+    ...(pending.length ? [`- **Invited, not accepted yet (${pending.length}):** they aren't paged until they accept (see the warnings).`] : []),
   ];
   if (inviteLines.length || notSent.length) {
     doc.always("", `#### Invites to the OneUptime project`, "", ...inviteLines);
@@ -517,12 +496,7 @@ function oneUptimeSection(doc: Doc, r: RunReport) {
           : "No OneUptime changes: the invites and on-call policies already match the droplet files.",
     );
   }
-
-  // People warnings and notes.
-  const warnings = people.filter((d) => d.level === "warning");
-  const notes = people.filter((d) => d.level === "info");
-  doc.section(`\n#### People (${warnings.length})\n`, warnings.map(diagLine));
-  doc.section(`\n<details><summary>People notes (${notes.length})</summary>\n`, notes.map(diagLine), "\n</details>");
+  doc.always("", "</details>");
 }
 
 /** One line for the apply summary and the drift report: observe mode and invites left to send. */
@@ -541,75 +515,127 @@ const commitNote = (r: RunReport): string => (r.infraCommit ? ` (infra commit ${
 
 // ---------- check: the PR comment ----------
 
-/** The PR comment for `check`: "what happens when this is merged", counts first, then detail grouped by droplet. */
-export function renderPrComment(r: RunReport): string {
-  const c = reportCounts(r);
-  const ops = allOps(r);
-  // Invites are the check's own business (sent above, never by the apply).
-  const changes = ops.filter((op) => isChange(op) && !isInvite(op));
-  const unchanged = r.plans.reduce((n, p) => n + p.unchanged, 0);
-  const passed = reportPassed(r);
-  const doc = new Doc(PR_COMMENT_MAX);
-  const held = ops.filter(isObserveHeld).length;
+export interface PrCommentOptions {
+  /** The pull request's number: with report.infraUi, the comment links to its plan page. */
+  pr?: number;
+  /** Masks secret values. The plan travels compressed in the comment, where a later pass over the text can't see them. */
+  redact?: (text: string) => string;
+}
 
-  let verdict: string;
-  if (installerReview(r).omitted) {
-    verdict = "**Checks failed. Don't merge:** the installer SSH preview is incomplete. Split this pull request before merging; the review limit is enforced by check only.";
-  } else if (!passed && onlyDeferredErrors(r)) {
-    // Deferred errors are contained to their nodes: the apply still writes everything else, then ends failed.
-    verdict = changes.length
-      ? `❌ **Checks failed:** the errors below are contained to the nodes they name. Merging still applies the ${changes.length} change(s) below; those nodes stay held and the apply ends failed until a person resolves them.`
-      : "❌ **Checks failed:** the errors below are contained to the nodes they name. This PR changes nothing; those nodes stay held and every run ends failed until a person resolves them.";
-  } else if (!passed) {
-    verdict =
-      "❌ **Checks failed. Don't merge this yet:** fix the errors below first. GitHub won't stop the merge. The apply after it repeats these checks and writes nothing while one fails, with one gap: a removed droplet file whose droplet still exists is caught only on the merge that removes the file.";
-  } else if (changes.length) {
-    verdict = `✅ **Checks passed.** Merging this applies the ${changes.length} change(s) below to the live accounts.`;
-  } else if (r.monitoring?.length) {
-    verdict = "✅ **Checks passed.** Review the monitoring preview below.";
-  } else {
-    verdict = "✅ **Checks passed.** Merging this changes nothing in the live accounts: they already match the droplet files.";
+const DOT: Record<PlanCard["tone"], string> = { gone: "🔴", access: "🟠", new: "🟢", change: "🔵" };
+/** Text in a table cell: one line, and no bar that would end the cell. */
+const cell = (s: string): string => mdText(clip(s, 300)).replace(/\s+/g, " ").replace(/[|*]/g, "\\$&");
+
+/** Every text in the plan, masked. Not the JSON as one text: a mask there could break it. */
+const mapText = <T>(v: T, f: (s: string) => string): T =>
+  (typeof v === "string" ? f(v) : Array.isArray(v) ? v.map((x) => mapText(x, f)) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, mapText(x, f)])) : v) as T;
+
+/** What the check found, in a sentence or two under the headline. */
+function prVerdict(r: RunReport, p: PlanView): string {
+  switch (p.state) {
+    case "incomplete":
+      return "❌ **Checks failed. Don't merge:** the installer SSH preview is incomplete. Split this pull request before merging; the review limit is enforced by check only.";
+    case "contained":
+      // Deferred errors are contained to their nodes: the apply still writes everything else, then ends failed.
+      return p.changes
+        ? `❌ **Checks failed:** the errors below are contained to the nodes they name. Merging still applies the ${p.changes} change(s) below; those nodes stay held and the apply ends failed until a person resolves them.`
+        : "❌ **Checks failed:** the errors below are contained to the nodes they name. This PR changes nothing; those nodes stay held and every run ends failed until a person resolves them.";
+    case "blocked":
+      return "❌ **Checks failed.** GitHub won't stop the merge. The apply after it repeats these checks and writes nothing while one fails, with one gap: a removed droplet file whose droplet still exists is caught only on the merge that removes the file.";
+    case "ok":
+      return p.cards.length || p.unsure ? "✅ **Checks passed.**" : "✅ **Checks passed.** The live accounts already match the files.";
   }
-  if (c.report) verdict += ` ${c.report} report-only item(s) are listed too; they are never applied.`;
-  if (held) verdict += ` OneUptime is in ${OBSERVE_MODE_LABEL}: ${held} of those are what it would do in \`mode: apply\`.`;
+}
 
-  const heading = [PR_COMMENT_MARKER, "## What happens when this is merged", ""];
-  const counts = [
-    "",
-    ...countsTable(ops.filter((op) => !isInvite(op)), unchanged, !!r.monitoring?.length),
-    "",
-    `Droplet files: ${c.dropletFiles} · Errors: ${c.errors} · Warnings: ${c.warnings} · Droplets with no file: ${c.unmanaged}`,
-  ];
-  doc.always(
-    ...heading, verdict, "",
-    `Planned against the live accounts when this check ran${commitNote(r)}. Merge one pull request at a time: after a merge, update the next one's base so its plan is made again.`,
-    ...counts,
-  );
+const foldOpen = (summary: string): string => `<details><summary>${summary}</summary>\n`;
+
+/** All warnings in one fold: the ones about this pull request first, then the ones people act on, never cut. */
+function warningsFold(doc: Doc, r: RunReport, p: PlanView) {
+  const n = reportCounts(r).warnings;
+  if (!n) return;
+  doc.always("", foldOpen(`⚠️ <b>${count(n, "warning")}</b>, ${p.about || "none"} about ${p.cards.length ? "what this changes" : "this pull request"}`));
+  const line = (x: Remark) => `- ${x.where ? `${code(x.where)}: ` : ""}${mdText(clip(x.text, MESSAGE_MAX))}`;
+  for (const [i, g] of p.warnings.entries()) {
+    const known = WARNING_GROUPS.find((x) => x.title === g.title), heading = `\n#### ${g.title} (${g.items.length})\n`;
+    if (known) doc.always(heading, mdText(known.intro), "", ...g.items.map(line));
+    else if (p.about && i === 0) doc.always(heading, ...g.items.map(line));
+    else doc.section(heading, g.items.map(line));
+  }
+  doc.always("", "</details>");
+}
+
+/**
+ * The PR comment for `check`: what happens when this is merged. The outcomes are a short table, errors are open above
+ * it, and everything else (warnings, the exact changes, what is shown and never applied) is folded under it. The plan
+ * page draws the same plan: it reads it from the hidden last line.
+ */
+export function renderPrComment(r: RunReport, opts: PrCommentOptions = {}): string {
+  const plan = planView(r);
+  const page = opts.pr && r.infraUi ? `${r.infraUi}#plan/${opts.pr}` : undefined;
+  if (page) {
+    const data = fitPlan(mapText(plan, opts.redact ?? ((x) => x)), PLAN_DATA_MAX);
+    // The text people read here comes first: with no room for both, the comment stands alone, as it does with no page.
+    const text = data && prCommentText(r, plan, PR_COMMENT_MAX - data.length - 1, page);
+    if (text) return `${text}${data}\n`;
+  }
+  return prCommentText(r, plan, PR_COMMENT_MAX) ?? compactPrComment(r, plan);
+}
+
+/** undefined: what may never be cut is over the limit already. */
+function prCommentText(r: RunReport, plan: PlanView, limit: number, page?: string): string | undefined {
+  const c = reportCounts(r), ops = allOps(r), monitoring = !!r.monitoring?.length;
+  const changes = ops.filter((op) => isChange(op) && !isInvite(op));
+  const doc = new Doc(limit);
+  doc.always(PR_COMMENT_MARKER, `## ${headline(plan)}`, "", prVerdict(r, plan));
   errorsSection(doc, r);
-  monitoringSection(doc, r);
-  warningsSections(doc, r, { except: ONEUPTIME_PEOPLE_CODES });
-  tunnelRouteDeletes(doc, changes.filter(isTunnelRouteDelete));
-  const notOneUptime = (op: PlanOp) => op.provider !== "oneuptime";
-  opsByDroplet(doc, "Changes the apply will make", changes.filter((op) => notOneUptime(op) && !isTunnelRouteDelete(op)), { provider: true });
-  reportOnlySections(doc, ops.filter(notOneUptime));
-  unmanagedSection(doc, r, "Droplets in DigitalOcean that have no droplet file. The tool never touches them; add a file to manage one.");
-  // A first run plans a monitor per site name. Firewall detail gives way first.
-  oneUptimeSection(doc, r);
-  firewallSection(doc, ops);
-  if (!doc.overLimit) return doc.text();
+  if (page) doc.always("", `[**See each change drawn →**](${page})`);
+  if (plan.cards.length) {
+    if (plan.state !== "ok") doc.always("", `### ${plan.state === "blocked" ? "Once fixed, merging this changes" : "What merging changes"}`);
+    doc.section("\n| What changes | Today | After merging |\n|---|---|---|", plan.cards.map((x) => `| ${DOT[x.tone]} ${cell(x.title)} | ${cell(x.before)} | ${cell(x.after)} |`));
+  }
+  const root = rootRemovedNote(changes);
+  if (root) doc.always("", root);
+  if (plan.alsoKnow.length) doc.always("", ...plan.alsoKnow.map((x) => `- ${mdText(x)}`));
 
-  // Even mandatory diagnostic text may exceed GitHub's limit. Rebuild with a
-  // bounded header, reserved installer list and only as many whole errors and
-  // warnings as fit. Never slice through HTML, or drop the check's verdict.
-  const compact = new Doc(PR_COMMENT_MAX);
-  compact.always(...heading, passed ? "**Checks passed.**" : "**Checks failed. Don't merge this yet.**", ...counts);
-  if (r.oneuptime?.mode === "observe") compact.always(`OneUptime ${OBSERVE_MODE_LABEL}.`);
-  compact.always("", "> **Detail truncated:** Plan details omitted because the comment is too large. Split the pull request for a full preview.");
-  monitoringSection(compact, r, true);
-  const diagnostics = allDiagnostics(r);
-  compact.section(`\n### Errors (${c.errors})\n`, [...diagnostics.filter((d) => d.level === "error").map(diagLine), ...stageLines(r, "broken")]);
-  compact.section(`\n### Warnings (${c.warnings})\n`, diagnostics.filter((d) => d.level === "warning").map(diagLine));
-  return compact.text();
+  warningsFold(doc, r, plan);
+  if (monitoring) {
+    monitoringSection(doc, r, false, true);
+    doc.always("", "</details>");
+  }
+  const notOneUptime = (op: PlanOp) => op.provider !== "oneuptime";
+  if (changes.length) {
+    doc.always("", foldOpen(`<b>${count(changes.length, "exact change")}</b> in the live accounts`), ...countsTable(ops.filter((op) => !isInvite(op)), plan.unchanged, monitoring));
+    tunnelRouteDeletes(doc, changes.filter(isTunnelRouteDelete));
+    opsByDroplet(doc, "Changes the apply will make", changes.filter((op) => notOneUptime(op) && !isTunnelRouteDelete(op)), { provider: true, root: false });
+    doc.always("", "</details>");
+  }
+  reportOnlySections(doc, ops.filter(notOneUptime));
+  oneUptimeSection(doc, r);
+  unmanagedSection(doc, r, "Droplets in DigitalOcean that have no droplet file. The tool never touches them; add a file to manage one.");
+  const infos = allDiagnostics(r).filter((d) => d.level === "info");
+  collapsed(doc, "Notes", infos.map(diagLine));
+  // Firewall detail gives way first.
+  firewallSection(doc, ops);
+  doc.always("", `<sub>Planned against the live accounts when this check ran${commitNote(r)}, from ${count(c.dropletFiles, "droplet file")}. Merge one pull request at a time: after a merge, update the next one's base so its plan is made again.</sub>`);
+  return doc.overLimit ? undefined : doc.text();
+}
+
+/**
+ * Even mandatory diagnostic text may exceed GitHub's limit. Then: a bounded header, the reserved installer list and
+ * only as many whole errors and warnings as fit. Never slice through HTML, or drop the check's verdict.
+ */
+function compactPrComment(r: RunReport, plan: PlanView): string {
+  const c = reportCounts(r), diagnostics = allDiagnostics(r);
+  const doc = new Doc(PR_COMMENT_MAX);
+  doc.always(PR_COMMENT_MARKER, `## ${headline(plan)}`, "", plan.state === "ok" ? "✅ **Checks passed.**" : "❌ **Checks failed. Don't merge this yet.**", "",
+    ...countsTable(allOps(r).filter((op) => !isInvite(op)), plan.unchanged, !!r.monitoring?.length), "",
+    `Droplet files: ${c.dropletFiles} · Errors: ${c.errors} · Warnings: ${c.warnings} · Droplets with no file: ${c.unmanaged}`);
+  if (r.oneuptime?.mode === "observe") doc.always(`OneUptime ${OBSERVE_MODE_LABEL}.`);
+  doc.always("", "> **Detail truncated:** Plan details omitted because the comment is too large. Split the pull request for a full preview.");
+  monitoringSection(doc, r, true);
+  doc.section(`\n### Errors (${c.errors})\n`, [...diagnostics.filter((d) => d.level === "error").map(diagLine), ...stageLines(r, "broken")]);
+  doc.section(`\n### Warnings (${c.warnings})\n`, diagnostics.filter((d) => d.level === "warning").map(diagLine));
+  return doc.text();
 }
 
 // ---------- apply ----------

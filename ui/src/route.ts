@@ -1,5 +1,6 @@
-// Hash routes, so views can be linked: #overview, #map, #map/{droplet or Worker}, #droplet/{name}, #worker/{name}, and
-// the files: #droplets, #droplets/{name}, #droplets/new, #profiles, #monitoring (same list/edit/new forms), #account.
+// Hash routes, so views can be linked: #overview, #map, #map/{droplet or Worker}, #droplet/{name}, #worker/{name},
+// #plans, #plan/{pull request number}, and the files: #droplets, #droplets/{name}, #droplets/new, #profiles, #monitoring
+// (same list/edit/new forms), #account.
 // Anything else is the overview.
 // No query strings: Adopt is #droplets/new plus in-memory state (`adopt`), never in the hash.
 
@@ -11,6 +12,9 @@ export type Route =
   /** Live details; the droplet's file is `edit`. */
   | { view: "droplet"; name: string }
   | { view: "worker"; name: string }
+  | { view: "plans" }
+  /** What one pull request on the infra repo would do. The tool's plan comment links here. */
+  | { view: "plan"; number: number }
   | { view: "list"; section: Section }
   | { view: "edit"; section: Section | "account"; name?: string; isNew: boolean; adopt?: string };
 
@@ -35,6 +39,8 @@ export function parseRoute(hash: string): Route {
 
   if (head === "map") return arg ? { view: "map", focus: arg } : { view: "map" };
   if (head === "droplet" || head === "worker") return arg && !/[/\\]/.test(arg) ? { view: head, name: arg } : HOME;
+  if (head === "plans") return arg ? HOME : { view: "plans" };
+  if (head === "plan") return arg && /^[1-9][0-9]{0,8}$/.test(arg) ? { view: "plan", number: Number(arg) } : HOME;
   if (head === "account") return arg ? HOME : { view: "edit", section: "account", isNew: false };
   if (head === "droplets" || head === "profiles" || head === "monitoring") {
     if (!arg) return { view: "list", section: head };
@@ -51,6 +57,10 @@ export function toHash(r: Route): string {
     case "droplet":
     case "worker":
       return `#${r.view}/${encodeURIComponent(r.name)}`;
+    case "plans":
+      return "#plans";
+    case "plan":
+      return `#plan/${r.number}`;
     case "map":
       return r.focus ? `#map/${encodeURIComponent(r.focus)}` : "#map";
     case "list":

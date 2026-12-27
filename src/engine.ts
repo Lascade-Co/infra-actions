@@ -44,7 +44,7 @@ import { loadInfraDir } from "./core/loader.js";
 import type { AccountConfig, InfraConfig } from "./core/model.js";
 import type { ObservedDroplet } from "./core/observed.js";
 import { isChange, RunResults, type ModuleName, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "./core/plan.js";
-import { newReport, PublicCodeError, reportUnblocked, type RunReport } from "./core/report.js";
+import { newReport, PublicCodeError, reportUnblocked, type ReportNames, type RunReport } from "./core/report.js";
 import { Secrets } from "./core/secrets.js";
 import { previewMonitoring } from "./monitoring/preview.js";
 import { monitoringWorkerOrigin } from "./monitoring/resolve.js";
@@ -289,6 +289,25 @@ interface Planned {
 /** Trace lines kept per run. */
 const MAX_TRACE = 5000;
 
+/** The names the plan is written with (output/names.ts). */
+const reportNames = (desired: DesiredState, config: InfraConfig): ReportNames => ({
+  droplets: desired.droplets.map((d) => ({
+    name: d.name,
+    ...(d.observed ? { id: d.observed.id } : {}),
+    ...(d.privateIpv4 ? { privateIp: d.privateIpv4 } : {}),
+    ...(d.publicIpv4 ? { publicIp: d.publicIpv4 } : {}),
+  })),
+  tokens: Object.fromEntries(Object.entries(config.account.cloudflare.service_tokens).map(([name, id]) => [id, name])),
+  staffPolicy: config.account.cloudflare.staff_policy_id,
+});
+
+/** The Worker this repo's ui/ is deployed as (ui/wrangler.jsonc). Its hostname is only in the infra repo. */
+const INFRA_UI_WORKER = "infra-ui";
+const infraUiUrl = (config: InfraConfig): string | undefined => {
+  const host = config.workers.find(({ file }) => file.name === INFRA_UI_WORKER)?.file.hostnames[0];
+  return host && `https://${host}/`;
+};
+
 export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   const now = opts.now ?? (() => new Date());
   const secrets = new Secrets(opts.env);
@@ -376,6 +395,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     ctx.proposed = Object.freeze({ sha: opts.infraCommit, head: config, ...(base ? { base } : {}) });
   }
   if (mode === "check") {
+    // Only what main says: a pull request can't choose where its own link leads.
+    if (base) report.infraUi = infraUiUrl(base);
     ouUntrusted = oneUptimeUrlUntrusted(base?.account, config.account);
     if (!ouUntrusted) ouTrusted = originOf(config.account.oneuptime?.url);
   }
@@ -432,6 +453,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   const record = (desired: DesiredState, all: Planned[]) => {
     report.unmanaged = desired.unmanaged.map((d: ObservedDroplet) => ({ id: d.id, name: d.name, region: d.region }));
     report.plans = all.filter((p) => p.plan).map((p) => p.plan!);
+    if (mode === "check") report.names = reportNames(desired, config);
     // A measured drift report carries counts, not the check/apply node-by-node intent.
     if (mode === "drift" && report.plans.some((p) => p.monitoringDrift)) delete report.monitoring;
     report.credentials = all.flatMap((p) => (p.provider.credentials && p.observed !== undefined ? p.provider.credentials(p.observed) : []));

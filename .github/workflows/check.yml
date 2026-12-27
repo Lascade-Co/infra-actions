@@ -139,6 +139,7 @@ jobs:
       - name: Check
         id: check
         env:
+          PR: ${{ steps.in.outputs.pr }}
           HEAD_SHA: ${{ steps.in.outputs.head_sha }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
@@ -151,7 +152,7 @@ jobs:
         run: |
           rc=0
           node dist/cli.js check "$RUNNER_TEMP/infra-head" --base "$RUNNER_TEMP/infra-base" \
-            --commit "$HEAD_SHA" --out "$RUNNER_TEMP/infra-report.md" || rc=$?
+            --pr "$PR" --commit "$HEAD_SHA" --out "$RUNNER_TEMP/infra-report.md" || rc=$?
           echo "exit=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Plan comment

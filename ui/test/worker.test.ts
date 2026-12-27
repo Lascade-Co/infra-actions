@@ -131,6 +131,16 @@ describe("the API", () => {
     expect(w.calls).toHaveLength(0);
   });
 
+  it("asks GitHub for a pull request by its number only, and only when the App is set", async () => {
+    const l = login();
+    const w = world(l.certs);
+    const e = env({ INFRA_APP_CLIENT_ID: "app", INFRA_APP_PRIVATE_KEY: "k" });
+    for (const n of ["", "0", "../1", "1?x", "1e3", "12345678901"]) expect((await handleApi(ask(`/api/plan?number=${encodeURIComponent(n)}`, l.token), e, site, w.out, w.store)).status, n).toBe(400);
+    for (const p of ["/api/plan?number=4", "/api/plans"]) expect(await (await handleApi(ask(p, l.token), env(), site, w.out, w.store)).json()).toMatchObject({ ok: false, why: "off" });
+    expect((await handleApi(ask("/api/plans", "x.y.z"), e, site, w.out, w.store)).status).toBe(401);
+    expect(w.calls).toHaveLength(0);
+  });
+
   it("fails one panel at a time, without the source's own words", async () => {
     const l = login();
     const w = world(l.certs, (c) => (c.url.includes("/logs/") ? { status: 500, body: { message: "secret detail" } } : c.url.includes("/incident-state/") ? { body: { data: [{ _id: "s2", isResolvedState: true }] } } : { body: { data: [] } }));

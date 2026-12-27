@@ -88,6 +88,13 @@ export async function handleApi(request: Request, env: Env, site: Site, out: Out
   };
   const longer = (r: Range) => (r === "1h" ? 60 : r === "7d" ? 600 : 180);
 
+  if (url.pathname === "/api/plans") return send(await kept(store, "plans", 60, () => part("GitHub", github.on, () => github.pulls()), (p) => p.ok));
+  if (url.pathname === "/api/plan") {
+    const number = url.searchParams.get("number") ?? "";
+    if (!/^[1-9][0-9]{0,8}$/.test(number)) return problem(400, "This is not a pull request number.");
+    return send(await kept(store, `plan?number=${number}`, 30, () => part("GitHub", github.on, () => github.plan(Number(number))), (p) => p.ok));
+  }
+
   // Cloudflare knows more about a Worker, but only with a token of its own. The monitoring Worker's numbers need nothing.
   const workers = cloud.on ? { name: "Cloudflare", from: cloud } : { name: "OneUptime", from: one };
 
