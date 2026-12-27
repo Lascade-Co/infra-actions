@@ -1,10 +1,10 @@
 // Node-only, apply-only SSH transport for the agent installer: the `Remote` seam in installer.ts.
 // One fixed bundled script (remote-script.ts) runs per call; the caller picks only a fixed
-// operation and a typed payload, which travels over stdin. Hosts come from trusted desired state
-// and need an independently pinned host key (no trust on first use). SSH goes through Cloudflare
-// Access with the service token in the child's environment only; the deployment key and pinned
-// keys live in private temporary files removed in `finally`. Results are typed codes: remote
-// output, stderr and credentials never leave this module.
+// operation and a typed payload, which travels over stdin. Hosts come from trusted desired state.
+// SSH goes through Cloudflare Access with the service token in the child's environment only; the
+// deployment key lives in a private temporary file removed in `finally`. The host key is not checked
+// (docs/adr/0021-no-ssh-host-key-check.md). Results are typed codes: remote output, stderr and
+// credentials never leave this module.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -36,7 +36,6 @@ const RETRY_MAX_MS = 30_000;
 const CHUNK_BYTES = 1024 * 1024;
 const MAX_STDOUT_BYTES = 16 * 1024;
 const MAX_STDERR_BYTES = 16 * 1024;
-const MAX_KNOWN_HOSTS_BYTES = 256 * 1024;
 
 const DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
@@ -46,9 +45,6 @@ const TOKEN = /^[A-Za-z0-9_.~-]{32,256}$/;
 const ACCESS_VALUE = /^[A-Za-z0-9._-]{16,256}$/;
 const EXECUTABLE = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
 const OPENSSH_KEY = /^-----BEGIN OPENSSH PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,100}\n){1,200}-----END OPENSSH PRIVATE KEY-----\n$/;
-const HOST_KEY_TYPES = new Set(["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"]);
-/** OpenSSH's own messages: used only to classify an exit 255 before the script began. */
-const HOST_KEY_FAILURE = /host key verification failed|remote host identification has changed|host key for \S+ has changed|no \S+ host key is known|no matching host key type found/i;
 const CONFIG_FIELDS = ["credentialGeneration", "mode", "node", "service", "settings", "v", "version", "workloads"].join();
 
 /** Scoped enrollment material for one node's credentials.env (T15 prepares it). */
@@ -76,7 +72,7 @@ export interface RunResult {
   code: number | null;
   /** Bounded. Parsed into typed fields only. */
   stdout: string;
-  /** Bounded. Used only to recognise an SSH host-key failure; never returned or logged. */
+  /** Bounded. Never returned or logged. */
   stderr: string;
   timedOut: boolean;
 }
@@ -85,8 +81,6 @@ export type ProcessRunner = (request: RunRequest) => Promise<RunResult>;
 export interface SshRemoteOptions {
   /** Trusted desired state: node -> Access SSH route. Include pinned cleanup tombstones until removal succeeds. */
   targets: ReadonlyMap<string, string>;
-  /** MONITORING_KNOWN_HOSTS: independently verified host keys, one `<node> <type> <base64>` per line. */
-  knownHosts: string;
   /** MONITORING_SSH_KEY: the deployment private key (OpenSSH format). */
   sshKey: string;
   /** MONITORING_ACCESS_ID / MONITORING_ACCESS_SECRET: the derived `infra-monitoring` service token. */
@@ -114,44 +108,11 @@ export interface SshRemoteOptions {
   tmpRoot?: string;
 }
 
-export interface PinnedHostKey {
-  readonly type: string;
-  readonly key: string;
-}
-
 const failure = (code: RemoteFailure): RemoteStatus => ({ ok: false, code });
 const same = (a: AgentIdentity, b: AgentIdentity) => a.version === b.version && a.configHash === b.configHash;
 const sha256 = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-function blobType(key: string): string | undefined {
-  const blob = Buffer.from(key, "base64");
-  if (blob.toString("base64") !== key || blob.length < 4) return undefined;
-  const size = blob.readUInt32BE(0);
-  return size >= 1 && size <= 64 && blob.length >= 4 + size ? blob.subarray(4, 4 + size).toString("latin1") : undefined;
-}
-
-/** Plain pinned keys only: no hashed names, patterns, markers or keys whose blob names another type. */
-export function parseKnownHosts(text: string): Map<string, PinnedHostKey[]> {
-  const malformed = () => new Error("MONITORING_KNOWN_HOSTS must hold only plain `<node> <type> <key>` lines");
-  if (typeof text !== "string" || text.length > MAX_KNOWN_HOSTS_BYTES) throw malformed();
-  const pins = new Map<string, PinnedHostKey[]>();
-  for (const raw of text.split("\n")) {
-    const line = raw.replace(/\r$/, "").trim();
-    if (!line || line.startsWith("#")) continue;
-    const fields = line.split(/[ \t]+/);
-    if (fields.length !== 3) throw malformed();
-    const [host, type, key] = fields as [string, string, string];
-    if (!DOMAIN.test(host) || !HOST_KEY_TYPES.has(type) || key.length > 8192 || !/^[A-Za-z0-9+/]+={0,2}$/.test(key) || blobType(key) !== type) {
-      throw malformed();
-    }
-    const keys = pins.get(host) ?? [];
-    if (!keys.some((k) => k.type === type && k.key === key)) keys.push({ type, key });
-    pins.set(host, keys);
-  }
-  return pins;
-}
 
 /** Mirrors the agent's hostevents.Needed: the root helper runs only for selected Docker inputs. */
 export function helperSelected(input: ConfigHashInput): boolean {
@@ -309,11 +270,10 @@ function sameBoot(state: AgentState | undefined, proof: BoundEvidence): boolean 
 }
 
 /** Strict protocol parse. Anything unexpected is `failed`; no remote text survives. */
-function interpret(result: RunResult): Reply | "host-key" | "unreachable" {
+function interpret(result: RunResult): Reply | "unreachable" {
   const lines = result.stdout.split("\n");
   if (lines.at(-1) === "") lines.pop();
   if (lines[0] !== "IAR-BEGIN") {
-    if (result.code === 255 && HOST_KEY_FAILURE.test(result.stderr)) return "host-key";
     if (result.code === 255 || result.timedOut) return "unreachable";
     return { code: "failed" };
   }
@@ -375,7 +335,6 @@ interface Session {
   node: string;
   route: string;
   dir: string;
-  keys: readonly PinnedHostKey[];
 }
 type ReloadFence = AgentIdentity & { installedSha256: string };
 interface Deployment {
@@ -395,7 +354,6 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
   }
   const key = typeof options.sshKey === "string" ? options.sshKey.replace(/\r\n/g, "\n").replace(/\n?$/, "\n") : "";
   if (key.length > 16 * 1024 || !OPENSSH_KEY.test(key)) throw new Error("MONITORING_SSH_KEY is missing or malformed");
-  const pins = parseKnownHosts(options.knownHosts);
   const ssh = options.sshPath ?? "/usr/bin/ssh";
   const cloudflared = options.cloudflaredPath ?? "/usr/local/bin/cloudflared";
   if (!EXECUTABLE.test(ssh) || !EXECUTABLE.test(cloudflared)) throw new Error("The ssh or cloudflared path is invalid");
@@ -421,16 +379,15 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
   });
 
   function sshArgs(s: Session, operation: RemoteOperation): string[] {
-    const algorithms = [...new Set(s.keys.flatMap((k) => (k.type === "ssh-rsa" ? ["rsa-sha2-512", "rsa-sha2-256"] : [k.type])))].join(",");
     const o = (setting: string) => ["-o", setting];
     return [
       "-F", "none", "-T", "-a", "-x",
       ...o("BatchMode=yes"),
-      ...o("StrictHostKeyChecking=yes"),
-      ...o(`UserKnownHostsFile=${join(s.dir, "known_hosts")}`),
+      // Any host key is accepted and none is remembered (docs/adr/0021-no-ssh-host-key-check.md).
+      ...o("StrictHostKeyChecking=no"),
+      ...o("UserKnownHostsFile=/dev/null"),
       ...o("GlobalKnownHostsFile=/dev/null"),
       ...o(`HostKeyAlias=${s.node}`),
-      ...o(`HostKeyAlgorithms=${algorithms}`),
       ...o("UpdateHostKeys=no"), ...o("CheckHostIP=no"), ...o("VerifyHostKeyDNS=no"),
       ...o(`IdentityFile=${join(s.dir, "id")}`), ...o("IdentitiesOnly=yes"), ...o("IdentityAgent=none"),
       ...o("ForwardAgent=no"), ...o("ForwardX11=no"), ...o("ClearAllForwardings=yes"),
@@ -455,7 +412,6 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
       const remaining = deadline - now();
       if (remaining <= 0) return failure("timeout");
       const outcome = interpret(await runScript(s, "status", [frame([["op", "status"]])], Math.min(SSH_ATTEMPT_MS, remaining)));
-      if (outcome === "host-key") return failure("host-key");
       if (outcome !== "unreachable" && outcome.code !== "initializing") return outcome;
       const wait = Math.min(delay, deadline - now());
       if (wait <= 0) return failure("timeout");
@@ -475,7 +431,6 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
   async function once(s: Session, operation: RemoteOperation, parts: readonly Uint8Array[], target?: AgentIdentity): Promise<SshRemoteStatus> {
     const dispatchedAt = target ? now() : 0;
     const outcome = interpret(await runScript(s, operation, parts, OPERATION_TIMEOUT_MS));
-    if (outcome === "host-key") return failure("host-key");
     if (outcome === "unreachable") return failure("timeout");
     const status = toStatus(operation, outcome, target);
     if (!target || !status.ok || !status.current) return status;
@@ -533,9 +488,6 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
     if (!(REMOTE_OPERATIONS as readonly string[]).includes(operation)) return failure("failed");
     const route = typeof node === "string" ? targets.get(node) : undefined;
     if (!route || !isRecord(payload)) return failure("failed");
-    const keys = pins.get(node);
-    // No independently pinned key: hold for bootstrap. Never trust on first use.
-    if (!keys?.length) return failure("host-key");
 
     let deployment: Deployment | undefined;
     const fence = operation === "reload" ? reloadFences.get(node) : undefined;
@@ -553,8 +505,7 @@ export function createSshRemote(options: SshRemoteOptions): SshRemote {
     const dir = await mkdtemp(join(tmpRoot, "infra-agent-ssh-"));
     try {
       await writeFile(join(dir, "id"), key, { mode: 0o600, flag: "wx" });
-      await writeFile(join(dir, "known_hosts"), keys.map((k) => `${node} ${k.type} ${k.key}\n`).join(""), { mode: 0o600, flag: "wx" });
-      const session: Session = { node, route, dir, keys };
+      const session: Session = { node, route, dir };
 
       const ready = await probe(session);
       if ("ok" in ready) return ready;

@@ -30,8 +30,7 @@ export const SSH_USER = /^[a-z_][a-z0-9_-]{0,31}$/;
  * Then exactly one
  * `IAR-RESULT ok|absent|disabled|not-owned|unverified|not-ready|timeout|failed|removing|
  * retention-pending|initializing`. Nothing else is
- * printed there; tool output goes to stderr, which the controller only uses to recognise SSH
- * host-key failures and never reports.
+ * printed there; tool output goes to stderr, which the controller never reports.
  */
 export const REMOTE_SCRIPT = String.raw`#!/bin/sh
 # infra-agent node installer, bundled with infra-actions (src/monitoring/remote-script.ts) and

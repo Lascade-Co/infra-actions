@@ -338,7 +338,7 @@ it("holds every cohort journal after an authenticated no-op follows a sibling sw
     let siblingAlreadyReady = false;
     const runner: ProcessRunner = async ({ args, input }) => {
       const node = args.find((arg) => arg.startsWith("HostKeyAlias="))?.slice("HostKeyAlias=".length);
-      if (!node || !targets.has(node)) return forbid("unrecognized pinned host")();
+      if (!node || !targets.has(node)) return forbid("unrecognized host")();
       const chunks = [];
       for await (const chunk of input) chunks.push(Buffer.from(chunk));
       const frame = Buffer.concat(chunks), at = REMOTE_SCRIPT.length;
@@ -365,12 +365,10 @@ it("holds every cohort journal after an authenticated no-op follows a sibling sw
       expect(siblingAlreadyReady).toBe(true);
       return out(`IAR-STATE ${pair}`, "IAR-UNCHANGED", "IAR-RESULT ok");
     };
-    const keyType = "ssh-ed25519";
-    const publicBlob = Buffer.concat([Buffer.from([0, 0, 0, keyType.length]), Buffer.from(keyType), Buffer.alloc(36)]).toString("base64");
     const remote = createSshRemote({ runner, now: () => now, sleep: forbid("unexpected SSH retry"), tmpRoot: folder,
       sshPath: join(folder, "no-ssh-executable"), cloudflaredPath: join(folder, "no-proxy-executable"),
       targets: new Map(names.map((node) => [node, `ssh-${node}`])),
-      knownHosts: names.map((node) => `${node} ${keyType} ${publicBlob}`).join("\n"), user: "root",
+      user: "root",
       sshKey: `-----BEGIN OPENSSH PRIVATE KEY-----\n${Buffer.from("not a private key").toString("base64")}\n-----END OPENSSH PRIVATE KEY-----\n`,
       accessClientId: "synthetic-id-not-a-credential", accessClientSecret: "synthetic-secret-not-a-credential",
       enrollment: async () => ({ credentialGeneration: 0, coordinatorOrigin: "https://coordinator.example.test",
@@ -644,12 +642,9 @@ it("upgrades a committed cohort with fresh credentials whose verifier the Worker
         const switchedAt = ++now;
         return out(`IAR-STATE ${pairOf(ready)}`, `IAR-PREVIOUS ${current.version} ${current.configHash}`, `IAR-SWITCH ${switchedAt} ${pairOf(ready)}`, "IAR-RESULT ok");
       };
-      const keyType = "ssh-ed25519";
-      const publicBlob = Buffer.concat([Buffer.from([0, 0, 0, keyType.length]), Buffer.from(keyType), Buffer.alloc(36)]).toString("base64");
       const ssh = (withEnrollment: boolean) => createSshRemote({ runner, now: () => now, sleep: forbid("unexpected SSH retry"), tmpRoot: folder,
         sshPath: join(folder, "no-ssh-executable"), cloudflaredPath: join(folder, "no-proxy-executable"),
         targets: new Map(names.map((node) => [node, `ssh-${node}`])), user: "root",
-        knownHosts: names.map((node) => `${node} ${keyType} ${publicBlob}`).join("\n"),
         sshKey: `-----BEGIN OPENSSH PRIVATE KEY-----\n${Buffer.from("not a private key").toString("base64")}\n-----END OPENSSH PRIVATE KEY-----\n`,
         accessClientId: "synthetic-id-not-a-credential", accessClientSecret: "synthetic-secret-not-a-credential",
         ...(withEnrollment ? { enrollment } : {}),
@@ -1696,7 +1691,7 @@ describe("the production applier", () => {
       expect(intent.ops.map((op) => [op.key, op.action])).toEqual(names.map((n) => [n, "create"]));
       expect(built.held).toBeUndefined();
       expect(await built.deps.approvedPlan()).toEqual(intent.approvedPlan);
-      expect(h.given()).toMatchObject({ user: "ubuntu", knownHosts: env()["MONITORING_KNOWN_HOSTS"], targets: new Map(names.map((n) => [n, desired.droplets.find((d) => d.name === n)!.sshHostname])) });
+      expect(h.given()).toMatchObject({ user: "ubuntu", targets: new Map(names.map((n) => [n, desired.droplets.find((d) => d.name === n)!.sshHostname])) });
       // The run's own pass prepared exactly the approved cohort, after one upload and promote carrying the new verifiers.
       expect(built.deps.worker.services.get(shop)).toMatchObject({ state: "prepared", generation: 1, cohort: names });
       expect(h.serving().verifiers.map((v) => v.node)).toEqual(names);

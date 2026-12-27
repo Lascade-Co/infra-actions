@@ -26,3 +26,4 @@ The README and code comments cite "decision N": those numbers come from the orig
 | [0018](0018-preexisting-problems-out-of-scope.md) | Pre-existing problems are recorded, not fixed, by the migration | — |
 | [0019](0019-monitors-need-owners-and-open-paths.md) | Every monitored droplet has owners, and monitored paths are open | 26, 29 |
 | [0020](0020-web-exposure-defaults.md) | Web exposure defaults: staging is staff-only, production is public with admin behind login | 19 |
+| [0021](0021-no-ssh-host-key-check.md) | The agent installer does not check SSH host keys | — |

@@ -28,7 +28,7 @@ vi.mock("../../src/monitoring/production.js", async (orig) => ({
 }));
 
 const fetched: string[] = [];
-const env = Object.fromEntries(["INFRA_GH_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID",
+const env = Object.fromEntries(["INFRA_GH_TOKEN", "MONITORING_SSH_KEY", "MONITORING_ACCESS_ID",
   "MONITORING_ACCESS_SECRET", "MONITORING_OPERATOR_READ_TOKEN"].map((n) => [n, `synthetic-${n.toLowerCase()}-value`]));
 env["INFRA_ACTIONS_REPO"] = "example-org/example-actions";
 

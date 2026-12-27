@@ -176,7 +176,7 @@ const active = (state: AgentState | undefined, id: AgentIdentity | undefined): s
 const readiness = (state: AgentState): AgentState => ({ ...identity(state), active: true, bootId: state.bootId });
 const remoteCode = (reply: RemoteStatus) => {
   switch (reply.code) {
-    case "host-key": case "not-ready": case "timeout": case "unverified": case "not-owned": return reply.code;
+    case "not-ready": case "timeout": case "unverified": case "not-owned": return reply.code;
     default: return "failed";
   }
 };
@@ -442,7 +442,7 @@ export function createAgentApplier(deps: AgentApplyDeps) {
       let outcome: string;
       try {
         // These typed refusals happen before the remote adapter switches any pair.
-        if (!reply || (!reply.ok && ["host-key", "unverified", "not-owned"].includes(remoteCode(reply)))) {
+        if (!reply || (!reply.ok && ["unverified", "not-owned"].includes(remoteCode(reply)))) {
           await save(node, previous);
           return `${cause}; no remote switch`;
         }

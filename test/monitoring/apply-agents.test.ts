@@ -382,10 +382,10 @@ describe("approved agent apply", () => {
     expect(f.stored.get(name)?.unknown).toBe(true);
   });
 
-  it("does not retry pinned host-key failure or expose adapter error strings", async () => {
+  it("does not retry an unverified release or expose adapter error strings", async () => {
     const f = fixture(); f.deploy(name, before);
-    f.remote.run = async (node, op, payload) => op === "upgrade" ? { ok: false, code: "host-key" } : f.run(node, op, payload);
-    expect(notes(await f.apply())).toContain("host-key"); expect(mutations(f)).toEqual([]);
+    f.remote.run = async (node, op, payload) => op === "upgrade" ? { ok: false, code: "unverified" } : f.run(node, op, payload);
+    expect(notes(await f.apply())).toContain("unverified"); expect(mutations(f)).toEqual([]);
     expect(f.stored.get(name)?.deployed).toEqual(before);
     const throwing = fixture(); throwing.deploy(); throwing.remote.run = async () => { throw Error("synthetic-secret-shaped-stderr"); };
     expect(JSON.stringify(await throwing.apply())).not.toContain("synthetic-secret-shaped-stderr");
@@ -806,7 +806,7 @@ describe("approved agent cleanup", () => {
       expect(f.stored.get(name)).not.toHaveProperty("reinstall");
       expect(f.stored.get(name)).toMatchObject({ credentialGeneration: 2, deployed: expect.any(Object) });
     });
-    it.each(["not-owned", "unverified", "failed", "host-key"] as const)("still refuses a %s baseline", async (code) => {
+    it.each(["not-owned", "unverified", "failed"] as const)("still refuses a %s baseline", async (code) => {
       const f = fixture();
       f.trusted.inventory.set(name, { ...reset }); f.stored.set(name, { ...reset });
       f.deploy();

@@ -48,7 +48,7 @@ const secretsOf = (s: Step) => Object.values(s.env ?? {}).filter((v) => v.includ
 // The transport may eventually be wired on Apply, but never in checkout, validation, a
 // different step/job, or a workflow/job-wide env. Walk the whole workflow, not just step env.
 const monitoringApplyInputs = [
-  "MONITORING_SSH_KEY", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_KNOWN_HOSTS",
+  "MONITORING_SSH_KEY", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET",
 ];
 it.each(["apply.yml", "check.yml", "drift.yml", "test.yml"])("%s keeps SSH inputs exclusive to sealed Apply step env", async (file) => {
   const wf = await workflow(file);
@@ -127,7 +127,7 @@ describe("test.yml", () => {
 
 // Task 5 owns MONITORING_ENV; the names are repeated here so the workflow can't drift from them.
 const monitoringSecrets = [
-  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS",
+  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY",
   "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_WORKER_TOKEN",
   "MONITORING_OPERATOR_TOKEN", "MONITORING_OPERATOR_READ_TOKEN",
   // The Worker's own login to OneUptime, kept apart from CI's ONEUPTIME_API_KEY.

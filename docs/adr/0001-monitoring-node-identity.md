@@ -1,6 +1,7 @@
 # 1. Monitoring node identity: droplet name, checked by host key
 
-Date: 2026-12-21. Status: accepted.
+Date: 2026-12-21. Status: accepted, except the host key check, which
+[ADR 0021](0021-no-ssh-host-key-check.md) removed on 2026-12-28.
 
 ## Context
 
