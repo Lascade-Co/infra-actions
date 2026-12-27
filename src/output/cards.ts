@@ -7,7 +7,7 @@ import type { ReportNames } from "../core/report.js";
 import type { MonitoringDelta } from "../monitoring/preview.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import { changeText, groupBy, opLabel, opName, PROVIDER_LABEL } from "./common.js";
-import { and, cap, EVERYONE, few, imageText, Names, regionText, sizeText } from "./names.js";
+import { and, cap, EVERYONE, few, fewServers, imageText, Names, regionText, sizeText } from "./names.js";
 import { count, type OpView, type Picture, type PictureNode, type PictureRow, type PlanCard } from "./plan-view.js";
 
 /** What a card is about, to find the warnings that belong to it. */
@@ -120,6 +120,10 @@ const iconOf = (n: Names) => (name: string): PictureNode["icon"] =>
 
 /** "Ben can't, and Dana can now." */
 const cutAndLet = (gone: string[], added: string[], cut: string, let_: string) => [gone.length ? `${few(gone, 8)} ${cut}.` : "", added.length ? `${few(added, 8)} ${let_}.` : ""].filter(Boolean).join(" ");
+/** Servers in a drawing, where a list has no room. */
+const boxed = (xs: string[]) => (xs.length === 1 ? xs[0]! : `${xs.length} servers`);
+/** All of them by name, when the title has room for only some. */
+const rest = (xs: string[]): { facts?: [string, string][] } => (xs.length > 5 ? { facts: [["Servers", and(xs)]] } : {});
 /** Two or fewer by name in a title, more as a number. Addresses and tokens are no people. */
 const people = (xs: string[]) => (xs.length <= 2 ? and(xs) : `${xs.length} ${xs.some((x) => / (token|rule)$|^[\d.:a-f/]+$|^(Everyone|Staff)/i.test(x)) ? "callers" : "people"}`);
 /** "a service token can ..." at the start of a sentence. Names of servers keep their own letters. */
@@ -148,7 +152,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   };
   type Card = ReturnType<typeof add>;
   const server = (d: string) => n.server(d);
-  const servers = (ds: string[]) => (ds.length <= 2 ? and(ds.map(server)) : `${ds.length} servers`);
+  const servers = (ds: string[]) => fewServers(uniq(ds.map(server)));
 
   // ---------- new servers, each with the names, SSH and firewall it comes with ----------
   const isSshHost = (op: PlanOp): boolean => /(^|\s)ssh-/.test(op.key) && ["access-app", "tunnel-ingress", "dns-record"].includes(op.kind);
@@ -189,9 +193,9 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
     const card = add(2, {
       tone: "access", tag: "Access", title,
       before: few(was) || "Nobody", after: (few(now) || "Nobody") + (root ? `${as} only` : ""),
-      picture: { type: "fan", left: fanLeft(kept, gone, added, iconOf(n)), right: { name: ds.length === 1 ? to : `${ds.length} servers`, sub: now.length ? `SSH${as}` : "no SSH", icon: "server" } },
+      picture: { type: "fan", left: fanLeft(kept, gone, added, iconOf(n)), right: { name: boxed(ds.map(server)), sub: now.length ? `SSH${as}` : "no SSH", icon: "server" } },
       say: [kept.length ? `${few(kept, 8)} keep${s(kept)} their access.` : "", cutAndLet(gone, added, "can't log in any more", "can log in after this")].filter(Boolean).join(" "),
-      ...(ds.length > 1 ? { facts: [["Servers", and(ds.map(server))] as [string, string]] } : {}),
+      ...rest(ds.map(server)),
       ...(root ? { note: "Root login goes away. From then on it works only through the DigitalOcean web console." } : {}),
     }, group, ["cloudflare-"], ds);
     for (const d of ds) if (!home.has(flat(d))) home.set(flat(d), card);
@@ -217,7 +221,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   const leaving = [...parts].filter(([, its]) => its.every((op) => op.action === "delete") && !its.every(isPrivateName));
   const nameOf = (its: PlanOp[], key: string) => server(its.find((op) => op.droplet)?.droplet ?? its.find((op) => op.kind === "infra-target")?.key ?? key);
   for (const some of leaving.length > 2 ? [leaving] : leaving.map((x) => [x])) {
-    const names = some.map(([key, its]) => nameOf(its, key)), its = some.flatMap((x) => x[1]), who = names.length <= 2 ? and(names) : `${names.length} servers`;
+    const names = some.map(([key, its]) => nameOf(its, key)), its = some.flatMap((x) => x[1]), who = fewServers(names);
     const card = add(0, {
       tone: "gone", tag: "Goes away", title: `The SSH route to ${who} is removed`, before: "SSH works through Cloudflare", after: "No SSH through Cloudflare",
       picture: names.length === 1 ? { type: "fan", left: [{ name: "Anyone on SSH", icon: "person", state: "gone" }], right: { name: who, sub: "no SSH route", icon: "server", state: "gone" } } : rowsOf(names.map((name) => ({ name, now: "no SSH route", state: "gone" }))),
@@ -242,14 +246,14 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   });
   for (const group of groupBy(routes, (x) => JSON.stringify(x.moves ? [x.gone, x.added] : [x.create, x.its[0]!.reason])).values()) {
     for (const some of group.length > 2 ? [group] : group.map((x) => [x])) {
-      const { its: first, was, now, gone, added, create, moves } = some[0]!, many = some.length > 1, names = some.map((x) => x.me), who = many ? `${names.length} servers` : names[0]!, its = some.flatMap((x) => x.its);
+      const { its: first, was, now, gone, added, create, moves } = some[0]!, many = some.length > 1, names = some.map((x) => x.me), who = fewServers(names), its = some.flatMap((x) => x.its);
       add(2, {
         tone: "access", tag: "Access",
         title: !moves ? (create ? `${who} get${many ? "" : "s"} an SSH route` : `The SSH route to ${who} is updated`) : gone.length && added.length ? `${people(gone)} can't SSH to ${who} any more, and ${people(added)} can` : added.length ? `${people(added)} can SSH to ${who}` : `${people(gone)} can't SSH to ${who} any more`,
         before: moves ? (many ? few(gone) || "No access" : few(was) || "Nobody") : create ? "No route" : "Works today", after: moves ? (many ? few(added) || "No access" : few(now) || "Nobody") : create ? "New route" : "Updated",
-        picture: moves ? { type: "fan", left: fanLeft(many ? [] : minus(now, added), gone, added, iconOf(n)), right: { name: who, sub: "SSH", icon: "server" } } : many ? rowsOf(names.map((name) => ({ name, now: create ? "new route" : "updated", state: "new" }))) : opRows(first),
+        picture: moves ? { type: "fan", left: fanLeft(many ? [] : minus(now, added), gone, added, iconOf(n)), right: { name: boxed(names), sub: "SSH", icon: "server" } } : many ? rowsOf(names.map((name) => ({ name, now: create ? "new route" : "updated", state: "new" }))) : opRows(first),
         say: moves ? `${cutAndLet(gone, added, "can't connect any more", "can connect after this")} Everyone else keeps their access.` : sentence(first[0]!.reason),
-        ...(many ? { facts: [["Servers", and(names)] as [string, string]] } : {}),
+        ...rest(names),
       }, its, ["cloudflare-"], names);
     }
   }
@@ -269,7 +273,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   }
   for (const group of groupBy(take(isPrivateName), (op) => op.action).values()) {
     for (const some of group.length > 2 ? [group] : group.map((x) => [x])) {
-      const op = some[0]!, many = some.length > 1, gone = op.action === "delete", who = many ? `${some.length} servers` : server(op.droplet ?? op.key.replace(/^A vpc-/, ""));
+      const op = some[0]!, many = some.length > 1, gone = op.action === "delete", who = servers(some.map((x) => x.droplet ?? x.key.replace(/^A vpc-/, "")));
       const content = (v: Json | null) => str(obj(v).content), v = many ? "are" : "is", names = `The private name${many ? "s" : ""} of ${who}`;
       add(7, {
         tone: gone ? "gone" : "change", tag: "Address", title: gone ? `${names} ${v} removed` : op.action === "create" ? `${names} ${v} created` : `${names} point${many ? "" : "s"} to ${many ? "new addresses" : "a new address"}`,
@@ -417,9 +421,9 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   const sameWall = (w: (typeof walls)[number]) => JSON.stringify([w.op.action === "update" && !!w.op.before ? w.labels.map((p) => [p, w.was.get(p), w.now.get(p)]) : w.op.action, w.opens]);
   const wallTopics = ["firewall-", "cross-region"];
   for (const some of [...groupBy(walls, sameWall).values()].flatMap((g) => (g.length > 2 ? [g] : g.map((x) => [x])))) {
-    const { op, was, now, labels, opens } = some[0]!, many = some.length > 1, me = many ? `${some.length} servers` : server(some[0]!.name), v = many ? "" : "s";
+    const { op, was, now, labels, opens } = some[0]!, many = some.length > 1, me = servers(some.map((w) => w.name)), v = many ? "" : "s";
     const base = { its: some.map((w) => w.op), topics: wallTopics, names: some.map((w) => w.name) };
-    const facts = many ? { facts: [["Servers", and(some.map((w) => server(w.name)))] as [string, string]] } : {};
+    const facts = rest(some.map((w) => server(w.name)));
     if (op.action === "delete" || !op.before) {
       const create = op.action !== "delete", table = create ? now : was;
       add(opens.length ? 1 : create ? 3 : 0, {
@@ -438,7 +442,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
         tone: "access", tag: open ? "Opens up" : "Network",
         title: open ? `Anyone on the internet can reach ${me} on ${port}` : added.length ? `${names(added)} can reach ${me} on ${port}${no ? `, and ${no}` : ""}` : `${names(gone)} can't reach ${me} on ${port} any more`,
         before: few(a) || "Closed", after: few(b) || "Closed",
-        picture: { type: "fan", left: fanLeft(kept, gone, added, iconOf(n), open ? "risk" : "new"), right: { name: me, sub: port, icon: "server", ...(open ? { state: "risk" as const } : {}) } },
+        picture: { type: "fan", left: fanLeft(kept, gone, added, iconOf(n), open ? "risk" : "new"), right: { name: boxed(some.map((w) => server(w.name))), sub: port, icon: "server", ...(open ? { state: "risk" as const } : {}) } },
         say: [kept.length ? `${few(kept, 8)} keep${s(kept)} access.` : "", cutAndLet(gone, added, kept.length + gone.length + added.length === 1 || gone.length === 1 ? "is cut off" : "are cut off", added.length === 1 ? "is let in" : "are let in")].filter(Boolean).join(" "), ...facts,
       }, base.its, base.topics, base.names);
       continue;
@@ -557,7 +561,7 @@ function monitoring(deltas: readonly MonitoringDelta[], take: Take, add: Add, se
       after: d.kind === "added" ? `Monitored${d.newMode === "shadow" ? ", telling nobody yet" : ""}` : d.kind === "removed" ? "Not monitored" : few(rows.map((r) => `${r.name}: ${r.now}`), 2) || "Updated",
       picture: d.kind === "changed" && rows.length ? rowsOf(rows) : rowsOf(names.map((x) => ({ name: server(x), now: d.kind === "removed" ? "not monitored" : d.kind === "added" ? "monitored" : "updated", state: d.kind === "removed" ? ("gone" as const) : ("new" as const) }))),
       say: d.kind === "added" ? (d.newMode === "shadow" ? "Problems are recorded, and nobody is told until it goes live." : "Problems there tell the owners.") : d.kind === "removed" ? "Nobody is told about problems there after this." : quiet ? (off.size ? "Those stay quiet after this." : "Those tell the owners after this.") : "Each line shows the setting today and after this.",
-      ...(names.length > 1 ? { facts: [["Servers", and(names.map(server))] as [string, string]] } : {}),
+      ...rest(names.map(server)),
       ...(token ? { note: `SSH: the ${INSTALLER_TOKEN} token ${token}.` } : {}),
       ...(its.length ? {} : { preview: true as const }),
     }, its, ["monitoring-", "agent-"], names);
