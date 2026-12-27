@@ -15,7 +15,6 @@ export const SECRET_NAMES = [
   "MONITORING_CREDENTIAL_KEY",
   "MONITORING_OTLP_TOKEN",
   "MONITORING_SSH_KEY",
-  "MONITORING_KNOWN_HOSTS",
   "MONITORING_ACCESS_ID",
   "MONITORING_ACCESS_SECRET",
   "MONITORING_WORKER_TOKEN",
@@ -37,20 +36,13 @@ export const SECRET_NAMES = [
 
 export type SecretName = (typeof SECRET_NAMES)[number];
 
-function monitoringTextFragments(value: string, knownHosts: boolean): string[] {
+function multilineFragments(value: string): string[] {
   const lf = value.replace(/\r\n?/g, "\n");
   const crlf = lf.replace(/\n/g, "\r\n");
   const fragments = [value, value.trim(), lf, lf.trim(), crlf, crlf.trim()];
   for (const raw of lf.split("\n")) {
     const line = raw.trim();
-    if (!line) continue;
-    fragments.push(line);
-    if (knownHosts && !line.startsWith("#")) {
-      // The pinned inventory format is `<node> <algorithm> <key>`. Only the key material is
-      // secret here. Node names also appear in ordinary plan and notification text.
-      const key = line.split(/[ \t]+/)[2];
-      if (key) fragments.push(key);
-    }
+    if (line) fragments.push(line);
   }
   return fragments;
 }
@@ -73,11 +65,9 @@ export class Secrets {
       if (raw === undefined) continue;
       const trimmed = raw.trim();
       if (!trimmed) continue;
-      const multiline = name === "MONITORING_SSH_KEY" || name === "MONITORING_KNOWN_HOSTS";
+      const multiline = name === "MONITORING_SSH_KEY";
       this.#values[name] = multiline ? raw : trimmed;
-      const fragments = multiline
-        ? monitoringTextFragments(raw, name === "MONITORING_KNOWN_HOSTS")
-        : [trimmed];
+      const fragments = multiline ? multilineFragments(raw) : [trimmed];
       for (const fragment of fragments) {
         // Ignore tiny literals: they can match unrelated text.
         if (fragment.length < 4) continue;

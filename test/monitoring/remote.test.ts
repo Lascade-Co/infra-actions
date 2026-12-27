@@ -12,7 +12,7 @@ import { SSH_READY_MS, HEARTBEAT_DEADLINE_MS, type RemoteRelease } from "../../s
 import { MAX_CLOCK_SKEW_MS } from "../../src/monitoring/worker-contract.js";
 import { AGENT_REPOSITORY, createReleaseVerifier } from "../../src/monitoring/release.js";
 import {
-  createSshRemote, helperSelected, parseKnownHosts, spawnRunner,
+  createSshRemote, helperSelected, spawnRunner,
   type AgentCredentials, type ProcessRunner, type RunRequest, type RunResult, type SshRemoteOptions, type WithVerifiedAgent,
 } from "../../src/monitoring/remote.js";
 import { REMOTE_BOOTSTRAP, REMOTE_READY_SECONDS, REMOTE_SCRIPT, REMOTE_SCRIPT_SHA256, remoteCommand } from "../../src/monitoring/remote-script.js";
@@ -25,16 +25,6 @@ const route = "ssh-shop.example.com";
 const other = "worker-1.example.com";
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
-function keyBlob(type: string, fill: number) {
-  const name = Buffer.from(type);
-  const head = Buffer.alloc(4);
-  head.writeUInt32BE(name.length);
-  const size = Buffer.alloc(4);
-  size.writeUInt32BE(32);
-  return Buffer.concat([head, name, size, Buffer.alloc(32, fill)]).toString("base64");
-}
-const hostKey = keyBlob("ssh-ed25519", 0x5a);
-const knownHosts = `# synthetic inventory\n${node} ssh-ed25519 ${hostKey}\n${other} ssh-ed25519 ${keyBlob("ssh-ed25519", 0x33)}\n`;
 const sshKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nU1lOVEhFVElDLVRFU1QtS0VZLU5PVC1BLVJFQUwtS0VZ\n-----END OPENSSH PRIVATE KEY-----\n";
 const accessClientId = "synthetic00000000000000000000000.access";
 const accessClientSecret = "synthetic-access-secret-0000000000000000000000000000000000000000";
@@ -61,7 +51,7 @@ interface Call {
   request: RunRequest;
   op: string;
   frame: ReturnType<typeof decode>;
-  files: { dir: string; dirMode: number; knownHosts: string; knownHostsMode: number; key: string; keyMode: number };
+  files: { dir: string; dirMode: number; names: string[]; key: string; keyMode: number };
 }
 
 function decode(input: Buffer) {
@@ -104,14 +94,13 @@ function fakeRunner(reply: (call: Call, index: number) => RunResult | Promise<Ru
   const runner: ProcessRunner = async (request) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request.input) chunks.push(Buffer.from(chunk));
-    const knownHostsPath = option(request.args, "UserKnownHostsFile")!;
     const keyPath = option(request.args, "IdentityFile")!;
     const dir = request.env.HOME!;
     const call: Call = {
       request, op: request.args.at(-1)!.split(" ").at(-1)!, frame: decode(Buffer.concat(chunks)),
       files: {
         dir, dirMode: statSync(dir).mode & 0o777,
-        knownHosts: await readFile(knownHostsPath, "utf8"), knownHostsMode: statSync(knownHostsPath).mode & 0o777,
+        names: await readdir(dir),
         key: await readFile(keyPath, "utf8"), keyMode: statSync(keyPath).mode & 0o777,
       },
     };
@@ -162,7 +151,7 @@ afterEach(async () => {
 function remote(runner: ProcessRunner, overrides: Partial<SshRemoteOptions> = {}) {
   return createSshRemote({
     targets: new Map([[node, route], [other, "ssh-worker-1.example.com"]]),
-    knownHosts, sshKey, accessClientId, accessClientSecret, user: "root",
+    sshKey, accessClientId, accessClientSecret, user: "root",
     withVerifiedAgent: stager().fn,
     enrollment: async () => credentials,
     runner, tmpRoot,
@@ -176,18 +165,16 @@ const leftovers = async () => readdir(tmpRoot);
 
 // ---------- host identity and transport ----------
 
-test("only trusted, validated hosts with an independently pinned key are contacted", async () => {
+test("only trusted, validated hosts are contacted", async () => {
   const { runner, calls } = fakeRunner(() => out("IAR-RESULT absent"));
-  const r = remote(runner, { targets: new Map([[node, route], ["unpinned.example.com", "ssh-unpinned.example.com"]]) });
+  const r = remote(runner);
   expect(await r.run("evil.example.com", "status", {})).toEqual({ ok: false, code: "failed" });
   expect(await r.run(`${node} -oProxyCommand=x`, "status", {})).toEqual({ ok: false, code: "failed" });
-  // Missing pin: hold for bootstrap, never trust on first use.
-  expect(await r.run("unpinned.example.com", "status", {})).toEqual({ ok: false, code: "host-key" });
   expect(calls).toHaveLength(0);
   expect(await leftovers()).toEqual([]);
 });
 
-test("ssh argv pins the host key, disables agent forwarding and interactive auth, and uses the fixed Access proxy", async () => {
+test("ssh argv accepts any host key and remembers none, disables agent forwarding and interactive auth, and uses the fixed Access proxy", async () => {
   const { runner, calls } = fakeRunner(() => out("IAR-RESULT absent"));
   expect(await remote(runner).run(node, "status", {})).toEqual({ ok: true });
   expect(calls).toHaveLength(1);
@@ -197,20 +184,21 @@ test("ssh argv pins the host key, disables agent forwarding and interactive auth
   expect(args.slice(0, 2)).toEqual(["-F", "none"]);
   for (const flag of ["-T", "-a", "-x"]) expect(args).toContain(flag);
   for (const [name, value] of Object.entries({
-    BatchMode: "yes", StrictHostKeyChecking: "yes", UpdateHostKeys: "no", CheckHostIP: "no", VerifyHostKeyDNS: "no",
-    GlobalKnownHostsFile: "/dev/null", HostKeyAlias: node, HostKeyAlgorithms: "ssh-ed25519",
+    BatchMode: "yes", StrictHostKeyChecking: "no", UserKnownHostsFile: "/dev/null", UpdateHostKeys: "no", CheckHostIP: "no", VerifyHostKeyDNS: "no",
+    GlobalKnownHostsFile: "/dev/null", HostKeyAlias: node,
     IdentitiesOnly: "yes", IdentityAgent: "none", ForwardAgent: "no", ForwardX11: "no", ClearAllForwardings: "yes",
     PasswordAuthentication: "no", KbdInteractiveAuthentication: "no", PreferredAuthentications: "publickey",
     PermitLocalCommand: "no", ControlMaster: "no", ControlPath: "none", EscapeChar: "none", RequestTTY: "no",
     ProxyCommand: "/usr/local/bin/cloudflared access ssh --hostname %h",
   })) expect(option(args, name), name).toBe(value);
-  expect(args.join(" ")).not.toMatch(/accept-new|StrictHostKeyChecking=no|ForwardAgent=yes/);
+  expect(option(args, "HostKeyAlgorithms")).toBeUndefined();
+  expect(args.join(" ")).not.toMatch(/ForwardAgent=yes/);
   expect(args.slice(-4)).toEqual(["root", "--", route, remoteCommand("status", "root")]);
   expect(args.at(-5)).toBe("-l");
-  // The pinned key for this node only, in private files that are gone afterwards.
-  expect(files.knownHosts).toBe(`${node} ssh-ed25519 ${hostKey}\n`);
+  // The deployment key only, in a private file that is gone afterwards.
+  expect(files.names).toEqual(["id"]);
   expect(files.key).toBe(sshKey);
-  expect([files.dirMode, files.knownHostsMode, files.keyMode]).toEqual([0o700, 0o600, 0o600]);
+  expect([files.dirMode, files.keyMode]).toEqual([0o700, 0o600]);
   expect(existsSync(files.dir)).toBe(false);
   expect(await leftovers()).toEqual([]);
   for (const secret of secrets) expect(args.join(" ")).not.toContain(secret);
@@ -227,15 +215,6 @@ test("the Access service token exists only in the child environment, which inher
   expect(env).toMatchObject({ TUNNEL_SERVICE_TOKEN_ID: accessClientId, TUNNEL_SERVICE_TOKEN_SECRET: accessClientSecret, SHELL: "/bin/sh", LC_ALL: "C" });
   expect(env.HOME).toBe(calls[0]!.files.dir);
   expect(process.env.TUNNEL_SERVICE_TOKEN_SECRET).toBeUndefined();
-});
-
-test("a host key mismatch stops immediately: no retry, no staging, no transfer", async () => {
-  const stage = stager();
-  const { runner, calls } = fakeRunner(() => ({ code: 255, stdout: "", stderr: "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.\n", timedOut: false }));
-  expect(await remote(runner, { withVerifiedAgent: stage.fn }).run(node, "install", release)).toEqual({ ok: false, code: "host-key" });
-  expect(calls).toHaveLength(1);
-  expect(stage.calls).toHaveLength(0);
-  expect(await leftovers()).toEqual([]);
 });
 
 test("waits at most 180 s for SSH readiness, then reports timeout without staging", async () => {
@@ -652,7 +631,7 @@ test("operation timeouts are typed; remote output, stderr and secrets never reac
 
 test("malformed transport secrets are rejected without echoing them", () => {
   const base = {
-    targets: new Map([[node, route]]), knownHosts, sshKey, accessClientId, accessClientSecret, user: "root",
+    targets: new Map([[node, route]]), sshKey, accessClientId, accessClientSecret, user: "root",
     withVerifiedAgent: stager().fn,
   } satisfies SshRemoteOptions;
   for (const bad of [
@@ -661,11 +640,6 @@ test("malformed transport secrets are rejected without echoing them", () => {
     { accessClientId: "has space SYNTHETIC-NOT-A-KEY" },
     { user: "root;id" },
     { cloudflaredPath: "cloudflared; id" },
-    { knownHosts: `|1|SYNTHETIC-NOT-A-KEY= ssh-ed25519 ${hostKey}\n` },
-    { knownHosts: `*.example.com ssh-ed25519 ${hostKey}\n` },
-    { knownHosts: `@cert-authority ${node} ssh-ed25519 ${hostKey}\n` },
-    { knownHosts: `${node} ssh-ed25519 ${keyBlob("ssh-rsa", 1)}\n` },
-    { knownHosts: `${node} ssh-dss ${keyBlob("ssh-dss", 1)}\n` },
     { targets: new Map([[node, "ssh-shop.example.com -oProxyCommand=x"]]) },
   ]) {
     let message = "";
@@ -676,20 +650,7 @@ test("malformed transport secrets are rejected without echoing them", () => {
     }
     expect(message, JSON.stringify(Object.keys(bad))).not.toBe("");
     expect(message).not.toContain("SYNTHETIC-NOT-A-KEY");
-    expect(message).not.toContain(hostKey);
   }
-});
-
-test("parseKnownHosts accepts plain pinned keys only", () => {
-  const parsed = parseKnownHosts(`${knownHosts}\n${node} ecdsa-sha2-nistp256 ${keyBlob("ecdsa-sha2-nistp256", 7)}\n`);
-  expect([...parsed.keys()].sort()).toEqual([node, other]);
-  expect(parsed.get(node)!.map((k) => k.type)).toEqual(["ssh-ed25519", "ecdsa-sha2-nistp256"]);
-});
-
-test("algorithm mismatch is a pin failure, never a readiness retry", async () => {
-  const { runner, calls } = fakeRunner(() => ({ code: 255, stdout: "", stderr: "Unable to negotiate: no matching host key type found. Their offer: ssh-rsa", timedOut: false }));
-  expect(await remote(runner).run(node, "status", {})).toEqual({ ok: false, code: "host-key" });
-  expect(calls).toHaveLength(1);
 });
 
 test("unsafe ssh option paths are rejected even when supplied as the temporary directory", () => {

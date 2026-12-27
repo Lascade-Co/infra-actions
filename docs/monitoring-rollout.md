@@ -144,7 +144,7 @@ and without sync in the test project. Record actual calls and their suppression 
 stopped. If timing or cancellation is not proven on the pinned build, keep live delivery off.
 
 Any behaviour you cannot demonstrate keeps the service in shadow. Local unit tests cannot tell you whether a real phone
-rings, whether a node's host key is genuine, or whether the smallest droplet has room to spare. Only the pilot can.
+rings, or whether the smallest droplet has room to spare. Only the pilot can.
 
 ## Worker bootstrap
 
@@ -162,7 +162,7 @@ OneUptime and Cloudflare API shapes listed in the bootstrap's report have been v
    `MONITORING_VERIFIERS`), copies the apply secrets, including `MONITORING_WORKER_TOKEN`, to the GitHub `production`
    environment through stdin, and creates the `monitoring-state` branch.
 4. If it stops part way, run it again with `--resume`. It reads the values back from Infisical and generates nothing new.
-5. Make sure `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. The repository variable `MONITORING_AGENTS_ENABLED` takes effect: set it to `true` only when you want apply to start attaching installer grants and changing agents. Until then every agent change and installer grant stays held with "rollout guard closed".
+5. Make sure `MONITORING_SSH_KEY`, `MONITORING_ACCESS_ID` and `MONITORING_ACCESS_SECRET` exist in the `production` environment. The repository variable `MONITORING_AGENTS_ENABLED` takes effect: set it to `true` only when you want apply to start attaching installer grants and changing agents. Until then every agent change and installer grant stays held with "rollout guard closed".
 
 The Worker has `workers.dev` and preview URLs off and the `Coordinator` namespace at migration `v1`. The six fixed
 secrets are `OPERATOR_READ_SHA256`, `OPERATOR_WRITE_SHA256`, `ANALYTICS_TOKEN`, `WORKER_HEARTBEAT_URL`,
@@ -189,7 +189,6 @@ the Infisical `/monitoring` folder. A value never appears in a pull request, a l
 | `MONITORING_SSH_KEY` | The existing `ci-deploy-permanent` Deployment key. Its private half is stored in Infisical `prod` under `/monitoring`, next to the other monitoring values, and is synced to this repository's secrets. |
 | `MONITORING_PAGING_ORIGIN`, `_PROJECT_ID`, `_VERSION`, `_API_KEY`, `_ACCESS_ID`, `_ACCESS_SECRET` | The Worker's own OneUptime login, needed once a service is live. A restricted key, not CI's `ONEUPTIME_API_KEY`. After a OneUptime upgrade, change `_VERSION` too. |
 | `INFRA_APP_CLIENT_ID`, `INFRA_APP_PRIVATE_KEY` | The infra GitHub App. Apply mints a short-lived `INFRA_GH_TOKEN` from them, and also uses it to read and write the `monitoring-state` branch. |
-| `MONITORING_KNOWN_HOSTS` | A person records each node's host key from a channel already trusted, such as the DigitalOcean web console, and stores it in Infisical `prod` under `/monitoring`. Never take it from the connection itself. |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | A person copies them from the `infra-monitoring` Cloudflare service token. |
 
 If any of these is missing, apply holds every agent row with a reason that names the missing input. It makes no SSH
@@ -203,7 +202,8 @@ branches. If the check cannot read the pull request's base, it warns and skips. 
 out-of-order state file holds every monitoring change until a person fixes it.
 
 Apply logs in to a node as `ubuntu` with `sudo -n`, using the Deployment key, through Cloudflare Access with the
-`infra-monitoring` service token. It never bypasses a host-key check.
+`infra-monitoring` service token. It does not check the node's host key, so a new node needs no host key step
+([ADR 0021](adr/0021-no-ssh-host-key-check.md)).
 
 **Deployment key check on adopted droplets.** A droplet the tool did not build may not have the Deployment key or
 passwordless sudo. Before you opt one in, use the web console to confirm that the key is in the `ubuntu` user's
@@ -417,7 +417,7 @@ first, the apply that installs it records the retirement before it deploys. If i
 | Every agent change skipped with "held: the Cloudflare zones or OneUptime routes this run verified are unavailable" | The Cloudflare or OneUptime step of this run did not finish with verified results. Read that step's rows first, fix what they say, then run apply again. |
 | Every agent change skipped with "held: the operator tokens do not match the Worker bootstrap record" | `MONITORING_OPERATOR_TOKEN` or `MONITORING_OPERATOR_READ_TOKEN` in the GitHub `production` environment is not the one bootstrap recorded. Store both again from Infisical, then run apply again. |
 | Every agent row held with "held: monitoring.worker.hostname is claimed by a droplet or Worker file ..." | A file of this change or of its base lists the monitoring Worker's hostname, so apply sends no operator token there. Remove it from the file. The change that removes it is held too, because the hostname is detached only after monitoring ran. Work with no agent change (a Worker-only change, or retiring a service) waits too, without a row. Check in Cloudflare that the hostname is a Custom Domain of `monitoring-worker`. Then the next merge's apply makes the changes, or start `apply.yml` by hand with `sha` = the current head of infra's `main` and `before` = a commit without the claim, such as that same head. With `before` empty the changes are held as "base unknown"; with the old base they are held for the claim again. One exception: a node opted out in the held change needs a `before` that still monitors it, or its removal is held with "no reviewed removal". If no commit without the claim does, opt the node in again, and out again in a later pull request. |
-| Every agent change skipped with "held: MONITORING_SSH_KEY, MONITORING_KNOWN_HOSTS or the Access service token is malformed" | One of `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID` or `MONITORING_ACCESS_SECRET` was stored with wrong line endings or cut short. Store it again from Infisical through stdin, never by pasting, then run apply again. |
+| Every agent change skipped with "held: MONITORING_SSH_KEY or the Access service token is malformed" | One of `MONITORING_SSH_KEY`, `MONITORING_ACCESS_ID` or `MONITORING_ACCESS_SECRET` was stored with wrong line endings or cut short. Store it again from Infisical through stdin, never by pasting, then run apply again. |
 | Every agent change skipped with "held: the Worker uploader could not be configured (account or token)" | Check `MONITORING_WORKER_TOKEN` in the `production` environment and `cloudflare.account_id` in `account.yaml`, then run apply again. |
 | Every agent change skipped with "held: the Worker configuration could not be built from desired state" | The monitoring settings in the infra repository do not make a valid Worker configuration. Look at the last merged monitoring change and run `infra validate` on the checkout. If it reports nothing, revert that change and escalate to the owner. |
 | Every agent change held with "held: Monitoring state is malformed: the rollout journals do not open for this roster" | A journal on `monitoring-state` was edited by hand, or a node is enrolled in two services. Do not edit it. Escalate to the owner. |
@@ -643,7 +643,7 @@ retirement, or withdraws it. The service's pending activation, if any, follows t
 activation landed and was never journaled), cleared if the Worker serves anything else, and **kept** if the Worker could
 not be read. The Worker read decides only this, and never refuses the reset. It never writes the Worker, never connects to
 a node to change it, and never touches another service. It reads each node's status (over the installer's SSH
-transport, pinned host keys, through Access) and the Worker's status only to report them; a failed read never stops it.
+transport, through Access) and the Worker's status only to report them; a failed read never stops it.
 
 1. **Check.** Apply runs in **this** repository's `apply.yml` workflow (concurrency group `infra-apply`); the infra
    repository only dispatches it. No run of it may be unfinished: `gh run list -R <this repo> --workflow apply.yml
@@ -665,7 +665,7 @@ transport, pinned host keys, through Access) and the Worker's status only to rep
    `.infisical.json` of the working directory. `INFRA_GH_TOKEN` (your own GitHub token, with write access to the infra
    repo) is required, and so is `INFRA_ACTIONS_REPO` (`owner/name` of this repository, whose `apply.yml` runs apply);
    without either the command names it and reads nothing else (exit 2). `MONITORING_SSH_KEY`,
-   `MONITORING_KNOWN_HOSTS`, `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` and `MONITORING_OPERATOR_READ_TOKEN` come
+   `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` and `MONITORING_OPERATOR_READ_TOKEN` come
    from Infisical; without them the nodes or the Worker are reported "not read". None of them is ever an argument.
    `--cloudflared` is needed only when `cloudflared` is not at `/usr/local/bin/cloudflared`.
 3. **Success** is one line, exit 0 (exit 3 when it says KEPT, below: not done yet): `monitoring-clear-switch: cleared <n> agent node(s) in one journal write ...

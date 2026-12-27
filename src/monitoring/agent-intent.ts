@@ -16,10 +16,10 @@ import type { AgentArch } from "./types.js";
 /** Out-of-band data keyed by exact service AND node, not checkout data or TypeScript defaults.
  * Only a deployment needs a candidate architecture and credential generation. */
 export interface TrustedAgentTarget {
-  /** Positive provider instance ID that the node's name points at today (buildAgentAllowlist). The name is not
-   * proof of identity: the trust anchor is the host key a person pinned in MONITORING_KNOWN_HOSTS, which SSH
-   * checks before any remote step. The durable binding (AgentIntentInput.inventory.instanceIds) records the
-   * instance apply actually installed on, and this value must match it. */
+  /** Positive provider instance ID that the node's name points at today (buildAgentAllowlist). The name is the
+   * node's identity: SSH does not check the host key (docs/adr/0021-no-ssh-host-key-check.md). The durable binding
+   * (AgentIntentInput.inventory.instanceIds) records the instance apply actually installed on, and this value must
+   * match it. */
   instanceId: number;
   arch?: AgentArch;
   /** Must equal the single trusted value in AgentIntentInput.credentialGenerations; never a second source. */
@@ -92,7 +92,7 @@ const opFor = (node: string, action: "create" | "update" | "delete", before: Pla
 
 /** The instance scope for every monitored droplet whose name exactly one live droplet holds: keyed by service,
  * then node, with instanceId set to that droplet's live ID. The opt-in carries no instance ID, so the name is the
- * only link; the host key in MONITORING_KNOWN_HOSTS is the identity check. A duplicate name (status "conflict"),
+ * only link. A duplicate name (status "conflict"),
  * a droplet not in `observed`, or a live ID that disagrees with the desired state's gets no entry and is held.
  * It supplies only instanceId: the caller merges in arch, credentialGeneration and access from their own trusted
  * sources. An opted-out node (no monitoring in the desired state) gets no entry, so its cleanup scope must come

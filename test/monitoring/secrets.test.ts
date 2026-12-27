@@ -9,16 +9,10 @@ const sshKey = [
   "-----END OPENSSH PRIVATE KEY-----",
   "",
 ].join("\n");
-const knownHosts = [
-  "alpha.example.test ssh-ed25519 ZmljdGlvbmFsLWhvc3Qta2V5LTE=",
-  "beta.example.test ssh-ed25519 ZmljdGlvbmFsLWhvc3Qta2V5LTI=",
-  "",
-].join("\r\n");
 const env = {
   MONITORING_SSH_KEY: sshKey,
   MONITORING_ACCESS_ID: "synthetic-access-client-id",
   MONITORING_ACCESS_SECRET: "synthetic-access-client-secret",
-  MONITORING_KNOWN_HOSTS: knownHosts,
 } satisfies Partial<Record<SecretName, string>>;
 const names = Object.keys(env) as (keyof typeof env)[];
 
@@ -48,16 +42,13 @@ describe("monitoring apply secrets", () => {
     }
   });
 
-  it("redacts individual key lines, host pin lines and key blobs, but not bare hostnames", () => {
+  it("redacts individual key lines", () => {
     const s = new Secrets(env);
     const fragments = [
       "c3ludGhldGljLW5vdC1hLXByaXZhdGUta2V5",
       "dGVzdC1maXh0dXJlLW9ubHk=",
-      "alpha.example.test ssh-ed25519 ZmljdGlvbmFsLWhvc3Qta2V5LTE=",
-      "ZmljdGlvbmFsLWhvc3Qta2V5LTI=",
     ];
     for (const fragment of fragments) expect(s.redact(`failure [${fragment}]`)).toBe("failure [***]");
-    expect(s.redact("host key algorithm ssh-ed25519 failed")).toBe("host key algorithm ssh-ed25519 failed");
   });
 
   it.each(["MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET"])("redacts malformed %s from JSON diagnostics", (name) => {
@@ -71,11 +62,11 @@ describe("monitoring apply secrets", () => {
     const s = new Secrets(env);
     expect(JSON.parse(JSON.stringify(s))).toMatchObject({
       MONITORING_SSH_KEY: true, MONITORING_ACCESS_ID: true,
-      MONITORING_ACCESS_SECRET: true, MONITORING_KNOWN_HOSTS: true,
+      MONITORING_ACCESS_SECRET: true,
     });
     expect({ ...s }).toEqual({});
     for (const encoded of [JSON.stringify({ s }), inspect(s, { showHidden: true })]) {
-      expect(encoded).not.toMatch(/synthetic-access|c3ludGhldGlj|alpha\.example\.test|ZmljdGlvbmFs/);
+      expect(encoded).not.toMatch(/synthetic-access|c3ludGhldGlj/);
     }
   });
 });

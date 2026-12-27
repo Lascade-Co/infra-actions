@@ -36,7 +36,7 @@ export interface RemotePayloads {
   remove: Record<string, never>;
 }
 /** Fixed failure codes: never remote stderr or other free text. */
-export type RemoteFailure = "host-key" | "not-ready" | "timeout" | "unverified" | "not-owned" | "failed";
+export type RemoteFailure = "not-ready" | "timeout" | "unverified" | "not-owned" | "failed";
 export interface RemoteStatus {
   ok: boolean;
   code?: RemoteFailure;

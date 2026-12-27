@@ -57,7 +57,7 @@ import { createWorkerUploader, type BundledUploader, type WorkerUploaderDeps } f
 
 /** Every secret the agent rollout needs in the apply step (production environment of this repo). */
 export const MONITORING_ENV = [
-  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS",
+  "MONITORING_CREDENTIAL_KEY", "MONITORING_OTLP_TOKEN", "MONITORING_SSH_KEY",
   "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET", "MONITORING_WORKER_TOKEN", "MONITORING_OPERATOR_TOKEN",
   "MONITORING_OPERATOR_READ_TOKEN",
 ] as const;
@@ -172,7 +172,7 @@ export const APPLIER_HELD = {
   origin: "held: monitoring.worker.hostname is claimed by a droplet or Worker file (this change's or its base's), so no operator token is sent there",
   roster: "held: Monitoring state is malformed: the rollout journals do not open for this roster",
   config: "held: the Worker configuration could not be built from desired state",
-  transport: "held: MONITORING_SSH_KEY, MONITORING_KNOWN_HOSTS or the Access service token is malformed",
+  transport: "held: MONITORING_SSH_KEY or the Access service token is malformed",
   uploader: "held: the Worker uploader could not be configured (account or token)",
 } as const;
 
@@ -605,7 +605,7 @@ export function createProductionMonitoringDeps(ctx: RunContext, env: NodeJS.Proc
     let remote: SshRemote;
     try {
       remote = (seams.remote ?? createSshRemote)({ targets: sshTargets(desired, session.observed, zoneNames),
-        knownHosts: value("MONITORING_KNOWN_HOSTS"), sshKey: value("MONITORING_SSH_KEY"), accessClientId: value("MONITORING_ACCESS_ID"),
+        sshKey: value("MONITORING_SSH_KEY"), accessClientId: value("MONITORING_ACCESS_ID"),
         accessClientSecret: value("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent: verifiedAgentWith(env["AGENT_DOWNLOAD_TOKEN"]),
         ...(ctx.trace ? { trace: ctx.trace } : {}), enrollment: transportEnrollment(store, serviceOf) });
     } catch {
@@ -1347,14 +1347,14 @@ export async function runServiceReset(o: { service: string; account: AccountConf
   }
   const has = (n: string) => o.secrets.has(n as Parameters<Secrets["has"]>[0]);
   let local: ((node: string) => Promise<RemoteStatus>) | undefined;
-  if (["MONITORING_SSH_KEY", "MONITORING_KNOWN_HOSTS", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET"].every(has)) {
+  if (["MONITORING_SSH_KEY", "MONITORING_ACCESS_ID", "MONITORING_ACCESS_SECRET"].every(has)) {
     const targets = new Map<string, string>();
     for (const [node, e] of session.observed) {
       const host = e.service === o.service ? sshHost(node, o.account.cloudflare.zones) : undefined;
       if (host) targets.set(node, host);
     }
     try {
-      const remote = (o.remote ?? createSshRemote)({ targets, knownHosts: o.secrets.require("MONITORING_KNOWN_HOSTS"),
+      const remote = (o.remote ?? createSshRemote)({ targets,
         sshKey: o.secrets.require("MONITORING_SSH_KEY"), accessClientId: o.secrets.require("MONITORING_ACCESS_ID"),
         accessClientSecret: o.secrets.require("MONITORING_ACCESS_SECRET"), user: SSH_USER, withVerifiedAgent,
         ...(o.cloudflaredPath ? { cloudflaredPath: o.cloudflaredPath } : {}) });

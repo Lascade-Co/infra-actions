@@ -97,13 +97,13 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
 | `MONITORING_CREDENTIAL_KEY`, `MONITORING_OTLP_TOKEN`, `MONITORING_OPERATOR_TOKEN`, `MONITORING_OPERATOR_READ_TOKEN` | apply (monitoring) | created by the one-time bootstrap: the key that derives node tokens, the telemetry key (the agents' and, for its site metrics, the monitoring Worker's), and write and read access to the Worker's operator API |
 | `MONITORING_WORKER_TOKEN` | apply (monitoring) | a Cloudflare token (Workers Scripts edit only) that a person creates in the dashboard; deploys Worker versions |
-| `MONITORING_SSH_KEY`, `MONITORING_KNOWN_HOSTS` | apply (monitoring) | the existing `ci-deploy-permanent` Deployment key (its private half is in the Infra Infisical project, synced to this repo's secrets) and the trusted host keys of monitored nodes, added by a person |
+| `MONITORING_SSH_KEY` | apply (monitoring) | the existing `ci-deploy-permanent` Deployment key (its private half is in the Infra Infisical project, synced to this repo's secrets) |
 | `MONITORING_ACCESS_ID`, `MONITORING_ACCESS_SECRET` | apply (monitoring) | the `infra-monitoring` Cloudflare service token that lets the installer through Access |
 | `MONITORING_AGENTS_ENABLED` | apply (monitoring); check and drift (plan only, so a pull request's plan shows what apply will do; drift has no base, so it shows every agent change held) | a repository **variable**, not a secret. Anything other than `true` holds every agent change and every new installer grant. Read once per run |
 | `TELEGRAM_BOT_TOKEN` | apply, drift, `validate --notify` | the summary to `account.yaml` `telegram.chat_id`; skipped when either is missing |
 | `TELEGRAM_CHAT_ID` | load-failure alert | optional fallback chat id when `account.yaml` is missing or unreadable; the workflows pass the repository **secret** `TELEGRAM_CHAT_ID` (a secret because GitHub prints each step's env in the public log and masks only secrets) |
 
-The nine `MONITORING_*` secrets live in the `production` environment, with Infisical `/monitoring` as the source of record. Check and drift run without them. If one is missing, apply holds every agent change and names the missing input. Each secret's source and the bootstrap steps are in the [rollout runbook](docs/monitoring-rollout.md).
+The eight `MONITORING_*` secrets live in the `production` environment, with Infisical `/monitoring` as the source of record. Check and drift run without them. If one is missing, apply holds every agent change and names the missing input. Each secret's source and the bootstrap steps are in the [rollout runbook](docs/monitoring-rollout.md).
 
 `validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN`, `CF_WORKERS_TOKEN` (above) and the `MONITORING_*` secrets; a missing one fails that module's read, and the run fails.
 

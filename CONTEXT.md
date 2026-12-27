@@ -57,11 +57,11 @@ The one OneUptime telemetry ingestion key every monitoring agent uses to send di
 _Avoid_: OneUptime token, API key (the paging key is a different credential)
 
 **Installer login**:
-How apply reaches a monitored node: as `ubuntu` with `sudo -n`, using the existing Deployment key (`ci-deploy-permanent`, held as `MONITORING_SSH_KEY`), through Cloudflare Access with the `infra-monitoring` service token. The token is granted only to nodes that opt into monitoring, so the key alone never gets in. The node's host key must come from a channel already trusted, such as the DigitalOcean web console, never from the connection itself.
+How apply reaches a monitored node: as `ubuntu` with `sudo -n`, using the existing Deployment key (`ci-deploy-permanent`, held as `MONITORING_SSH_KEY`), through Cloudflare Access with the `infra-monitoring` service token. The token is granted only to nodes that opt into monitoring, so the key alone never gets in. The node's host key is not checked.
 _Avoid_: monitoring key, root login
 
 **Replacement node**:
-A monitored droplet name that now points at a different DigitalOcean instance than the one apply recorded installing on. Apply relies on the name: the opt-in carries no instance ID. A replacement's old enrollment is retired and its **Coordinator token** revoked, and it gets a fresh install only after a person records its new host key, which is the identity check.
+A monitored droplet name that now points at a different DigitalOcean instance than the one apply recorded installing on. Apply relies on the name: the opt-in carries no instance ID. A replacement's old enrollment is retired and its **Coordinator token** revoked, and it gets a fresh install.
 _Avoid_: impostor, renamed droplet, re-pin
 
 ### Monitoring
