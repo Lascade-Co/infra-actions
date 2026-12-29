@@ -706,6 +706,7 @@ describe("end to end: Workers", () => {
 
   /** site-web with www.example.com (/ open, /ops staff) and docs.example.com (all of it staff). */
   const TWO_HOSTS = `name: site-web
+repo: https://github.com/example-org/app
 owners: [admins]
 hostnames: [www.example.com, docs.example.com]
 access:

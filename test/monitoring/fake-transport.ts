@@ -32,7 +32,7 @@ export function config(count = 1, { observe = false } = {}): InfraConfig {
   for (let i = 0; i < count; i++) {
     const name = i ? workerName(i) : shop;
     files[`droplets/${name}.yaml`] = stringify({
-      name, env: "prod", owners: ["shop-team"], ssh: ["admins"], swarm: { cluster: "shop", role: i ? "worker" : "manager" },
+      name, repo: "https://github.com/example-org/app", env: "prod", owners: ["shop-team"], ssh: ["admins"], swarm: { cluster: "shop", role: i ? "worker" : "manager" },
       ...(i ? {} : { web: { access: { "/": ["everyone"] } } }),
       monitoring: { profile: "web", mode: "shadow", workloads: ["shop/web", "shop/tasks"], ...(i ? { service: shop } : {}) },
     });

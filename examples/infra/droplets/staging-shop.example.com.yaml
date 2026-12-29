@@ -3,6 +3,7 @@
 # staging token.
 name: staging-shop.example.com
 description: Storefront staging (example)
+repo: https://github.com/example-org/shop
 profile: ubuntu-6
 env: staging
 ssh: [admins, shop-team, token:ci-staging]

@@ -10,6 +10,7 @@ async function load(changes: Record<string, string | null>) {
 }
 
 const FILE = `name: site-web
+repo: https://github.com/example-org/app
 owners: [admins]
 hostnames: [www.example.com]
 access:
@@ -22,7 +23,7 @@ describe("workers/", () => {
   it("loads a Worker with defaults", async () => {
     const { config } = await load({ "workers/site-web.yaml": FILE });
     expect(config!.workers).toEqual([{ source: "workers/site-web.yaml", file: {
-      name: "site-web", owners: ["admins"], hostnames: ["www.example.com"],
+      name: "site-web", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: ["www.example.com"],
       access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],
       frozen: false } }]);
     expect(config!.account.cloudflare).toMatchObject({ protect_worker_previews: false, guards: { max_worker_deletes: 5 } });
@@ -49,7 +50,7 @@ describe("workers/", () => {
     expect(diagnostics.some((d) => d.code === "yaml" && d.message.includes(`put quotes around it: "${p}"`))).toBe(true);
   });
   it("accepts a Worker with no hostname", async () => {
-    const { config } = await load({ "workers/site-web.yaml": "name: site-web\nowners: [admins]\n" });
+    const { config } = await load({ "workers/site-web.yaml": "name: site-web\nrepo: https://github.com/example-org/app\nowners: [admins]\n" });
     expect(config!.workers[0]!.file).toMatchObject({ hostnames: [], access: [] });
   });
   it("keeps access written without hostnames, for a later check to report", async () => {
@@ -61,7 +62,7 @@ describe("workers/", () => {
     const noRoot = await load({ "workers/site-web.yaml": FILE.replace("/: [everyone]\n    ", "") });
     expect(noRoot.diagnostics).toContainEqual(expect.objectContaining({ code: "web-access-root", path: 'access["*"]', message: expect.stringContaining('access["*"] needs "/"') }));
     expect(noRoot.diagnostics.every((d) => d.droplet === undefined)).toBe(true);
-    const two = await load({ "workers/a-web.yaml": "name: a-web\nowners: [admins]\n", "workers/site-web.yaml": FILE });
+    const two = await load({ "workers/a-web.yaml": "name: a-web\nrepo: https://github.com/example-org/app\nowners: [admins]\n", "workers/site-web.yaml": FILE });
     expect(two.config!.workers.map((w) => w.file.name)).toEqual(["a-web", "site-web"]);
   });
   it("refuses a regular file named workers, which would otherwise load as no Workers", async () => {

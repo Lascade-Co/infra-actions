@@ -7,6 +7,7 @@
   "additionalProperties": false,
   "required": [
     "name",
+    "repo",
     "owners"
   ],
   "properties": {
@@ -18,6 +19,10 @@
       "description": "Free text: what the Worker is for.",
       "type": "string",
       "maxLength": 500
+    },
+    "repo": {
+      "description": "The GitHub repo the Worker's code is deployed from, as https://github.com/<owner>/<repo>. Only the format is checked, not that the repo exists.",
+      "$ref": "#/definitions/repo"
     },
     "owners": {
       "description": "Who is responsible for this Worker: group names from account.yaml groups and email addresses in account.yaml email_domain. Not allowed: staff, everyone, token:<name>, ip:<range>, droplet:<name>.",
@@ -83,6 +88,11 @@
     }
   ],
   "definitions": {
+    "repo": {
+      "type": "string",
+      "pattern": "^https://github\\.com/[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\\.{1,2}$)(?!.*\\.git$)[A-Za-z0-9._-]{1,100}$",
+      "description": "A GitHub repo's address, exactly https://github.com/<owner>/<repo> (no .git, trailing slash or path after it)."
+    },
     "domain": {
       "type": "string",
       "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",

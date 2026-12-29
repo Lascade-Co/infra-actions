@@ -455,7 +455,7 @@ function fileFor(f: FakeCloudflare, name: string, tags: string[]): DropletFile {
     f.ciTokens,
   );
   if (f.web[name]) spec.web = structuredClone(f.web[name]);
-  const res = dropletFromData(spec, `droplets/${name}.yaml`);
+  const res = dropletFromData({ ...spec, repo: "https://github.com/example-org/app" }, `droplets/${name}.yaml`);
   if (!res.file) throw new Error(`${name}: the converted droplet file does not load: ${JSON.stringify(res.diagnostics)}`);
   // allow.tunnel as written, without the loader's rules (some tests plan routes the loader rejects).
   const tunnel: AllowTunnel[] = (f.routes[name] ?? []).map((r) => ({ ...(r.route ? { route: r.route } : {}), port: parsePort(r.port), who: r.who.map(parseWho) }));

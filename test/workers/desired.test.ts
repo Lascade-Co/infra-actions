@@ -13,6 +13,7 @@ const base: InfraConfig = (await loadInfraFiles(await exampleFiles())).config!;
 
 const worker = (over: Partial<WorkerFile> = {}): WorkerFile => ({
   name: "site-web",
+  repo: "https://github.com/example-org/app",
   owners: ["admins"],
   hostnames: ["www.example.com"],
   access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }],

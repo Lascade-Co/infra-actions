@@ -1,5 +1,6 @@
 # A swarm worker in the same cluster, created from a profile.
 name: worker-2.example.com
+repo: https://github.com/example-org/jobs
 profile: ubuntu-4
 env: prod
 ssh: [admins]
