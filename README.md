@@ -465,6 +465,8 @@ diagnostics: {}
 
 All problems of one Worker share one incident, so a crash that also shows as a 5xx pages once. It closes once every problem has been clear for `recovery_minutes`; a Worker with hostnames also waits for its site to answer real requests. A Major problem that starts 3 times in 30 minutes becomes Critical (`flapping`). A removed schedule is Minor: whether it calls anyone depends on the owner's OneUptime rule for Minor.
 
+**Logs.** The incident and its alerts link to the Worker's logs at Cloudflare and say what to look for there. Choose the time yourself: the link can't set it. Cloudflare keeps these logs for at most 7 days, and only if logs are on for that Worker.
+
 **Closing an incident by hand** keeps the same failing job quiet until it has succeeded once. For a daily job that can hide days of failures. So acknowledge the alert, which stops its calls, and close the incident only once the job has succeeded.
 
 **When changes take effect.**

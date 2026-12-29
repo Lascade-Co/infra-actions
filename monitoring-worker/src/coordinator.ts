@@ -218,7 +218,7 @@ function recordQuality(h: Recording, a: Active, at: number, recent?: EdgeCollect
 export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
   private factory?: ProviderFactory;
   protected provider(context: ProviderContext) {
-    return (this.factory ??= createOneUptimeProvider(this.env))(context);
+    return (this.factory ??= createOneUptimeProvider(this.env, { account: trust(this.env).account }))(context);
   }
   /** Bytes one coordinator may store. Fixed in production; tests lower it to reach the limit cheaply. */
   protected stateLimit(): number { return STATE_LIMIT; }
