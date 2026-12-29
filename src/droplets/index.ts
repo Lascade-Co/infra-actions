@@ -2,10 +2,9 @@
 //
 // Safety:
 //  - create-only: the only write is POST /v2/droplets for a name that does not exist yet. Nothing
-//    is resized, rebuilt, renamed or deleted, and no tag is ever added to or removed from an
-//    existing droplet (decision 20: the droplet file is the only source of truth). A droplet the
-//    tool creates is created with the old firewall tag of its env (FIREWALL_TAGS), so today's
-//    tag-attached firewalls cover it from birth;
+//    is resized, rebuilt, renamed or deleted, and no tag is ever written (decision 20: the droplet
+//    file is the only source of truth). A new droplet is untagged; its managed firewall is attached
+//    by ID in the same apply;
 //  - a create is never retried: the name is checked against a fresh list first, and any error
 //    stops the apply (a later apply sees the droplet if the failed request did create it);
 //  - user_data never appears in a plan op or a message, only in the POST body.
@@ -68,7 +67,7 @@ export function toObservedDroplet(apiDroplet: unknown): ObservedDroplet {
   };
 }
 
-/** The create request for a droplet with status "create" (profile + env region + the env's firewall tag). */
+/** The create request for a droplet with status "create" (profile + env region, untagged). */
 export function createRequest(d: DesiredDroplet): DoCreateDropletBody {
   if (d.status !== "create") throw new Error(`${d.name}: only a droplet with status "create" has a create request (status ${d.status})`);
   if (!d.profile) throw new Error(`${d.name}: profile ${d.spec.profile ?? "(none)"} is not loaded`);
@@ -79,7 +78,7 @@ export function createRequest(d: DesiredDroplet): DoCreateDropletBody {
     size: d.profile.size,
     image: d.profile.image,
     user_data: d.profile.userDataText,
-    tags: [...d.tags],
+    tags: [],
     monitoring: true,
     ipv6: false,
     backups: false,
@@ -119,7 +118,7 @@ export function planDroplets(desired: DesiredState, _observed: DropletsObserved)
         action: "create",
         before: null,
         after: createAfter(body, d.profile!.name),
-        reason: `new droplet from profile ${d.profile!.name} (${body.size}, ${body.image}) in ${body.region}, the region of env ${d.env}${body.tags.length ? `, tagged ${body.tags.join(", ")} for today's firewalls` : ""}`,
+        reason: `new droplet from profile ${d.profile!.name} (${body.size}, ${body.image}) in ${body.region}, the region of env ${d.env}`,
         droplet: d.name,
       });
       continue;

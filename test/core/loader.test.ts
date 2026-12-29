@@ -370,27 +370,25 @@ describe("loader: droplet files", () => {
   });
 });
 
-describe("loader: opt-in firewall and tunnel connector", () => {
+describe("loader: deprecated firewall and tunnel connector", () => {
   const W = "droplets/worker.example.com.yaml";
   const worker = async (extra: string) => {
     const files = await exampleFiles();
-    const res = loadInfraFiles({ ...files, [W]: files[W]! + extra });
+    const res = loadInfraFiles({ ...files, [W]: files[W]!.replace("tunnel: nyc1\n", "") + extra });
     return { res, file: res.config?.droplets.find((d) => d.file.name === "worker.example.com")?.file };
   };
 
-  it("keeps firewall and tunnel as written", async () => {
+  it("keeps tunnel as written, and accepts and ignores the deprecated firewall", async () => {
     const { res, file } = await worker("firewall: enforce\ntunnel: nyc1\n");
     expect(res.diagnostics).toEqual([]);
-    expect(file!.firewall).toBe("enforce");
+    expect(file).not.toHaveProperty("firewall");
     expect(file!.tunnel).toBe("nyc1");
   });
 
-  it("leaves both keys out when the file has neither", async () => {
-    const c = loadInfraFiles(await exampleFiles()).config!;
-    for (const d of c.droplets) {
-      expect("firewall" in d.file, d.file.name).toBe(false);
-      expect("tunnel" in d.file, d.file.name).toBe(false);
-    }
+  it("leaves tunnel out when the file has none", async () => {
+    const { res, file } = await worker("");
+    expect(res.diagnostics).toEqual([]);
+    expect(file).not.toHaveProperty("tunnel");
   });
 
   it("refuses the old object form, droplet_id included", async () => {
@@ -408,7 +406,7 @@ describe("loader: opt-in firewall and tunnel connector", () => {
     expect(only(r.res.diagnostics)).toMatchObject({ code: "schema", path: "tunnel" });
   });
 
-  it("dropletFromData keeps both keys too", () => {
+  it("dropletFromData does the same", () => {
     const { file, diagnostics } = dropletFromData({
       name: "x.example.com",
       env: "prod",
@@ -417,7 +415,7 @@ describe("loader: opt-in firewall and tunnel connector", () => {
       tunnel: "blr1",
     });
     expect(diagnostics).toEqual([]);
-    expect(file!.firewall).toBe("enforce");
+    expect(file).not.toHaveProperty("firewall");
     expect(file!.tunnel).toBe("blr1");
   });
 });

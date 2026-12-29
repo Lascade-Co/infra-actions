@@ -12,7 +12,7 @@ The engine observes this module first and applies it first: every other module p
   - Never filter: droplets with no file are the drift report's business.
 - **`planDroplets(desired, observed)`** (pure):
   - **`status: "create"`:** one `kind: "droplet"`, `action: "create"` op.
-    - `after` is the create request without `user_data`: name, region (from env), size and image (from the profile), tags (the env's old firewall tag).
+    - `after` is the create request without `user_data`: name, region (from env), size and image (from the profile), no tags.
     - The reason names the profile and the tag.
   - **Existing droplets get no op** (decision 20): the droplet file is the only source of truth, and no tag is written to or removed from an existing droplet. The `env-*`, `ci-deploy`, `web-staff` and `web-public` tags the Worker read stay as they are.
   - **Create-only:** never resize, rebuild, rename or delete. A droplet whose size, image or region differs from its profile gets at most an info diagnostic.
@@ -20,7 +20,7 @@ The engine observes this module first and applies it first: every other module p
   - **Size, image and user data:** `size`, `image` and `user_data` (`userDataText`) from the profile.
   - **Region:** from `d.region`, which is `account.digitalocean.regions[env]`.
   - **VPC:** the region's default (leave `vpc_uuid` out).
-  - **Tags:** `d.tags`: only the old firewall tag of the droplet's env (`FIREWALL_TAGS`: prod → `production`, staging → `staging`, internal → `internal`, the tags today's firewalls are attached by), so the firewalls cover it from birth until migration Phase 5 attaches firewalls by droplet id. DigitalOcean creates a missing tag with the droplet, which needs the token's `tag:create` scope.
+  - **Tags:** none. The managed firewall is attached by droplet ID in the same apply.
   - **Flags:** `monitoring: true`, `ipv6: false`, `backups: false`, unless the owner decides otherwise.
 - **`applyDroplets(ctx, ops)`:**
   - **Create:** `POST /v2/droplets`.

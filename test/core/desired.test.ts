@@ -57,21 +57,6 @@ describe("buildDesired", () => {
     expect(shop.profile).toBeUndefined();
   });
 
-  it("tags a droplet only with its env's old firewall tag (decision 20)", async () => {
-    const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [admins]\n" });
-    const d = buildDesired(loadInfraFiles(files).config!, existing);
-    const tags = Object.fromEntries(d.droplets.map((x) => [x.name, x.tags]));
-    expect(tags).toEqual({
-      "db.example.com": ["production"],
-      "shop.example.com": ["production"],
-      "staging-shop.example.com": ["staging"],
-      "tools.example.net": ["internal"],
-      "worker-2.example.com": ["production"],
-      "worker.example.com": ["production"],
-      "x.example.com": ["production"],
-    });
-  });
-
   it("splits the ssh list into people, staff and service tokens", async () => {
     const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [token:etl, staff, Someone@example.com, token:ci-prod, shop-team]\n" });
     const d = buildDesired(loadInfraFiles(files).config!, existing);

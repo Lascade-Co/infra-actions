@@ -2,6 +2,7 @@
 # 404, an API path for a service token with one open path under it, and a page for one team.
 name: tools.example.net
 env: internal
+tunnel: blr1   # also this region's tunnel connector: every droplet's firewall needs one in its region
 ssh:
   - admins
   - tools-owner@example.com   # a single person, without a group

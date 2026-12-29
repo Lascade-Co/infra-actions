@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/Lascade-Co/infra-actions/schema/droplet.schema.json",
   "title": "Droplet file",
-  "description": "One droplet: droplets/<name>.yaml in the infra repo. The source of truth for the droplet's Cloudflare side (SSH route, Private name, site, tunnel routes), who may SSH in or reach its site, its firewall rules (report-only unless the droplet opts in) and its opt-in monitoring. Existing tags are left alone. New droplets without firewall enforcement get their environment's legacy firewall tag.",
+  "description": "One droplet: droplets/<name>.yaml in the infra repo. The source of truth for the droplet's Cloudflare side (SSH route, Private name, site, tunnel routes), who may SSH in or reach its site, its firewall rules and its opt-in monitoring. Existing tags are left alone.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -78,7 +78,8 @@
       "$ref": "#/definitions/swarm"
     },
     "firewall": {
-      "description": "Write firewall: enforce to manage this droplet's DigitalOcean firewall by name. Omit for report-only. New opted-in droplets are created without a legacy firewall tag.",
+      "description": "Deprecated and ignored: every droplet's firewall is enforced. Still accepted so existing files load; remove it.",
+      "deprecated": true,
       "$ref": "#/definitions/firewall"
     },
     "tunnel": {
@@ -263,7 +264,7 @@
       }
     },
     "allow": {
-      "description": "Who may reach this droplet, grouped by who the caller is. Report-only unless the droplet opts into firewall enforcement.",
+      "description": "Who may reach this droplet, grouped by who the caller is.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -417,7 +418,7 @@
       }
     },
     "firewall": {
-      "description": "Write firewall: enforce to opt this droplet in to an enforced DigitalOcean firewall built from its allow rules. The tool finds the droplet by its name. Leave out to keep today's behaviour.",
+      "description": "Deprecated and ignored. The only value ever accepted was enforce.",
       "enum": [
         "enforce"
       ]

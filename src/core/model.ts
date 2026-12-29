@@ -251,12 +251,6 @@ export interface DropletFile {
   allow: AllowSpec;
   swarm?: SwarmSpec;
   /**
-   * `firewall: enforce` opts the droplet in to an enforced DigitalOcean firewall; the droplet is
-   * found by its name (not an id in the file). Present only when the file opts in; absent means no
-   * change in behaviour. The schema refuses any other value.
-   */
-  firewall?: "enforce";
-  /**
    * A DigitalOcean region slug, e.g. nyc1: this droplet is the Cloudflare tunnel connector for that
    * region. Absent on most droplets. Not allow.tunnel (routes to this droplet).
    */
