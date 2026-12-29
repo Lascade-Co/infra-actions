@@ -43,6 +43,7 @@ export function WorkerPage({ name, range, onRange }: { name: string; range: Rang
         </div>
         <div class="page-tools">
           <OutLink button href={`https://github.com/${config.account.github.infra_repo}/blob/main/workers/${name}.yaml`}>File on GitHub</OutLink>
+          <OutLink button href={file.repo}>Code on GitHub</OutLink>
           <a class="btn" href={toHash({ view: "map", focus: name })}>Show on map</a>
           <OutLink button href={`${cloudflare}/logs/live`}>Live logs in Cloudflare</OutLink>
         </div>

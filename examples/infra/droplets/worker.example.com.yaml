@@ -1,5 +1,6 @@
 # A swarm manager with no site.
 name: worker.example.com
+repo: https://github.com/example-org/jobs
 env: prod
 ssh: [admins]
 owners: [admins]

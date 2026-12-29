@@ -756,7 +756,7 @@ describe("engine: what the plan page needs", () => {
       const withUi = async (name: string, host: string) => {
         const dir = join(t.dir, name);
         await cp(EXAMPLE_DIR, dir, { recursive: true });
-        await writeFile(join(dir, "workers", "infra-ui.yaml"), `name: infra-ui\nowners: [admins]\nhostnames: [${host}]\naccess: { "*": { "/": [staff] } }\n`);
+        await writeFile(join(dir, "workers", "infra-ui.yaml"), `name: infra-ui\nrepo: https://github.com/example-org/app\nowners: [admins]\nhostnames: [${host}]\naccess: { "*": { "/": [staff] } }\n`);
         return dir;
       };
       const head = await withUi("head", "elsewhere.example.com"), base = await withUi("base", "infra.example.com");
@@ -858,7 +858,7 @@ describe("engine: Workers", () => {
       await t.cleanup();
     }
   }
-  const FILE = 'name: site-web\nowners: [admins]\nhostnames: [www.example.com]\naccess:\n  "*":\n    /: [everyone]\n';
+  const FILE = 'name: site-web\nrepo: https://github.com/example-org/app\nowners: [admins]\nhostnames: [www.example.com]\naccess:\n  "*":\n    /: [everyone]\n';
   const FROZEN = `${FILE}frozen: true\n`;
 
   it("gives providers the base's Workers, a removed one included", async () => {

@@ -3,7 +3,7 @@ import { deleteFileUrl, editFileUrl, historyUrl, newFileUrl } from "../src/edito
 
 describe("github links", () => {
   it("newFileUrl encodes value", () => {
-    const r = newFileUrl("example-org/infra", "droplets/a.example.com.yaml", "name: a.example.com\nssh: [x]\n");
+    const r = newFileUrl("example-org/infra", "droplets/a.example.com.yaml", "name: a.example.com\nrepo: https://github.com/example-org/app\nssh: [x]\n");
     expect(r.prefilled).toBe(true);
     expect(r.url).toContain("https://github.com/example-org/infra/new/main?filename=droplets%2Fa.example.com.yaml");
     expect(r.url).toContain("&value=");

@@ -558,6 +558,7 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
 interface RawDroplet {
   name: string;
   description?: string;
+  repo: string;
   profile?: string;
   env: EnvName;
   frozen?: boolean;
@@ -688,6 +689,7 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
   return {
     name: raw.name,
     ...(raw.description !== undefined ? { description: raw.description } : {}),
+    repo: raw.repo,
     ...(raw.profile !== undefined ? { profile: raw.profile } : {}),
     env: raw.env,
     frozen: raw.frozen ?? false,
@@ -722,6 +724,7 @@ export function dropletFromData(data: unknown, source = "droplets/(in memory).ya
 interface RawWorker {
   name: string;
   description?: string;
+  repo: string;
   owners: string[];
   hostnames?: string[];
   access?: Record<string, Record<string, string[]>>;
@@ -735,6 +738,7 @@ function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
   return {
     name: raw.name,
     ...(raw.description !== undefined ? { description: raw.description } : {}),
+    repo: raw.repo,
     owners: [...raw.owners],
     hostnames: [...(raw.hostnames ?? [])],
     access: Object.entries(raw.access ?? {}).map(([pattern, rules]) => ({ pattern, rules: accessRules(rules, ["access", pattern], ctx) })),

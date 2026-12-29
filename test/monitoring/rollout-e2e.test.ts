@@ -1600,7 +1600,7 @@ describe("the production applier", () => {
     const claiming = (frozen = false) => {
       const infra = head();
       infra.account.cloudflare.zones = [...infra.account.cloudflare.zones, "example.test"];
-      infra.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", owners: ["admins"], hostnames: ["monitor.example.test"],
+      infra.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: ["monitor.example.test"],
         access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], frozen } }];
       return infra;
     };
@@ -2424,7 +2424,7 @@ describe("the production applier", () => {
           const high = await deployed(h, c);
           h.operatorCalls.length = 0;
           const base = edgeOnly();
-          base.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", owners: ["admins"], hostnames: ["monitor.example.test"], access: [], frozen: false } }];
+          base.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: ["monitor.example.test"], access: [], frozen: false } }];
           const files = structuredClone([...h.state.files]);
           expect((await h.planApply(sha2, gone(), base)).ready).toEqual([]);
           // An op planned some other way meets the applier's own check.
@@ -2817,7 +2817,7 @@ describe("the production applier", () => {
         infra.monitoringProfiles["jobs"] = { name: "jobs", checks: { scheduled_job: major, schedule_removed: major,
           worker_crash: { ...major, window_minutes: 15, min_ratio: 0.05, min_errors: 3 } }, diagnostics: {}, incident: { recovery_minutes: 30 } };
         infra.workers = Object.entries(workers).map(([name, over]) => ({ source: `workers/${name}.yaml`,
-          file: { name, owners: ["admins"], hostnames: [], access: [], frozen: false, monitoring: "jobs", ...over } }));
+          file: { name, repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false, monitoring: "jobs", ...over } }));
         return infra;
       };
       const none = () => head([shop, W1]);

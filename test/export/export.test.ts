@@ -140,6 +140,7 @@ describe("buildExport", () => {
     expect(notes.written).toEqual(["both.example.com", "db.example.com", "legacy.example.com", "shop.example.com", "tools.example.net", "worker.example.com"]);
     expect(doc(files, "droplets/shop.example.com.yaml")).toEqual({
       name: "shop.example.com",
+      repo: "https://github.com/example-org/infra",
       env: "prod",
       ssh: ["admins", "token:ci-prod"],
       web: {
@@ -162,7 +163,7 @@ describe("buildExport", () => {
       health_accept_app_404: true,
     });
     // no web tag: no web, even with a web-config.json entry; ci-deploy without a site: the token only
-    expect(doc(files, "droplets/legacy.example.com.yaml")).toEqual({ name: "legacy.example.com", env: "prod", ssh: ["admins", "token:ci-prod"] });
+    expect(doc(files, "droplets/legacy.example.com.yaml")).toEqual({ name: "legacy.example.com", repo: "https://github.com/example-org/infra", env: "prod", ssh: ["admins", "token:ci-prod"] });
     for (const f of Object.keys(files)) expect(doc(files, f)).not.toHaveProperty("deploy");
     expect(doc(files, "droplets/db.example.com.yaml")).toMatchObject({ name: "db.example.com", env: "prod", frozen: true, ssh: ["admins"] });
     expect(doc(files, "droplets/both.example.com.yaml")).not.toHaveProperty("web");
@@ -183,7 +184,7 @@ describe("buildExport", () => {
     const { files, notes } = buildExport(input({ includeUntagged: true }));
     expect(notes.written).toContain("quiet.example.com");
     expect(notes.leftOut).toEqual([]);
-    expect(doc(files, "droplets/quiet.example.com.yaml")).toEqual({ name: "quiet.example.com", ssh: ["admins"] });
+    expect(doc(files, "droplets/quiet.example.com.yaml")).toEqual({ name: "quiet.example.com", repo: "https://github.com/example-org/infra", ssh: ["admins"] });
     expect(notes.warnings).toContain("quiet.example.com: no environment tag; env left out: add it by hand, the file does not load without it");
   });
 
@@ -229,7 +230,7 @@ describe("buildExport: the droplet file format (web.access, ssh tokens)", () => 
   }
 
   it("web-staff: \"/\": [staff]", () => {
-    expect(one(["env-prod", "web-staff"]).spec).toEqual({ name: APP, env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"] } } });
+    expect(one(["env-prod", "web-staff"]).spec).toEqual({ name: APP, repo: "https://github.com/example-org/infra", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"] } } });
   });
 
   it("web-public with no protected_paths: \"/\": [everyone] and the default /admin as [staff]", () => {
@@ -265,6 +266,7 @@ describe("buildExport: the droplet file format (web.access, ssh tokens)", () => 
     const { spec } = one(["env-staging", "ci-deploy", "web-staff"], {});
     expect(spec).toEqual({
       name: APP,
+      repo: "https://github.com/example-org/infra",
       env: "staging",
       ssh: ["admins", "token:ci-staging"],
       web: { access: { "/": ["staff"], "/healthcheck/": ["everyone"] } },
@@ -278,7 +280,7 @@ describe("buildExport: the droplet file format (web.access, ssh tokens)", () => 
   });
 
   it("ci-deploy without a site: the token only, no web", () => {
-    expect(one(["env-prod", "ci-deploy"]).spec).toEqual({ name: APP, env: "prod", ssh: ["admins", "token:ci-prod"] });
+    expect(one(["env-prod", "ci-deploy"]).spec).toEqual({ name: APP, repo: "https://github.com/example-org/infra", env: "prod", ssh: ["admins", "token:ci-prod"] });
   });
 
   it("ci-deploy in internal uses the token name the Worker vars give internal (here prod's token)", () => {
@@ -291,7 +293,7 @@ describe("buildExport: the droplet file format (web.access, ssh tokens)", () => 
     const { files, notes } = buildExport(
       input({ droplets: [observedDroplet(APP, { id: 20, privateIpv4: "10.0.0.20", tags: ["ci-deploy"] })], webConfig: { sites: {} }, base: BASE_TOKENS, drafts: undefined, frozen: [] }),
     );
-    expect(doc(files, `droplets/${APP}.yaml`)).toEqual({ name: APP, ssh: ["admins"] });
+    expect(doc(files, `droplets/${APP}.yaml`)).toEqual({ name: APP, repo: "https://github.com/example-org/infra", ssh: ["admins"] });
     expect(notes.warnings).toEqual([expect.stringContaining("no environment tag"), expect.stringMatching(/^app\.example\.com: tagged ci-deploy without one environment tag/)]);
   });
 

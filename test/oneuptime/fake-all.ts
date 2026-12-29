@@ -15,6 +15,7 @@ export async function desiredService(mode: "shadow" | "live" = "shadow") {
     "account.yaml": (await exampleFiles())["account.yaml"]!,
     "monitoring/web.yaml": EDGE_PROFILE,
     "droplets/shop.example.com.yaml": `name: shop.example.com
+repo: https://github.com/example-org/app
 env: prod
 ssh: [admins]
 owners: [shop-team]
@@ -22,6 +23,7 @@ swarm: { cluster: jobs, role: manager }
 web: { access: { '/': [everyone] } }
 monitoring: { profile: web, mode: ${mode} }`,
     "droplets/worker.example.com.yaml": `name: worker.example.com
+repo: https://github.com/example-org/app
 env: prod
 ssh: [admins]
 swarm: { cluster: jobs, role: worker }

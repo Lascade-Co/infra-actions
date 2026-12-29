@@ -10,7 +10,7 @@ let outcome: unknown = { outcome: "cleared", nodes: 1, observed, pending: "kept"
 vi.mock("../../src/core/loader.js", () => ({
   loadInfraDir: async () => ({ config: {
     account: { github: { infra_repo: "example-org/infra" }, cloudflare: { zones: ["example.net"] } }, profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [],
-    workers: [{ source: "workers/site-web.yaml", file: { name: "site-web", owners: [], hostnames: ["www.example.net"], access: [{ pattern: "*", rules: [] }], frozen: false } }],
+    workers: [{ source: "workers/site-web.yaml", file: { name: "site-web", repo: "https://github.com/example-org/app", owners: [], hostnames: ["www.example.net"], access: [{ pattern: "*", rules: [] }], frozen: false } }],
   }, diagnostics: [] }),
 }));
 vi.mock("../../src/monitoring/state-branch.js", () => ({

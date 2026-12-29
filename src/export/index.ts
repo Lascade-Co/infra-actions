@@ -282,6 +282,8 @@ export function buildExport(input: ExportInput): ExportResult {
 
   const sites = isObj(input.webConfig) && isObj(input.webConfig.sites) ? (input.webConfig.sites as Record<string, WebSite>) : {};
   if (!isObj(input.webConfig) || !isObj(input.webConfig.sites)) notes.warnings.push("web-config.json has no sites object");
+  // The Worker doesn't know what a droplet runs: every file starts with the infra repo, to be set by hand.
+  const repo = `https://github.com/${String((account.github as Record<string, unknown>).infra_repo)}`;
   const drafts = draftsOf(input.drafts);
   const frozen = new Set(input.frozen ?? []);
 
@@ -334,7 +336,7 @@ export function buildExport(input: ExportInput): ExportResult {
 
     const dr = drafts.get(name) ?? {};
     drafts.delete(name);
-    planned.push({ name, spec, drafts: { ...(dr.allow ? { allow: { ...dr.allow } } : {}), ...(dr.swarm ? { swarm: dr.swarm } : {}) } });
+    planned.push({ name, spec: { name, repo, ...spec }, drafts: { ...(dr.allow ? { allow: { ...dr.allow } } : {}), ...(dr.swarm ? { swarm: dr.swarm } : {}) } });
   }
   for (const name of Object.keys(sites)) {
     if (!byName.has(name)) notes.webNotWritten.push({ name, reason: "web-config.json entry matches no droplet" });
