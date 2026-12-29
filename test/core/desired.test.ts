@@ -79,22 +79,14 @@ describe("buildDesired", () => {
       origin: "https://{ip}:443",
       rootOpen: true,
       publicHealthcheck: false,
-      healthPath: "/",
-      healthAcceptApp404: false,
       hostnames: ["a.example.com"],
       extraHostnames: [],
     });
     const b = d.droplets.find((x) => x.name === "b.example.com")!;
-    expect(b.web).toMatchObject({ rootOpen: false, publicHealthcheck: true, healthPath: "/healthcheck/", hostnames: ["b.example.com", "b.example.net"], extraHostnames: ["b.example.net"] });
-    // /healthcheck behind a login is not the public healthcheck: the health path stays "/".
+    expect(b.web).toMatchObject({ rootOpen: false, publicHealthcheck: true, hostnames: ["b.example.com", "b.example.net"], extraHostnames: ["b.example.net"] });
+    // /healthcheck behind a login is not the public healthcheck.
     const c = d.droplets.find((x) => x.name === "c.example.com")!;
-    expect(c.web).toMatchObject({ publicHealthcheck: false, healthPath: "/" });
-  });
-
-  it("keeps an explicit health_path over the /healthcheck/ default", async () => {
-    const d = buildDesired(await example(), existing);
-    expect(d.droplets.find((x) => x.name === "tools.example.net")!.web).toMatchObject({ healthPath: "/status", publicHealthcheck: false, healthAcceptApp404: true });
-    expect(d.droplets.find((x) => x.name === "staging-shop.example.com")!.web).toMatchObject({ healthPath: "/healthcheck/", publicHealthcheck: true });
+    expect(c.web).toMatchObject({ publicHealthcheck: false });
   });
 
   it("parses web.access: who-lists, normalised paths, everyone and needsLogin", async () => {

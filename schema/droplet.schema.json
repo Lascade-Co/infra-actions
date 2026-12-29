@@ -68,14 +68,6 @@
     "web": {
       "$ref": "#/definitions/web"
     },
-    "monitors": {
-      "description": "Deprecated and ignored: the tool no longer makes OneUptime monitors. Still accepted so existing files load; remove it. To monitor a droplet, use monitoring:.",
-      "deprecated": true,
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/monitor"
-      }
-    },
     "allow": {
       "$ref": "#/definitions/allow"
     },
@@ -219,7 +211,8 @@
           }
         },
         "health_path": {
-          "description": "Path the cutover pre-flight fetches. Default /healthcheck/ when web.access opens it to everyone, else /.",
+          "description": "Deprecated and ignored: nothing fetches it. Still accepted so existing files load; remove it.",
+          "deprecated": true,
           "anyOf": [
             {
               "const": "/"
@@ -231,44 +224,8 @@
           "x-error": "health_path must be \"/\" or a path such as /healthcheck/"
         },
         "health_accept_app_404": {
-          "description": "Treat the app's own 404 (non-empty body) at health_path as healthy. The tunnel's empty 404 still fails.",
-          "type": "boolean",
-          "default": false
-        }
-      }
-    },
-    "monitor": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "hostname"
-      ],
-      "properties": {
-        "type": {
-          "description": "Ignored.",
-          "enum": [
-            "http"
-          ],
-          "default": "http"
-        },
-        "hostname": {
-          "description": "Ignored.",
-          "$ref": "#/definitions/domain"
-        },
-        "path": {
-          "description": "Ignored.",
-          "anyOf": [
-            {
-              "const": "/"
-            },
-            {
-              "$ref": "#/definitions/path"
-            }
-          ],
-          "x-error": "path must be \"/\" or a path such as /healthcheck/"
-        },
-        "accept_app_404": {
-          "description": "Ignored.",
+          "description": "Deprecated and ignored: nothing checks health_path. Still accepted so existing files load; remove it.",
+          "deprecated": true,
           "type": "boolean"
         }
       }

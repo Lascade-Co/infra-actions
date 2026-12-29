@@ -24,7 +24,6 @@ import {
 import { pathUnder, type DesiredAccess, type DesiredDroplet, type DesiredState, type DesiredWeb } from "../core/desired.js";
 import type { AccountConfig, EnvName, Who } from "../core/model.js";
 import { flattenName } from "../core/naming.js";
-import { normPath } from "../core/values.js";
 import { dropletCallerAddresses, resolvedWho, whoProblem } from "../core/who.js";
 import { couldBeInstaller, installerDecision, provenSshGate, suspectInstaller, type InstallerAuthority, type InstallerBinding } from "./installer-access.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -221,7 +220,6 @@ export interface WebSitePlan {
   /** an "infra-sync: web H" (whole-host) app existed before this run */
   hasHostApp: boolean;
   source: "base" | "declared" | "implicit";
-  healthPath: string;
   pending: boolean;
 }
 
@@ -1610,17 +1608,6 @@ export function planWeb(
       dns = { op: "create", body: dBody };
     }
 
-    // Health path: a warning when it sits under a path that needs a login on a public site (a
-    // health check would only see the login).
-    const healthPath = site.healthPath;
-    const hp = normPath(healthPath);
-    const loginOver = site.access.filter((a) => a.norm !== "" && a.needsLogin && pathUnder(hp, a.norm));
-    const openOver = site.access.filter((a) => !a.needsLogin && pathUnder(hp, a.norm));
-    const mostSpecific = (xs: DesiredAccess[]) => Math.max(-1, ...xs.map((a) => a.norm.length));
-    if (site.rootOpen && isBase && loginOver.length && mostSpecific(loginOver) > mostSpecific(openOver)) {
-      out.warn(`${c.name}: health_path ${healthPath} is under a path that needs a login; a health check only sees the staff login (302) or the 404 rule on extra hostnames`, c.name);
-    }
-
     sites.push({
       name: c.name,
       hostname: h,
@@ -1633,7 +1620,6 @@ export function planWeb(
       ...(dns ? { dns } : {}),
       hasHostApp: (ownedByDest.get(h) ?? []).some((a) => webAppKind(a.name) === "site"),
       source,
-      healthPath,
       pending: c.pending || callerPending,
     });
   }

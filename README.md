@@ -165,8 +165,6 @@ web:                            # the site, through the tunnel (replaces web-sta
     /webhooks/payments: [everyone]
     /api/partner: [ip:198.51.100.0/24, token:uptime]
     /healthcheck/: [everyone]   # CI's post-deploy check, on shop.example.com only
-  health_path: /healthcheck/    # default /healthcheck/ when web.access opens it to everyone, else /
-  health_accept_app_404: false
 
 allow:                          # who may reach this droplet: its firewall lets in nothing else
   droplet:                      # other managed droplets
@@ -189,7 +187,7 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name`, `repo`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `repo: https://github.com/example-org/build`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` and `firewall:` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
+Only `name`, `repo`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `repo: https://github.com/example-org/build`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `firewall:`, `web.health_path` and `web.health_accept_app_404` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
 
 `repo` is a GitHub repo's address, exactly `https://github.com/<owner>/<repo>`: no `.git`, trailing slash or path after it. It names what the droplet runs: our own repo, else the upstream project of software we only host, else the infra repo. Only its format is checked, not that the repo exists. It changes nothing in the plan. A Worker file's `repo` follows the same format.
 

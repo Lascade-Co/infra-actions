@@ -5,7 +5,7 @@
 // Pure. The engine builds it after the droplets module has observed DigitalOcean, and
 // builds it again during apply once new droplets are up (then they have IPs).
 
-import { DEFAULT_HEALTH_PATH, DEFAULT_HEALTH_PATH_DEPLOY, DEFAULT_WEB_ORIGIN, HEALTH_BYPASS_PATH } from "./constants.js";
+import { DEFAULT_WEB_ORIGIN, HEALTH_BYPASS_PATH } from "./constants.js";
 import type { Diagnostic } from "./diagnostics.js";
 import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntry, WorkerEntry } from "./model.js";
 import { flattenName, peopleSetId } from "./naming.js";
@@ -49,8 +49,6 @@ export interface DesiredWeb {
   rootOpen: boolean;
   /** web.access opens /healthcheck/ to everyone: the public healthcheck app on the droplet's own name. */
   publicHealthcheck: boolean;
-  healthPath: string;
-  healthAcceptApp404: boolean;
 }
 
 export interface DesiredDroplet {
@@ -164,8 +162,6 @@ export function desiredWeb(spec: DropletFile): DesiredWeb | undefined {
     access,
     rootOpen: !!root?.everyone,
     publicHealthcheck,
-    healthPath: w.health_path ?? (publicHealthcheck ? DEFAULT_HEALTH_PATH_DEPLOY : DEFAULT_HEALTH_PATH),
-    healthAcceptApp404: w.health_accept_app_404,
   };
 }
 

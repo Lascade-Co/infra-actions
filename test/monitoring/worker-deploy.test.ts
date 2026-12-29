@@ -47,7 +47,7 @@ const digestOf = (service: string, node: string, generation: number) => sha256(`
 
 function infra(mode: "shadow" | "live", frozen = false): InfraConfig {
   const base = { repo: "https://github.com/example-org/app", env: "prod" as const, frozen: false, ssh: ["owners"], owners: ["owners"], allow: { ip: [], droplet: [], tunnel: [] } };
-  const web = { hostnames: [], health_accept_app_404: false, access: [{ path: "/", who: ["everyone"] }] };
+  const web = { hostnames: [], access: [{ path: "/", who: ["everyone"] }] };
   const settings = (v1.hashCases[0]!.input as { settings: Settings }).settings;
   return {
     account: {

@@ -1,5 +1,4 @@
-# An internal tool on the second zone: staff site, a health path that answers the app's own
-# 404, an API path for a service token with one open path under it, and a page for one team.
+# An internal tool on the second zone: staff site, an API path for a service token with one open path under it, and a page for one team.
 name: tools.example.net
 repo: https://github.com/example-org/tools
 env: internal
@@ -9,8 +8,6 @@ ssh:
   - tools-owner@example.com   # a single person, without a group
 owners: [tools-owner@example.com]
 web:
-  health_path: /status
-  health_accept_app_404: true
   access:
     /: [staff]
     /api: [token:uptime]
