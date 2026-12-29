@@ -137,6 +137,8 @@ export interface DeliveryOptions {
   /** Absence is certified only this long after the last possible write claim, never from the age of the effect. */
   quietMs?: number;
   log?: (event: DeliveryEvent) => void;
+  /** Cloudflare account id, for the link to a Worker's logs. Without it there is no link. */
+  account?: string | undefined;
 }
 
 /** Which incident generation a sync is for. */
@@ -204,6 +206,7 @@ export function resolvedRouting(routing: ProviderContext["routing"] | undefined)
 interface StateSets { at: number; known: Set<string>; resolved: Set<string>; acknowledged: Set<string>; target: string }
 interface Shared {
   config: Config;
+  account: string | undefined;
   fetch: Fetch;
   now: () => number;
   quietMs: number;
@@ -223,6 +226,7 @@ export function createOneUptimeProvider(env: OneUptimeEnv, options: DeliveryOpti
   const record = options.capabilities ?? CAPABILITIES;
   const shared: Shared | null = Array.isArray(config) || !readiness(record, config.version).live ? null : {
     config,
+    account: options.account,
     fetch: options.fetch ?? ((url, init) => fetch(url, init)),
     now: options.now ?? Date.now,
     quietMs: options.quietMs ?? QUIET_MS,
@@ -394,7 +398,7 @@ class Attempt {
     if (found[0]) return this.confirmed(found[0]);
     const created = this.need(await this.client.create("incident", {
       title: incidentTitle(e),
-      description: incidentDescription(e, marker, await generationTag(e.service, e.generation), this.dashboard),
+      description: incidentDescription(e, marker, await generationTag(e.service, e.generation), this.dashboard, this.s.account),
       telemetryQuery: telemetryQuery(e) ?? undefined,
       incidentSeverityId: this.routes[e.severity].severityId,
       declaredAt: new Date(e.at).toISOString(),
@@ -451,7 +455,7 @@ class Attempt {
     // The only paging source. callAt is descriptive: OneUptime's rules place Major's +15 call, never the Worker.
     const created = this.need(await this.client.create("alert", {
       title: alertTitle(e),
-      description: alertDescription(e, v.inc.id, tag, marker, this.dashboard),
+      description: alertDescription(e, v.inc.id, tag, marker, this.dashboard, this.s.account),
       telemetryQuery: telemetryQuery(e) ?? undefined,
       alertSeverityId: this.routes[e.severity].alertSeverityId,
       onCallDutyPolicies: [{ _id: this.routes[e.severity].policyId }],

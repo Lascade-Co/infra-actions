@@ -1,9 +1,10 @@
 import { Response, type Request } from "miniflare";
 import { describe, expect, it } from "vitest";
+import providerFixture from "./fixtures/oneuptime.json" with { type: "json" };
 import { compare } from "../../src/monitoring/shadow-report.js";
 import { SETTLE_MINUTES } from "../src/edge.js";
 import { upcoming, wakeTime, type Active, type Intent, type ShadowPage } from "../src/storage.js";
-import { accountApi, blue, confirmed, engine, fixture, hash, heartbeat, host, key, min, node, read, red, root, runtime, start, switches, target, web, worker } from "./runtime.js";
+import { account, accountApi, blue, confirmed, engine, fixture, hash, heartbeat, host, key, min, node, read, red, root, runtime, start, switches, target, web, worker } from "./runtime.js";
 
 type Client = Parameters<Parameters<typeof runtime>[1]>[0];
 
@@ -1384,6 +1385,25 @@ it("a failing job on it opens an incident through the provider double", async ()
     await run(14, 49);
     expect(calls.map((c) => c.kind)).toEqual(["open", "page", "cancel", "note", "resolve"]);
     expect(await status(engine)).toMatchObject({ openIncident: false, queued: 0 });
+  });
+});
+
+it("the production provider links a Worker's incident to its logs, in the account the configuration names", async () => {
+  const clock = { now: start }, api = accountApi(clock), opened: { title: string; description: string }[] = [];
+  await runtime({ bindings: { ...fixture([worker("live")]), ...providerFixture.env, ONEUPTIME_VERSION: "18.0.0" }, unavailable: true,
+    analytics: (req) => api.analytics(req), schedules: (name) => api.schedules(name), oneuptime: async (req) => {
+      const { pathname } = new URL(req.url);
+      if (pathname.endsWith("/get-list")) return Response.json({ count: 0, data: [] });
+      if (pathname !== "/api/incident") return new Response(null, { status: 500 });
+      opened.push((await req.json() as { data: typeof opened[number] }).data);
+      return Response.json({ _id: "incident-1" });
+    } }, async (c) => {
+    await c.activateWorker();
+    api.status = (m) => m === 5 || m === 10 ? FAILED : "success";
+    await crons(c, clock, 1, 13);
+    expect(opened).toHaveLength(1);
+    expect(opened[0]!.title).toMatch(/^mail-engine: job /);
+    expect(opened[0]!.description.split("\n")[0]).toBe(`[Worker logs](https://dash.cloudflare.com/${account}/workers/services/view/mail-engine/production/observability)`);
   });
 });
 

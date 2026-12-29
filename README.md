@@ -67,7 +67,7 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
     [--drafts <allow/swarm drafts.yaml>] [--frozen <name,...>] [--include-untagged] --out <notes.md>
   ```
 
-  Each file gets `env` from the `env-*` tag (without exactly one such tag, add `env` by hand: the file doesn't load without it) and `ssh: [admins]` (the group holding `SSH_ADMIN_EMAILS`), and [`src/export/convert.ts`](src/export/convert.ts) writes the rest so that the plan shows no web change:
+  The Worker doesn't know what a droplet runs, so `repo` is the infra repo in every file: set the real one by hand. Each file gets `env` from the `env-*` tag (without exactly one such tag, add `env` by hand: the file doesn't load without it) and `ssh: [admins]` (the group holding `SSH_ADMIN_EMAILS`), and [`src/export/convert.ts`](src/export/convert.ts) writes the rest so that the plan shows no web change:
 
   | The Worker's | becomes |
   |---|---|
@@ -149,6 +149,7 @@ There's one file per droplet: `droplets/<droplet name>.yaml`. The name is the do
 ```yaml
 name: shop.example.com          # = file name; ssh-shop.example.com and vpc-shop.example.com are derived
 description: Storefront
+repo: https://github.com/example-org/shop  # what it runs: our repo, or the upstream project; required
 profile: ubuntu-6               # only for droplets the tool creates; adopted droplets have none
 env: prod                       # prod | staging | internal: the region of a droplet the tool creates
 frozen: false                   # true: plans show its changes, apply skips them (except SSH access, below)
@@ -188,7 +189,9 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` and `firewall:` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
+Only `name`, `repo`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `repo: https://github.com/example-org/build`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` and `firewall:` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
+
+`repo` is a GitHub repo's address, exactly `https://github.com/<owner>/<repo>`: no `.git`, trailing slash or path after it. It names what the droplet runs: our own repo, else the upstream project of software we only host, else the infra repo. Only its format is checked, not that the repo exists. It changes nothing in the plan. A Worker file's `repo` follows the same format.
 
 A new droplet name or site hostname must not already be in use in Cloudflare by something the tool didn't create: an Access app, or a DNS record other than one pointing at the droplet itself (an A/AAAA record to its public IP, or a CNAME to its own name or site hostnames). Otherwise the check fails with `hostname-taken`, but only for names the pull request introduces. A droplet about to be created has no IP yet, so any such record counts, with or without a site. The name of an existing droplet without a site isn't checked at all: the tool writes nothing there, so adopting it never fails. Wildcard records never count. Names already on `main` only warn, so a change made in the dashboard can't block applies. The block lasts only for the push that introduces the name: a later push no longer counts it as new, so the name then gets today's warning and is skipped. The check also can't fire without a base: an apply with no `before`, a base that doesn't load, or an apply run superseded by a newer push (that run applies nothing, and the newer push's base already has the name). In those cases nothing is blocked.
 
@@ -355,6 +358,7 @@ There's one file per Cloudflare Worker whose hostnames, logins or monitoring the
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/worker.schema.json
 name: site-web                  # = file name, and the Worker's name in Cloudflare
 description: Marketing site
+repo: https://github.com/example-org/site-web  # what its code is deployed from; required
 owners: [admins]                # who is responsible: groups and emails only; required
 hostnames: [www.example.com, example.com, qa.example.com]  # custom domains, in the account's zones
 access:                         # host pattern -> path -> who-list; required with hostnames
@@ -366,7 +370,7 @@ access:                         # host pattern -> path -> who-list; required wit
 frozen: false                   # true: plans show its changes, apply skips them
 ```
 
-Only `name` and `owners` are required. A hostname may be the bare zone name or a name at any depth under a zone, and may not start with `ssh-` or `vpc-` or be claimed by another file.
+Only `name`, `repo` and `owners` are required. A hostname may be the bare zone name or a name at any depth under a zone, and may not start with `ssh-` or `vpc-` or be claimed by another file.
 
 **Which rules apply.** A pattern is a hostname, `*.<suffix>` (names under the suffix, not the suffix itself) or `"*"`. A hostname uses only its most specific pattern (the hostname itself, then the longest suffix, then `"*"`); blocks are never merged. Inside a block, paths and who-lists work as in a droplet's `web.access` ([Web access rules](#web-access-rules)). Every hostname needs a matching pattern, and every pattern must apply to some hostname.
 
@@ -460,6 +464,8 @@ diagnostics: {}
 - **Crashes** are runs that Cloudflare counts as errors, such as an uncaught exception. A visitor who leaves early is not one, and previews don't count. Scheduled runs aren't counted here: they are `scheduled_job`'s. Crashes are judged about 5 minutes late, and only once a full window has passed since the Worker's current settings went live. `window_minutes` of `worker_crash` is at most 60.
 
 All problems of one Worker share one incident, so a crash that also shows as a 5xx pages once. It closes once every problem has been clear for `recovery_minutes`; a Worker with hostnames also waits for its site to answer real requests. A Major problem that starts 3 times in 30 minutes becomes Critical (`flapping`). A removed schedule is Minor: whether it calls anyone depends on the owner's OneUptime rule for Minor.
+
+**Logs.** The incident and its alerts link to the Worker's logs at Cloudflare and say what to look for there. Choose the time yourself: the link can't set it. Cloudflare keeps these logs for at most 7 days, and only if logs are on for that Worker.
 
 **Closing an incident by hand** keeps the same failing job quiet until it has succeeded once. For a daily job that can hide days of failures. So acknowledge the alert, which stops its calls, and close the incident only once the job has succeeded.
 

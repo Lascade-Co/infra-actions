@@ -58,7 +58,7 @@ describe("buildDesired", () => {
   });
 
   it("splits the ssh list into people, staff and service tokens", async () => {
-    const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [token:etl, staff, Someone@example.com, token:ci-prod, shop-team]\n" });
+    const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [token:etl, staff, Someone@example.com, token:ci-prod, shop-team]\n" });
     const d = buildDesired(loadInfraFiles(files).config!, existing);
     const x = d.droplets.find((y) => y.name === "x.example.com")!;
     expect(x).toMatchObject({ sshEmails: ["dev@example.com", "someone@example.com"], sshStaff: true, sshTokens: ["ci-prod", "etl"] });
@@ -69,9 +69,9 @@ describe("buildDesired", () => {
 
   it("applies web defaults", async () => {
     const files = await exampleWith({
-      "droplets/a.example.com.yaml": "name: a.example.com\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n",
-      "droplets/b.example.com.yaml": "name: b.example.com\nssh: [admins]\nenv: prod\nweb:\n  hostnames: [b.example.net]\n  access:\n    /: [staff]\n    /healthcheck/: [everyone]\n",
-      "droplets/c.example.com.yaml": "name: c.example.com\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n    /healthcheck: [staff]\n",
+      "droplets/a.example.com.yaml": "name: a.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n",
+      "droplets/b.example.com.yaml": "name: b.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nenv: prod\nweb:\n  hostnames: [b.example.net]\n  access:\n    /: [staff]\n    /healthcheck/: [everyone]\n",
+      "droplets/c.example.com.yaml": "name: c.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n    /healthcheck: [staff]\n",
     });
     const d = buildDesired(loadInfraFiles(files).config!, [observedDroplet("a.example.com"), observedDroplet("b.example.com"), observedDroplet("c.example.com")]);
     const a = d.droplets.find((x) => x.name === "a.example.com")!;
@@ -136,7 +136,7 @@ describe("buildDesired", () => {
 
   it("expands owners into the owner set: groups expanded, lowercased, deduplicated, sorted, with its id", async () => {
     const files = await exampleWith({
-      "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\n",
+      "droplets/x.example.com.yaml": "name: x.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\n",
     });
     const d = buildDesired(loadInfraFiles(files).config!, [...existing, observedDroplet("x.example.com", { id: 9 })]);
     const x = d.droplets.find((y) => y.name === "x.example.com")!;
@@ -167,7 +167,7 @@ describe("buildDesired", () => {
   });
 
   it("keeps naming problems as namingError for the checks to report", async () => {
-    const files = await exampleWith({ "droplets/x.example.org.yaml": "name: x.example.org\nenv: prod\nssh: [admins]\n" });
+    const files = await exampleWith({ "droplets/x.example.org.yaml": "name: x.example.org\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n" });
     const d = buildDesired(loadInfraFiles(files).config!, [observedDroplet("x.example.org")]);
     const x = d.droplets.find((y) => y.name === "x.example.org")!;
     expect(x.sshHostname).toBeUndefined();

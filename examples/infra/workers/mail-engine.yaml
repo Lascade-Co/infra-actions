@@ -2,5 +2,6 @@
 # it crashes. Add `mode: shadow` (the long form of monitoring:) to record problems without paging.
 name: mail-engine
 description: Sends the daily mail (example)
+repo: https://github.com/example-org/mail-engine
 owners: [admins]
 monitoring: worker

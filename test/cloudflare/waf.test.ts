@@ -91,6 +91,7 @@ describe("which Worker hostnames are in the rule", () => {
   /** A Worker with a public root and the given rule on /ops, on every one of its hostnames. */
   const worker = (name: string, hostnames: string[], over: Partial<WorkerFile> = {}): WorkerFile => ({
     name,
+    repo: "https://github.com/example-org/app",
     owners: ["admins"],
     hostnames,
     access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],

@@ -223,6 +223,7 @@ const fail = (status: number, code: number, message: string) => json({ success: 
 /** A Worker file with no hostnames; give them in `over`. */
 export const worker = (over: Partial<WorkerFile> = {}): WorkerFile => ({
   name: "site-web",
+  repo: "https://github.com/example-org/app",
   owners: ["admins"],
   hostnames: [],
   access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }],

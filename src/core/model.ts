@@ -225,6 +225,8 @@ export interface DropletFile {
   /** The Droplet name: a lowercase domain, equal to the file name without .yaml. */
   name: string;
   description?: string;
+  /** The GitHub repo of what the droplet runs: https://github.com/<owner>/<repo>. */
+  repo: string;
   /** Droplet profile. Set only for droplets the tool creates; adopted existing droplets have none. */
   profile?: string;
   env: EnvName;
@@ -269,6 +271,8 @@ export interface WorkerFile {
   /** The Worker's name in Cloudflare, equal to the file name without .yaml. */
   name: string;
   description?: string;
+  /** The GitHub repo the Worker's code is deployed from: https://github.com/<owner>/<repo>. */
+  repo: string;
   /** Groups and emails, as written. Paged once the Worker opts in to monitoring. */
   owners: string[];
   /** Custom domains to attach; [] when the file has none. */

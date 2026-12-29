@@ -13,11 +13,11 @@ const files: InfraFiles = {};
 for (const e of readdirSync(EXAMPLES, { recursive: true, withFileTypes: true })) {
   if (e.isFile()) files[relative(EXAMPLES, join(e.parentPath, e.name)).split(sep).join("/")] = readFileSync(join(e.parentPath, e.name), "utf8");
 }
-const site = (name: string, extra = "") => `name: ${name}\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n${extra}`;
+const site = (name: string, extra = "") => `name: ${name}\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n${extra}`;
 Object.assign(files, {
   "droplets/big.example.com.yaml": site("big.example.com"),
   "droplets/small.example.com.yaml": site("small.example.com"),
-  "droplets/db.big.example.com.yaml": "name: db.big.example.com\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: big.example.com\n      ports: [\"5432/tcp\"]\n",
+  "droplets/db.big.example.com.yaml": "name: db.big.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: big.example.com\n      ports: [\"5432/tcp\"]\n",
 });
 const loaded = loadInfraFiles(files);
 if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));

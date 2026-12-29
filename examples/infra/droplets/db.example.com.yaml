@@ -3,6 +3,7 @@
 # which is applied to its existing Cloudflare target and ssh- app.
 name: db.example.com
 description: Analytics database (example)
+repo: https://github.com/example-org/analytics
 env: prod
 frozen: true
 ssh: [admins]

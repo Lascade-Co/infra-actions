@@ -72,7 +72,7 @@ async function deployment(mode: MonitoringMode) {
   config.account.monitoring = { agent: { version: "1.2.3" } };
   config.agentReleases = { "1.2.3": { version: "1.2.3", sha256: { "linux-amd64": "c".repeat(64) } } };
   const droplet = (name: string, role: "manager" | "worker", monitoring: DropletFile["monitoring"]): DropletFile => ({
-    name, env: "staging", frozen: false, ssh: ["admins"], owners: ["shop-team"], allow: { ip: [], droplet: [], tunnel: [] },
+    name, repo: "https://github.com/example-org/app", env: "staging", frozen: false, ssh: ["admins"], owners: ["shop-team"], allow: { ip: [], droplet: [], tunnel: [] },
     swarm: { cluster: "shop", role, encrypted_overlay: false }, monitoring,
   });
   const web = droplet(root, "manager", { mode, incident: { recovery_minutes: 30 }, checks: {

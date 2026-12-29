@@ -83,8 +83,8 @@ describe("schema help", () => {
   it("help text names no real domains", () => {
     const tokenRe = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b/gi;
     const publicTld = new Set(["com", "net", "org", "io", "dev", "app", "co", "xyz", "ai"]);
-    // example.com/.org/.net, plus the placeholder team name in a Cloudflare Access URL.
-    const allowed = /(^|\.)example\.(com|org|net)$|^example\.cloudflareaccess\.com$/i;
+    // example.com/.org/.net, the placeholder team name in a Cloudflare Access URL, and the host every repo: is on.
+    const allowed = /(^|\.)example\.(com|org|net)$|^example\.cloudflareaccess\.com$|^github\.com$/i;
     const found: string[] = [];
     for (const kind of ["droplet", "profile", "account", "worker", "monitoring", "agent-release", "monitoring-event"] as SchemaKind[]) {
       for (const text of helpTexts(readSchema(kind))) {
@@ -98,7 +98,7 @@ describe("schema help", () => {
   });
 
   it("ajv accepts x-enum-descriptions and ignores it for validation", () => {
-    expect(validate("droplet", { name: "a.example.com", env: "prod", ssh: ["staff"], swarm: { cluster: "c", role: "manager" } })).toEqual([]);
+    expect(validate("droplet", { name: "a.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["staff"], swarm: { cluster: "c", role: "manager" } })).toEqual([]);
   });
 
   it("a bad account_id error says the expected format", () => {

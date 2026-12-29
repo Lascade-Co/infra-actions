@@ -3,7 +3,7 @@
 // fetch that routes by host (anything else throws). Apply creates the two new droplets and
 // everything that hangs off them; a second apply finds nothing to change and writes nothing.
 
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -281,6 +281,36 @@ describe("end to end: the example checkout against fakes of every API", () => {
       expect(why).not.toMatch(/^unexpected/);
     }
     expect(w.other).toEqual([]);
+  });
+
+  it.each([
+    ["repo changed in every file", "repo: https://github.com/example-org/moved\n", true],
+    // The merge that adds a newly required key: main before it no longer loads.
+    ["a base from before repo was required", "", false],
+  ])("%s: check and apply pass, and change nothing", async (_what, line, baseLoads) => {
+    const w = await world();
+    expect(reportPassed(await run(w, "apply"))).toBe(true);
+    const before = w.writes();
+    tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
+    const base = join(tmp, "base");
+    await cp(EXAMPLE_DIR, base, { recursive: true });
+    for (const dir of ["droplets", "workers"]) {
+      for (const name of (await readdir(join(base, dir))).filter((n) => n.endsWith(".yaml"))) {
+        const text = await readFile(join(base, dir, name), "utf8");
+        expect(text).toMatch(/^repo: .*\n/m);
+        await writeFile(join(base, dir, name), text.replace(/^repo: .*\n/m, line));
+      }
+    }
+    for (const mode of ["check", "apply"] as const) {
+      const r = await runEngine({
+        mode, infraDir: EXAMPLE_DIR, baseDir: base, infraCommit: "a".repeat(40), env: ENV, fetch: w.fetch,
+        now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      });
+      expect(r.stages.some((s) => s.error === "the base checkout does not load"), mode).toBe(!baseLoads);
+      expect(reportPassed(r), mode).toBe(true);
+      expect(r.plans.flatMap((p) => p.ops).filter(isChange), mode).toEqual([]);
+    }
+    expect(w.writes()).toEqual(before);
   });
 
   it("check through the CLI writes the PR comment with the grouped sections", async () => {
@@ -703,6 +733,7 @@ describe("end to end: Workers", () => {
 
   /** site-web with www.example.com (/ open, /ops staff) and docs.example.com (all of it staff). */
   const TWO_HOSTS = `name: site-web
+repo: https://github.com/example-org/app
 owners: [admins]
 hostnames: [www.example.com, docs.example.com]
 access:

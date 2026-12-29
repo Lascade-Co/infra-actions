@@ -23,10 +23,10 @@ async function desired({ worker = true, droplet = false } = {}): Promise<Desired
   const { config, diagnostics } = loadInfraFiles({
     "account.yaml": example["account.yaml"]!,
     "monitoring/worker.yaml": example["monitoring/worker.yaml"]!,
-    ...(worker ? { "workers/mail-engine.yaml": "name: mail-engine\nowners: [shop-team]\nmonitoring: worker\n" } : {}),
+    ...(worker ? { "workers/mail-engine.yaml": "name: mail-engine\nrepo: https://github.com/example-org/app\nowners: [shop-team]\nmonitoring: worker\n" } : {}),
     ...(droplet ? {
       "monitoring/web.yaml": EDGE_PROFILE,
-      "droplets/shop.example.com.yaml": "name: shop.example.com\nenv: prod\nssh: [admins]\nowners: [shop-team]\nweb: { access: { '/': [everyone] } }\nmonitoring: { profile: web, mode: shadow }\n",
+      "droplets/shop.example.com.yaml": "name: shop.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nowners: [shop-team]\nweb: { access: { '/': [everyone] } }\nmonitoring: { profile: web, mode: shadow }\n",
     } : {}),
   });
   if (!config) throw new Error(JSON.stringify(diagnostics));

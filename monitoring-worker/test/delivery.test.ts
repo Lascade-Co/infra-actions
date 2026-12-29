@@ -1199,6 +1199,56 @@ describe("failure contract", () => {
   });
 });
 
+describe("a Worker's incident across the version that added the link to its logs", () => {
+  const service = "shop-web.worker.internal", account = "c".repeat(32);
+  // Without the account the text is the one of the version before the link.
+  const versions = { before: undefined, after: account };
+
+  it.each([["major", "before", "after"], ["major", "after", "before"], ["minor", "before", "after"], ["minor", "after", "before"]] as const)(
+    "a %s one written by the version %s is found, never opened or paged again, and left as it is by the version %s", async (severity, first, second) => {
+      const { fake, events } = harness();
+      const factory = (version: keyof typeof versions) => createOneUptimeProvider(fixture.env, { fetch: fake.fetch, now: () => fake.now, capabilities: VERIFIED,
+        requestTimeoutMs: 200, budgetMs: 2000, quietMs: QUIET, log: (e) => events.push(e), account: versions[version] });
+      const effect = (seq: number, op: object) => ({ id: `${service}:1:${seq}`, generation: 1, service, mode: "live", at: T0, ...op }) as Effect;
+      const signals = [{ ...symptom("http_5xx", severity), evidence: { hosts: ["shop.example.test"], responses: 40, failures: 12, app4xx: 0, minutes: 3, topRoutes: [] } }];
+      const page = effect(2, { kind: "page", severity, callAt: severity === "minor" ? null : T0 + 15 * MINUTE, signals });
+      const open = effect(1, { kind: "open", severity, signals, ...(severity === "minor" ? { pageId: page.id } : {}) });
+      const alerts = severity === "minor" ? 0 : 1;
+      const links: Links = { incidentId: "i1", ...(alerts ? { notificationId: page.id, pageId: "a1" } : {}) };
+
+      const writer = factory(first);
+      expect(await writer({ routing: ROUTING, effect: open })!.deliver(open)).toEqual({ disposition: "confirmed", incidentId: "i1" });
+      expect((await writer({ routing: ROUTING, incidentId: "i1", effect: page })!.deliver(page)).disposition).toBe("confirmed");
+      const written = () => [...fake.incidents, ...fake.alerts].map((r) => String(r.description));
+      const texts = written();
+      expect(texts).toHaveLength(1 + alerts);
+      for (const text of texts) expect(text.includes("[Worker logs](")).toBe(first === "after");
+      if (first === "before") {
+        expect(texts[0]).toMatch(/^Grouped incident for `shop-web`, opened by the infra monitoring coordinator at 2026-12-18T10:00:00\.000Z with severity \*\*m[a-z]+\*\* \(incident generation 1\)\.\n\nEvidence:\n/);
+      }
+
+      // The same work again, as after a lost answer, now by the other version.
+      const reader = factory(second), as = (e: Effect | null) => reader({ routing: ROUTING, ...links, effect: e, lastWriteAt: T0 })!;
+      fake.now += QUIET;
+      expect(await as(open).reconcile(open.id)).toEqual({ disposition: "confirmed", incidentId: "i1" });
+      expect(await as(open).deliver(open)).toEqual({ disposition: "confirmed", incidentId: "i1" });
+      expect(await as(page).deliver(page)).toEqual({ disposition: "confirmed", incidentId: "i1", ...(alerts ? { pageId: "a1" } : {}) });
+      if (alerts) expect(await as(page).reconcile(page.id)).toEqual({ disposition: "confirmed", incidentId: "i1", pageId: "a1" });
+      expect(events.map((e) => e.code)).toEqual(alerts ? [] : ["page_by_incident", "page_by_incident"]);
+
+      // And the rest of the incident's life.
+      expect(await as(null).sync({ service, generation: 1, mode: "live" })).toEqual({ disposition: "confirmed", incidentId: "i1" });
+      const rest = [effect(3, { kind: "note", reason: "symptoms", severity, peak: severity, signals }),
+        ...(alerts ? [effect(4, { kind: "cancel", notificationId: page.id })] : []), effect(5, { kind: "resolve", reason: "healthy" })];
+      for (const e of rest) expect(await as(e).deliver(e)).toMatchObject({ disposition: "confirmed", incidentId: "i1" });
+      expect(written()).toEqual(texts);
+      const created = (path: string) => fake.requests.filter((r) => r.method === "POST" && r.path === path).length;
+      expect([fake.creates, created("/api/alert"), fake.notes.length]).toEqual([1, alerts, 1]);
+      expect(fake.requests.filter((r) => r.method === "PUT")).toEqual([]);
+      expect(fake.unexpected).toEqual([]);
+    });
+});
+
 it("says why a close-out closed the incident: a switch to shadow, or monitoring removed by a reviewed retirement", () => {
   const note = (reason: "switched_to_shadow" | "monitoring_removed") => noteText({ kind: "note", reason, severity: null, peak: "critical",
     signals: [], at: Date.UTC(2026, 0, 1) } as unknown as Extract<Effect, { kind: "note" }>, "marker").split("\n")[0];

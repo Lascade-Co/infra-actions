@@ -6,7 +6,7 @@ How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneu
 
 ## Route
 
-- **One private incident per incident generation.** This is the timeline. `open` creates it with the active severity, a title naming the service and symptom, and a description with bounded evidence. Notes are internal only. A `note` raises the incident severity to the peak, even while acknowledged, and never lowers it. `resolve` moves the incident to the resolved state. The incident carries no owners, monitors, labels or status pages. It carries an on-call policy only when it opens as Minor (next point).
+- **One private incident per incident generation.** This is the timeline. `open` creates it with the active severity, a title naming the service and symptom, and a description with bounded evidence. The description and each alert link to the logs: for a droplet its logs and traces in OneUptime around that time, for a Worker its logs at Cloudflare ("Links to a Worker's logs" below). Notes are internal only. A `note` raises the incident severity to the peak, even while acknowledged, and never lowers it. `resolve` moves the incident to the resolved state. The incident carries no owners, monitors, labels or status pages. It carries an on-call policy only when it opens as Minor (next point).
 - **An incident that opens as Minor sends its first message itself**, through the Minor policy, so the message links to the incident and OneUptime leaves out its own "New Incident" notice for the people it reached. The `open` effect names that page (`pageId`), the description records it as `page: <effect id>`, and the `page` effect then creates no alert. This is safe only for Minor: it messages once, so there is never a pending call to stop. An ACK of such an incident covers Minor. When the same Minor problem comes back in the same incident it is only a note there. Another Minor problem is sent as an alert.
 - **One linked notification alert per other page effect.** This is the paging source. `page` creates an alert with the page's alert severity and the routed on-call policy, then links it to the incident (`IncidentAlert`). The page is confirmed as soon as the alert exists; a failed link is logged (`link_pending`) and repaired by a later call. `cancel` moves that page's alert to the resolved state. At most one alert per incident has a running ladder: the coordinator cancels the pending page before it sends a new one. Minor alerts are one-shot (policy without repeats, T12).
 - **A person may act on the incident instead of the alert.** The incident severity is a historical peak, not the severity the responder answered. An incident ACK covers the highest severity among owned alerts that were open **when the person acknowledged the incident**, even if cleanup has since resolved them. The adapter stops those ladders, never a later promotion. A resolved or deleted incident is a closure: the adapter resolves every owned alert and reports `resolved:true`. This happens on the next effect, or on `sync` (below) with no effect at all.
@@ -62,7 +62,7 @@ The live test on 18.0.0 confirmed the shapes below that the adapter uses. The in
 | Create | `POST /api/<model>`, body `{data}`. The answer carries `_id`. | Both of the above |
 | Update | `PUT /api/<model>/<id>`, body `{data}`. Incident severity only. | Both of the above |
 | Auth | `ApiKey` header (the key's own project wins over `ProjectID`, which is still sent), plus `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request | `api.ts`; upstream `ou-base-api/src/auth.rs` |
-| Open | `incident` `{title, description, incidentSeverityId, declaredAt, telemetryQuery, isVisibleOnStatusPage:false, shouldStatusPageSubscribersBeNotifiedOnIncidentCreated:false}`, and `onCallDutyPolicies:[{_id}]` for Minor. `telemetryQuery` makes OneUptime show the logs, traces and exceptions of the same service and time on the page. | Upstream SDK `generated/DatabaseModels/Incident.ts` |
+| Open | `incident` `{title, description, incidentSeverityId, declaredAt, telemetryQuery, isVisibleOnStatusPage:false, shouldStatusPageSubscribersBeNotifiedOnIncidentCreated:false}`, and `onCallDutyPolicies:[{_id}]` for Minor. `telemetryQuery` makes OneUptime show the logs, traces and exceptions of the same service and time on the page. A Worker's incident has none: its logs are at Cloudflare. | Upstream SDK `generated/DatabaseModels/Incident.ts` |
 | Note | `incident-internal-note` `{incidentId, note}` | Upstream SDK `IncidentInternalNote.ts` |
 | Severity | `PUT incident/<id>` `{incidentSeverityId}` | Upstream SDK `Incident.ts` |
 | States | `incident-state` and `alert-state` lists with `isResolvedState`, `isAcknowledgedState` and `isArchived`. Exactly one unarchived resolved state is required. | Upstream SDK `IncidentState.ts`, `AlertState.ts` |
@@ -138,6 +138,15 @@ Secrets: `ONEUPTIME_API_KEY`, `ONEUPTIME_ACCESS_CLIENT_ID`, `ONEUPTIME_ACCESS_CL
 - `ReadIncidentAlert`, `CreateIncidentAlert`
 
 Leave out every public-note, status-page, subscriber, owner, member and policy permission. The live test ran with exactly these permissions.
+
+## Links to a Worker's logs
+
+An incident of a Worker, and each of its alerts, links to `https://dash.cloudflare.com/<account>/workers/services/view/<worker>/production/observability`. Cloudflare's own code builds [the same address](https://github.com/cloudflare/cloudflare-os/blob/main/packages/gatekeeper-cloudflare/src/resources.ts).
+
+- **No time and no filter.** Cloudflare documents no parameter for either, so the text asks the reader to choose the time.
+- **The account id** is `account` in `MONITORING_CONFIG`, which the Worker checks already use. Without it the text has no link.
+- **What the text promises.** Cloudflare keeps these logs for [at most 7 days](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#limits), and only if they are on for that Worker. The path of a crash is in Cloudflare's log line for the request (`invocation_logs`), which a Worker can turn off. Only sites on the web base write `server_failed`, one line for each 5xx they answer.
+- **An incident keeps the text it was opened with.** Descriptions are never rewritten or compared as a whole. Only the correlation markers and the `page:` line in them are read back, so a change of wording can't open or page anything again.
 
 ## Not notifying twice
 

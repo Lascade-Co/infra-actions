@@ -6,7 +6,8 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "name"
+    "name",
+    "repo"
   ],
   "properties": {
     "name": {
@@ -17,6 +18,10 @@
       "description": "Free text: what the droplet is for and who owns it.",
       "type": "string",
       "maxLength": 500
+    },
+    "repo": {
+      "description": "The GitHub repo of what the droplet runs, as https://github.com/<owner>/<repo>: our own repo, or the upstream project of software we only host. If there is neither, the infra repo. Only the format is checked, not that the repo exists.",
+      "$ref": "#/definitions/repo"
     },
     "profile": {
       "description": "Droplet profile (profiles/<profile>.yaml). Set it only to have the tool create the droplet; adopted existing droplets have no profile. Create-only: changing it later does nothing to an existing droplet.",
@@ -106,6 +111,11 @@
     }
   ],
   "definitions": {
+    "repo": {
+      "type": "string",
+      "pattern": "^https://github\\.com/[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\\.{1,2}$)(?!.*\\.git$)[A-Za-z0-9._-]{1,100}$",
+      "description": "A GitHub repo's address, exactly https://github.com/<owner>/<repo> (no .git, trailing slash or path after it)."
+    },
     "domain": {
       "type": "string",
       "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
