@@ -108,10 +108,73 @@ describe("links to what was logged", () => {
     expect(telemetryQuery(old)!.telemetryQuery.time.startValue).toBe("2026-01-12T08:03:00.000Z");
   });
 
-  it("has none for a Worker, which has no server that logs", () => {
-    const worker = { ...opened, service: "mail-engine.worker.internal" };
-    expect(telemetryQuery(worker)).toBeNull();
-    expect(incidentDescription(worker, "m", "g", dashboard)).not.toContain("[Logs]");
+  it("says the same about a droplet as ever, byte for byte, whether or not the Cloudflare account is known", () => {
+    const o = { ...opened, at, signals: [{ ...failure, evidence: { hosts: [service], responses: 2013, failures: 124, app4xx: 3, minutes: 15, topRoutes: [] } }] } as Of<"open">;
+    const range = "range=Custom&start=2026-01-12T09%3A30%3A00.000Z&end=2026-01-12T10%3A30%3A00.000Z";
+    const linked = `[Logs](${dashboard}/logs?filters=%5B%5B%22attributes.resource.service.name%22%2C%5B%22shop.example.test%22%5D%5D%5D&${range}) | ` +
+      `[Traces](${dashboard}/traces?search=%40resource.service.name%3Ashop.example.test&${range})`;
+    const line = "- `http_5xx` major, edge, active at 2026-01-12T10:00:00.000Z: hosts `shop.example.test`; 124/2013 failed over 15 min";
+    for (const account of [undefined, "c".repeat(32)]) {
+      expect(incidentDescription(o, "m", "g", dashboard, account)).toBe(`${linked}\n\n` +
+        "Grouped incident for `shop.example.test`, opened by the infra monitoring coordinator at 2026-01-12T10:00:00.000Z with severity **major** (incident generation 1).\n\n" +
+        `Evidence:\n${line}\n\n` +
+        "Private timeline: internal notes only, no status page or subscriber notice. Paging uses linked notification alerts:\n" +
+        "acknowledge the alert you were paged for. Acknowledging or resolving this incident also stops them, within about a minute.\n\nCorrelation: m g");
+      expect(alertDescription({ ...o, kind: "page", callAt: at } as Of<"page">, "i1", "t", "m", dashboard, account)).toBe(`${line}\n\n` +
+        `[Open the incident](${dashboard}/incidents/i1) | ${linked}\n\n` +
+        "Notification for OneUptime incident `i1` (`shop.example.test`), severity **major**. Acknowledge to stop this notification's escalation; the incident timeline holds the evidence.\n\n" +
+        "page: e\nCorrelation: t m");
+    }
+  });
+});
+
+describe("the link to a Worker's logs", () => {
+  const account = "c".repeat(32);
+  const url = `https://dash.cloudflare.com/${account}/workers/services/view/shop-web/production/observability`;
+  const time = "Choose the time in the Worker logs: the link can't set it. Cloudflare keeps logs for up to 7 days, and only if logs are on for this Worker.";
+  const failed = "For failed requests, look for `server_failed`: sites on our web base write it with path and status.";
+  const crashed = "For a crash, look for the error. The path is with it if the Worker also logs each request.";
+  const worker = (check: string, active = true) => ({ key: check, check, source: "runs", active, severity: "major", at,
+    evidence: check === "worker_crash" ? { worker: "shop-web", crashes: 12, runs: 180, minutes: 15 } : failure.evidence }) as unknown as Symptom;
+  const open = (...signals: Symptom[]) => ({ ...base, service: "shop-web.worker.internal", kind: "open", severity: "major", signals }) as Of<"open">;
+  const page = (...signals: Symptom[]) => ({ ...open(...signals), kind: "page", callAt: at }) as Of<"page">;
+  /** What comes before the empty line that ends the links. */
+  const top = (e: Of<"open">) => incidentDescription(e, "m", "g", dashboard, account).split("\n\n")[0];
+
+  it("opens the incident's description, and says what to look for", () => {
+    expect(top(open(worker("http_5xx")))).toBe(`[Worker logs](${url})\n${time}\n${failed}`);
+    expect(top(open(worker("http_unavailable")))).toBe(`[Worker logs](${url})\n${time}\n${failed}`);
+    expect(top(open(worker("brand_unreachable")))).toBe(`[Worker logs](${url})\n${time}\n${failed}`);
+    expect(top(open(worker("worker_crash")))).toBe(`[Worker logs](${url})\n${time}\n${crashed}`);
+    expect(top(open(worker("http_5xx"), worker("worker_crash")))).toBe(`[Worker logs](${url})\n${time}\n${crashed}\n${failed}`);
+  });
+
+  it("gives no advice that doesn't fit: the base writes no line for a 4xx, and a cleared crash is over", () => {
+    expect(top(open(client()))).toBe(`[Worker logs](${url})\n${time}`);
+    expect(top(open(client(), worker("worker_crash", false)))).toBe(`[Worker logs](${url})\n${time}`);
+  });
+
+  it("is in the alert too, where a droplet has its links", () => {
+    expect(alertDescription(page(worker("worker_crash")), "i1", "t", "m", dashboard, account)).toContain(
+      `\n\n[Open the incident](${dashboard}/incidents/i1) | [Worker logs](${url})\n${time}\n${crashed}\n\nNotification for`);
+    // Work queued by the previous version has no signals.
+    const { signals: _, ...old } = page();
+    expect(alertDescription(old, "i1", "t", "m", dashboard, account)).toMatch(/^\[Open the incident\]\(\S+\) \| \[Worker logs\]\(\S+\)\nChoose [^\n]+\n\nNotification/);
+  });
+
+  it("adds only that: the rest of both texts stays as it was, and the correlation lines stay last", () => {
+    const o = open(worker("http_5xx"), worker("worker_crash")), p = page(worker("http_5xx"));
+    expect(incidentDescription(o, "m", "g", dashboard, account).split("\n\n").slice(1).join("\n\n")).toBe(incidentDescription(o, "m", "g", dashboard));
+    expect(alertDescription(p, "i1", "t", "m", dashboard, account).replace(` | [Worker logs](${url})\n${time}\n${failed}`, ""))
+      .toBe(alertDescription(p, "i1", "t", "m", dashboard));
+  });
+
+  it("is left out when the account isn't known, and OneUptime is never asked for a Worker's logs", () => {
+    for (const text of [incidentDescription(open(worker("http_5xx")), "m", "g", dashboard), alertDescription(page(worker("http_5xx")), "i1", "t", "m", dashboard)]) {
+      expect(text).not.toMatch(/logs/i);
+    }
+    expect(telemetryQuery(open(worker("http_5xx")))).toBeNull();
+    expect(incidentDescription(open(worker("http_5xx")), "m", "g", dashboard, account)).not.toContain("[Logs]");
   });
 });
 
