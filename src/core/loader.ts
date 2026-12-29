@@ -578,7 +578,6 @@ interface RawDroplet {
     ip?: Array<{ from: string; ports: string[]; note?: string }>;
   };
   swarm?: { cluster: string; role?: "manager" | "worker"; encrypted_overlay?: boolean };
-  firewall?: "enforce";
   tunnel?: string;
 }
 
@@ -679,7 +678,7 @@ function toAllow(raw: RawDroplet["allow"], name: string, ctx: FileCtx): AllowSpe
   return { droplet, tunnel, ip };
 }
 
-// `monitors:` is deprecated: the schema still accepts it, and nothing here reads it.
+// `monitors:` and `firewall:` are deprecated: the schema still accepts them, and nothing here reads them.
 function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
   const web = raw.web ? toWeb(raw.web, raw.name, ctx) : undefined;
   raw.ssh.forEach((w, i) => value(ctx, ["ssh", i], () => parseWhoEntry(w)));
@@ -701,7 +700,6 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
     ...(raw.swarm
       ? { swarm: { cluster: raw.swarm.cluster, role: raw.swarm.role ?? "worker", encrypted_overlay: raw.swarm.encrypted_overlay ?? false } }
       : {}),
-    ...(raw.firewall !== undefined ? { firewall: raw.firewall } : {}),
     ...(raw.tunnel !== undefined ? { tunnel: raw.tunnel } : {}),
   };
 }

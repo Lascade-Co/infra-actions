@@ -102,7 +102,7 @@ A small droplet in a region that runs the `cloudflared` connector of that region
 _Avoid_: tunnel server, gateway droplet
 
 **Enforced droplet**:
-A droplet whose **Droplet file** has `firewall: enforce`, so the tool keeps one **Managed firewall** attached to it by ID.
+A droplet with a **Droplet file**: the tool keeps one **Managed firewall** attached to it by ID. There is no opt-out.
 _Avoid_: firewalled droplet, locked-down droplet
 
 **Managed firewall**:
@@ -162,9 +162,9 @@ _Avoid_: unused, orphan, dead droplet
 ## Example dialogue
 
 > **Dev:** "The map says **nothing reaches** our VPN droplet. Can we delete it?"
-> **Domain expert:** "No. It means no file declares traffic to it. VPN clients connect from anywhere, so add an `allow.ip` rule for them; we'll need that rule once the firewalls are enforced anyway."
+> **Domain expert:** "No. It means no file declares traffic to it. VPN clients connect from anywhere, so add an `allow.ip` rule for them; without it the **Managed firewall** shuts them out."
 
-> **Dev:** "The PR enforced the droplet and the plan is green. Is port 80 closed now?"
+> **Dev:** "The PR added the droplet's file and the plan is green. Is port 80 closed now?"
 > **Domain expert:** "Not yet. It's an **Enforced droplet**, but its **Legacy cover** still allows 80 from anywhere. Check the site through Cloudflare, then remove the legacy tag by hand; the emptied firewall goes on the **Cleanup list**."
 
 ## Flagged ambiguities

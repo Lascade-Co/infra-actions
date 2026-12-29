@@ -13,7 +13,7 @@ The README and code comments cite "decision N": those numbers come from the orig
 | [0005](0005-own-reconciler-no-state-file.md) | Our own reconciler, with no state file | 8 |
 | [0006](0006-public-tool-private-data.md) | The tool is public, the data is private, and logs never leak | 0, 7 |
 | [0007](0007-create-only-droplets.md) | Droplets are create-only; destructive changes stay manual | 1, 15 |
-| [0008](0008-per-droplet-managed-firewall-by-id.md) | Firewalls: opt-in per droplet, attached by ID, legacy cover removed by hand | 20 |
+| [0008](0008-per-droplet-managed-firewall-by-id.md) | Firewalls: one per droplet, attached by ID, legacy cover removed by hand | 20 |
 | [0009](0009-ssh-only-over-warp.md) | People SSH only through Access for Infrastructure over WARP | 18 |
 | [0010](0010-authoritative-managed-tunnels.md) | Managed tunnels are authoritative, with deletion guards | 37 |
 | [0011](0011-swarms-advertise-private-addresses.md) | Swarm clusters advertise private addresses before enforcement | 13 |

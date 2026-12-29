@@ -3,6 +3,7 @@
 name: tools.example.net
 repo: https://github.com/example-org/tools
 env: internal
+tunnel: blr1   # also this region's tunnel connector: every droplet's firewall needs one in its region
 ssh:
   - admins
   - tools-owner@example.com   # a single person, without a group

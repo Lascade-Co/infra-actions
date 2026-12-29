@@ -52,9 +52,9 @@ DigitalOcean droplets ──observe──▶ desired state (files ⨝ droplets, 
 - **`check`:** read-only, with one exception: in `oneuptime.mode: apply`, a passing check invites the owners the plan says are missing to the OneUptime project (decision 23), through a client that can send nothing else. Runs the checks, observes every API and plans. Its `--out` file is the PR comment: a headline that says what merging does, errors, and one table row per outcome, with the warnings, the exact changes and the report-only items folded under them ([`src/output/`](src/output/README.md)). With `--pr <number>`, and a Worker file for the Infra UI in the base, it links to a page there that draws each change. `--base` is a checkout of the PR's base: with it, the check also compares the two (a removed droplet file whose droplet still exists is an error, decision 15).
 - **`apply`:** all-or-nothing (decision 16).
   1. Runs everything `check` runs. If any check, read or plan has an error, it writes nothing (a deferred error is the one exception: see the guard rails below).
-  2. Creates droplets from their profiles, with the old firewall tag of their `env` only if they have not opted into firewall enforcement (create-only: it never resizes, rebuilds or deletes one, and never writes a tag on an existing droplet; decision 20).
+  2. Creates droplets from their profiles, untagged (create-only: it never resizes, rebuilds or deletes one, and never writes a tag; decision 20).
   3. Waits for the new droplets' IPs, then plans again. The new plan must be as clean as the first, or nothing else is applied.
-  4. Applies opted-in firewalls first, then Cloudflare, OneUptime (on-call policies; never invites) and the ssh config. Then comes monitoring: its agent changes are held unless the `MONITORING_AGENTS_ENABLED` switch is `true`, and then apply makes exactly the agent changes the plan shows (it works them out again from fresh reads first; a node whose change differs holds its own service, and every other service goes ahead). Workers (logins and hostnames) are last, so a failed Worker change stops nothing else. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. One exception: Workers are still applied when monitoring failed, because they need nothing from it; the run still fails. With `oneuptime.mode: observe` the OneUptime step writes nothing. A deferred error (see the guard rails below) holds only its node and fails the run without stopping it.
+  4. Applies firewalls first, then Cloudflare, OneUptime (on-call policies; never invites) and the ssh config. Then comes monitoring: its agent changes are held unless the `MONITORING_AGENTS_ENABLED` switch is `true`, and then apply makes exactly the agent changes the plan shows (it works them out again from fresh reads first; a node whose change differs holds its own service, and every other service goes ahead). Workers (logins and hostnames) are last, so a failed Worker change stops nothing else. The first module that fails stops the run; the ones after it are skipped and the summary lists them as not applied. One exception: Workers are still applied when monitoring failed, because they need nothing from it; the run still fails. With `oneuptime.mode: observe` the OneUptime step writes nothing. A deferred error (see the guard rails below) holds only its node and fails the run without stopping it.
   5. Sends the Telegram summary, also when apply was blocked or stopped.
 
   `--base` is the commit `main` was at before the push, so the decision-15 check also stops the apply. It catches a removed file only on the merge that removes it.
@@ -91,7 +91,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare, workers | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules; reading Workers, their custom domains and routes, and Pages projects (permissions below) |
 | `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
-| `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read, and `tag:create`: a legacy droplet is created with its env's firewall tag), firewalls (read; `firewall:create` and `firewall:update` when enforcement is used) |
+| `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read), firewalls (read, `firewall:create` and `firewall:update`) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch. Not a stored secret: each workflow mints a short-lived token of the infra GitHub App (secrets `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY`), limited to the `infra` repo. The App needs Contents, Pull requests and Commit statuses, read and write |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites and on-call policies (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
 | `ONEUP_ACCESS_CLIENT_ID`, `ONEUP_ACCESS_CLIENT_SECRET` | oneuptime | the Cloudflare Access service token in front of OneUptime |
@@ -125,10 +125,10 @@ The eight `MONITORING_*` secrets live in the `production` environment, with Infi
 | Module | What it manages | Notes |
 |---|---|---|
 | `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries, `allow.tunnel` people), owners, monitoring settings, UDP with service tokens, swarm rules, removed files | pure; errors block check and apply |
-| `droplets` (B4) | creates droplets from profiles; only legacy droplets get the env's firewall tag | create-only; never writes a tag on an existing droplet (decision 20) |
+| `droplets` (B4) | creates droplets from profiles, untagged | create-only; never writes a tag (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` service-token routes and one Gateway WARP rule per `allow.tunnel` port with people (decision 38), one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
 | `workers` | custom domains of Cloudflare Workers and the Access apps in front of them (`infra-sync: worker …`), and the one login on every Worker preview | what `workers/<name>.yaml` asks for ([The Worker file](#the-worker-file)); never deploys a Worker; runs last; see [`src/workers/README.md`](src/workers/README.md) |
-| `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | report-only unless the droplet [opts in by name](src/firewall/README.md) |
+| `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | creates and updates [one managed firewall per droplet](src/firewall/README.md); never deletes or detaches one |
 | `oneuptime` (B5, F1) | for each owner set of an opted-in monitoring service, three on-call policies: Critical (owners, then `admins` after 15 minutes, repeating), Major and Minor; owners invited to the project from the check | no monitors: the tool never lists or writes one; `oneuptime.mode: observe` reports changes without writing; owned policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
 | `monitoring` | agent installs, upgrades and removals, the monitoring Worker's versions and the installer SSH grant, based on each node's effective monitoring settings | runs after the ssh config; agent changes need `MONITORING_AGENTS_ENABLED=true`, otherwise they are held; see [Monitoring](#monitoring) |
@@ -151,7 +151,7 @@ name: shop.example.com          # = file name; ssh-shop.example.com and vpc-shop
 description: Storefront
 repo: https://github.com/example-org/shop  # what it runs: our repo, or the upstream project; required
 profile: ubuntu-6               # only for droplets the tool creates; adopted droplets have none
-env: prod                       # prod | staging | internal: the region of a droplet the tool creates (and its firewall tag in legacy mode)
+env: prod                       # prod | staging | internal: the region of a droplet the tool creates
 frozen: false                   # true: plans show its changes, apply skips them (except SSH access, below)
 ssh: [admins, someone@example.com, token:ci-prod]  # required who-list: who may SSH in, always as ubuntu
 owners: [shop-team]             # who is paged for its monitoring service: groups and emails only; required with monitoring:
@@ -168,7 +168,7 @@ web:                            # the site, through the tunnel (replaces web-sta
   health_path: /healthcheck/    # default /healthcheck/ when web.access opens it to everyone, else /
   health_accept_app_404: false
 
-allow:                          # who may reach this droplet (report-only unless firewall enforcement is enabled)
+allow:                          # who may reach this droplet: its firewall lets in nothing else
   droplet:                      # other managed droplets
     - from: worker.example.com
       ports: [8080/tcp]
@@ -189,7 +189,7 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name`, `repo`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `repo: https://github.com/example-org/build`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region, and the old firewall tag `production` / `staging` / `internal` if not using `firewall: enforce`. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags otherwise (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` is deprecated: files that still have it load, and it is ignored.
+Only `name`, `repo`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `repo: https://github.com/example-org/build`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` and `firewall:` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
 
 `repo` is a GitHub repo's address, exactly `https://github.com/<owner>/<repo>`: no `.git`, trailing slash or path after it. It names what the droplet runs: our own repo, else the upstream project of software we only host, else the infra repo. Only its format is checked, not that the repo exists. It changes nothing in the plan. A Worker file's `repo` follows the same format.
 
@@ -594,7 +594,7 @@ src/core/            model types, loader, schema validation, desired state, plan
                      Provider interface, report, naming, values, http client, secrets
 src/cloudflare/      B1  Cloudflare reconcile (port of the Worker)
 src/checks/          B2  cross-file and account checks
-src/firewall/        B3  DigitalOcean firewall plan and opted-in enforcement
+src/firewall/        B3  DigitalOcean firewall plan and enforcement
 src/droplets/        B4  droplet creation (create-only; tag only legacy droplets)
 src/oneuptime/       B5  OneUptime on-call policies, members and invites (F1)
 src/sshconfig/       B6  ssh config on the ssh-config branch
@@ -649,7 +649,7 @@ A plan is a list of ops:
 - **Taken names fail the check.** A droplet name or site hostname a pull request introduces, and that an Access app or DNS record the tool didn't create already holds, is the error `hostname-taken`. It blocks only the push that introduces the name, and only when that run has a base to compare with; without one (no `before`, a base that doesn't load, an apply superseded by a newer push) nothing is blocked. Names already on `main` only warn, and the name of an existing droplet without a site isn't checked.
 - **Create-only droplets.** The tool creates droplets but never resizes, rebuilds or deletes one.
 - **Ownership by marker.** The tool changes only objects marked `managed-by:infra-sync` (and, in WAF custom rules, only the rule described exactly `infra-sync: block encoded slashes`; in Gateway, only rules named `infra-sync: warp …`; for Workers, only Access apps named `infra-sync: worker …`, while a custom domain carries no marker and is detached only under [The Worker file](#the-worker-file)'s rules); everything else is left alone. The one exception is tunnel routes, which have no marker: every route in a tunnel listed in `account.yaml` is the tool's (decision 37), and one no droplet file wants is deleted, behind a per-tunnel delete guard. Tunnels `account.yaml` doesn't list are never read or written. Owned on-call policies are never deleted (parts of an owned policy, its rule users or its second rule, may be).
-- **Firewall enforcement is opt-in.** Only a droplet with `firewall: enforce` may have a managed firewall created or updated, attached by the ID resolved from its name. Legacy overlap is reported as a warning. Other droplets stay report-only. No firewall is deleted or detached. A tunnel connector may opt in too, but only as an existing connector of its own region: its firewall admits SSH from the region's connectors (itself included), because SSH over WARP reaches it through whichever connector carries the flow.
+- **Every droplet with a file is enforced.** Each gets one managed firewall, created or updated and attached by the ID resolved from its name; there is no opt-out. Legacy overlap is reported as a warning. No firewall is deleted or detached. A tunnel connector is enforced too, and must already exist in its own region: its firewall admits SSH from the region's connectors (itself included), because SSH over WARP reaches it through whichever connector carries the flow.
 - **Frozen droplets** (`frozen: true`) are planned but never applied, except their SSH access (the `ssh-access` tag on the existing target and the people on the existing `ssh-` app; see "SSH access").
 - **The loader never follows symlinks.** It reads nothing outside `account.yaml`, `droplets/`, `workers/`, `profiles/`, `monitoring/` and `agent-releases/`, so a pull request can't make the tool read other files.
 - **Never add real data to this repo.**

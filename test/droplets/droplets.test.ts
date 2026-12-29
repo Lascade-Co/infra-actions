@@ -152,19 +152,19 @@ describe("droplets: plan", () => {
           region: "blr1",
           size: "s-1vcpu-1gb",
           image: "ubuntu-26-04-x64",
-          tags: ["staging"],
+          tags: [],
           monitoring: true,
           ipv6: false,
           backups: false,
           profile: "ubuntu-6",
         },
-        reason: "new droplet from profile ubuntu-6 (s-1vcpu-1gb, ubuntu-26-04-x64) in blr1, the region of env staging, tagged staging for today's firewalls",
+        reason: "new droplet from profile ubuntu-6 (s-1vcpu-1gb, ubuntu-26-04-x64) in blr1, the region of env staging",
         droplet: "staging-shop.example.com",
       },
       expect.objectContaining({
         key: "worker-2.example.com",
-        after: expect.objectContaining({ region: "nyc1", size: "s-1vcpu-512mb-10gb", tags: ["production"] }),
-        reason: expect.stringContaining(", tagged production for today's firewalls"),
+        after: expect.objectContaining({ region: "nyc1", size: "s-1vcpu-512mb-10gb", tags: [] }),
+        reason: expect.stringMatching(/, the region of env prod$/),
       }),
     ]);
     const text = JSON.stringify(plan);
@@ -187,19 +187,19 @@ describe("droplets: plan", () => {
     expect(() => createRequest(desired.droplets.find((x) => x.name === "shop.example.com")!)).toThrow(/status "create"/);
   });
 
-  it.each<[string, string, string]>([
-    ["prod", "nyc1", "production"],
-    ["staging", "blr1", "staging"],
-    ["internal", "blr1", "internal"],
-  ])("creates a %s droplet with exactly one tag, its env's old firewall tag, in the request and the plan", async (env, region, tag) => {
+  it.each<[string, string]>([
+    ["prod", "nyc1"],
+    ["staging", "blr1"],
+    ["internal", "blr1"],
+  ])("creates a %s droplet untagged, in the request and the plan", async (env, region) => {
     const desired = await desiredFor(existing(), {
       "droplets/new.example.com.yaml": `name: new.example.com\nrepo: https://github.com/example-org/app\nprofile: ubuntu-4\nenv: ${env}\nssh: [admins]\n`,
     });
     const d = desired.droplets.find((x) => x.name === "new.example.com")!;
-    expect(createRequest(d).tags).toEqual([tag]);
+    expect(createRequest(d).tags).toEqual([]);
     const op = planDroplets(desired, { droplets: existing() }).ops.find((o) => o.key === "new.example.com")!;
-    expect(op.after).toMatchObject({ region, tags: [tag] });
-    expect(op.reason).toBe(`new droplet from profile ubuntu-4 (s-1vcpu-512mb-10gb, ubuntu-26-04-x64) in ${region}, the region of env ${env}, tagged ${tag} for today's firewalls`);
+    expect(op.after).toMatchObject({ region, tags: [] });
+    expect(op.reason).toBe(`new droplet from profile ubuntu-4 (s-1vcpu-512mb-10gb, ubuntu-26-04-x64) in ${region}, the region of env ${env}`);
   });
 
   it("plans no tag op for existing droplets whose tags differ from what the Worker would have set (decision 20)", async () => {
@@ -303,14 +303,14 @@ describe("droplets: apply", () => {
     ]);
     const writes = f.writes();
     expect(writes.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /droplets", "POST /droplets"]);
-    expect(writes[1]!.body).toMatchObject({ name: "worker-2.example.com", region: "nyc1", tags: ["production"] });
+    expect(writes[1]!.body).toMatchObject({ name: "worker-2.example.com", region: "nyc1", tags: [] });
     expect(writes[0]!.body).toEqual({
       name: "staging-shop.example.com",
       region: "blr1",
       size: "s-1vcpu-1gb",
       image: "ubuntu-26-04-x64",
       user_data: (await exampleConfig()).profiles["ubuntu-6"]!.userDataText,
-      tags: ["staging"],
+      tags: [],
       monitoring: true,
       ipv6: false,
       backups: false,

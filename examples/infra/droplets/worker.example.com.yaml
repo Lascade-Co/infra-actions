@@ -1,7 +1,8 @@
-# A swarm manager with no site.
+# A swarm manager with no site. Also its region's tunnel connector, to keep the example small.
 name: worker.example.com
 repo: https://github.com/example-org/jobs
 env: prod
+tunnel: nyc1
 ssh: [admins]
 owners: [admins]
 swarm:

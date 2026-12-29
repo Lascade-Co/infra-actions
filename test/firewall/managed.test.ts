@@ -30,14 +30,14 @@ const body = {
   ],
 } satisfies Omit<DoFirewall, "id" | "status">;
 
-async function state(opts: { siteId?: number; create?: boolean; duplicate?: boolean; siteTags?: string[]; connectorRegion?: string; callerRegion?: string; callerMissing?: boolean; connectorEnforce?: boolean; connectorTunnel?: string; peer?: boolean } = {}) {
+async function state(opts: { siteId?: number; create?: boolean; duplicate?: boolean; siteTags?: string[]; connectorRegion?: string; callerRegion?: string; callerMissing?: boolean; connectorTunnel?: string; peer?: boolean } = {}) {
   const loaded = loadInfraFiles(await exampleFiles());
   if (!loaded.config) throw new Error("fixtures did not load");
   const cfg = loaded.config;
   cfg.droplets = cfg.droplets.filter((d) => d.file.name === site || d.file.name === caller);
   const siteSpec = cfg.droplets.find((d) => d.file.name === site)!.file;
   const callerSpec = cfg.droplets.find((d) => d.file.name === caller)!.file;
-  Object.assign(siteSpec, { firewall: "enforce" });
+  delete callerSpec.tunnel;
   if (opts.create) {
     siteSpec.profile = "ubuntu-4";
     siteSpec.env = "prod";
@@ -47,7 +47,6 @@ async function state(opts: { siteId?: number; create?: boolean; duplicate?: bool
     source: "droplets/connector.example.com.yaml",
     file: {
       ...callerSpec, name: connector, allow: { droplet: [], ip: [], tunnel: [] }, swarm: undefined, tunnel: opts.connectorTunnel ?? "nyc1",
-      ...(opts.connectorEnforce ? { firewall: "enforce" as const, web: undefined } : {}),
     },
   });
   if (opts.peer) cfg.droplets.push({
@@ -85,10 +84,21 @@ function context(desired: Awaited<ReturnType<typeof state>>, fetch: RunContext["
   return { account: desired.account, fetch, mode, allowWrites: mode === "apply", secrets: new Secrets({ DO_TOKEN: "fake" }), now: () => new Date(0), sleep: async () => {} };
 }
 
-const changes = (plan: ReturnType<typeof planFirewall>) => plan.ops.filter((o) => o.action !== "report");
-const errors = (plan: ReturnType<typeof planFirewall>) => plan.diagnostics.filter((d) => d.level === "error");
+// Every droplet is enforced, the caller and the connectors too: these look at one of them, the site by default.
+const changes = (plan: ReturnType<typeof planFirewall>, droplet = site) => plan.ops.filter((o) => o.droplet === droplet);
+const errors = (plan: ReturnType<typeof planFirewall>, droplet = site) => plan.diagnostics.filter((d) => d.level === "error" && d.droplet === droplet);
 
 describe("managed firewall planning", () => {
+  it("enforces every declared droplet, whatever its file says, and only ever plans managed firewalls", async () => {
+    const plan = planFirewall(await state(), { firewalls: [] });
+    expect(plan.diagnostics).toEqual([]);
+    expect(plan.ops.map((o) => [o.kind, o.action, o.key]).sort()).toEqual([
+      ["firewall", "create", `infra-${connector}`],
+      ["firewall", "create", `infra-${site}`],
+      ["firewall", "create", `infra-${caller}`],
+    ]);
+  });
+
   it("creates an exclusive firewall with the declared callers, regional tunnel access and open egress", async () => {
     const plan = planFirewall(await state(), { firewalls: [] });
     expect(errors(plan)).toEqual([]);
@@ -154,10 +164,10 @@ describe("managed firewall planning", () => {
     expect(errors(plan)).toMatchObject([{ code: "firewall-connectors", droplet: site }]);
   });
 
-  it("lets a connector opt in: SSH from its region's connectors (itself and peers), nothing else inbound", async () => {
-    const plan = planFirewall(await state({ connectorEnforce: true, peer: true }), { firewalls: [] });
-    expect(errors(plan)).toEqual([]);
-    const op = changes(plan).find((o) => o.droplet === connector)!;
+  it("enforces a connector too: SSH from its region's connectors (itself and peers), nothing else inbound", async () => {
+    const plan = planFirewall(await state({ peer: true }), { firewalls: [] });
+    expect(errors(plan, connector)).toEqual([]);
+    const op = changes(plan, connector)[0]!;
     expect(op).toMatchObject({ action: "create", key: "infra-connector.example.com" });
     const after = op.after as typeof body;
     expect(after.droplet_ids).toEqual([15]);
@@ -168,10 +178,10 @@ describe("managed firewall planning", () => {
     expect(after.outbound_rules).toEqual(body.outbound_rules);
   });
 
-  it("blocks a connector that opts in outside its own region", async () => {
-    const plan = planFirewall(await state({ connectorEnforce: true, connectorTunnel: "blr1" }), { firewalls: [] });
-    expect(changes(plan).filter((o) => o.droplet === connector)).toEqual([]);
-    expect(errors(plan)).toContainEqual(expect.objectContaining({ code: "firewall-connectors", droplet: connector }));
+  it("blocks a connector declared for a region it is not in", async () => {
+    const plan = planFirewall(await state({ connectorTunnel: "blr1" }), { firewalls: [] });
+    expect(changes(plan, connector)).toEqual([]);
+    expect(errors(plan, connector)).toContainEqual(expect.objectContaining({ code: "firewall-connectors", droplet: connector }));
   });
 
   it("blocks instead of silently omitting an unavailable required caller", async () => {
@@ -217,7 +227,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [] };
     const { fetch, writes } = reads([]);
     const provider = createFirewallProvider(context(desired, fetch));
-    const result = await provider.apply(provider.diff(desired, observed).ops, observed);
+    const result = await provider.apply(changes(provider.diff(desired, observed)), observed);
     expect(result.failed).toEqual([]);
     expect(result.applied).toMatchObject([{ action: "create", key: body.name }]);
     expect(writes).toEqual([{ method: "POST", path: "/v2/firewalls", body }]);
@@ -228,7 +238,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [fw({ inbound_rules: [] })] };
     const { fetch, writes } = reads(observed.firewalls);
     const provider = createFirewallProvider(context(desired, fetch));
-    const result = await provider.apply(provider.diff(desired, observed).ops, observed);
+    const result = await provider.apply(changes(provider.diff(desired, observed)), observed);
     expect(result.failed).toEqual([]);
     expect(writes).toEqual([{ method: "PUT", path: `/v2/firewalls/${firewallId}`, body }]);
   });
@@ -238,7 +248,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [] };
     const { fetch, writes } = reads([], liveTarget, () => fw({ pending_changes: [{ droplet_id: 12, removing: false, status: "waiting" }] }));
     const provider = createFirewallProvider(context(desired, fetch));
-    const result = await provider.apply(provider.diff(desired, observed).ops, observed);
+    const result = await provider.apply(changes(provider.diff(desired, observed)), observed);
     expect(result.applied).toEqual([]);
     expect(result.failed).toHaveLength(1);
     expect(writes).toHaveLength(1);
@@ -249,7 +259,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [] };
     const { fetch, writes } = reads([]);
     const provider = createFirewallProvider(context(desired, fetch, mode));
-    await expect(provider.apply(provider.diff(desired, observed).ops, observed)).rejects.toThrow("refusing create");
+    await expect(provider.apply(changes(provider.diff(desired, observed)), observed)).rejects.toThrow("refusing create");
     expect(writes).toEqual([]);
   });
 
@@ -268,7 +278,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [fw({ name: "legacy-firewall", id: "other" })] };
     const { fetch, writes } = reads(observed.firewalls);
     const provider = createFirewallProvider(context(desired, fetch));
-    const result = await provider.apply(provider.diff(desired, observed).ops, observed);
+    const result = await provider.apply(changes(provider.diff(desired, observed)), observed);
     expect(result.failed).toEqual([]);
     expect(writes).toEqual([{ method: "POST", path: "/v2/firewalls", body }]);
   });
@@ -278,7 +288,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [] };
     const { fetch, writes } = reads([fw({ name: "late-firewall" })]);
     const provider = createFirewallProvider(context(desired, fetch));
-    const result = await provider.apply(provider.diff(desired, observed).ops, observed);
+    const result = await provider.apply(changes(provider.diff(desired, observed)), observed);
     expect(result.failed).toHaveLength(1);
     expect(writes).toEqual([]);
   });
@@ -288,7 +298,7 @@ describe("managed firewall apply", () => {
     const observed = { firewalls: [] };
     const { fetch, writes } = reads([], { id: 12, name: "retired.example.com", tags: [], region: { slug: "nyc1" } });
     const provider = createFirewallProvider(context(desired, fetch));
-    const result = await provider.apply(provider.diff(desired, observed).ops, observed);
+    const result = await provider.apply(changes(provider.diff(desired, observed)), observed);
     expect(result.failed).toHaveLength(1);
     expect(writes).toEqual([]);
   });

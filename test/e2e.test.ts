@@ -252,6 +252,8 @@ describe("end to end: the example checkout against fakes of every API", () => {
     expect(w.gh.file("ssh_config")).toContain("Host worker-2.example.com");
     const snap = JSON.parse(w.gh.snapshot()!);
     expect(snap.droplets).toHaveLength(6);
+    // Every droplet but the frozen one has its own managed firewall.
+    expect(w.fw.firewalls.map((f) => f.name).sort()).toEqual(["shop.example.com", "staging-shop.example.com", "tools.example.net", "worker-2.example.com", "worker.example.com"].map((n) => `infra-${n}`));
     expect(snap.droplets.every((d: { managed: boolean }) => d.managed)).toBe(true);
     expect(w.gh.snapshotPuts()).toBe(1);
     const firstWrites = w.writes();
@@ -271,11 +273,11 @@ describe("end to end: the example checkout against fakes of every API", () => {
     const check = await run(w, "check");
     expect(reportPassed(check)).toBe(true);
     expect(check.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
-    // What is left is report-only: the frozen droplet, the firewall plan and routes not built.
+    // What is left is report-only: the frozen droplet and routes not built.
     const reports = second.plans.flatMap((p) => p.ops).filter((o) => o.action === "report");
     expect(reports.length).toBeGreaterThan(0);
     for (const o of reports) {
-      const why = o.module === "firewall" ? "firewall" : o.reason.startsWith("frozen droplet") ? "frozen" : o.key.startsWith("(not built)") ? "not built" : `unexpected: ${o.module} ${o.key}`;
+      const why = o.reason.startsWith("frozen droplet") ? "frozen" : o.key.startsWith("(not built)") ? "not built" : `unexpected: ${o.module} ${o.key}`;
       expect(why).not.toMatch(/^unexpected/);
     }
     expect(w.other).toEqual([]);
@@ -331,9 +333,9 @@ describe("end to end: the example checkout against fakes of every API", () => {
     // Decision 38: worker-2's people-only UDP port gets a Gateway WARP rule (pending: the droplet is created first), no route.
     expect(md).toContain("infra-sync: warp worker-2.example.com 9100/udp");
     expect(md).not.toContain("Tunnel routes not built");
-    // The firewall report: one collapsed block per droplet.
-    expect(md).toMatch(/<details><summary>Legacy firewall rules: report only \(\d+ on \d+ droplet\(s\)\)<\/summary>/);
-    expect(md).toMatch(/<details><summary>`db\.example\.com`: \d+ to allow<\/summary>/);
+    // Every droplet gets its managed firewall, with no key in its file asking for it.
+    expect(md).toContain("infra-shop.example.com");
+    expect(md).not.toContain("Legacy firewall rules");
     // Decision 21: the zone's WAF rule, with its hosts as the detail.
     expect(md).toContain('- **create** Cloudflare waf-rule `example.com`: block percent-encoded');
     expect(md).toContain('`→ {"hosts":["shop.example.com","www.example.com"]}`');
@@ -586,7 +588,7 @@ describe("end to end: a new droplet created and firewalled in the same pull requ
   const target = "staging-shop.example.com";
   const fwName = `infra-${target}`;
 
-  /** The PR's checkout: staging-shop opts in, tools.example.net (blr1) is the blr1 connector. The base has neither. */
+  /** The PR's checkout: the example, where tools.example.net is the blr1 connector. The base has no staging-shop. */
   async function checkouts(): Promise<{ dir: string; base: string }> {
     tmp = await mkdtemp(join(tmpdir(), "infra-e2e-"));
     const dir = join(tmp, "infra");
@@ -594,16 +596,9 @@ describe("end to end: a new droplet created and firewalled in the same pull requ
     await cp(EXAMPLE_DIR, dir, { recursive: true });
     await cp(EXAMPLE_DIR, base, { recursive: true });
     await rm(join(base, "droplets", `${target}.yaml`));
-    const append = async (file: string, line: string) => {
-      const text = await readFile(file, "utf8");
-      await writeFile(file, `${text.trimEnd()}\n${line}\n`);
-      expect(await readFile(file, "utf8")).toContain(`\n${line}\n`);
-    };
     const shop = join(dir, "droplets", `${target}.yaml`);
     expect(await readFile(shop, "utf8")).toMatch(/^profile: ubuntu-6$/m);
     expect(await readFile(shop, "utf8")).toMatch(/^env: staging$/m);
-    await append(shop, "firewall: enforce");
-    await append(join(dir, "droplets", "tools.example.net.yaml"), "tunnel: blr1");
     return { dir, base };
   }
 
@@ -638,7 +633,7 @@ describe("end to end: a new droplet created and firewalled in the same pull requ
     expect(reportPassed(check)).toBe(true);
     const ops = check.plans.flatMap((p) => p.ops);
     expect(ops.filter((o) => o.module === "droplets" && o.action === "create").map((o) => o.key)).toContain(target);
-    const pendingFw = ops.filter((o) => o.module === "firewall" && o.kind === "firewall");
+    const pendingFw = ops.filter((o) => o.module === "firewall" && o.droplet === target);
     expect(pendingFw.map((o) => [o.key, o.action, o.pending, o.droplet])).toEqual([[fwName, "create", true, target]]);
     expect(w.writes()).toEqual({ digitalocean: 0, cloudflare: 0, oneuptime: 0, github: 0 });
     expect(w.fw.firewalls).toEqual([]);
@@ -657,37 +652,39 @@ describe("end to end: a new droplet created and firewalled in the same pull requ
     const createCall = w.doApi.writes().find((c) => c.method === "POST" && c.path === "/droplets" && (c.body as { name: string }).name === target)!;
     expect((createCall.body as { tags?: string[] }).tags ?? []).toEqual([]);
 
-    expect(w.fw.writes.map((x) => `${x.method} ${x.path}`)).toEqual(["POST /v2/firewalls"]);
-    const posted = w.fw.writes[0]!.body;
+    // One POST per droplet that isn't frozen; the new droplet's is the one followed here.
+    expect(w.fw.writes.map((x) => `${x.method} ${x.path}`)).toEqual(Array(5).fill("POST /v2/firewalls"));
+    const posted = w.fw.writes.find((x) => x.body.name === fwName)!.body;
     expect(posted.name).toBe(fwName);
     expect(posted.droplet_ids).toEqual([created.id]);
     expect(posted.tags).toEqual([]);
     // The blr1 connector (tools.example.net, id 13) reaches SSH on the new droplet.
     expect(posted.inbound_rules).toContainEqual({ protocol: "tcp", ports: "22", sources: { droplet_ids: [13] } });
-    const applied = first.applied.find((a) => a.module === "firewall")!.applied;
+    const applied = first.applied.find((a) => a.module === "firewall")!.applied.filter((o) => o.droplet === target);
     expect(applied.map((o) => [o.key, o.action, o.ids?.["droplet"]])).toEqual([[fwName, "create", String(created.id)]]);
 
     // Order: droplet POST, a re-observing list GET, the assigned droplet read, the firewall POST and its confirmation.
     const at = (call: string, from = 0) => order.indexOf(call, from);
     const createdAt = at("POST /v2/droplets");
     const relistAt = at("GET /v2/droplets", createdAt);
-    const fwAt = at("POST /v2/firewalls");
+    const liveFw = w.fw.firewalls.find((f) => f.name === fwName)!;
+    const fwAt = order.lastIndexOf("POST /v2/firewalls", at(`GET /v2/firewalls/${liveFw.id}`));
     expect(createdAt).toBeGreaterThan(-1);
     expect(relistAt).toBeGreaterThan(createdAt);
     expect(fwAt).toBeGreaterThan(relistAt);
     expect(order.lastIndexOf(`GET /v2/droplets/${created.id}`, fwAt)).toBeGreaterThan(relistAt);
-    expect(at(`GET /v2/firewalls/${w.fw.firewalls[0]!.id}`, fwAt)).toBeGreaterThan(fwAt);
+    expect(at(`GET /v2/firewalls/${liveFw.id}`, fwAt)).toBeGreaterThan(fwAt);
     expect(cfWritesAtFirewall).toBe(0);
     expect(w.cf.writes().length).toBeGreaterThan(0);
 
-    // rerun: nothing to change, nothing written, still one firewall.
+    // rerun: nothing to change, nothing written, still one firewall per droplet.
     const before = w.writes();
     const second = await go("apply");
     expect(reportPassed(second)).toBe(true);
     expect(second.plans.flatMap((p) => p.diagnostics).filter((d) => d.level === "error")).toEqual([]);
     expect(second.plans.flatMap((p) => p.ops).filter(isChange)).toEqual([]);
     expect(w.writes()).toEqual(before);
-    expect(w.fw.firewalls).toHaveLength(1);
+    expect(w.fw.firewalls).toHaveLength(5);
     expect(w.other).toEqual([]);
   });
 });
