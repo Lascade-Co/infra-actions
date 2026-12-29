@@ -81,9 +81,6 @@ export const RESERVED_PREFIXES: readonly string[] = [SSH_PREFIX, VPC_PREFIX];
 export const DEFAULT_WEB_ORIGIN = "https://{ip}:443";
 /** The Worker's protected paths of a web-public site when web-config.json set none (src/export). */
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = ["/admin"];
-/** Health path when the file sets none: /healthcheck/ when web.access opens it to everyone, else /. */
-export const DEFAULT_HEALTH_PATH_DEPLOY = "/healthcheck/";
-export const DEFAULT_HEALTH_PATH = "/";
 
 // ---------- who-lists ----------
 

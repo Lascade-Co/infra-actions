@@ -217,7 +217,6 @@ describe("loader: droplet files", () => {
           { path: "/Admin", who: ["staff", "admins"] },
           { path: "/hook", who: ["ip:192.0.2.1", "token:uptime"] },
         ],
-        health_accept_app_404: false,
       });
     });
 
@@ -248,9 +247,10 @@ describe("loader: droplet files", () => {
       expect(only(res.diagnostics)).toMatchObject({ code: "invalid", path: 'web.access["/hook"][1]', line: 7, message: expect.stringContaining("IP address or CIDR") });
     });
 
-    it("rejects the removed keys exposure, protected_paths and exceptions", async () => {
-      const res = await loadWith(web(`${ACCESS}  exposure: staff\n  protected_paths: [/admin]\n  exceptions: []\n`));
+    it("rejects the removed keys exposure, protected_paths, exceptions and monitors", async () => {
+      const res = await loadWith(web(`${ACCESS}  exposure: staff\n  protected_paths: [/admin]\n  exceptions: []\nmonitors: []\n`));
       expect(res.diagnostics.filter((d) => d.level === "error").map((d) => [d.code, d.path])).toEqual([
+        ["schema", "monitors"],
         ["schema", "web.exposure"],
         ["schema", "web.protected_paths"],
         ["schema", "web.exceptions"],

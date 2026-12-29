@@ -21,15 +21,14 @@ describe("schemas", () => {
   it("droplet file keys match the TypeScript model", () => {
     const s = readSchema("droplet") as { properties: Record<string, unknown>; definitions: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(
-      ["allow", "description", "env", "firewall", "frozen", "monitoring", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
+      ["allow", "description", "env", "firewall", "frozen", "monitoring", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
     );
     expect(s.definitions.firewall).toMatchObject({ enum: ["enforce"] });
     expect(s.definitions.firewall!.properties).toBeUndefined();
+    // health_path and health_accept_app_404 are deprecated: in the schema only (test/core/deprecated-health.test.ts).
     expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "origin"].sort());
     expect(Object.keys(s.definitions.allow!.properties!).sort()).toEqual(["droplet", "ip", "tunnel"]);
     expect(Object.keys(s.definitions.swarm!.properties!).sort()).toEqual(["cluster", "encrypted_overlay", "role"]);
-    // Deprecated: accepted and ignored, so it is in the schema only (test/core/deprecated-monitors.test.ts).
-    expect(Object.keys(s.definitions.monitor!.properties!).sort()).toEqual(["accept_app_404", "hostname", "path", "type"]);
   });
 
   // schema/worker.schema.json copies these from the droplet schema (a schema file can't refer to another).

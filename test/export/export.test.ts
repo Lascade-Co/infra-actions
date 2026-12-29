@@ -152,14 +152,11 @@ describe("buildExport", () => {
           "/webhooks/payments": ["everyone"],
           "/healthcheck/": ["everyone"],
         },
-        health_path: "/healthcheck/",
       },
     });
     // staff: protected_paths dropped (the Worker ignores them), the rest kept
     expect(doc(files, "droplets/tools.example.net.yaml").web).toEqual({
       access: { "/": ["staff"], "/api": ["ip:198.51.100.0/24"] },
-      health_path: "/status",
-      health_accept_app_404: true,
     });
     // no web tag: no web, even with a web-config.json entry; ci-deploy without a site: the token only
     expect(doc(files, "droplets/legacy.example.com.yaml")).toEqual({ name: "legacy.example.com", env: "prod", ssh: ["admins", "token:ci-prod"] });

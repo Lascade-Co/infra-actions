@@ -567,8 +567,6 @@ interface RawDroplet {
     origin?: string;
     hostnames?: string[];
     access: Record<string, string[]>;
-    health_path?: string;
-    health_accept_app_404?: boolean;
   };
   monitoring?: MonitoringInput;
   allow?: {
@@ -634,8 +632,6 @@ function toWeb(raw: NonNullable<RawDroplet["web"]>, name: string, ctx: FileCtx):
     ...(raw.origin !== undefined ? { origin: raw.origin } : {}),
     hostnames: [...hostnames],
     access,
-    ...(raw.health_path !== undefined ? { health_path: raw.health_path } : {}),
-    health_accept_app_404: raw.health_accept_app_404 ?? false,
   };
 }
 
@@ -677,7 +673,8 @@ function toAllow(raw: RawDroplet["allow"], name: string, ctx: FileCtx): AllowSpe
   return { droplet, tunnel, ip };
 }
 
-// `monitors:` and `firewall:` are deprecated: the schema still accepts them, and nothing here reads them.
+// `firewall:`, `web.health_path` and `web.health_accept_app_404` are deprecated: the schema still accepts them, and nothing
+// here reads them.
 function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
   const web = raw.web ? toWeb(raw.web, raw.name, ctx) : undefined;
   raw.ssh.forEach((w, i) => value(ctx, ["ssh", i], () => parseWhoEntry(w)));

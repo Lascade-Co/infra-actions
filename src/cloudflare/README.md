@@ -63,8 +63,8 @@ Op keys and kinds: see `ResourceKind` in `src/core/plan.ts`. Always set `droplet
 | `hostnames` | `web.hostnames` | `web.extraHostnames`; `web.hostnames` = name + extras |
 | `protected_paths` (default `/admin`, public only) | `web.access` `"<path>": [staff]` | `web.access` |
 | `exceptions[{path, allow: "everyone" \| {ips}}]` | `web.access` `"<path>": [everyone]` or `[ip:<cidr>..., token:<name>...]` | `web.access` (who-lists parsed; CIDRs normalised) |
-| `health_path` | `web.health_path` | `web.healthPath` (default `/healthcheck/` when web.access opens it to everyone, else `/`) |
-| `health_accept_app_404` | `web.health_accept_app_404` | `web.healthAcceptApp404` |
+| `health_path` | none (deprecated `web.health_path`) | none |
+| `health_accept_app_404` | none (deprecated `web.health_accept_app_404`) | none |
 | `SSH_ADMIN_EMAILS` (every droplet, ubuntu and root) | `ssh` per droplet: a who-list, groups from `account.yaml` `groups`, emails in `email_domain`, `staff` (ubuntu only; decision 18) | `sshEmails` (groups expanded, lowercase, sorted), `sshStaff` |
 | `STAFF_POLICY_ID`, `TEAM_DOMAIN`, `CF_ACCOUNT_ID` | `account.cloudflare.staff_policy_id`, `team_domain`, `account_id` | same |
 | `MAX_DELETES`, `MAX_DELETE_FRACTION` | `account.cloudflare.guards` (`max_deletes`, `max_delete_fraction`; new: `max_tunnel_deletes`, `allow_emptying_tunnels`) | same |

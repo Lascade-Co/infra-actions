@@ -164,9 +164,6 @@ export interface WebSpec {
   hostnames: string[];
   /** web.access in file order; "/" is always one of them (the loader requires it). */
   access: AccessRule[];
-  /** Default "/healthcheck/" when web.access opens /healthcheck/ to everyone, else "/". */
-  health_path?: string;
-  health_accept_app_404: boolean;
 }
 
 export interface AllowDroplet {

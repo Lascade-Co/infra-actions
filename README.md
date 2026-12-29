@@ -164,8 +164,6 @@ web:                            # the site, through the tunnel (replaces web-sta
     /webhooks/payments: [everyone]
     /api/partner: [ip:198.51.100.0/24, token:uptime]
     /healthcheck/: [everyone]   # CI's post-deploy check, on shop.example.com only
-  health_path: /healthcheck/    # default /healthcheck/ when web.access opens it to everyone, else /
-  health_accept_app_404: false
 
 allow:                          # who may reach this droplet: its firewall lets in nothing else
   droplet:                      # other managed droplets
@@ -188,7 +186,7 @@ swarm:                          # Docker Swarm membership; the tool derives the 
   encrypted_overlay: false      # members must agree
 ```
 
-Only `name`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `monitors:` and `firewall:` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
+Only `name`, `env` and `ssh` are required. A minimal adopted droplet is `name: build.example.com`, `env: prod` and `ssh: [admins]`. For a droplet the tool creates, `env` also picks the region. `env` can't change on a monitored droplet in place: remove its `monitoring:` first, let the removal finish, and add it back in a later change. The tool writes no DigitalOcean tags (decision 20): existing tags stay as they are. A droplet that opts in to [monitoring](#monitoring) as a service of its own also needs `owners:`. `firewall:`, `web.health_path` and `web.health_accept_app_404` are deprecated: files that still have them load, and they are ignored. Every droplet with a file has its [firewall enforced](src/firewall/README.md).
 
 A new droplet name or site hostname must not already be in use in Cloudflare by something the tool didn't create: an Access app, or a DNS record other than one pointing at the droplet itself (an A/AAAA record to its public IP, or a CNAME to its own name or site hostnames). Otherwise the check fails with `hostname-taken`, but only for names the pull request introduces. A droplet about to be created has no IP yet, so any such record counts, with or without a site. The name of an existing droplet without a site isn't checked at all: the tool writes nothing there, so adopting it never fails. Wildcard records never count. Names already on `main` only warn, so a change made in the dashboard can't block applies. The block lasts only for the push that introduces the name: a later push no longer counts it as new, so the name then gets today's warning and is skipped. The check also can't fire without a base: an apply with no `before`, a base that doesn't load, or an apply run superseded by a newer push (that run applies nothing, and the newer push's base already has the name). In those cases nothing is blocked.
 

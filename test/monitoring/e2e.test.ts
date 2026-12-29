@@ -80,7 +80,7 @@ async function deployment(mode: MonitoringMode) {
     brand_unreachable: { enabled: true, severity: "major" },
     flapping: { enabled: true, failures: 3, window_minutes: 30, severity: "critical" },
   } });
-  web.web = { hostnames: [red, blue], origin: "https://origin.example.test", health_accept_app_404: false,
+  web.web = { hostnames: [red, blue], origin: "https://origin.example.test",
     access: [{ path: "/", who: ["everyone"] }] };
   const linked = droplet(node, "worker", { mode, service: root, workloads: ["shop/jobs"], incident: { recovery_minutes: 30 },
     diagnostics: { docker_events: true }, checks: { container_restart: { enabled: true, severity: "minor" } } });

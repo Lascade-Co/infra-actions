@@ -64,10 +64,10 @@ describe("owners (decision 26)", () => {
     }
   });
 
-  it("a site that is not opted in needs neither owners nor a health path open without a login", async () => {
+  it("a site that is not opted in needs neither owners", async () => {
     for (const gated of [true, false]) {
       const c = await config(
-        { [f("x.example.com")]: site("x.example.com", "web:", "  hostnames: [x.example.net]", "  health_path: /admin/health", "  access:", "    /: [everyone]", "    /admin: [staff]") },
+        { [f("x.example.com")]: site("x.example.com", "web:", "  hostnames: [x.example.net]", "  access:", "    /: [everyone]", "    /admin: [staff]") },
         { gated },
       );
       expect(checkConfig(c), `gated ${gated}`).toEqual([]);
