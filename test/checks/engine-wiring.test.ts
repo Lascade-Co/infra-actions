@@ -85,7 +85,7 @@ describe("engine wiring of hostname-taken", () => {
     cleanup = t.cleanup;
     const head = join(t.dir, "infra");
     await cp(EXAMPLE_DIR, head, { recursive: true });
-    await writeFile(join(head, "droplets", "new.example.com.yaml"), "name: new.example.com\nenv: internal\nssh: [admins]\nowners: [admins]\n");
+    await writeFile(join(head, "droplets", "new.example.com.yaml"), "name: new.example.com\nrepo: https://github.com/example-org/app\nenv: internal\nssh: [admins]\nowners: [admins]\n");
     const f = fakeModules({ droplets: [...EXISTING, observedDroplet("new.example.com", { id: 5 })] });
     const seen: Array<ReadonlySet<string> | undefined> = [];
     const report = await runEngine({

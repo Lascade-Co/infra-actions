@@ -32,9 +32,9 @@ describe("checkConfig", () => {
 
   it("reports a name outside the account zones and flattened-name collisions", async () => {
     const c = await config({
-      "droplets/build.example.org.yaml": "name: build.example.org\nenv: prod\nssh: [admins]\n",
-      "droplets/a.b.example.com.yaml": "name: a.b.example.com\nenv: prod\nssh: [admins]\n",
-      "droplets/a-b.example.com.yaml": "name: a-b.example.com\nenv: prod\nssh: [admins]\n",
+      "droplets/build.example.org.yaml": "name: build.example.org\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n",
+      "droplets/a.b.example.com.yaml": "name: a.b.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n",
+      "droplets/a-b.example.com.yaml": "name: a-b.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n",
     });
     const ds = checkConfig(c);
     expect(pick(ds)).toEqual([
@@ -46,8 +46,8 @@ describe("checkConfig", () => {
   });
 
   it("allows a multi-level droplet name without a site, but not as a site hostname", async () => {
-    expect(checkConfig(await config({ "droplets/staging.app.example.com.yaml": "name: staging.app.example.com\nenv: prod\nssh: [admins]\n" }))).toEqual([]);
-    const ds = checkConfig(await config({ "droplets/staging.app.example.com.yaml": "name: staging.app.example.com\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [staff]\n" }));
+    expect(checkConfig(await config({ "droplets/staging.app.example.com.yaml": "name: staging.app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n" }))).toEqual([]);
+    const ds = checkConfig(await config({ "droplets/staging.app.example.com.yaml": "name: staging.app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [staff]\n" }));
     expect(pick(ds)).toEqual([{ level: "error", code: "not-one-level", file: f("staging.app.example.com"), path: "name", droplet: "staging.app.example.com" }]);
     expect(ds[0]!.message).toContain("Use staging-app.example.com");
   });
@@ -57,6 +57,7 @@ describe("checkConfig", () => {
       await config({
         "droplets/app.example.com.yaml": [
           "name: app.example.com",
+          "repo: https://github.com/example-org/app",
           "env: prod",
           "ssh: [admins]",
           "web:",
@@ -83,6 +84,7 @@ describe("checkConfig", () => {
       await config({
         "droplets/app.example.com.yaml": [
           "name: app.example.com",
+          "repo: https://github.com/example-org/app",
           "env: prod",
           "ssh: [admins]",
           "web:",
@@ -116,6 +118,7 @@ describe("checkConfig", () => {
       await config({
         "droplets/app.example.com.yaml": [
           "name: app.example.com",
+          "repo: https://github.com/example-org/app",
           "env: prod",
           "ssh: [admins]",
           "profile: ubuntu-99",
@@ -149,7 +152,7 @@ describe("checkConfig", () => {
 
   it("accepts /udp only without service tokens (people use WARP), and says why", async () => {
     const tunnel = (who: string, route = false) =>
-      ["name: app.example.com", "env: prod", "ssh: [admins]", "allow:", "  tunnel:", ...(route ? ["    - route: app-m.example.com", "      port: 9100/udp"] : ["    - port: 9100/udp"]), `      who: ${who}`].join("\n");
+      ["name: app.example.com", "repo: https://github.com/example-org/app", "env: prod", "ssh: [admins]", "allow:", "  tunnel:", ...(route ? ["    - route: app-m.example.com", "      port: 9100/udp"] : ["    - port: 9100/udp"]), `      who: ${who}`].join("\n");
     for (const who of ["[staff]", "[admins, ops@example.com]"]) expect(checkConfig(await config({ "droplets/app.example.com.yaml": tunnel(who) }))).toEqual([]);
     for (const who of ["[service-token:etl]", "[staff, service-token:etl]"]) {
       const ds = checkConfig(await config({ "droplets/app.example.com.yaml": tunnel(who, true) }));
@@ -160,7 +163,7 @@ describe("checkConfig", () => {
   });
 
   it("needs a manager in every swarm cluster", async () => {
-    const ds = checkConfig(await config({ "droplets/worker.example.com.yaml": "name: worker.example.com\nssh: [admins]\nenv: prod\nswarm:\n  cluster: jobs\n" }));
+    const ds = checkConfig(await config({ "droplets/worker.example.com.yaml": "name: worker.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nenv: prod\nswarm:\n  cluster: jobs\n" }));
     expect(pick(ds).map((d) => [d.code, d.file, d.path])).toEqual([
       ["swarm-no-manager", f("worker-2.example.com"), "swarm.role"],
       ["swarm-no-manager", f("worker.example.com"), "swarm.role"],
@@ -171,8 +174,8 @@ describe("checkConfig", () => {
   it("needs swarm members to agree on encrypted_overlay (reported on the minority)", async () => {
     const ds = checkConfig(
       await config({
-        "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nssh: [admins]\nprofile: ubuntu-4\nenv: prod\nswarm:\n  cluster: jobs\n  encrypted_overlay: true\n",
-        "droplets/worker-3.example.com.yaml": "name: worker-3.example.com\nssh: [admins]\nenv: prod\nswarm:\n  cluster: jobs\n",
+        "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nprofile: ubuntu-4\nenv: prod\nswarm:\n  cluster: jobs\n  encrypted_overlay: true\n",
+        "droplets/worker-3.example.com.yaml": "name: worker-3.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nenv: prod\nswarm:\n  cluster: jobs\n",
       }),
     );
     expect(pick(ds).map((d) => [d.code, d.file, d.path])).toEqual([["swarm-overlay-mismatch", f("worker-2.example.com"), "swarm.encrypted_overlay"]]);
@@ -187,7 +190,7 @@ describe("checkDesired", () => {
 
   it("warns that a cross-region caller's PUBLIC IP will be allowed", async () => {
     const c = await config({
-      "droplets/db.example.com.yaml": "name: db.example.com\nssh: [admins]\nenv: prod\nallow:\n  droplet:\n    - from: tools.example.net\n      ports: [5432/tcp]\n",
+      "droplets/db.example.com.yaml": "name: db.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nenv: prod\nallow:\n  droplet:\n    - from: tools.example.net\n      ports: [5432/tcp]\n",
     });
     const ds = checkDesired(buildDesired(c, EXISTING));
     expect(pick(ds)).toEqual([{ level: "warning", code: "cross-region-caller", file: f("db.example.com"), path: "allow.droplet[0].from", droplet: "db.example.com" }]);
@@ -197,7 +200,7 @@ describe("checkDesired", () => {
 
   it("says a new cross-region caller's public IP is known after create", async () => {
     const c = await config({
-      "droplets/db.example.com.yaml": "name: db.example.com\nssh: [admins]\nenv: prod\nallow:\n  droplet:\n    - from: staging-shop.example.com\n      ports: [5432/tcp]\n",
+      "droplets/db.example.com.yaml": "name: db.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nenv: prod\nallow:\n  droplet:\n    - from: staging-shop.example.com\n      ports: [5432/tcp]\n",
     });
     const ds = checkDesired(buildDesired(c, EXISTING));
     expect(ds[0]!.message).toContain("PUBLIC IP (known after create)");
@@ -217,7 +220,7 @@ describe("checkDesired", () => {
   });
 
   it("requires swarm members to share one region", async () => {
-    const c = await config({ "droplets/worker-3.example.com.yaml": "name: worker-3.example.com\nenv: prod\nssh: [admins]\nswarm:\n  cluster: jobs\n" });
+    const c = await config({ "droplets/worker-3.example.com.yaml": "name: worker-3.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nswarm:\n  cluster: jobs\n" });
     const obs = [...EXISTING, observedDroplet("worker-3.example.com", { id: 6, region: "blr1" })];
     const ds = checkDesired(buildDesired(c, obs));
     expect(pick(ds)).toEqual([{ level: "error", code: "swarm-region", file: f("worker-3.example.com"), path: "swarm.cluster", droplet: "worker-3.example.com" }]);
@@ -226,7 +229,7 @@ describe("checkDesired", () => {
 
   it("ignores missing droplets and unknown callers (other checks report them)", async () => {
     const c = await config({
-      "droplets/db.example.com.yaml": "name: db.example.com\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: shop.example.com\n      ports: [5432/tcp]\n",
+      "droplets/db.example.com.yaml": "name: db.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nallow:\n  droplet:\n    - from: shop.example.com\n      ports: [5432/tcp]\n",
     });
     // db is missing in DigitalOcean (desired reports droplet-not-found); nothing to add here.
     expect(checkDesired(buildDesired(c, EXISTING.filter((d) => d.name !== "db.example.com")))).toEqual([]);
@@ -268,7 +271,7 @@ describe("checkChange", () => {
   });
 
   it("fails removing a droplet that another file's web.access still names as a droplet caller (decision 39)", async () => {
-    const app = ["name: app.example.com", "env: prod", "ssh: [admins]", "web:", "  access:", '    "/": [staff]', "    /api: [token:uptime, droplet:tools.example.net]", ""].join("\n");
+    const app = ["name: app.example.com", "repo: https://github.com/example-org/app", "env: prod", "ssh: [admins]", "web:", "  access:", '    "/": [staff]', "    /api: [token:uptime, droplet:tools.example.net]", ""].join("\n");
     const base = await config({ "droplets/app.example.com.yaml": app });
     const head = await config({ "droplets/app.example.com.yaml": app, "droplets/tools.example.net.yaml": null });
     const ds = checkChange(base, head, buildDesired(head, EXISTING.filter((d) => d.name !== "tools.example.net")));
@@ -288,7 +291,7 @@ describe("checkChange", () => {
 
   it("treats a renamed file as a removal: the old droplet must be renamed or deleted first", async () => {
     const base = await config();
-    const head = await config({ "droplets/tools.example.net.yaml": null, "droplets/tools2.example.net.yaml": "name: tools2.example.net\nenv: prod\nssh: [admins]\n" });
+    const head = await config({ "droplets/tools.example.net.yaml": null, "droplets/tools2.example.net.yaml": "name: tools2.example.net\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n" });
     expect(codes(checkChange(base, head, buildDesired(head, EXISTING)))).toEqual(["removed-droplet-exists"]);
   });
 
@@ -296,7 +299,7 @@ describe("checkChange", () => {
     const base = await config();
     const head = await config({
       "droplets/shop.example.com.yaml": (await exampleWith({}))["droplets/shop.example.com.yaml"]!.replace("env: prod", "profile: ubuntu-6\nenv: prod"),
-      "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nssh: [admins]\nprofile: ubuntu-6\nenv: prod\nswarm:\n  cluster: jobs\n",
+      "droplets/worker-2.example.com.yaml": "name: worker-2.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nprofile: ubuntu-6\nenv: prod\nswarm:\n  cluster: jobs\n",
     });
     const ds = checkChange(base, head, buildDesired(head, EXISTING));
     expect(pick(ds)).toEqual([{ level: "info", code: "profile-changed", file: f("shop.example.com"), path: "profile", droplet: "shop.example.com" }]);
@@ -313,7 +316,7 @@ describe("SSH access (decision 18)", () => {
     expect(i).toBeGreaterThan(0);
     return `${text.slice(0, i)}\ngroups:\n${groups}`;
   };
-  const shop = (ssh: string) => `name: app.example.com\nenv: prod\nssh: ${ssh}\n`;
+  const shop = (ssh: string) => `name: app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: ${ssh}\n`;
 
   it("passes groups and emails in the account's domain, staff and known tokens", async () => {
     expect(checkConfig(await config({ "droplets/app.example.com.yaml": shop("[admins, shop-team, someone@example.com]") }))).toEqual([]);
@@ -337,7 +340,7 @@ describe("SSH access (decision 18)", () => {
 
   describe("ip_groups (named address ranges, web.access only)", () => {
     const acct = async (groups: string) => `${(await exampleWith({}))[ACCOUNT]!.trimEnd()}\nip_groups:\n${groups}`;
-    const site = (who: string) => `name: app.example.com\nenv: prod\nssh: [admins]\nweb: {access: {/: [staff], /hook: ${who}}}\n`;
+    const site = (who: string) => `name: app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb: {access: {/: [staff], /hook: ${who}}}\n`;
     const office = "  office: [192.0.2.0/24, 2001:db8::1]\n";
 
     it("passes a known name in web.access", async () => {
@@ -351,7 +354,7 @@ describe("SSH access (decision 18)", () => {
     });
 
     it("rejects one in ssh and owners, as it does an address", async () => {
-      const ds = checkConfig(await config({ [ACCOUNT]: await acct(office), "droplets/app.example.com.yaml": "name: app.example.com\nenv: prod\nssh: [admins, ip:office]\nowners: [admins, ip:office]\n" }));
+      const ds = checkConfig(await config({ [ACCOUNT]: await acct(office), "droplets/app.example.com.yaml": "name: app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins, ip:office]\nowners: [admins, ip:office]\n" }));
       expect(ds.map((d) => d.code).sort()).toEqual(["owners-not-person", "ssh-web-only"]);
     });
   });
@@ -364,7 +367,7 @@ describe("SSH access (decision 18)", () => {
   });
 
   it("rejects droplet: in owners (owners are people)", async () => {
-    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": "name: app.example.com\nenv: prod\nssh: [admins]\nowners: [admins, droplet:shop.example.com]\n" }));
+    const ds = checkConfig(await config({ "droplets/app.example.com.yaml": "name: app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nowners: [admins, droplet:shop.example.com]\n" }));
     expect(pick(ds)).toEqual([{ level: "error", code: "owners-not-person", file: f("app.example.com"), path: "owners[1]", droplet: "app.example.com" }]);
     expect(ds[0]!.message).toContain("droplet:shop.example.com can't own a droplet");
     expect(ds[0]!.message).toContain("token:, ip: or droplet:");
@@ -395,7 +398,7 @@ describe("SSH access (decision 18)", () => {
   describe("external_people (outside addresses, web.access only)", () => {
     const groups = "  admins: [admin@example.com]\n  shop-team: [dev@example.com]\n";
     const site = (who: string, ssh = "[admins]") =>
-      `name: app.example.com\nenv: prod\nssh: ${ssh}\nweb:\n  origin: http://{ip}:80\n  access:\n    /:\n      - everyone\n    /admin: ${who}\n`;
+      `name: app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: ${ssh}\nweb:\n  origin: http://{ip}:80\n  access:\n    /:\n      - everyone\n    /admin: ${who}\n`;
     const acct = async (external: string) => `${await withGroups(groups)}external_people: ${external}\n`;
 
     it("allows a listed outside address in web.access", async () => {
@@ -439,7 +442,7 @@ describe("SSH access (decision 18)", () => {
   });
 
   it("rejects a missing or empty ssh list with the file and field (schema: blocks check and apply)", async () => {
-    const missing = loadInfraFiles(await exampleWith({ "droplets/app.example.com.yaml": "name: app.example.com\nenv: prod\n" }));
+    const missing = loadInfraFiles(await exampleWith({ "droplets/app.example.com.yaml": "name: app.example.com\nrepo: https://github.com/example-org/app\nenv: prod\n" }));
     expect(missing.config).toBeUndefined();
     expect(missing.diagnostics).toEqual([
       expect.objectContaining({ level: "error", code: "schema", file: f("app.example.com"), droplet: "app.example.com", message: expect.stringMatching(/^missing required key "ssh"/) }),
@@ -451,7 +454,7 @@ describe("SSH access (decision 18)", () => {
         code: "schema",
         file: f("app.example.com"),
         path: "ssh",
-        line: 3,
+        line: 4,
         message: "ssh must list at least one entry: every droplet needs someone who can SSH in as ubuntu",
       }),
     ]);
@@ -485,7 +488,7 @@ describe("SSH access (decision 18)", () => {
 });
 
 describe("web access (decision 19)", () => {
-  const app = (ssh: string, web: string[]) => ["name: app.example.com", "env: prod", `ssh: ${ssh}`, ...web].join("\n") + "\n";
+  const app = (ssh: string, web: string[]) => ["name: app.example.com", "repo: https://github.com/example-org/app", "env: prod", `ssh: ${ssh}`, ...web].join("\n") + "\n";
   const site = (...access: string[]) => app("[admins]", ["web:", "  access:", ...access.map((a) => `    ${a}`)]);
 
   it("checks every who-list in web.access: groups, tokens and email domains", async () => {
@@ -572,7 +575,7 @@ describe("web access (decision 19)", () => {
 
 describe("allow.tunnel who-lists (decision 38)", () => {
   const ACCOUNT = "account.yaml";
-  const tunnel = (entry: string[]) => ["name: app.example.com", "env: prod", "ssh: [admins]", "allow:", "  tunnel:", ...entry].join("\n");
+  const tunnel = (entry: string[]) => ["name: app.example.com", "repo: https://github.com/example-org/app", "env: prod", "ssh: [admins]", "allow:", "  tunnel:", ...entry].join("\n");
   const people = (who: string) => tunnel(["    - port: 8443/tcp", `      who: ${who}`]);
   const loadErrors = async (text: string) =>
     loadInfraFiles(await exampleWith({ "droplets/app.example.com.yaml": text })).diagnostics.filter((d) => d.level === "error");

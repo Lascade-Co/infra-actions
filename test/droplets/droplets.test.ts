@@ -193,7 +193,7 @@ describe("droplets: plan", () => {
     ["internal", "blr1"],
   ])("creates a %s droplet untagged, in the request and the plan", async (env, region) => {
     const desired = await desiredFor(existing(), {
-      "droplets/new.example.com.yaml": `name: new.example.com\nprofile: ubuntu-4\nenv: ${env}\nssh: [admins]\n`,
+      "droplets/new.example.com.yaml": `name: new.example.com\nrepo: https://github.com/example-org/app\nprofile: ubuntu-4\nenv: ${env}\nssh: [admins]\n`,
     });
     const d = desired.droplets.find((x) => x.name === "new.example.com")!;
     expect(createRequest(d).tags).toEqual([]);

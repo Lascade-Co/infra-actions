@@ -8,7 +8,7 @@ import { buildDesired } from "../../src/core/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
 import { exampleWith, observedDroplet } from "../helpers.js";
 
-const BASE = "name: x.example.com\nenv: prod\nssh: [admins]\nowners: [admins]\nweb:\n  access:\n    /: [everyone]\n    /admin: [staff]\n";
+const BASE = "name: x.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nowners: [admins]\nweb:\n  access:\n    /: [everyone]\n    /admin: [staff]\n";
 
 async function load(extra: string) {
   const { config, diagnostics } = loadInfraFiles(await exampleWith({ "droplets/x.example.com.yaml": BASE + extra }));

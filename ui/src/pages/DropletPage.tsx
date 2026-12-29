@@ -64,6 +64,7 @@ export function DropletPage({ name, range, onRange, onAdopt }: { name: string; r
         <div class="page-tools">
           {file ? <a class="btn" href={edit}>Edit file</a> : <button type="button" class="btn" onClick={() => onAdopt(name)}>Create its file</button>}
           <a class="btn" href={toHash({ view: "map", focus: name })}>Show on map</a>
+          {file ? <OutLink button href={file.repo}>Code on GitHub</OutLink> : null}
           {service && dashboard() ? <OutLink button href={oneuptime("logs", service.name)!}>OneUptime</OutLink> : null}
           {node.snap ? <OutLink button href={`https://cloud.digitalocean.com/droplets/${node.snap.id}/graphs`}>DigitalOcean</OutLink> : null}
         </div>

@@ -1,4 +1,5 @@
 name: site-web
+repo: https://github.com/example-org/site-web
 owners: [admins]
 hostnames: [www.example.com]
 access:

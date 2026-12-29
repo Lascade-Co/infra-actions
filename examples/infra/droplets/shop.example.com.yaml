@@ -4,6 +4,7 @@
 # /healthcheck/ afterwards.
 name: shop.example.com
 description: Storefront (example)
+repo: https://github.com/example-org/shop
 env: prod
 ssh: [admins, shop-team, token:ci-prod]   # groups from account.yaml groups, CI's service token
 owners: [shop-team]                       # paged once the droplet opts in to monitoring: (groups and emails only)

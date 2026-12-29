@@ -24,7 +24,7 @@ const files = (host: boolean) => ({
   ...Object.fromEntries(["a", "b", "c"].map((key) => {
     const name = `${key}.example.com`;
     return [`droplets/${name}.yaml`, stringify({
-      name, owners: ["shop-team"], ssh: ["admins"], env: "prod", web: { access: { "/": ["everyone"] } },
+      name, repo: "https://github.com/example-org/app", owners: ["shop-team"], ssh: ["admins"], env: "prod", web: { access: { "/": ["everyone"] } },
       monitoring: key === "c" ? { profile: "web", diagnostics: { host_metrics: false } } : "web",
     })];
   })),
@@ -106,7 +106,7 @@ describe("monitoring preview", () => {
     const input = files(false);
     input["account.yaml"] = input["account.yaml"].replace("infra-monitoring:", "independent:");
     const loaded = loader.loadInfraFiles({ ...input, "droplets/a.example.com.yaml": stringify({
-      name: "a.example.com", env: "prod", ssh: ["admins", "token:independent"], owners: ["shop-team"], web: { access: { "/": ["everyone"] } }, monitoring: "web",
+      name: "a.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins", "token:independent"], owners: ["shop-team"], web: { access: { "/": ["everyone"] } }, monitoring: "web",
     }) });
     expect(loaded.diagnostics).toEqual([]);
     const explicit = loaded.config!;
@@ -210,7 +210,7 @@ describe("monitoring preview", () => {
 
   it("keeps an unresolved previous opt-in visible after its block or file disappears", () => {
     const old = files(false);
-    const { config: base, diagnostics } = loader.loadInfraFiles({ ...old, "droplets/a.example.com.yaml": "name: a.example.com\nenv: prod\nssh: [admins]\nmonitoring: missing\n" });
+    const { config: base, diagnostics } = loader.loadInfraFiles({ ...old, "droplets/a.example.com.yaml": "name: a.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nmonitoring: missing\n" });
     expect(diagnostics).toEqual([]);
     const head = config();
     delete first(head).monitoring;
@@ -307,7 +307,7 @@ describe("monitoring preview", () => {
     const service = "mail-engine.worker.internal", owners = peopleSetId(["admin@example.com", "ops@example.com"]);
     function withWorker(over: Partial<WorkerFile> = {}): InfraConfig {
       const c = config();
-      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", owners: ["admins"], hostnames: [], access: [], frozen: false,
+      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false,
         monitoring: { profile: "web", checks: { http_unavailable: { enabled: false } } }, ...over } }];
       return c;
     }

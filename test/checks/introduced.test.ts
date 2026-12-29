@@ -16,7 +16,7 @@ const f = (name: string) => `droplets/${name}.yaml`;
 const shopFile = () => readFile(new URL("../../examples/infra/droplets/shop.example.com.yaml", import.meta.url), "utf8");
 
 const newSite = (name: string, hostnames: string[]) =>
-  `name: ${name}\nenv: prod\nssh: [admins]\nowners: [admins]\nweb:\n  origin: http://{ip}:80\n  hostnames: [${hostnames.join(", ")}]\n  access:\n    /: [everyone]\n`;
+  `name: ${name}\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nowners: [admins]\nweb:\n  origin: http://{ip}:80\n  hostnames: [${hostnames.join(", ")}]\n  access:\n    /: [everyone]\n`;
 
 describe("introducedHostnames", () => {
   it("returns a new droplet's name and its web.hostnames", async () => {

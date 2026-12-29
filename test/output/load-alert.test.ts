@@ -133,7 +133,7 @@ describe("cli --notify", () => {
     try {
       await cp(EXAMPLE_DIR, t.dir, { recursive: true });
       await mkdir(join(t.dir, "droplets", "sub"));
-      await writeFile(join(t.dir, "droplets", "sub", "x.example.com.yaml"), "name: x.example.com\nssh: [admins]\n");
+      await writeFile(join(t.dir, "droplets", "sub", "x.example.com.yaml"), "name: x.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\n");
       const { sent, fetch } = recorder();
       const stdout: string[] = [];
       const stderr: string[] = [];

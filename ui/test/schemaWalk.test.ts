@@ -58,7 +58,7 @@ describe("fieldAt", () => {
   });
 
   it("keeps shorthand on selection and only expands it for a requested override, without copying defaults", () => {
-    const doc = EditDoc.parse("name: shop.example.com\nprofile: base\nmonitoring: web  # selected\n", "droplet");
+    const doc = EditDoc.parse("name: shop.example.com\nrepo: https://github.com/example-org/app\nprofile: base\nmonitoring: web  # selected\n", "droplet");
     doc.set(["monitoring"], "django");
     expect(doc.toString()).toContain("monitoring: django");
     doc.addKey(["monitoring"], "diagnostics", seed("droplet", ["monitoring", "diagnostics"]));
@@ -164,7 +164,7 @@ describe("fieldAt", () => {
 describe("optionalKeys", () => {
   it("optionalKeys lists absent properties in order, without the deprecated ones", () => {
     const keys = optionalKeys("droplet", [], ["name", "ssh", "web"]);
-    expect(keys.map((k) => k.key)).toEqual(["description", "profile", "env", "frozen", "owners", "allow", "swarm", "tunnel", "monitoring"]);
+    expect(keys.map((k) => k.key)).toEqual(["description", "repo", "profile", "env", "frozen", "owners", "allow", "swarm", "tunnel", "monitoring"]);
     expect(fieldAt("droplet", ["firewall"])).toMatchObject({ kind: "enum", required: false, schema: { enum: ["enforce"] } });
     expect(fieldAt("droplet", ["firewall", "droplet_id"])).toBeUndefined();
     expect(keys.find((k) => k.key === "env")?.description).toMatch(/^Environment/);

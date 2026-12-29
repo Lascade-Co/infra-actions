@@ -46,7 +46,7 @@ const routing: RoutingIds = {
 };
 
 function infra(): InfraConfig {
-  const base = { env: "prod" as const, frozen: false, ssh: ["owners"], owners: ["owners"], allow: { ip: [], droplet: [], tunnel: [] } };
+  const base = { repo: "https://github.com/example-org/app", env: "prod" as const, frozen: false, ssh: ["owners"], owners: ["owners"], allow: { ip: [], droplet: [], tunnel: [] } };
   const web = (hostnames: string[]) => ({ origin, hostnames, access: [{ path: "/", who: ["everyone"] }] });
   return {
     account: {
@@ -178,7 +178,7 @@ describe("workerConfig", () => {
     const input = infra();
     input.account.cloudflare.account_id = accountId;
     input.monitoringProfiles.jobs = structuredClone(jobs);
-    input.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", owners: ["owners"], frozen: false,
+    input.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["owners"], frozen: false,
       hostnames: ["www.example.org", "mail.eu.example.com"], access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], monitoring: "jobs", ...over } }];
     return input;
   }

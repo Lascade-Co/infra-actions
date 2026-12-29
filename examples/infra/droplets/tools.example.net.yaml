@@ -1,5 +1,6 @@
 # An internal tool on the second zone: staff site, an API path for a service token with one open path under it, and a page for one team.
 name: tools.example.net
+repo: https://github.com/example-org/tools
 env: internal
 tunnel: blr1   # also this region's tunnel connector: every droplet's firewall needs one in its region
 ssh:

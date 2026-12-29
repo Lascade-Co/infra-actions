@@ -159,14 +159,27 @@ function around(e: Told): { start: string; end: string } {
 }
 
 /** Links that open OneUptime's Logs and Traces pages on this service and time. `dashboard` is the project's address there.
- * A Worker has no server that logs. */
-function links(e: Told, dashboard: string): string[] {
-  if (workerOf(e.service)) return [];
+ * A Worker logs to Cloudflare instead, in `account`. That link has no time or filter: Cloudflare documents neither. */
+function links(e: Told, dashboard: string, account: string | undefined): string[] {
+  const worker = workerOf(e.service);
+  if (worker) return account ? [`[Worker logs](https://dash.cloudflare.com/${account}/workers/services/view/${worker}/production/observability)`] : [];
   const { start, end } = around(e);
   const url = (page: string, filter: Record<string, string>) =>
     `${dashboard}/${page}?${new URLSearchParams({ ...filter, range: "Custom", start, end })}`;
   return [`[Logs](${url("logs", { filters: JSON.stringify([[`attributes.${SERVICE_ATTRIBUTE}`, [e.service]]]) })})`,
     `[Traces](${url("traces", { search: `@${SERVICE_ATTRIBUTE}:${e.service}` })})`];
+}
+
+const FAILED_REQUESTS: ReadonlySet<string> = new Set(["http_5xx", "http_unavailable", "brand_unreachable"]);
+/** Below the link to a Worker's logs: what to look for there. Only what holds for every Worker, or says for which it does. */
+function logHints(e: Told, account: string | undefined): string[] {
+  if (!workerOf(e.service) || !account) return [];
+  const active = (e.signals ?? []).filter((s) => s.active);
+  return [
+    "Choose the time in the Worker logs: the link can't set it. Cloudflare keeps logs for up to 7 days, and only if logs are on for this Worker.",
+    ...(active.some((s) => s.check === "worker_crash") ? ["For a crash, look for the error. The path is with it if the Worker also logs each request."] : []),
+    ...(active.some((s) => FAILED_REQUESTS.has(s.check)) ? ["For failed requests, look for `server_failed`: sites on our web base write it with path and status."] : []),
+  ];
 }
 
 /** OneUptime shows this query's logs on the page of the incident or alert that carries it, with tabs for the traces and
@@ -178,10 +191,10 @@ export function telemetryQuery(e: Told) {
     attributes: { [SERVICE_ATTRIBUTE]: e.service }, time: { _type: "InBetween", startValue: start, endValue: end } } };
 }
 
-export function incidentDescription(e: Of<"open">, marker: string, generation: string, dashboard: string): string {
-  const linked = links(e, dashboard);
+export function incidentDescription(e: Of<"open">, marker: string, generation: string, dashboard: string, account?: string): string {
+  const linked = links(e, dashboard, account);
   return [
-    ...(linked.length ? [linked.join(" | "), ""] : []),
+    ...(linked.length ? [linked.join(" | "), ...logHints(e, account), ""] : []),
     `Grouped incident for ${code(displayName(e.service))}, opened by the infra monitoring coordinator at ${iso(e.at)} with severity **${e.severity}** (incident generation ${e.generation}).`,
     "",
     "Evidence:",
@@ -214,10 +227,11 @@ export function noteText(e: Of<"note">, marker: string): string {
 export const alertTitle = (e: Of<"page">) =>
   clip(`${displayName(e.service)} (${e.severity}): ${named(e.signals ?? []) || "failure"}`, 200);
 
-export function alertDescription(e: Of<"page">, incidentId: string, tag: string, marker: string, dashboard: string): string {
+export function alertDescription(e: Of<"page">, incidentId: string, tag: string, marker: string, dashboard: string, account?: string): string {
   return [
     ...(e.signals?.length ? [...signalLines(e.signals), ""] : []),
-    [`[Open the incident](${dashboard}/incidents/${incidentId})`, ...links(e, dashboard)].join(" | "),
+    [`[Open the incident](${dashboard}/incidents/${incidentId})`, ...links(e, dashboard, account)].join(" | "),
+    ...logHints(e, account),
     "",
     `Notification for OneUptime incident ${code(incidentId)} (${code(displayName(e.service))}), severity **${e.severity}**. Acknowledge to stop this notification's escalation; the incident timeline holds the evidence.`,
     "",

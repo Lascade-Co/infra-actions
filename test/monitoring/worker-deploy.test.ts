@@ -46,7 +46,7 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
 const digestOf = (service: string, node: string, generation: number) => sha256(`token:${service}:${node}:${generation}`);
 
 function infra(mode: "shadow" | "live", frozen = false): InfraConfig {
-  const base = { env: "prod" as const, frozen: false, ssh: ["owners"], owners: ["owners"], allow: { ip: [], droplet: [], tunnel: [] } };
+  const base = { repo: "https://github.com/example-org/app", env: "prod" as const, frozen: false, ssh: ["owners"], owners: ["owners"], allow: { ip: [], droplet: [], tunnel: [] } };
   const web = { hostnames: [], access: [{ path: "/", who: ["everyone"] }] };
   const settings = (v1.hashCases[0]!.input as { settings: Settings }).settings;
   return {
@@ -1868,7 +1868,7 @@ describe("deployment recovery", () => {
     expect(WORKER_SCRIPT).toBe(MONITORING_WORKER);
     expect(claimed(MONITORING_WORKER).has("operator.example.net")).toBe(true);
     for (const frozen of [false, true]) {
-      const file = { name: "site-web", owners: ["owners"], hostnames: ["operator.example.net"], access: [], frozen };
+      const file = { name: "site-web", repo: "https://github.com/example-org/app", owners: ["owners"], hostnames: ["operator.example.net"], access: [], frozen };
       expect(declaredHostnames({ ...desired, droplets: [], workers: [], baseWorkers: [{ source: "workers/site-web.yaml", file }] })).toEqual(new Set(["operator.example.net"]));
     }
     expect(await errorCode(deploy(next(), { declaredHostnames: names }))).toBe("origin");
