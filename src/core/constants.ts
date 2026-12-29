@@ -52,19 +52,7 @@ export const VPC_TTL = 60;
 /** CNAME chains to a site hostname are followed this many hops (dependents, guard rail 1). */
 export const MAX_CNAME_CHAIN = 4;
 
-// ---------- DigitalOcean tags (decision 20) ----------
-
-/**
- * The tool writes no DigitalOcean tags: the droplet file is the only source of truth. One
- * exception until migration Phase 5: a droplet the tool creates gets the old firewall tag of its
- * environment, so today's tag-attached firewalls cover it from birth (DigitalOcean's firewalls
- * "production", "internal", "staging-network" and "SSH" are attached by these tags).
- */
-export const FIREWALL_TAGS: Record<EnvName, string> = {
-  prod: "production",
-  staging: "staging",
-  internal: "internal",
-};
+// ---------- DigitalOcean tags (decision 20): the tool writes none ----------
 
 /**
  * The tags the infra-sync Worker read (src/export turns them into droplet files). Existing tags
@@ -93,9 +81,6 @@ export const RESERVED_PREFIXES: readonly string[] = [SSH_PREFIX, VPC_PREFIX];
 export const DEFAULT_WEB_ORIGIN = "https://{ip}:443";
 /** The Worker's protected paths of a web-public site when web-config.json set none (src/export). */
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = ["/admin"];
-/** Health path when the file sets none: /healthcheck/ when web.access opens it to everyone, else /. */
-export const DEFAULT_HEALTH_PATH_DEPLOY = "/healthcheck/";
-export const DEFAULT_HEALTH_PATH = "/";
 
 // ---------- who-lists ----------
 

@@ -9,7 +9,7 @@
 //   - an account base (YAML in account.yaml's shape) for what the Worker doesn't hold: the
 //     regions new droplets go to, the github and ssh_config sections, zones and token names
 //     when the Cloudflare API isn't read, optional oneuptime;
-//   - optional drafts of allow:/swarm: per droplet (report-only unless firewall enforcement is enabled).
+//   - optional drafts of allow:/swarm: per droplet (the droplet's firewall is built from them).
 //
 // Which droplets get a file: the Worker's own rule (its buildPlan): the name is a lowercase
 // domain under an account zone and its region has a tunnel. Droplets with no tags at all are
@@ -240,8 +240,8 @@ function renderDroplet(p: Planned, date: string, env?: EnvName): string {
   if (p.drafts.swarm) draft.swarm = p.drafts.swarm;
   if (Object.keys(draft).length) {
     text +=
-      "\n# DRAFT from server-to-server-map.md (2026-11-17 snapshots, not a 24-hour sample). Firewall rules are\n" +
-      "# report-only unless firewall enforcement is enabled: review these entries before then.\n" +
+      "\n# DRAFT from server-to-server-map.md (2026-11-17 snapshots, not a 24-hour sample). The droplet's\n" +
+      "# firewall is built from these entries: review them before merging.\n" +
       stringify(draft, { lineWidth: 0 });
   }
   return text;
@@ -282,6 +282,8 @@ export function buildExport(input: ExportInput): ExportResult {
 
   const sites = isObj(input.webConfig) && isObj(input.webConfig.sites) ? (input.webConfig.sites as Record<string, WebSite>) : {};
   if (!isObj(input.webConfig) || !isObj(input.webConfig.sites)) notes.warnings.push("web-config.json has no sites object");
+  // The Worker doesn't know what a droplet runs: every file starts with the infra repo, to be set by hand.
+  const repo = `https://github.com/${String((account.github as Record<string, unknown>).infra_repo)}`;
   const drafts = draftsOf(input.drafts);
   const frozen = new Set(input.frozen ?? []);
 
@@ -334,7 +336,7 @@ export function buildExport(input: ExportInput): ExportResult {
 
     const dr = drafts.get(name) ?? {};
     drafts.delete(name);
-    planned.push({ name, spec, drafts: { ...(dr.allow ? { allow: { ...dr.allow } } : {}), ...(dr.swarm ? { swarm: dr.swarm } : {}) } });
+    planned.push({ name, spec: { name, repo, ...spec }, drafts: { ...(dr.allow ? { allow: { ...dr.allow } } : {}), ...(dr.swarm ? { swarm: dr.swarm } : {}) } });
   }
   for (const name of Object.keys(sites)) {
     if (!byName.has(name)) notes.webNotWritten.push({ name, reason: "web-config.json entry matches no droplet" });

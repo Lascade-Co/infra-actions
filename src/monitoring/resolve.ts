@@ -213,7 +213,7 @@ const normalized = (monitoring: MonitoringInput): MonitoringOverrides => typeof 
 
 /** A Worker's file as a service of its own: a root with one node, no agent and nothing to link. */
 function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagnostics: Diagnostic[]): EffectiveNode | undefined {
-  const { name, owners: who, hostnames, monitoring } = file;
+  const { name, repo, owners: who, hostnames, monitoring } = file;
   if (monitoring === undefined) return undefined;
   let invalid = false;
   const report: Report = (code, path, message, level = "error") => {
@@ -221,7 +221,7 @@ function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagn
     if (level === "error") invalid = true;
   };
   // As for a droplet: the loader's schema for in-memory callers too, without the parts that are normalized by now.
-  for (const issue of validate("worker", { name, owners: who, monitoring })) report("monitoring-input", issue.path, issue.message);
+  for (const issue of validate("worker", { name, repo, owners: who, monitoring })) report("monitoring-input", issue.path, issue.message);
   // Cloudflare takes a name such as "mail-", but the monitoring Worker would refuse its whole configuration over it.
   const service = workerService(name);
   if (!monitoringDomain.test(service)) report("monitoring-domain", "name", "Monitoring requires a Worker name that starts and ends with a letter or digit");
@@ -253,7 +253,7 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
   const links: DropletEntry[] = [];
 
   function resolve({ file: spec, source }: DropletEntry) {
-    const { name, env, ssh, monitoring } = spec;
+    const { name, repo, env, ssh, monitoring } = spec;
     if (monitoring === undefined) return;
     let invalid = false;
     const report: Report = (code, path, message, level = "error") => {
@@ -262,7 +262,7 @@ export function resolveMonitoring(config: InfraConfig): { nodes: Map<string, Eff
     };
     // Reuse the loader's schema for in-memory callers as well. Other file fields
     // (e.g. web.access) are already normalized and no longer in their YAML shape.
-    for (const issue of validate("droplet", { name, env, ssh, monitoring })) report("monitoring-input", issue.path, issue.message);
+    for (const issue of validate("droplet", { name, repo, env, ssh, monitoring })) report("monitoring-input", issue.path, issue.message);
     // Explicit monitoring.service already uses the v1 domain schema. Legacy
     // droplet names (also the implicit service) and web targets do not.
     if (!monitoringDomain.test(name)) report("monitoring-domain", "name", "Monitoring requires a canonical node domain with a final label starting with a letter");

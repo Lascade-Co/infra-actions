@@ -1,8 +1,9 @@
-# A droplet the tool creates (it has a profile): staging, so it goes to the staging region and is
-# created with the old "staging" firewall tag. Staff-only site. CI deploys with the
+# A droplet the tool creates (it has a profile): staging, so it goes to the staging region. It is
+# created untagged and gets its managed firewall in the same apply. Staff-only site. CI deploys with the
 # staging token.
 name: staging-shop.example.com
 description: Storefront staging (example)
+repo: https://github.com/example-org/shop
 profile: ubuntu-6
 env: staging
 ssh: [admins, shop-team, token:ci-staging]

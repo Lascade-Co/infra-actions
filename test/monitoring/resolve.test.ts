@@ -30,12 +30,12 @@ const loaded = loadInfraFiles({
   }),
   "monitoring/django.yaml": stringify({ name: "django", ...v1.settings }),
   [`droplets/${shop}.yaml`]: stringify({
-    name: shop, env: "prod", owners: ["shop-team"], ssh: ["admins", "token:etl"],
+    name: shop, repo: "https://github.com/example-org/app", env: "prod", owners: ["shop-team"], ssh: ["admins", "token:etl"],
     swarm: { cluster: "jobs", role: "manager" }, web: { hostnames: ["brand.example.com"], access: { "/": ["everyone"] } },
     monitoring: "web",
   }),
   [`droplets/${worker}.yaml`]: stringify({
-    name: worker, env: "prod", ssh: ["staff"], swarm: { cluster: "jobs", role: "worker" },
+    name: worker, repo: "https://github.com/example-org/app", env: "prod", ssh: ["staff"], swarm: { cluster: "jobs", role: "worker" },
   }),
 });
 if (!loaded.config) throw new Error(JSON.stringify(loaded.diagnostics));
@@ -391,7 +391,7 @@ describe("Worker files", () => {
     c.monitoringProfiles.jobs = structuredClone(profile);
     const hostnames = over.hostnames ?? ["www.example.com", "example.net"];
     c.workers = [{ source: `workers/${over.name ?? name}.yaml`, file: {
-      name, owners: ["shop-team"], hostnames, frozen: false, monitoring: "jobs",
+      name, repo: "https://github.com/example-org/app", owners: ["shop-team"], hostnames, frozen: false, monitoring: "jobs",
       access: hostnames.length ? [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }] : [], ...over,
     } }];
     return c;
@@ -616,7 +616,7 @@ describe("Worker files", () => {
   it("joins the desired state apart from the droplets, which monitoredMembers lists first", () => {
     const c = withWorker({ frozen: true });
     root(c).monitoring = "web";
-    c.workers.unshift({ source: "workers/api.yaml", file: { name: "api", owners: ["admins"], hostnames: [], access: [], frozen: false } });
+    c.workers.unshift({ source: "workers/api.yaml", file: { name: "api", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false } });
     const desired = buildDesired(c, []);
     const [plain, monitored] = desired.workers;
     expect(plain).toMatchObject({ name: "api", ownerEmails: ["admin@example.com", "ops@example.com"] });

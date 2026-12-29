@@ -21,15 +21,14 @@ describe("schemas", () => {
   it("droplet file keys match the TypeScript model", () => {
     const s = readSchema("droplet") as { properties: Record<string, unknown>; definitions: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(
-      ["allow", "description", "env", "firewall", "frozen", "monitoring", "monitors", "name", "owners", "profile", "ssh", "swarm", "tunnel", "web"].sort(),
+      ["allow", "description", "env", "firewall", "frozen", "monitoring", "name", "owners", "profile", "repo", "ssh", "swarm", "tunnel", "web"].sort(),
     );
     expect(s.definitions.firewall).toMatchObject({ enum: ["enforce"] });
     expect(s.definitions.firewall!.properties).toBeUndefined();
+    // health_path and health_accept_app_404 are deprecated: in the schema only (test/core/deprecated-health.test.ts).
     expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "origin"].sort());
     expect(Object.keys(s.definitions.allow!.properties!).sort()).toEqual(["droplet", "ip", "tunnel"]);
     expect(Object.keys(s.definitions.swarm!.properties!).sort()).toEqual(["cluster", "encrypted_overlay", "role"]);
-    // Deprecated: accepted and ignored, so it is in the schema only (test/core/deprecated-monitors.test.ts).
-    expect(Object.keys(s.definitions.monitor!.properties!).sort()).toEqual(["accept_app_404", "hostname", "path", "type"]);
   });
 
   // schema/worker.schema.json copies these from the droplet schema (a schema file can't refer to another).
@@ -38,7 +37,7 @@ describe("schemas", () => {
     const droplet = readSchema("droplet") as { definitions: Record<string, Node> & { web: { properties: { access: Node } } } };
     const worker = readSchema("worker") as { definitions: Record<string, Node> };
     const copied = Object.keys(worker.definitions).filter((k) => k in droplet.definitions).sort();
-    expect(copied).toEqual(["domain", "path", "slug", "whoEntry", "whoList"]);
+    expect(copied).toEqual(["domain", "path", "repo", "slug", "whoEntry", "whoList"]);
     for (const k of copied) expect(worker.definitions[k], k).toEqual(droplet.definitions[k]);
     // An access key is that domain pattern, optionally after "*.".
     const keys = (worker.definitions.domain!.pattern as string).replace("^", "^(\\*\\.)?");
@@ -60,7 +59,7 @@ describe("schemas", () => {
 
   it("Worker file keys match the TypeScript model", () => {
     const s = readSchema("worker") as { properties: Record<string, unknown> };
-    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "monitoring", "name", "owners", "previews"]);
+    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostnames", "monitoring", "name", "owners", "previews", "repo"]);
   });
 
   it("monitoring profiles, releases and events expose only the v1 data keys", () => {
@@ -107,8 +106,30 @@ describe("schemas", () => {
     expect(keysOf(payloads.tick)).toEqual(["deadline", "generation"]);
   });
 
+  describe.each([
+    ["droplet", { name: "x.example.com", env: "prod", ssh: ["admins"] }],
+    ["worker", { name: "site-web", owners: ["admins"] }],
+  ] as const)("repo of a %s file", (kind, rest) => {
+    it("is required", () => {
+      expect(validate(kind, rest)).toEqual([expect.objectContaining({ path: "", message: 'missing required key "repo"' })]);
+    });
+    it.each(["https://github.com/example-org/app", "https://github.com/Example/my.app_2-web", "https://github.com/a/.github"])("takes %s", (repo) => {
+      expect(validate(kind, { ...rest, repo })).toEqual([]);
+    });
+    it.each([
+      "", "example-org/app", "github.com/example-org/app", "http://github.com/example-org/app", "https://www.github.com/example-org/app",
+      "https://gitlab.com/example-org/app", "https://github.com.example.com/example-org/app", "https://github.com/example-org",
+      "https://github.com/example-org/", "https://github.com/example-org/app/", "https://github.com/example-org/app.git",
+      "https://github.com/example-org/app/tree/main", "https://github.com/example-org/app?tab=readme", "https://github.com/example-org/app#readme",
+      "https://user@github.com/example-org/app", "https://github.com/-org/app", "https://github.com/example-org/..",
+      "https://github.com/example-org/app\n", "git@github.com:example-org/app.git",
+    ])("refuses %j", (repo) => {
+      expect(validate(kind, { ...rest, repo })).toEqual([expect.objectContaining({ path: "repo", message: expect.stringContaining("exactly https://github.com/<owner>/<repo>") })]);
+    });
+  });
+
   it("rejects unknown keys at every level", () => {
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], tags: ["web-staff"] })).toEqual([
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], tags: ["web-staff"] })).toEqual([
       { segments: ["tags"], path: "tags", message: 'unknown key "tags"' },
     ]);
     expect(validate("profile", { name: "p", size: "s", image: "i", user_data: "u", region: "nyc1" })).toEqual([
@@ -117,8 +138,8 @@ describe("schemas", () => {
   });
 
   it("rejects the removed keys deploy, web.exposure and cloudflare.ci_deploy_tokens", () => {
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], deploy: true }).map((i) => i.path)).toEqual(["deploy"]);
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: { exposure: "staff", access: { "/": ["staff"] } } }).map((i) => i.path)).toEqual([
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], deploy: true }).map((i) => i.path)).toEqual(["deploy"]);
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], web: { exposure: "staff", access: { "/": ["staff"] } } }).map((i) => i.path)).toEqual([
       "web.exposure",
     ]);
     expect(validate("account", { cloudflare: { ci_deploy_tokens: {} } }).map((i) => i.path)).toContain("cloudflare.ci_deploy_tokens");
@@ -127,6 +148,7 @@ describe("schemas", () => {
   it("reports every problem at once, with dotted paths (a key that isn't a plain name is quoted)", () => {
     const issues = validate("droplet", {
       name: "x.example.com",
+      repo: "https://github.com/example-org/app",
       ssh: ["admins"],
       env: "dev",
       web: { access: { "/": ["staff"], "/a": [] } },
@@ -137,7 +159,7 @@ describe("schemas", () => {
   });
 
   it("a Worker opts in to monitoring with a profile, mode, checks and incident only", () => {
-    const worker = (monitoring: unknown) => validate("worker", { name: "mail-engine", owners: ["admins"], monitoring });
+    const worker = (monitoring: unknown) => validate("worker", { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], monitoring });
     expect(worker("worker")).toEqual([]);
     expect(worker({ profile: "worker", mode: "shadow", checks: { scheduled_job: { severity: "critical", failures: 1 } }, incident: { recovery_minutes: 10 } })).toEqual([]);
     expect(worker({ checks: { scheduled_job: { failures: 10 }, worker_crash: { min_errors: 3, window_minutes: 60 }, schedule_removed: { enabled: false } } })).toEqual([]);
@@ -151,7 +173,7 @@ describe("schemas", () => {
   });
 
   it("accepts the documented who-list entries", () => {
-    const d = (who: unknown[]) => ({ name: "x.example.com", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"], "/a": who } } });
+    const d = (who: unknown[]) => ({ name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"], "/a": who } } });
     for (const who of [
       ["staff"],
       ["everyone"],
@@ -168,23 +190,23 @@ describe("schemas", () => {
       expect(validate("droplet", d(who)), JSON.stringify(who)).toHaveLength(1);
     }
     // ssh takes the same entries (everyone and ip: are refused later, by src/checks).
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["staff", "token:ci-prod", "admins", "someone@example.com"] })).toEqual([]);
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["staff", "token:ci-prod", "admins", "someone@example.com"] })).toEqual([]);
   });
 
   it('requires web.access, and keys that are "/" or a path', () => {
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: {} })).toEqual([
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], web: {} })).toEqual([
       { segments: ["web"], path: "web", message: 'missing required key "access"' },
     ]);
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: { access: {} } }).map((i) => i.path)).toEqual(["web.access"]);
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"], admin: ["staff"] } } })).toEqual([
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], web: { access: {} } }).map((i) => i.path)).toEqual(["web.access"]);
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], web: { access: { "/": ["staff"], admin: ["staff"] } } })).toEqual([
       { segments: ["web", "access"], path: "web.access", message: 'a web.access key must be "/" or a path such as /admin' },
     ]);
   });
 
   it("firewall takes exactly the scalar enforce", () => {
-    const d = (firewall: unknown) => validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], firewall });
+    const d = (firewall: unknown) => validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], firewall });
     expect(d("enforce")).toEqual([]);
-    expect(validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"] })).toEqual([]);
+    expect(validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"] })).toEqual([]);
     for (const bad of ["report", "Enforce", "", { mode: "enforce" }, { mode: "enforce", droplet_id: 123456 }, true, 1, [], null]) {
       expect(d(bad).map((i) => i.path), JSON.stringify(bad)).toEqual(["firewall"]);
     }
@@ -192,7 +214,7 @@ describe("schemas", () => {
   });
 
   it("tunnel takes a DigitalOcean region slug", () => {
-    const d = (tunnel: unknown) => validate("droplet", { name: "x.example.com", env: "prod", ssh: ["admins"], tunnel });
+    const d = (tunnel: unknown) => validate("droplet", { name: "x.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], tunnel });
     expect(d("nyc1")).toEqual([]);
     expect(d("blr1")).toEqual([]);
     for (const bad of ["NYC1", "nyc", "nyc12", "", 1, {}, null]) {

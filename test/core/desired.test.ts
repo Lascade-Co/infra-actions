@@ -57,23 +57,8 @@ describe("buildDesired", () => {
     expect(shop.profile).toBeUndefined();
   });
 
-  it("tags a droplet only with its env's old firewall tag (decision 20)", async () => {
-    const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [admins]\n" });
-    const d = buildDesired(loadInfraFiles(files).config!, existing);
-    const tags = Object.fromEntries(d.droplets.map((x) => [x.name, x.tags]));
-    expect(tags).toEqual({
-      "db.example.com": ["production"],
-      "shop.example.com": ["production"],
-      "staging-shop.example.com": ["staging"],
-      "tools.example.net": ["internal"],
-      "worker-2.example.com": ["production"],
-      "worker.example.com": ["production"],
-      "x.example.com": ["production"],
-    });
-  });
-
   it("splits the ssh list into people, staff and service tokens", async () => {
-    const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [token:etl, staff, Someone@example.com, token:ci-prod, shop-team]\n" });
+    const files = await exampleWith({ "droplets/x.example.com.yaml": "name: x.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [token:etl, staff, Someone@example.com, token:ci-prod, shop-team]\n" });
     const d = buildDesired(loadInfraFiles(files).config!, existing);
     const x = d.droplets.find((y) => y.name === "x.example.com")!;
     expect(x).toMatchObject({ sshEmails: ["dev@example.com", "someone@example.com"], sshStaff: true, sshTokens: ["ci-prod", "etl"] });
@@ -84,9 +69,9 @@ describe("buildDesired", () => {
 
   it("applies web defaults", async () => {
     const files = await exampleWith({
-      "droplets/a.example.com.yaml": "name: a.example.com\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n",
-      "droplets/b.example.com.yaml": "name: b.example.com\nssh: [admins]\nenv: prod\nweb:\n  hostnames: [b.example.net]\n  access:\n    /: [staff]\n    /healthcheck/: [everyone]\n",
-      "droplets/c.example.com.yaml": "name: c.example.com\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n    /healthcheck: [staff]\n",
+      "droplets/a.example.com.yaml": "name: a.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n",
+      "droplets/b.example.com.yaml": "name: b.example.com\nrepo: https://github.com/example-org/app\nssh: [admins]\nenv: prod\nweb:\n  hostnames: [b.example.net]\n  access:\n    /: [staff]\n    /healthcheck/: [everyone]\n",
+      "droplets/c.example.com.yaml": "name: c.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nweb:\n  access:\n    /: [everyone]\n    /healthcheck: [staff]\n",
     });
     const d = buildDesired(loadInfraFiles(files).config!, [observedDroplet("a.example.com"), observedDroplet("b.example.com"), observedDroplet("c.example.com")]);
     const a = d.droplets.find((x) => x.name === "a.example.com")!;
@@ -94,22 +79,14 @@ describe("buildDesired", () => {
       origin: "https://{ip}:443",
       rootOpen: true,
       publicHealthcheck: false,
-      healthPath: "/",
-      healthAcceptApp404: false,
       hostnames: ["a.example.com"],
       extraHostnames: [],
     });
     const b = d.droplets.find((x) => x.name === "b.example.com")!;
-    expect(b.web).toMatchObject({ rootOpen: false, publicHealthcheck: true, healthPath: "/healthcheck/", hostnames: ["b.example.com", "b.example.net"], extraHostnames: ["b.example.net"] });
-    // /healthcheck behind a login is not the public healthcheck: the health path stays "/".
+    expect(b.web).toMatchObject({ rootOpen: false, publicHealthcheck: true, hostnames: ["b.example.com", "b.example.net"], extraHostnames: ["b.example.net"] });
+    // /healthcheck behind a login is not the public healthcheck.
     const c = d.droplets.find((x) => x.name === "c.example.com")!;
-    expect(c.web).toMatchObject({ publicHealthcheck: false, healthPath: "/" });
-  });
-
-  it("keeps an explicit health_path over the /healthcheck/ default", async () => {
-    const d = buildDesired(await example(), existing);
-    expect(d.droplets.find((x) => x.name === "tools.example.net")!.web).toMatchObject({ healthPath: "/status", publicHealthcheck: false, healthAcceptApp404: true });
-    expect(d.droplets.find((x) => x.name === "staging-shop.example.com")!.web).toMatchObject({ healthPath: "/healthcheck/", publicHealthcheck: true });
+    expect(c.web).toMatchObject({ publicHealthcheck: false });
   });
 
   it("parses web.access: who-lists, normalised paths, everyone and needsLogin", async () => {
@@ -151,7 +128,7 @@ describe("buildDesired", () => {
 
   it("expands owners into the owner set: groups expanded, lowercased, deduplicated, sorted, with its id", async () => {
     const files = await exampleWith({
-      "droplets/x.example.com.yaml": "name: x.example.com\nenv: prod\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\n",
+      "droplets/x.example.com.yaml": "name: x.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\nowners: [shop-team, Ops@example.com, admins]\n",
     });
     const d = buildDesired(loadInfraFiles(files).config!, [...existing, observedDroplet("x.example.com", { id: 9 })]);
     const x = d.droplets.find((y) => y.name === "x.example.com")!;
@@ -182,7 +159,7 @@ describe("buildDesired", () => {
   });
 
   it("keeps naming problems as namingError for the checks to report", async () => {
-    const files = await exampleWith({ "droplets/x.example.org.yaml": "name: x.example.org\nenv: prod\nssh: [admins]\n" });
+    const files = await exampleWith({ "droplets/x.example.org.yaml": "name: x.example.org\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n" });
     const d = buildDesired(loadInfraFiles(files).config!, [observedDroplet("x.example.org")]);
     const x = d.droplets.find((y) => y.name === "x.example.org")!;
     expect(x.sshHostname).toBeUndefined();

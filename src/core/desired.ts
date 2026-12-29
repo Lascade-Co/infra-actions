@@ -5,7 +5,7 @@
 // Pure. The engine builds it after the droplets module has observed DigitalOcean, and
 // builds it again during apply once new droplets are up (then they have IPs).
 
-import { DEFAULT_HEALTH_PATH, DEFAULT_HEALTH_PATH_DEPLOY, DEFAULT_WEB_ORIGIN, FIREWALL_TAGS, HEALTH_BYPASS_PATH } from "./constants.js";
+import { DEFAULT_WEB_ORIGIN, HEALTH_BYPASS_PATH } from "./constants.js";
 import type { Diagnostic } from "./diagnostics.js";
 import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntry, WorkerEntry } from "./model.js";
 import { flattenName, peopleSetId } from "./naming.js";
@@ -49,8 +49,6 @@ export interface DesiredWeb {
   rootOpen: boolean;
   /** web.access opens /healthcheck/ to everyone: the public healthcheck app on the droplet's own name. */
   publicHealthcheck: boolean;
-  healthPath: string;
-  healthAcceptApp404: boolean;
 }
 
 export interface DesiredDroplet {
@@ -87,11 +85,6 @@ export interface DesiredDroplet {
   // ---------- what the file asks for, defaults applied ----------
   env?: EnvName;
   frozen: boolean;
-  /**
-   * DigitalOcean tags the droplet is created with (status create only matters): the old firewall
-   * tag of its env (decision 20). The tool never writes tags on an existing droplet.
-   */
-  tags: string[];
   /**
    * The people in the SSH access list: groups expanded, emails lowercased, deduplicated, sorted. Who
    * may SSH into the droplet, always as ubuntu. An unknown group adds nothing (src/checks reports it).
@@ -136,7 +129,6 @@ export interface DesiredState {
   baseProtectsPreviews?: boolean;
 }
 
-/** Only legacy droplets are created with the environment's firewall tag. */
 /**
  * The one definition of "opted out" of agent monitoring: the node has no monitoring, or monitoring without an agent
  * (edge-only). Monitoring (its removals and holds) and the installer inventory (which records and links a removal may
@@ -145,10 +137,6 @@ export interface DesiredState {
  */
 export const optedOut = (d: Pick<DesiredDroplet, "monitoring" | "derivedInstaller"> | undefined): boolean =>
   !(d?.derivedInstaller === true || d?.monitoring?.needsAgent === true);
-
-export function desiredTags(spec: DropletFile): string[] {
-  return spec.env && !spec.firewall ? [FIREWALL_TAGS[spec.env]] : [];
-}
 
 /** A droplet's ssh list with its groups expanded: lowercase emails, deduplicated, sorted. */
 export function resolveSshAccess(account: AccountConfig, ssh: readonly string[]): string[] {
@@ -174,8 +162,6 @@ export function desiredWeb(spec: DropletFile): DesiredWeb | undefined {
     access,
     rootOpen: !!root?.everyone,
     publicHealthcheck,
-    healthPath: w.health_path ?? (publicHealthcheck ? DEFAULT_HEALTH_PATH_DEPLOY : DEFAULT_HEALTH_PATH),
-    healthAcceptApp404: w.health_accept_app_404,
   };
 }
 
@@ -241,7 +227,6 @@ export function buildDesired(config: InfraConfig, observed: readonly ObservedDro
       ...(obs?.publicIpv4 ? { publicIpv4: obs.publicIpv4 } : {}),
       ...(spec.env ? { env: spec.env } : {}),
       frozen: spec.frozen,
-      tags: desiredTags(spec),
       sshEmails: resolveSshAccess(account, spec.ssh),
       sshStaff: sshWho.some((w) => w.kind === "staff"),
       sshTokens: tokenNames(sshWho),

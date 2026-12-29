@@ -39,7 +39,7 @@ interface Worker {
 /** One Worker file as [path, text]. JSON is YAML. */
 function worker({ name = "api", owners = ["admins"], hostnames = ["api.example.com"], access = { "*": ["staff"] }, previews }: Worker = {}): Record<string, string> {
   const blocks = Object.fromEntries(Object.entries(access).map(([p, who]) => [p, { "/": who }]));
-  return { [`workers/${name}.yaml`]: JSON.stringify({ name, owners, hostnames, access: blocks, ...(previews ? { previews } : {}) }) };
+  return { [`workers/${name}.yaml`]: JSON.stringify({ name, repo: "https://github.com/example-org/app", owners, hostnames, access: blocks, ...(previews ? { previews } : {}) }) };
 }
 
 /** Every diagnostic of the example checkout, with only these Worker files. */
@@ -79,6 +79,7 @@ describe("checkConfig on Worker files", () => {
   ])("reports a hostname that is %s", async (_what, host, where) => {
     const droplet = [
       "name: claim.example.com",
+      "repo: https://github.com/example-org/app",
       "env: prod",
       "ssh: [admins]",
       "web:",
@@ -194,7 +195,7 @@ describe("the monitoring Worker", () => {
   });
 
   it.each<[string, Record<string, string>, (s: string) => string, string]>([
-    ["name", { [`droplets/${HOST}.yaml`]: `name: ${HOST}\nenv: prod\nssh: [admins]\n` }, (s) => s, `hostname-claimed droplets/${HOST}.yaml name`],
+    ["name", { [`droplets/${HOST}.yaml`]: `name: ${HOST}\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n` }, (s) => s, `hostname-claimed droplets/${HOST}.yaml name`],
     ["site hostname", {}, (s) => s.replace("hostnames: [shop.example.net]", `hostnames: [shop.example.net, ${HOST}]`), "hostname-claimed droplets/shop.example.com.yaml web.hostnames[1]"],
   ])("a droplet's %s that claims it is one error", async (_what, files, edit, want) => {
     expect(claims(await withEndpoint(files, edit))).toEqual([want]);
@@ -203,7 +204,7 @@ describe("the monitoring Worker", () => {
   it("a droplet's tunnel route that claims it is one error", async () => {
     const all = await exampleWith({});
     const token = /service_tokens:\n\s+(?:#.*\n\s+)*([a-z0-9-]+):/.exec(all["account.yaml"]!)![1]!;
-    const file = JSON.stringify({ name: "routes.example.com", env: "prod", ssh: ["admins"], allow: { tunnel: [{ route: HOST, port: "8080/tcp", who: [`service-token:${token}`] }] } });
+    const file = JSON.stringify({ name: "routes.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], allow: { tunnel: [{ route: HOST, port: "8080/tcp", who: [`service-token:${token}`] }] } });
     expect(claims(await withEndpoint({ "droplets/routes.example.com.yaml": file }))).toEqual(["hostname-claimed droplets/routes.example.com.yaml allow.tunnel[0].route"]);
   });
 });

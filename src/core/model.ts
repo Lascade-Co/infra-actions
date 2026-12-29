@@ -164,9 +164,6 @@ export interface WebSpec {
   hostnames: string[];
   /** web.access in file order; "/" is always one of them (the loader requires it). */
   access: AccessRule[];
-  /** Default "/healthcheck/" when web.access opens /healthcheck/ to everyone, else "/". */
-  health_path?: string;
-  health_accept_app_404: boolean;
 }
 
 export interface AllowDroplet {
@@ -225,6 +222,8 @@ export interface DropletFile {
   /** The Droplet name: a lowercase domain, equal to the file name without .yaml. */
   name: string;
   description?: string;
+  /** The GitHub repo of what the droplet runs: https://github.com/<owner>/<repo>. */
+  repo: string;
   /** Droplet profile. Set only for droplets the tool creates; adopted existing droplets have none. */
   profile?: string;
   env: EnvName;
@@ -251,12 +250,6 @@ export interface DropletFile {
   allow: AllowSpec;
   swarm?: SwarmSpec;
   /**
-   * `firewall: enforce` opts the droplet in to an enforced DigitalOcean firewall; the droplet is
-   * found by its name (not an id in the file). Present only when the file opts in; absent means no
-   * change in behaviour. The schema refuses any other value.
-   */
-  firewall?: "enforce";
-  /**
    * A DigitalOcean region slug, e.g. nyc1: this droplet is the Cloudflare tunnel connector for that
    * region. Absent on most droplets. Not allow.tunnel (routes to this droplet).
    */
@@ -275,6 +268,8 @@ export interface WorkerFile {
   /** The Worker's name in Cloudflare, equal to the file name without .yaml. */
   name: string;
   description?: string;
+  /** The GitHub repo the Worker's code is deployed from: https://github.com/<owner>/<repo>. */
+  repo: string;
   /** Groups and emails, as written. Paged once the Worker opts in to monitoring. */
   owners: string[];
   /** Custom domains to attach; [] when the file has none. */

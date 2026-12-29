@@ -4,6 +4,7 @@
 # /healthcheck/ afterwards.
 name: shop.example.com
 description: Storefront (example)
+repo: https://github.com/example-org/shop
 env: prod
 ssh: [admins, shop-team, token:ci-prod]   # groups from account.yaml groups, CI's service token
 owners: [shop-team]                       # paged once the droplet opts in to monitoring: (groups and emails only)
@@ -18,7 +19,6 @@ web:
     /api/partner: [ip:198.51.100.0/24, ip:203.0.113.9, token:uptime]
     /api/jobs: [droplet:worker.example.com]   # the worker's public addresses (decision 39)
     /healthcheck/: [everyone]        # CI's post-deploy check, on shop.example.com only
-  health_path: /healthcheck/
 allow:
   droplet:
     - from: worker.example.com

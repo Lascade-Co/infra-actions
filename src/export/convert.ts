@@ -23,8 +23,6 @@ export interface LegacySite {
   hostnames?: string[];
   protected_paths?: string[];
   exceptions?: unknown[];
-  health_path?: string;
-  health_accept_app_404?: boolean;
 }
 
 export interface LegacyDroplet {
@@ -114,8 +112,6 @@ export function convertLegacy(d: LegacyDroplet, ciTokens: Partial<Record<EnvName
     if (site.origin !== undefined) web.origin = site.origin;
     if (site.hostnames?.length) web.hostnames = [...site.hostnames];
     web.access = access;
-    if (site.health_path !== undefined) web.health_path = site.health_path;
-    if (site.health_accept_app_404 !== undefined) web.health_accept_app_404 = site.health_accept_app_404;
     spec.web = web;
   }
   return { spec, notes };

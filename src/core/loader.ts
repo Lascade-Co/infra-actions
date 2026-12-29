@@ -558,6 +558,7 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
 interface RawDroplet {
   name: string;
   description?: string;
+  repo: string;
   profile?: string;
   env: EnvName;
   frozen?: boolean;
@@ -567,8 +568,6 @@ interface RawDroplet {
     origin?: string;
     hostnames?: string[];
     access: Record<string, string[]>;
-    health_path?: string;
-    health_accept_app_404?: boolean;
   };
   monitoring?: MonitoringInput;
   allow?: {
@@ -577,7 +576,6 @@ interface RawDroplet {
     ip?: Array<{ from: string; ports: string[]; note?: string }>;
   };
   swarm?: { cluster: string; role?: "manager" | "worker"; encrypted_overlay?: boolean };
-  firewall?: "enforce";
   tunnel?: string;
 }
 
@@ -635,8 +633,6 @@ function toWeb(raw: NonNullable<RawDroplet["web"]>, name: string, ctx: FileCtx):
     ...(raw.origin !== undefined ? { origin: raw.origin } : {}),
     hostnames: [...hostnames],
     access,
-    ...(raw.health_path !== undefined ? { health_path: raw.health_path } : {}),
-    health_accept_app_404: raw.health_accept_app_404 ?? false,
   };
 }
 
@@ -678,7 +674,8 @@ function toAllow(raw: RawDroplet["allow"], name: string, ctx: FileCtx): AllowSpe
   return { droplet, tunnel, ip };
 }
 
-// `monitors:` is deprecated: the schema still accepts it, and nothing here reads it.
+// `firewall:`, `web.health_path` and `web.health_accept_app_404` are deprecated: the schema still accepts them, and nothing
+// here reads them.
 function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
   const web = raw.web ? toWeb(raw.web, raw.name, ctx) : undefined;
   raw.ssh.forEach((w, i) => value(ctx, ["ssh", i], () => parseWhoEntry(w)));
@@ -688,6 +685,7 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
   return {
     name: raw.name,
     ...(raw.description !== undefined ? { description: raw.description } : {}),
+    repo: raw.repo,
     ...(raw.profile !== undefined ? { profile: raw.profile } : {}),
     env: raw.env,
     frozen: raw.frozen ?? false,
@@ -699,7 +697,6 @@ function toDroplet(raw: RawDroplet, ctx: FileCtx): DropletFile {
     ...(raw.swarm
       ? { swarm: { cluster: raw.swarm.cluster, role: raw.swarm.role ?? "worker", encrypted_overlay: raw.swarm.encrypted_overlay ?? false } }
       : {}),
-    ...(raw.firewall !== undefined ? { firewall: raw.firewall } : {}),
     ...(raw.tunnel !== undefined ? { tunnel: raw.tunnel } : {}),
   };
 }
@@ -722,6 +719,7 @@ export function dropletFromData(data: unknown, source = "droplets/(in memory).ya
 interface RawWorker {
   name: string;
   description?: string;
+  repo: string;
   owners: string[];
   hostnames?: string[];
   previews?: string[];
@@ -736,6 +734,7 @@ function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
   return {
     name: raw.name,
     ...(raw.description !== undefined ? { description: raw.description } : {}),
+    repo: raw.repo,
     owners: [...raw.owners],
     hostnames: [...(raw.hostnames ?? [])],
     ...(raw.previews !== undefined ? { previews: [...raw.previews] } : {}),

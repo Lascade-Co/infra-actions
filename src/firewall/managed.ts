@@ -1,4 +1,4 @@
-// Phase 5 opt-in: one managed DigitalOcean firewall for the uniquely resolved droplet name.
+// One managed DigitalOcean firewall for the uniquely resolved droplet name.
 import { isIPv4 } from "node:net";
 import { KNOWN_AFTER_CREATE } from "../core/constants.js";
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
@@ -109,7 +109,6 @@ export function planManagedFirewalls(desired: DesiredState, firewalls: readonly 
   const plan: ModulePlan = { module: "firewall", ops: [], diagnostics: [], unchanged: 0 };
   const byName = new Map(desired.droplets.map((d) => [d.name, d]));
   for (const d of desired.droplets) {
-    if (d.spec.firewall !== "enforce") continue;
     const fail = (code: string, message: string) => {
       plan.diagnostics.push({ level: "error", code, message, droplet: d.name, file: d.source, path: "firewall" });
     };
@@ -121,7 +120,7 @@ export function planManagedFirewalls(desired: DesiredState, firewalls: readonly 
     }
     const name = managedName(d.name);
     let attachments: ReturnType<typeof inspectFirewalls>;
-    try { attachments = inspectFirewalls(firewalls, name, id, d.observed?.tags ?? d.tags); } catch (e) {
+    try { attachments = inspectFirewalls(firewalls, name, id, d.observed?.tags ?? []); } catch (e) {
       fail("firewall-conflict", (e as Error).message);
       continue;
     }
@@ -132,13 +131,13 @@ export function planManagedFirewalls(desired: DesiredState, firewalls: readonly 
     });
     const region = d.region;
     const connectors = region ? desired.droplets.filter((c) => c.spec.tunnel === region) : [];
-    // A connector may opt in for its own region only. Its SSH arrives from whichever of the region's
+    // A connector is enforced in its own region only. Its SSH arrives from whichever of the region's
     // connectors carries the WARP flow (itself or a peer), so it gets the same 22-from-connectors rule.
     // A connector of another region, or one that is not created yet, would be locked out of SSH.
     const ownRegion = !d.spec.tunnel || (d.spec.tunnel === region && !creating);
     if (!region || !d.tunnelId || (!creating && !d.privateIpv4) || !connectors.length || !ownRegion || connectors.some((c) =>
       c.region !== region || c.status !== "exists" || c.observed?.status !== "active" || !c.privateIpv4)) {
-      fail("firewall-connectors", `enforcement needs a private target and existing active tunnel connector(s) declared for ${region ?? "the target region"}; a connector may opt in only as an existing connector of its own region`);
+      fail("firewall-connectors", `enforcement needs a private target and existing active tunnel connector(s) declared for ${region ?? "the target region"}; a connector must already exist, in the region it is declared for (create it by hand, then add its file)`);
       continue;
     }
     const encrypted = d.spec.swarm && desired.droplets.some((peer) => peer.spec.swarm?.cluster === d.spec.swarm?.cluster && peer.spec.swarm?.encrypted_overlay);
