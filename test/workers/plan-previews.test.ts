@@ -66,6 +66,13 @@ describe("a listed hostname with previews on", () => {
     expect(problems(await plan([PLAIN], [SITE]))).toEqual(["error worker-preview-domain"]);
   });
 
+  it("is only a warning while the Worker is frozen, whatever the pull request does to previews", async () => {
+    f.attach("site-web", WWW, { previews_enabled: true });
+    expect(problems(await plan([{ ...PLAIN, frozen: true }], [SITE]))).toEqual(["warning worker-preview-domain"]);
+    f.apps.push(app({ domain: "*.example.com" }));
+    expect(problems(await plan([{ ...SITE, frozen: true }], [PLAIN]))).toContain("warning worker-previews-open");
+  });
+
   it("is refused when it serves previews only, or is attached to another Worker", async () => {
     f.attach("site-web", WWW, { enabled: false, previews_enabled: true });
     expect(problems(await plan([SITE], []))).toEqual(["error worker-preview-domain"]);
@@ -92,6 +99,17 @@ describe("previews in the file, off in Cloudflare", () => {
     expect(p.diagnostics).toEqual([{ level: "warning", code: "worker-previews-off", file: "workers/site-web.yaml", path: "previews", message: expect.stringContaining(WWW) }]);
     expect(domainOps(p)).toEqual([]);
     expect(p.ops.length).toBeGreaterThan(0);
+  });
+
+  it("isn't named as what holds a change that something else holds", async () => {
+    f.attach("site-web", WWW);
+    f.workers[1]!.routes = [`${WWW}/*`]; // holds the Worker, as a warning: it was on main already
+    const both = worker({ hostnames: [WWW, "new.example.com"], previews: [WWW] });
+    const p = await plan([both], [SITE]);
+    expect(problems(p)).toEqual(expect.arrayContaining(["warning worker-previews-off", "warning worker-hostname-route"]));
+    const held = p.diagnostics.find((d) => d.code === "worker-change-held");
+    expect(held?.message).toContain("worker-hostname-route");
+    expect(held?.message).not.toContain("worker-previews-off");
   });
 
   it("a new hostname is attached with previews off", async () => {

@@ -419,7 +419,9 @@ The previews stay behind the staff login on every Worker preview. `access` doesn
 
 - while `cloudflare.protect_worker_previews` is off (`worker-previews-no-login`), which also stops a pull request that turns it off;
 - when another Access app can decide instead (`worker-previews-open`): Cloudflare looks at an app on a hostname first, then at one for the Worker, and at the login on all previews last. A wildcard such as `*.example.com` counts, whoever it lets in;
-- for a name the file doesn't list (`worker-previews-unlisted`), or while a file claims a name one label under it (`worker-previews-clash`).
+- for a name the file doesn't list (`worker-previews-unlisted`), or while a file claims a name one label under it (`worker-previews-clash`). So `previews: [example.com]` is refused as soon as any file claims `www.example.com`.
+
+If that login is deleted or edited by hand, the next `apply` repairs it. The daily `drift` run only reports it, so until then the previews may be open: start `apply.yml` by hand on `main`, with `sha` = the current head of infra's `main`.
 
 [Monitoring](#monitoring-a-worker) counts only requests to the listed hostnames, so a preview is never counted as the site.
 
