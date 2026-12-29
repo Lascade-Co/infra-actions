@@ -724,6 +724,7 @@ interface RawWorker {
   description?: string;
   owners: string[];
   hostnames?: string[];
+  previews?: string[];
   access?: Record<string, Record<string, string[]>>;
   frozen?: boolean;
   monitoring?: MonitoringInput;
@@ -737,6 +738,7 @@ function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
     ...(raw.description !== undefined ? { description: raw.description } : {}),
     owners: [...raw.owners],
     hostnames: [...(raw.hostnames ?? [])],
+    ...(raw.previews !== undefined ? { previews: [...raw.previews] } : {}),
     access: Object.entries(raw.access ?? {}).map(([pattern, rules]) => ({ pattern, rules: accessRules(rules, ["access", pattern], ctx) })),
     frozen: raw.frozen ?? false,
     ...(raw.monitoring !== undefined ? { monitoring: raw.monitoring } : {}),

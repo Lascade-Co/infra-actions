@@ -10,6 +10,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `observe.ts`, `client.ts` | reads with `CF_API_TOKEN`; the domain writes |
 | `plan.ts` | pure: hostnames, their problems, the delete guard, and joining them with the logins |
 | `logins.ts`, `bodies.ts` | pure: the Access apps |
+| `previews.ts` | pure: the Access apps that go before the previews login on a hostname's previews |
 | `drift.ts` | pure: what only `drift` reports |
 | `hosts.ts` | pure: whether a wildcard host, an Access destination or a route covers a name |
 | `deps.ts` | pure: how an op names the ones it waits for |
@@ -32,7 +33,7 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 - An attach, move or detach that a pull request asks for, dropped because its Worker is held by a warning, is the error `worker-change-held`. Without it the pull request would pass and the change not happen; a lost detach or move isn't planned again either. Not when the Worker already has an error, or is frozen.
 - `worker-previews-taken` is an error only when the base checkout has `protect_worker_previews` off, that is, on the pull request that turns it on.
 - A hostname moved between two files is one `update`, never a detach and an attach, and only its body has `override_existing_origin`. A create never has it: Cloudflare's 409 is what stops the tool taking a name attached after the plan.
-- A domain with preview URLs on is never touched.
+- `previews_enabled` is only ever written as `false`, on a domain that has it off already or is being attached. A domain with preview URLs on is never touched: it is accepted when it serves production too, belongs to the Worker and is in its file's `previews`, and refused otherwise.
 - The delete guard counts detaches and login deletions that the pull request causes. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
 
 ## Order
@@ -68,6 +69,8 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | Code | Level | Holds the Worker |
 |---|---|---|
 | `worker-not-found`, `worker-no-dev-name`, `worker-preview-domain`, `worker-hostname-route`, `worker-hostname-elsewhere`, `hostname-taken` | error when new, else warning | yes |
+| `worker-previews-open` | as above; adding a hostname to `previews`, or taking it out, also makes it new (for `worker-preview-domain` too) | yes |
+| `worker-previews-off` | warning | no |
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
 | `removed-worker-exists` | error; warning when the base file is frozen | yes |
@@ -77,4 +80,4 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-delete-guard` | error | no |
 | `worker-no-file`, `worker-dev-open`, `pages-project`, `pages-unread` | warning, `drift` only | no |
 
-The offline codes (`worker-reserved`, `worker-hostname-no-access`, `worker-pattern-unused` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).
+The offline codes (`worker-reserved`, `worker-hostname-no-access`, `worker-pattern-unused`, `worker-previews-…` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).

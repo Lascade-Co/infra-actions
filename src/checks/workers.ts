@@ -21,6 +21,8 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
   const zones = config.account.cloudflare.zones;
   const claims = claimedBy(config.droplets);
+  /** Every name some file claims, for the ones previews would be served on. */
+  const names = [...claims.keys(), ...config.workers.flatMap((w) => w.file.hostnames)];
   // Workers are sorted by name, so a hostname in two files is reported on the later name.
   for (const e of config.workers) {
     const patterns = e.file.access.map((b) => b.pattern);
@@ -48,6 +50,15 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
       const best = bestPattern(patterns, host);
       if (best !== undefined) used.add(best);
       else err("worker-hostname-no-access", at, `no access pattern matches ${host}: add one for it (the name, *.<suffix> or "*")`);
+    });
+
+    if (e.file.previews && !config.account.cloudflare.protect_worker_previews) {
+      err("worker-previews-no-login", ["previews"], "previews needs cloudflare.protect_worker_previews: true in account.yaml: without the staff login on every preview, anyone could open them");
+    }
+    e.file.previews?.forEach((host, i) => {
+      if (!e.file.hostnames.includes(host)) err("worker-previews-unlisted", ["previews", i], `${host} is not one of this file's hostnames; list it there too, or take it out of previews`);
+      const taken = names.filter((n) => n.endsWith(`.${host}`) && !n.slice(0, -host.length - 1).includes("."));
+      if (taken.length) err("worker-previews-clash", ["previews", i], `previews of ${host} are served one label under it, where ${taken.join(", ")} is claimed too; rename that, or take ${host} out of previews`);
     });
 
     for (const p of patterns) {

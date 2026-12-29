@@ -69,7 +69,7 @@ const hasDestination = (a: AccessApp, type: string, workerId?: string): boolean 
 const PREVIEW_TYPES = new Set([ALL_PREVIEWS, "preview_worker"]);
 
 /** The previews login, also after an edit; not one edited to cover anything but previews. */
-const isPreviewsApp = (a: AccessApp): boolean =>
+export const isPreviewsApp = (a: AccessApp): boolean =>
   isOwnedWorkerApp(a) &&
   (a.name === PREVIEWS_APP_NAME || hasDestination(a, ALL_PREVIEWS)) &&
   !appDestinations(a).length &&
