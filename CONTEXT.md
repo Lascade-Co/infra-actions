@@ -27,7 +27,7 @@ Who may reach one port of a droplet through Cloudflare, as a **Who-list**. Peopl
 _Avoid_: tunnel route (that is only the token path)
 
 **Owners**:
-The people paged for a droplet's opted-in monitoring service: groups and emails from a droplet file's `owners`.
+The people paged for a droplet's opted-in monitoring service: groups and emails from a droplet file's `owners`. Its incidents and alerts in OneUptime are theirs too, so OneUptime tells them, not its project owners, what happens to one.
 _Avoid_: notified, on-call, contacts
 
 **Taken hostname**:

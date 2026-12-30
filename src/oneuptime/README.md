@@ -25,6 +25,8 @@ One provider (`createOneUptimeProvider` in `index.ts`) is the engine's `oneuptim
 
 **Routing for monitoring.** `monitoringIds(ownerSetId)` answers the incident severity, alert severity and policy id of each level (Critical, Major, Minor) only when all of them were read completely, are distinct and match the wanted audience. Anything less is a warning for a service in shadow and an error for a live one (`oneuptime-monitoring-severities`, `oneuptime-monitoring-members`, `oneuptime-monitoring-policies`, `oneuptime-monitoring-disabled`). A severity list that can't be read counts as empty. A live service whose routing isn't verified after the policies were applied stops the apply ("Live monitoring routing could not be verified").
 
+**Owners of incidents.** `ownerUserIds(ownerSetId)` answers the user ids of that set's owners, verified with its routing. The Worker names them as owners of each incident and alert it opens. They never block a service: without them OneUptime tells its project owners.
+
 **Frozen droplets and Workers.** Policies and invites are per owner set and per person, not per file, so a frozen service's owners are still invited and its owner set still gets its policies.
 
 ## Inputs from the files (F1.1)

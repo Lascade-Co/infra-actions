@@ -57,6 +57,7 @@ export async function observeOneUptime(ctx: RunContext, desired?: DesiredState):
  * A planned create/update may satisfy live in this apply; a report cannot. */
 function monitoringRouting(desired: DesiredState, observed: OneUptimeAllObserved, policies: ModulePlan, refs: OneUptimeRefs) {
   const routes = new Map<string, RoutingIds>();
+  const owners = new Map<string, readonly string[]>();
   const diagnostics: Diagnostic[] = [];
   const accepted = acceptedMembers(observed.members);
   const admins = adminEmails(desired);
@@ -87,9 +88,11 @@ function monitoringRouting(desired: DesiredState, observed: OneUptimeAllObserved
       issue("oneuptime-monitoring-policies", "three distinct, uniquely managed on-call policies with ordered escalation rules");
     } else if (!pending.length && ids) {
       routes.set(node.ownerSetId, ids);
+      // Every owner is an accepted member here, so each has an id.
+      owners.set(node.ownerSetId, m.ownerEmails.flatMap((e) => refs.userIdForEmail(e) ?? []).sort());
     }
   }
-  return { routes, diagnostics };
+  return { routes, owners, diagnostics };
 }
 
 /**
@@ -123,8 +126,9 @@ const merge = (into: ApplyResult, from: ApplyResult) => {
 export const INVITE_IN_CHECK_ONLY = "invites are sent by the pull request check only (decision 23); the next check sends it";
 
 export interface OneUptimeProvider extends Provider<OneUptimeAllObserved> {
-  /** Only verified ids; no member or contact information crosses into the coordinator. */
+  /** Only verified ids; no email or contact information crosses into the coordinator. */
   monitoringIds(ownerSetId: string): RoutingIds | undefined;
+  ownerUserIds(ownerSetId: string): readonly string[] | undefined;
 }
 
 /**
@@ -136,24 +140,28 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
   // survive success for the coordinator, but never authorize another write.
   let pending: { desired: DesiredState; observed: OneUptimeAllObserved; changes: Set<PlanOp> } | undefined;
   let routes = new Map<string, RoutingIds>();
+  let owners = new Map<string, readonly string[]>();
   return {
     module: MODULE,
     monitoringIds: (setId) => routes.get(setId),
+    ownerUserIds: (setId) => owners.get(setId),
     observe: (desired) => {
       pending = undefined;
       routes.clear();
+      owners.clear();
       results?.publishOneUptime(undefined);
       return observeOneUptime(ctx, desired);
     },
     diff: (desired, observed) => {
       pending = undefined;
       routes.clear();
+      owners.clear();
       results?.publishOneUptime(undefined);
       const refs = buildRefs(observed.members, observed.policies, observed.incidentSeverities ?? [], observed.alertSeverities);
       const { plan, routing } = planWithRoutes(desired, observed, refs);
       if (!plan.diagnostics.some((d) => d.level === "error")) {
         pending = { desired, observed, changes: new Set(plan.ops.filter((op) => op.action !== "report" && !op.pending)) };
-        routes = routing.routes;
+        ({ routes, owners } = routing);
       }
       return plan;
     },
@@ -161,8 +169,9 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
       const result: ApplyResult = { module: MODULE, applied: [], failed: [], skipped: [] };
       const planned = pending;
       pending = undefined;
-      let verified = routes;
+      let verified = { routes, owners };
       routes = new Map();
+      owners = new Map();
       // Withdraw first. After an apply with no failed op the run's results carry the routes read back after
       // this apply's policy writes, or, when it wrote no policy (or no droplet or Worker wants monitoring), the routes this
       // run's own diff observed. Never a previous run's or a failed apply's.
@@ -194,13 +203,13 @@ export function createOneUptimeProvider(ctx: RunContext, results?: Pick<RunResul
         const policies = await observePolicies(ctx, client);
         const refs = buildRefs(members, policies, observed.incidentSeverities ?? [], observed.alertSeverities);
         const remaining = planPolicies(planned.desired, policies, members);
-        verified = monitoringRouting(planned.desired, { ...observed, members, policies }, remaining, refs).routes;
+        verified = monitoringRouting(planned.desired, { ...observed, members, policies }, remaining, refs);
       }
-      if (monitoredMembers(planned.desired).some(({ monitoring }) => monitoring.mode === "live" && !verified.has(monitoring.ownerSetId))) {
+      if (monitoredMembers(planned.desired).some(({ monitoring }) => monitoring.mode === "live" && !verified.routes.has(monitoring.ownerSetId))) {
         throw new Error("Live monitoring routing could not be verified after OneUptime policy reconciliation");
       }
-      routes = verified;
-      results?.publishOneUptime(verified);
+      ({ routes, owners } = verified);
+      results?.publishOneUptime(routes, owners);
       return result;
     },
   };

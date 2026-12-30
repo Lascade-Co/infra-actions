@@ -12,6 +12,8 @@ export interface OneUptimeRefs {
   /** The project user of an owner (lowercase email); undefined = not a project member yet. */
   userIdForEmail(email: string): string | undefined;
   monitoringIds(ownerSetId: string): RoutingIds | undefined;
+  /** The users who own that set's incidents in OneUptime (sorted ids); undefined = not known. Never needed to page. */
+  ownerUserIds?(ownerSetId: string): readonly string[] | undefined;
 }
 
 export function policyKeys(setId: string): Record<Severity, string> {

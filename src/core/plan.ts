@@ -210,7 +210,7 @@ export interface ProposedRun {
 }
 
 /** The verified OneUptime routing getter after its apply (the Worker config's RoutingSource). */
-export type VerifiedRouting = Pick<OneUptimeRefs, "monitoringIds">;
+export type VerifiedRouting = Pick<OneUptimeRefs, "monitoringIds" | "ownerUserIds">;
 /** The account's zones as the Cloudflare provider observed them (the Worker config's zones input). */
 export type VerifiedZones = readonly Pick<Zone, "id" | "name">[];
 
@@ -221,7 +221,7 @@ export interface RunResultsReader {
 }
 /** The write side of RunResults: each method is handed only to the provider it names. */
 export interface RunResultsWriter {
-  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined): void;
+  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined, owners?: ReadonlyMap<string, readonly string[]>): void;
   publishCloudflare(zones: readonly Pick<Zone, "id" | "name">[] | undefined): void;
 }
 
@@ -234,16 +234,17 @@ export interface RunResultsWriter {
  */
 export class RunResults implements RunResultsReader, RunResultsWriter {
   #routes: ReadonlyMap<string, RoutingIds> | undefined;
+  #owners: ReadonlyMap<string, readonly string[]> = new Map();
   #zones: VerifiedZones | undefined;
 
   /** OneUptime's verified routing ids, or undefined when unavailable. An unknown owner set is a separate undefined from monitoringIds. */
   oneuptimeRefs(): VerifiedRouting | undefined {
-    const routes = this.#routes;
+    const routes = this.#routes, owners = this.#owners;
     if (!routes) return undefined;
     return { monitoringIds: (setId) => {
       const ids = routes.get(setId);
       return ids && structuredClone(ids);
-    } };
+    }, ownerUserIds: (setId) => owners.get(setId)?.slice() };
   }
 
   /** The observed account zones (id and name only), or undefined when unavailable. */
@@ -252,8 +253,9 @@ export class RunResults implements RunResultsReader, RunResultsWriter {
   }
 
   /** OneUptime provider only: its verified routes after an apply with no failed op; undefined withdraws them. */
-  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined): void {
+  publishOneUptime(routes: ReadonlyMap<string, RoutingIds> | undefined, owners?: ReadonlyMap<string, readonly string[]>): void {
     this.#routes = routes && new Map([...routes].map(([k, v]) => [k, structuredClone(v)]));
+    this.#owners = new Map([...owners ?? []].map(([k, v]) => [k, v.slice()]));
   }
 
   /** Cloudflare provider only: the zones it observed, after an apply with no failed op; undefined withdraws them. */

@@ -359,6 +359,29 @@ describe("workerConfig", () => {
     expect(() => trusted(config)).toThrow(); // no routing on shadow
   });
 
+  it("publishes a live service's owners in a stable order, and never fails to publish it for want of them", () => {
+    const desired = desiredOf();
+    const own = (ownerUserIds?: (setId: string) => readonly string[] | undefined) =>
+      workerConfig(desired, { ...verified, ...(ownerUserIds ? { ownerUserIds } : {}) }, inputs());
+    const asked: string[] = [];
+    const config = own((setId) => { asked.push(setId); return ["user-2", "user-1"]; });
+    expect(config.services.map((s) => [s.service, s.owners])).toEqual([[blog, ["user-1", "user-2"]], [shop, undefined]]);
+    expect(asked).toEqual([ownerSetId]); // never for shadow
+    expect(trusted(config).deployments[0]!.owners).toEqual(["user-1", "user-2"]);
+    const without = own();
+    for (const ids of [undefined, [], ["user-1", "USER-1"], ["a b"], Array.from({ length: 33 }, (_, i) => `user-${i}`)]) {
+      expect(own(() => ids)).toEqual(without);
+    }
+    expect(without.services[0]).not.toHaveProperty("owners");
+    // The Worker refuses what this builder never writes.
+    for (const owners of [[], ["user-1", "user-1"], ["../x"], "user-1"]) {
+      expect(() => trusted({ ...config, services: [{ ...config.services[0]!, owners: owners as string[] }] }, [])).toThrow();
+    }
+    const shadow = structuredClone(config);
+    shadow.services[1]!.owners = ["user-1"];
+    expect(() => trusted(shadow)).toThrow();
+  });
+
   it("requires an observed 32-hex zone tag for every approved host, never a guess", () => {
     const desired = desiredOf();
     expect(codes(() => workerConfig(desired, verified, inputs({ zones: zones.filter((z) => z.name !== "example.org") }))))

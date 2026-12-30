@@ -1338,7 +1338,7 @@ describe("the production applier", () => {
   const empty = { v: 1 as const, services: [], tombstones: [] };
 
   /** Every network edge of one Worker, Monitoring state, Cloudflare Access, the SSH hosts and GitHub, in memory. */
-  async function harness(c: Client, { own = [] as readonly string[], routes = new Map<string, RoutingIds>() } = {}) {
+  async function harness(c: Client, { own = [] as readonly string[], routes = new Map<string, RoutingIds>(), owners = new Map<string, readonly string[]>() } = {}) {
     let now = start, main = sha;
     const names = [shop, W1];
     /** The service each node beats for: shop's, or (own) its own. */
@@ -1511,7 +1511,7 @@ describe("the production applier", () => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
       const results = new RunResults();
-      results.publishOneUptime(routes);
+      results.publishOneUptime(routes, owners);
       results.publishCloudflare(zones);
       // A wait is time passing: every agent still running beats once.
       const sleep = async (ms: number) => { for (const node of running.keys()) { const { status } = await beat(node); if (ms !== PROPAGATION_POLL_MS) expect(status).toBe(200); } };
@@ -1550,7 +1550,7 @@ describe("the production applier", () => {
       const account = structuredClone(infra.account);
       account.monitoring = { ...account.monitoring!, worker: { hostname: "monitor.example.test" } };
       const results = new RunResults();
-      results.publishOneUptime(routes);
+      results.publishOneUptime(routes, owners);
       results.publishCloudflare(zones);
       const sleep = async (ms: number) => {
         slept.push(ms);
@@ -2828,6 +2828,8 @@ describe("the production applier", () => {
       const setOf = (infra: InfraConfig) => resolveMonitoring(infra).workers.get(MAIL)!.ownerSetId;
       const routes = new Map([[setOf(jobs()), { critical: ids(1), major: ids(2), minor: ids(3) }],
         [setOf(jobs({ [mail]: team })), { critical: ids(4), major: ids(5), minor: ids(6) }]]);
+      /** Empty until a test fills it: a slot deployed by the code from before owners were published. */
+      const owners = new Map<string, readonly string[]>();
       const accountId = jobs().account.cloudflare.account_id;
       const deployed = ["worker upload", "worker promote", "worker prepare", "worker activate"];
       const workerEvents = (h: Awaited<ReturnType<typeof harness>>) => h.events.filter((e) => e.startsWith("worker"));
@@ -2835,7 +2837,7 @@ describe("the production applier", () => {
       // A live service activates only where the Worker can page, so this Worker has its (fake) provider.
       const live = (run: (h: Awaited<ReturnType<typeof harness>>, c: Client) => Promise<void>, own: readonly string[] = []) =>
         runtime({ bindings: bindingsOf(workerConfigJson(empty), []), unavailable: false }, async (c) => {
-          const h = await harness(c, { own: [...own, MAIL, OTHER], routes });
+          const h = await harness(c, { own: [...own, MAIL, OTHER], routes, owners });
           await run(h, c);
           expect(h.unexpected).toEqual([]);
         });
@@ -3005,6 +3007,31 @@ describe("the production applier", () => {
         expect(next.result!.failed).toEqual([]);
         expect(next.result!.applied.map((op) => [op.key, op.reason])).toEqual([[MAIL, DUE.differs], [OTHER, DUE.worker]]);
         expect(await paged(h, c)).toBe("policy-5");
+      }));
+
+      it("new Worker code that publishes owners gives each live service its own; one with an open incident gets them with a later change", () => live(async (h, c) => {
+        const both = jobs({ [mail]: {}, [other]: team });
+        expect((await h.planApply(sha, both, none())).result!.failed).toEqual([]);
+        const slots = () => h.serving().config.services.map((x) => [x.service, x.generation, x.owners]);
+        expect(slots()).toEqual([[MAIL, 1, undefined], [OTHER, 1, undefined]]);
+        owners.set(setOf(jobs()), ["user-1"]).set(setOf(jobs({ [mail]: team })), ["user-2", "user-3"]);
+        try {
+          h.code.built = "two";
+          h.control.openIncident = OTHER;
+          const later = { env: { ...env(), GITHUB_SHA: "e".repeat(40) } };
+          const r = await h.planApply(sha2, both, both, later);
+          expect(r.ready.map((op) => op.kind)).toEqual(["monitoring-worker-code"]);
+          expect(r.result!.failed).toEqual([]);
+          expect(slots()).toEqual([[MAIL, 1, undefined], [MAIL, 2, ["user-1"]], [OTHER, 1, undefined], [OTHER, 2, ["user-2", "user-3"]]]);
+          expect(await c.status(MAIL)).toMatchObject({ generation: 2, candidate: null, installed: true });
+          // Still monitored and paged as before, by the slot without owners.
+          expect(await c.status(OTHER)).toMatchObject({ generation: 1, mode: "live", installed: true, candidate: { generation: 2 } });
+          h.control.openIncident = "";
+          expect((await h.planApply(sha2, both, both, later)).ready).toEqual([]);
+          const next = await h.planApply("f".repeat(40), jobs({ [mail]: changed, [other]: team }), both, later);
+          expect(next.result!.failed).toEqual([]);
+          expect(await c.status(OTHER)).toMatchObject({ generation: 2, candidate: null, installed: true });
+        } finally { owners.clear(); }
       }));
 
       it("a frozen Worker's activation an earlier run left pending is shown, not resumed", () => live(async (h) => {
