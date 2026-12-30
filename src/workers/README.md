@@ -9,6 +9,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `desired.ts` | pure: what a file asks for (the matching of host patterns, who a rule lets in); the UI runs it too |
 | `names.ts` | pure: the names a file stands for, from either form of the file. Everything reads them here, for the head and the base; the UI too |
 | `staging.ts` | pure: a site's staging: its Worker, lock, WARP entries and address |
+| `settle.ts` | pure: which implied names monitoring counts |
 | `siblings.ts` | pure: leaves out the implied names something else has |
 | `observe.ts`, `client.ts` | reads with `CF_API_TOKEN`; the domain and staging Worker writes |
 | `../cloudflare/devices.ts` | the posture checks, and the one careful write of the WARP include list |
@@ -38,10 +39,10 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 - A login of a hostname no file lists goes only when nothing it protects answers there after this plan: no Worker (custom domain, route or `workers.dev` name) and no proxied A, AAAA or CNAME record of anything else. The name's own records decide (the Worker's own aside, since they go with the detach) or, when it has none, the closest wildcard's. A DNS-only record never counts, because its traffic doesn't pass Access, but it hides a wildcard like any other. When the hostname is in no zone of the account that can't be checked, so the login is kept.
 - An attach, move or detach that a pull request asks for, dropped because its Worker is held by a warning, is the error `worker-change-held`. Without it the pull request would pass and the change not happen; a lost detach or move isn't planned again either. Not when the Worker already has an error, or is frozen.
 - `worker-previews-taken` is an error only when the base checkout has `protect_worker_previews` off, that is, on the pull request that turns it on.
-- A name that `hostname` only implies (the other of www and bare) is attached when it is free, and moves and goes with its site. It isn't free when anything else has it: an A, AAAA or CNAME record (the closest wildcard's too), another Worker's custom domain, a route, an Access app that isn't a login of the tool's, or a custom domain someone switched off. It is then left out before anything is planned, so it gets no login, no op, no hold and no error, only the note `worker-sibling-elsewhere` in `drift`. The WAF rule and monitoring go by the files alone and still count it.
+- A name that `hostname` only implies (the other of www and bare) is attached when it is free, and moves and goes with its site. It isn't free when anything else has it: an A, AAAA or CNAME record (the closest wildcard's too), another Worker's custom domain, a route, an Access app that isn't a login of the tool's, or a custom domain someone switched off. It is then left out before anything is planned, so it gets no login, no op, no hold and no error, only the note `worker-sibling-elsewhere` in `drift`. The WAF rule goes by the files alone and still counts it; monitoring doesn't (see [Monitoring](#monitoring)).
 - A hostname moved between two files is one `update`, never a detach and an attach, and only its body has `override_existing_origin`. A create never has it: Cloudflare's 409 is what stops the tool taking a name attached after the plan.
 - `previews_enabled` is only ever written as `false`, on a domain that has it off already or is being attached. A domain with preview URLs on is never touched: it is accepted when it serves production too, belongs to the Worker and is in its file's `previews`, and refused otherwise.
-- The delete guard counts detaches and login deletions that the pull request causes. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
+- The delete guard counts detaches and login deletions that the pull request causes; what comes with a site's `hostname` without being listed (the implied name and the staging, with their logins and WARP entries) counts once per site. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
 
 ### Staging
 
@@ -51,6 +52,12 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 - The placeholder has no bindings, no version message and no schedule. The deploy runner takes over only a Worker that looks like that.
 - A staging Worker that was made but whose upload failed (`deployed_on` is null) gets the placeholder in the next run. Apply asks Cloudflare again before it uploads.
 - Detaching a staging address needs the base, as for any hostname. What is left after a failure goes in later runs, once nothing answers on the address: the WARP entries by their description, the lock by its name.
+
+### Monitoring
+
+Traffic on a name that something else serves must never raise or hold an alert here. The files can't tell whether a site serves the name its hostname only implies, so `resolveMonitoring` keeps it apart (`impliedHost`) and counts only what the file lists. Before any module observes, the engine asks this module to `settle` the desired state: it reads the account and plans once, and adds the name for every module when it is attached to this Worker, or when this very plan attaches it. That reading is then used for the module's own plan, so nothing is read twice. If it fails, the name isn't counted and nothing is applied. Without a monitored site that has such a name, nothing is read.
+
+A pull request that moves a file from `hostnames: [www…, bare]` to `hostname` therefore changes nothing in monitoring while both are attached. The offline preview of monitoring changes says nothing about such a name; when it starts or stops being counted, the plan shows the service's own update, because the committed settings then differ.
 
 ## Order
 

@@ -444,23 +444,51 @@ describe("taking staging down", () => {
     expect(parts(p)).toEqual([`delete warp-include ${HOST}`]);
   });
 
-  // The address, its WARP entries, two apps and the login on the live Worker's workers.dev name.
-  it("counts every part for max_worker_deletes", async () => {
-    const account = structuredClone(ACCOUNT);
-    account.cloudflare.guards.max_worker_deletes = 4;
-    const desired = desiredWith({ workers: [], base: [PLUGIN], account });
-    const p = createWorkersProvider(ctxFor(f, "check", account));
-    const observed = await p.observe(desired);
-    expect(problems(p.diff(desired, observed))).toContain("error worker-delete-guard");
-    account.cloudflare.guards.max_worker_deletes = 5;
-    expect(problems(p.diff(desired, observed))).not.toContain("error worker-delete-guard");
-  });
-
   it("does nothing while the live Worker exists: that is the error removed-worker-exists", async () => {
     f.addWorker("site-web");
     const p = await plan({ head: [], base: [PLUGIN] });
     expect(p.ops).toEqual([]);
     expect(problems(p)).toContain("error removed-worker-exists");
+  });
+});
+
+describe("the delete guard, at its default of 5", () => {
+  const NAMES = ["one", "two"] as const;
+  /** Each site with an address (www and bare), staff on /ops of both, staging with a token and a public path. */
+  const file = (name: string): WorkerFile => worker({ ...PLUGIN, name, hostname: name === "one" ? "www.example.com" : "www.example.net", access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }] });
+  const guarded = async (head: WorkerFile[], base: WorkerFile[]) => {
+    const account = structuredClone(ACCOUNT);
+    account.cloudflare.guards.max_worker_deletes = 5;
+    const desired = desiredWith({ workers: head, base, account });
+    const p = createWorkersProvider(ctxFor(f, "check", account));
+    return p.diff(desired, await p.observe(desired));
+  };
+  beforeEach(async () => {
+    f.workers = [];
+    for (const name of NAMES) f.addWorker(name, { devOn: false });
+    expect((await apply({ head: NAMES.map(file), base: [] })).failed).toEqual([]);
+  });
+
+  it("lets one whole site go: what comes with an address without being listed counts as one", async () => {
+    f.workers = f.workers.filter((w) => w.name !== "one");
+    const p = await guarded([file("two")], NAMES.map(file));
+    expect(problems(p)).toEqual(["warning worker-staging-left"]);
+    // Two addresses and staging's, WARP, three staging and path apps, two /ops logins, the workers.dev login.
+    expect(p.ops.filter((o) => o.action === "delete").length).toBeGreaterThan(5);
+  });
+
+  it("still stops two sites at once, and says how many it counts", async () => {
+    f.workers = f.workers.filter((w) => w.name.endsWith("-staging"));
+    const p = await guarded([], NAMES.map(file));
+    // Each: the address, its /ops login, the workers.dev login, and one for all that comes with it.
+    expect(p.diagnostics.find((d) => d.level === "error")).toMatchObject({ code: "worker-delete-guard", message: expect.stringMatching(/\b8\b.*max_worker_deletes=5/) });
+  });
+
+  it("counts proxies one by one, as every name a file lists", async () => {
+    const proxies = ["a", "b", "c", "d", "e", "g"].map((x) => `${x}.example.org`.replace("example.org", "example.net"));
+    const many = worker({ ...file("one"), proxies });
+    for (const h of proxies) f.attach("one", h);
+    expect(problems(await guarded([file("one"), file("two")], [many, file("two")]))).toContain("error worker-delete-guard");
   });
 });
 

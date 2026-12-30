@@ -12,7 +12,7 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
 import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
-import { servesHost } from "./hosts.js";
+import { hostPart, servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
 import { fileHosts, stagingHostOf } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
@@ -42,6 +42,24 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   for (const { file } of base) for (const place of file.hostname === undefined ? [] : stagingPlaces({ host: stagingHostOf(file)!, publicPaths: file.staging?.public_paths ?? [] })) before.add(place);
   for (const w of desired.workers) for (const place of w.staging ? stagingPlaces(w.staging) : []) now.add(place);
   return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
+}
+
+/**
+ * What the delete guard counts as one. What comes with a site without being listed in its file (the other of www and
+ * bare, and all of its staging, with their logins and WARP entries) counts once per site; anything else counts by itself.
+ */
+function guardUnits(desired: DesiredState, staging: readonly PlanOp[]): (ops: readonly PlanOp[]) => number {
+  const site = new Map<string, string>();
+  for (const { file } of desired.baseWorkers ?? []) {
+    for (const h of fileHosts(file, desired.account.cloudflare.zones)) if (h.implied) site.set(lc(h.hostname), file.name);
+    const host = stagingHostOf(file);
+    if (host) site.set(host, file.name);
+  }
+  const ofStaging = new Set(staging);
+  return (ops) => new Set(ops.map((op) => {
+    const host = hostPart(op.key);
+    return site.get(host) ?? (ofStaging.has(op) ? host : op);
+  })).size;
 }
 
 export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
@@ -280,14 +298,16 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const isCaused = causedLoginDelete(wanted);
   const deletes = kept.filter((op) => op.action === "delete" && !(op.worker && isFrozen(op.worker)));
   const leftovers = new Set(deletes.filter((op) => (op.kind === "access-app" || op.kind === "warp-include") && !isCaused(op.key)));
-  const caused = deletes.length - leftovers.size;
+  const count = guardUnits(desired, staging.ops);
+  const causing = deletes.filter((op) => !leftovers.has(op));
+  const caused = count(causing);
   if (caused > max) {
     diagnostics.push({
       level: "error",
       code: "worker-delete-guard",
-      message: `this pull request would detach hostnames and delete logins of Workers ${caused} times in all (more than guards.max_worker_deletes=${max}); nothing is applied. If this is intended, raise cloudflare.guards.max_worker_deletes in account.yaml in its own pull request`,
+      message: `this pull request would detach hostnames and delete logins of Workers ${caused} times in all (more than guards.max_worker_deletes=${max}${caused < causing.length ? "; what comes with a site's hostname, such as its staging, counts once" : ""}); nothing is applied. If this is intended, raise cloudflare.guards.max_worker_deletes in account.yaml in its own pull request`,
     });
-  } else if (deletes.length > max) {
+  } else if (count(deletes) > max) {
     kept = kept.map((op) =>
       leftovers.has(op) ? { ...op, action: "report", heldAction: "delete", reason: `${op.reason}; not deleted: over guards.max_worker_deletes=${max}` } : op,
     );
