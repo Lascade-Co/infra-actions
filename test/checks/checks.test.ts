@@ -242,6 +242,20 @@ describe("checkChange", () => {
     expect(checkChange(c, c, buildDesired(c, EXISTING))).toEqual([]);
   });
 
+  it("warns when the last of the login settings goes, since nothing would clean up after it", async () => {
+    const withKeys = async (cloudflare: object) => {
+      const c = await config();
+      return { ...c, account: { ...c.account, cloudflare: { ...c.account.cloudflare, ...cloudflare } } };
+    };
+    const change = async (base: object, head: object) => pick(checkChange(await withKeys(base), await withKeys(head), buildDesired(await config(), EXISTING)));
+    const warned = [{ level: "warning", code: "login-zones-gone", file: "account.yaml", path: "cloudflare", droplet: undefined }];
+    expect(await change({ login_zones: ["example.com"] }, {})).toEqual(warned);
+    expect(await change({ warp_zones: ["example.net"] }, {})).toEqual(warned);
+    expect(await change({ login_zones: ["example.com"] }, { warp_zones: [] })).toEqual([]);
+    expect(await change({ warp_zones: [] }, {})).toEqual([]);
+    expect(await change({}, { login_zones: [] })).toEqual([]);
+  });
+
   it("fails a removed droplet file while the droplet still exists in DigitalOcean (decision 15)", async () => {
     const base = await config();
     const head = await config({ "droplets/tools.example.net.yaml": null });

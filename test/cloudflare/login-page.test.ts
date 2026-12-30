@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import { checkConfig } from "../../src/checks/index.js";
-import { enrolmentProblem } from "../../src/cloudflare/login-form.js";
+import { planCloudflare } from "../../src/cloudflare/index.js";
+import { dropletSites, enrolmentProblem, pagelessPlaces } from "../../src/cloudflare/login-form.js";
 import type { AccessPolicy } from "../../src/cloudflare/types.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
 import { exampleWith } from "../helpers.js";
@@ -127,7 +128,7 @@ describe("cloudflare.login_zones", () => {
 
 describe("a device on WARP stands for staff only when nobody else can enrol one", () => {
   const p = (over: Partial<AccessPolicy>): AccessPolicy => ({ name: "p", decision: "allow", include: [{ email_domain: { domain: "example.com" } }], ...over });
-  const problem = (policies: AccessPolicy[] | undefined, type = "warp") => enrolmentProblem(testAccount(), [{ id: "e", type, ...(policies ? { policies } : {}) }]);
+  const problem = (policies: AccessPolicy[] | undefined, type = "warp") => enrolmentProblem(testAccount(), [{ id: "e", type, ...(policies ? { policies } : {}) }])?.why;
 
   it.each<[string, AccessPolicy[]]>([
     ["the staff policy itself", [staffPolicy]],
@@ -154,16 +155,56 @@ describe("a device on WARP stands for staff only when nobody else can enrol one"
     expect(problem([staffPolicy], "self_hosted")).toContain("can't be read");
   });
 
-  it("is an error that changes no such login and opens none; without such a zone nobody looks", async () => {
+  const ANYONE = [{ id: "x", name: "anyone", decision: "allow" as const, include: [{ everyone: {} }] }];
+  const enrolment = (f: FakeCloudflare) => f.apps.find((a) => a.type === "warp")!;
+  /** The plan of a pull request (or, with "apply", of the run after it) against main's own settings. */
+  const planFrom = async (f: FakeCloudflare, base: typeof ACCOUNT, mode: "check" | "apply" = "check") => {
+    const { desired, observed } = await run(f, { account: ACCOUNT, apply: false });
+    desired.basePageless = pagelessPlaces(base, dropletSites(desired));
+    return planCloudflare(desired, observed, mode);
+  };
+
+  it("is an error for the pull request that would take a page away, and no login goes without one; without such a zone nobody looks", async () => {
     const f = site({ "/": ["staff"] });
     await run(f);
-    const before = structuredClone(app(f, BRAND));
-    f.apps.find((a) => a.type === "warp")!.policies = [{ id: "x", name: "anyone", decision: "allow", include: [{ everyone: {} }] }];
-    const plan = await planOnly(f, ACCOUNT);
+    enrolment(f).policies = ANYONE;
+    const plan = await planFrom(f, EVERYWHERE);
     expect(plan.diagnostics.filter((d) => d.level === "error")).toMatchObject([{ code: "web-login-enrolment", file: "account.yaml", path: "cloudflare.login_zones" }]);
-    expect(opKeys(plan).filter((k) => k === `update access-app ${BRAND}`)).toEqual([]);
-    expect(app(f, BRAND)).toEqual(before);
+    expect(JSON.stringify(plan.ops)).not.toContain("device_posture");
+    // Once merged it stops nothing else, and a later pull request isn't blamed.
+    expect((await planFrom(f, EVERYWHERE, "apply")).diagnostics.filter((d) => d.level === "error")).toEqual([]);
+    expect((await planFrom(f, ACCOUNT)).diagnostics.filter((d) => d.level === "error")).toEqual([]);
     expect((await planOnly(f, EVERYWHERE)).diagnostics.filter((d) => d.level === "error")).toEqual([]);
+  });
+
+  it("logins that went without a page get it back when the enrolment is known to let in more, and the rest goes on", async () => {
+    const f = site({ "/": ["staff", "token:etl"], "/ops": ["staff"] });
+    await run(f, { account: ACCOUNT });
+    enrolment(f).policies = ANYONE;
+    const r = await run(f, { account: ACCOUNT });
+    expect(r.result.failed).toEqual([]);
+    for (const place of [BRAND, `${BRAND}/ops`]) {
+      expect(app(f, place)).toMatchObject({ service_auth_401_redirect: false, allow_authenticate_via_warp: true });
+      expect(app(f, place).policies!.at(-1)).toMatchObject({ id: STAFF_POLICY });
+    }
+    const later = await planFrom(f, ACCOUNT, "apply");
+    expect(later.diagnostics.filter((d) => d.code === "web-login-enrolment")).toMatchObject([{ level: "warning", message: expect.stringContaining("keeps its page or gets it back") }]);
+    expect(changes(later)).toEqual([]);
+    // Corrected, they go without it again.
+    enrolment(f).policies = [structuredClone(staffPolicy)];
+    await run(f, { account: ACCOUNT });
+    expect(app(f, BRAND).service_auth_401_redirect).toBe(true);
+  });
+
+  it("an enrolment that can't be read holds those logins as they are, and stops nothing else", async () => {
+    const f = site({ "/": ["staff"] });
+    await run(f, { account: ACCOUNT });
+    enrolment(f).policies = [];
+    const plan = await planFrom(f, ACCOUNT, "apply");
+    expect(plan.diagnostics.map((d) => `${d.level} ${d.code}`)).toEqual(expect.arrayContaining(["warning web-login-enrolment", "warning web-login-held"]));
+    expect(plan.diagnostics.some((d) => d.level === "error")).toBe(false);
+    expect(plan.ops.filter((o) => o.key === BRAND)).toEqual([]);
+    expect((await planFrom(f, EVERYWHERE)).diagnostics.filter((d) => d.level === "error")).toMatchObject([{ code: "web-login-enrolment" }]);
   });
 
   it.each<[string, (f: FakeCloudflare) => void]>([

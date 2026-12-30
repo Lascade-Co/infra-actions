@@ -13,7 +13,7 @@ import { flattenName, isOneLevel, zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
 import { dropletClaims, monitoringClaim, type Claim } from "./claims.js";
-import { keepsLoginPage, namesPeople } from "../cloudflare/login-form.js";
+import { hasLoginZones, keepsLoginPage, namesPeople } from "../cloudflare/login-form.js";
 import { desiredWorkers } from "../workers/desired.js";
 import { checkWorkerChange, checkWorkers } from "./workers.js";
 import { checkMonitoringChange } from "../monitoring/checks.js";
@@ -590,6 +590,12 @@ function whoNamesDroplet(v: string, name: string): boolean {
 export function checkChange(base: InfraConfig, head: InfraConfig, desired?: DesiredState): Diagnostic[] {
   const out = [...checkMonitoringChange(base, head), ...checkWorkerChange(base, head)];
   const headByName = new Map(head.droplets.map((e) => [e.file.name, e]));
+
+  // warp_zones: [] alone has nothing to clean up.
+  const { warp_zones, login_zones } = base.account.cloudflare;
+  if ((warp_zones?.length || login_zones) && !hasLoginZones(head.account)) {
+    out.push({ level: "warning", code: "login-zones-gone", file: ACCOUNT_FILE, path: "cloudflare", message: "cloudflare.warp_zones and login_zones are both gone, so the tool no longer looks at what it made for them: the WARP entries \"infra-sync: login\" stay. Keep warp_zones: [] to have them taken off" });
+  }
 
   for (const b of base.droplets) {
     const name = b.file.name;

@@ -129,6 +129,8 @@ export interface DesiredState {
   baseWorkers?: WorkerEntry[];
   /** cloudflare.protect_worker_previews in the base checkout. Absent when there is no base checkout. */
   baseProtectsPreviews?: boolean;
+  /** Where the base checkout already asks for a login without a page (login-form.ts pagelessPlaces). Absent when there is no base checkout. */
+  basePageless?: ReadonlySet<string>;
 }
 
 /**

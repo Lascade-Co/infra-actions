@@ -16,12 +16,12 @@ const WWW = "www.example.com";
 const DEV = "site-web.team.workers.dev";
 const protect = testAccount({ protect_worker_previews: true });
 
-type Opts = { head: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig; detaching?: string[]; level?: LoginInput["level"]; desired?: DesiredState };
+type Opts = { head: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig; detaching?: string[]; level?: LoginInput["level"]; mode?: LoginInput["mode"]; desired?: DesiredState };
 
 async function plan(f: FakeWorkers, o: Opts): Promise<LoginPlan> {
   const desired = o.desired ?? desiredWith({ workers: o.head, ...(o.base ? { base: o.base } : {}), ...(o.account ? { account: o.account } : {}) });
   const observed = await observeWorkers(ctxFor(f), desired);
-  return planLogins({ desired, observed, detaching: new Set(o.detaching ?? []), level: o.level ?? (() => "warning") });
+  return planLogins({ desired, observed, detaching: new Set(o.detaching ?? []), level: o.level ?? (() => "warning"), ...(o.mode ? { mode: o.mode } : {}) });
 }
 
 /** Does what the ops say, as apply will, in phase order. */
@@ -110,11 +110,20 @@ describe("logins of a Worker's hostnames", () => {
       expect(p.held.size).toBe(0);
     });
 
-    it("holds the Worker when a device on WARP can't stand for staff", async () => {
-      enrol([{ everyone: {} }]);
-      const wide = await plan(f, { head, base: [], account });
-      expect([diag(wide), wide.ops, [...wide.held]]).toEqual([["error web-login-enrolment"], [], ["site-web"]]);
+    it("an enrolment known to let in more gives the page back and holds nothing; an unreadable one holds the Worker", async () => {
+      enrol();
+      f.include.push({ host: WWW });
+      await apply(await plan(f, { head, base: [], account }));
+      f.apps.find((a) => a.type === "warp")!.policies = [{ name: "anyone", decision: "allow", include: [{ everyone: {} }] }];
+      const wide = await plan(f, { head, base: head, account, mode: "apply" });
+      expect([diag(wide), opKeys(wide), wide.held.size]).toEqual([["warning web-login-enrolment"], [`update access-app ${WWW}/ops`], 0]);
+      await apply(wide);
+      expect(f.apps.find((a) => a.domain === `${WWW}/ops`)).toMatchObject({ service_auth_401_redirect: false, policies: [{ id: STAFF_POLICY }] });
+      expect(diag(await plan(f, { head, base: [], account }))).toEqual(["error web-login-enrolment"]);
+
       f.apps = [];
+      const unread = await plan(f, { head, base: [], account, mode: "apply" });
+      expect([diag(unread), unread.ops, [...unread.held]]).toEqual([["warning web-login-enrolment"], [], ["site-web"]]);
       enrol();
       f.posture = [];
       expect(diag(await plan(f, { head, base: [], account }))).toEqual(["warning web-login-held"]);

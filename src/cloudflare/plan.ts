@@ -115,6 +115,8 @@ export interface Cfg {
   account: AccountConfig;
   /** The posture check for logins without a page (login-form.ts staffDevices). Unset: none can be built now. */
   staffDevices?: string;
+  /** A device can't stand for staff (who may enrol one lets in more), so every login has its page. */
+  keepPages?: true;
   /**
    * Monitoring rollout approval for newly derived installer grants: exactly MONITORING_AGENTS_ENABLED === "true",
    * read once per run by the production provider. Never set from account.yaml (cfgFrom leaves it unset).
@@ -1483,7 +1485,7 @@ export function planWeb(
     }
 
     // A login without a page needs the posture check. Without it nothing changes here, and nothing opens.
-    const formOf = (rule: DesiredAccess): LoginForm => ({ ...loginForm(cfg.account, zone, site, rule), ...(cfg.staffDevices ? { posture: cfg.staffDevices } : {}) });
+    const formOf = (rule: DesiredAccess): LoginForm => ({ ...loginForm(cfg.account, zone, cfg.keepPages ? { ...site, login: true } : site, rule), ...(cfg.staffDevices ? { posture: cfg.staffDevices } : {}) });
     if (!cfg.staffDevices && [...(rootRule ? [rootRule] : []), ...pathApps.map((x) => x.rule)].some((rule) => formOf(rule).page === false)) {
       out.diag("warning", "web-login-held", `site ${h} is left as it is: its login should go without a page, and that isn't possible now`, c.name);
       blockedHosts.add(h);

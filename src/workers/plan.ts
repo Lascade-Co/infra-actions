@@ -284,7 +284,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
 
   // 4. The logins, then what each op waits for.
   const detaching = new Set(ops.filter((op) => op.action === "delete" && !held.has(op.worker!)).map((op) => op.key));
-  const login = logins({ desired, observed, detaching, level });
+  const login = logins({ desired, observed, detaching, level, mode });
   diagnostics.push(...login.diagnostics);
   for (const worker of login.held) held.add(worker);
   const staging = planStaging(desired, observed, mode);

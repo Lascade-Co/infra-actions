@@ -14,7 +14,7 @@ import type { AccessApp } from "../cloudflare/types.js";
 import { WORKER_APP_PREFIX } from "../core/constants.js";
 import { type DesiredAccess, type DesiredState, pathUnder } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { Json, PlanOp } from "../core/plan.js";
+import type { Json, PlanOp, RunMode } from "../core/plan.js";
 import { zoneOf } from "../core/naming.js";
 import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
@@ -31,6 +31,7 @@ export interface LoginInput {
   detaching: ReadonlySet<string>;
   /** "error" when the pull request introduces it and the Worker isn't frozen, else "warning". */
   level(worker: string, hostname?: string): "error" | "warning";
+  mode?: RunMode;
 }
 
 export interface LoginPlan {
@@ -187,7 +188,8 @@ export function planLogins(input: LoginInput): LoginPlan {
 
   const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d.service]));
   const sites = new Map<string, Site>();
-  const staff = needsPosture(desired.account, workerSites(desired)) ? staffDevices(desired.account, observed.apps, observed.devices) : undefined;
+  const staff = needsPosture(desired.account, workerSites(desired)) ? staffDevices(desired, workerSites(desired), observed.apps, observed.devices, input.mode ?? "check") : undefined;
+  if (staff && "problem" in staff && staff.pages) diagnostics.push({ ...staff.problem, file: "account.yaml", path: "cloudflare.login_zones" });
   for (const w of desired.workers) {
     const live = observed.workers.find((x) => x.name === w.name);
     const add = (host: string, access: DesiredAccess[], isDev: boolean) => {
@@ -217,7 +219,7 @@ export function planLogins(input: LoginInput): LoginPlan {
     }
 
     const zone = site.isDev ? undefined : zoneOf(host, desired.account.cloudflare.zones);
-    const formOf = (rule: DesiredAccess): LoginForm => (zone ? { ...loginForm(desired.account, zone, site, rule), ...(staff && "posture" in staff ? { posture: staff.posture } : {}) } : {});
+    const formOf = (rule: DesiredAccess): LoginForm => (zone ? { ...loginForm(desired.account, zone, staff && "problem" in staff && staff.pages ? { ...site, login: true } : site, rule), ...(staff && "posture" in staff ? { posture: staff.posture } : {}) } : {});
     if (staff && "problem" in staff && site.rules.some((r) => formOf(r).page === false)) {
       held.add(worker);
       report(staff.problem.level, staff.problem.code, `${host}: its login should go without a page, but ${staff.problem.message}. Nothing changes for Worker ${worker} until then`, worker);

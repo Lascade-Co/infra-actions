@@ -2,7 +2,7 @@
 
 import type { DesiredDroplet, DesiredState } from "../core/desired.js";
 import { DEFERRABLE_CODES, type Diagnostic } from "../core/diagnostics.js";
-import { isChange, type ApplyResult, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunResultsWriter } from "../core/plan.js";
+import { isChange, type ApplyResult, type ModulePlan, type PlanOp, type Provider, type RunContext, type RunMode, type RunResultsWriter } from "../core/plan.js";
 import { monitoringRelevant, TRANSPORT_CLOSED_HOLD } from "../monitoring/index.js";
 import { installerFile, parseInstallerRecord, putAttachedRecord, putRevokedRecord, readInstallerRecords, type InstallerRecord } from "../monitoring/installer-records.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -242,7 +242,7 @@ async function recordRevocations(cf: CfClient, state: StateBranch | undefined, s
  * the infra-sync marker are ever updated or deleted. Refuses to plan (one error, no ops) when the
  * account's zones differ from account.cloudflare.zones, because names flatten against the zones.
  */
-export function planCloudflare(desired: DesiredState, observed: CloudflareObserved): ModulePlan {
+export function planCloudflare(desired: DesiredState, observed: CloudflareObserved, mode: RunMode = "check"): ModulePlan {
   const want = [...new Set(desired.account.cloudflare.zones.map((z) => z.toLowerCase()))].sort();
   const have = [...new Set(observed.zones.map((z) => z.name.toLowerCase()))].sort();
   if (want.join() !== have.join()) {
@@ -264,8 +264,8 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     };
   }
   const snap = snapshotFrom(observed);
-  const staff = needsPosture(desired.account, dropletSites(desired)) ? staffDevices(desired.account, observed.apps, observed.devices) : undefined;
-  const cfg = { ...cfgFrom(desired.account), ...(staff && "posture" in staff ? { staffDevices: staff.posture } : {}), ...installerCfg(observed.installer) };
+  const staff = needsPosture(desired.account, dropletSites(desired)) ? staffDevices(desired, dropletSites(desired), observed.apps, observed.devices, mode) : undefined;
+  const cfg = { ...cfgFrom(desired.account), ...(staff && "posture" in staff ? { staffDevices: staff.posture } : staff?.pages ? { keepPages: true as const } : {}), ...installerCfg(observed.installer) };
   const plan = buildPlan(snap, cfg, adaptDroplets(desired));
   const built = toOps(plan, snap, desired);
   // Decision 21: one WAF custom rule per zone, after every other step. A failed WAF read is its own
@@ -381,7 +381,7 @@ export function createCloudflareProvider(ctx: RunContext, deps: CloudflareProvid
     diff: (desired, observed) => {
       results?.publishCloudflare(undefined);
       planned = desired;
-      const plan = planCloudflare(desired, observed);
+      const plan = planCloudflare(desired, observed, ctx.mode);
       // The monitoring plan of this round predicts a first install on a node whose grant this plan attaches (U1).
       installer?.share?.planAttach(plan.ops.flatMap((op) =>
         isChange(op) && op.ids?.["installerAttach"] !== undefined && op.droplet ? [op.droplet] : []));

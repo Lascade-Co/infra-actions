@@ -117,6 +117,7 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `group-empty`, `group-reserved-name` | error | `groups.<name>` in `account.yaml` (the schema catches both first in a file) |
 | `ci-token-no-healthcheck` | warning | `web.access` |
 | `login-zone-unknown` | error | `cloudflare.warp_zones[i]`, `cloudflare.login_zones[i]` in `account.yaml` |
+| `login-zones-gone` | warning | `cloudflare` in `account.yaml` (against the base) |
 | `web-login-names-company` | warning | `web.access["<path>"]`, a Worker file's `access` |
 | `web-access-under-404` | warning | `web.access["<path>"]` |
 | `swarm-no-manager` | error | `swarm.role` of every member |

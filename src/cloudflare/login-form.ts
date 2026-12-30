@@ -15,6 +15,7 @@ import type { AccountConfig } from "../core/model.js";
 import { zoneOf } from "../core/naming.js";
 import { servesHost } from "../workers/hosts.js";
 import { appDestinations } from "./bodies.js";
+import type { RunMode } from "../core/plan.js";
 import type { AccessApp, AccessPolicy, DeviceSettings } from "./types.js";
 
 /** What webAccessAppBody needs to know beyond the who-list. Undefined: not the tool's to say, so an app keeps what it has. */
@@ -60,24 +61,27 @@ export function loginForm(account: AccountConfig, zone: string, site: LoginSite,
   return { preflight: rule.needsLogin && overWarp(account, zone) && (root || !page), page };
 }
 
+/** Every place of these, host or host/path, whose files ask for a login without a page. */
+export const pagelessPlaces = (account: AccountConfig, sites: Iterable<{ hostname: string } & LoginSite>): Set<string> =>
+  new Set([...sites].flatMap((s) => {
+    const host = s.hostname.toLowerCase(), zone = zoneOf(host, account.cloudflare.zones);
+    return zone ? s.access.filter((a) => withoutPage(account, zone, s, a)).map((a) => host + a.norm) : [];
+  }));
+
 /** Some address of these has a login without a page, so the posture check is needed. */
-export const needsPosture = (account: AccountConfig, sites: Iterable<{ hostname: string } & LoginSite>): boolean =>
-  [...sites].some((s) => {
-    const zone = zoneOf(s.hostname.toLowerCase(), account.cloudflare.zones);
-    return !!zone && s.access.some((a) => withoutPage(account, zone, s, a));
-  });
+export const needsPosture = (account: AccountConfig, sites: Iterable<{ hostname: string } & LoginSite>): boolean => pagelessPlaces(account, sites).size > 0;
 
 export const dropletSites = (desired: Pick<DesiredState, "droplets">) => desired.droplets.flatMap((d) => (d.web ? d.web.hostnames.map((hostname) => ({ hostname, access: d.web!.access, login: !!d.web!.login })) : []));
 export const workerSites = (desired: Pick<DesiredState, "workers">) => desired.workers.flatMap((w) => w.hosts);
 
 /**
  * Why "a device on our WARP" can't stand for staff: who may enrol a device is a policy of its own (the Access app of type
- * "warp"), and everyone it lets in would count.
+ * "warp"), and everyone it lets in would count. `known`: it was read, and lets in more than staff.
  */
-export function enrolmentProblem(account: AccountConfig, apps: readonly AccessApp[]): string | undefined {
+export function enrolmentProblem(account: AccountConfig, apps: readonly AccessApp[]): { why: string; known: boolean } | undefined {
   const enrolment = apps.filter((a) => a.type === "warp");
   const policies = enrolment.length === 1 ? (enrolment[0]!.policies ?? []) : [];
-  if (!policies.length) return "who may enrol a device in WARP can't be read";
+  if (!policies.length) return { why: "who may enrol a device in WARP can't be read", known: false };
   const domain = account.email_domain.toLowerCase();
   const staffRule = (r: object): boolean => {
     const { email_domain, email } = r as { email_domain?: { domain?: string }; email?: { email?: string } };
@@ -86,14 +90,21 @@ export function enrolmentProblem(account: AccountConfig, apps: readonly AccessAp
   const onlyStaff = (p: AccessPolicy): boolean =>
     p.id?.toLowerCase() === account.cloudflare.staff_policy_id.toLowerCase() || (p.decision === "allow" && !!p.include?.length && p.include.every(staffRule));
   const wide = policies.filter((p) => p.decision !== "deny" && !onlyStaff(p));
-  return wide.length ? `the WARP enrolment lets in more than staff (policy ${wide.map((p) => `"${p.name ?? p.id}"`).join(", ")})` : undefined;
+  return wide.length ? { why: `the WARP enrolment lets in more than staff (policy ${wide.map((p) => `"${p.name ?? p.id}"`).join(", ")})`, known: true } : undefined;
 }
 
-/** The posture check to use for a login without a page, or why there can be none now. */
-export function staffDevices(account: AccountConfig, apps: readonly AccessApp[], devices: DeviceSettings | undefined): { posture: string } | { problem: Pick<Diagnostic, "level" | "code" | "message"> } {
-  const wide = enrolmentProblem(account, apps);
-  if (wide) {
-    return { problem: { level: "error", code: "web-login-enrolment", message: `${wide}, so a device on WARP can't stand for staff: no login may go without its page. Correct the enrolment policy, or list every zone in cloudflare.login_zones` } };
+/**
+ * The posture check to use for a login without a page, or why there can be none now. `pages`: a device can't stand for staff,
+ * so every login has its page, also one that went without; otherwise those logins are left as they are. The enrolment is an
+ * error only for the pull request that would take a page away: later, an error would block every other change.
+ */
+export function staffDevices(desired: DesiredState, sites: Iterable<{ hostname: string } & LoginSite>, apps: readonly AccessApp[], devices: DeviceSettings | undefined, mode: RunMode): { posture: string } | { problem: Pick<Diagnostic, "level" | "code" | "message">; pages?: true } {
+  const { account, basePageless } = desired;
+  const problem = enrolmentProblem(account, apps);
+  if (problem) {
+    const level = mode === "check" && [...pagelessPlaces(account, sites)].some((p) => !basePageless?.has(p)) ? "error" : "warning";
+    const now = problem.known ? "every login of the other zones keeps its page or gets it back until then" : "those logins are left as they are until then";
+    return { problem: { level, code: "web-login-enrolment", message: `${problem.why}, so a device on WARP can't stand for staff, and no login may go without its page: ${now}. Correct the enrolment policy, or list every zone in cloudflare.login_zones` }, ...(problem.known ? { pages: true as const } : {}) };
   }
   const unread = [devices?.posture ?? { error: "the posture checks were not read" }, devices?.include ?? { error: "the WARP include list was not read" }].flatMap((x) => ("error" in x ? [x.error] : []));
   if (unread.length) return { problem: { level: "warning", code: "web-login-held", message: `the device settings can't be read (${unread.join("; ")})` } };
