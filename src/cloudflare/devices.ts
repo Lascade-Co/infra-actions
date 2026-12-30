@@ -3,7 +3,8 @@
 //
 // The list has one write, and it replaces everything. So nothing is sent from the plan's picture: a
 // change reads the list, alters only entries with the tool's description, writes it back and reads it
-// again. Nobody should edit the list by hand while an apply runs.
+// again. An entry someone adds by hand between that read and the write is lost, unnoticed: nobody
+// should edit the list while an apply runs.
 
 import { lc } from "./bodies.js";
 import type { CfClient } from "./client.js";
@@ -50,8 +51,17 @@ export class DevicesClient {
     return this.cf.getAll<PostureCheck>(`${this.acct}/posture`);
   }
 
-  listInclude(): Promise<IncludeEntry[]> {
-    return this.cf.getAll<IncludeEntry>(`${this.acct}/policy/include`);
+  /**
+   * The whole list or an error: it is written back from what is read here, so one page of it must never pass for all. The
+   * endpoint documents no paging parameters, so an answer that comes in pages is refused, not followed.
+   */
+  async listInclude(): Promise<IncludeEntry[]> {
+    const path = `${this.acct}/policy/include`;
+    const { result, result_info: info } = await this.cf.api.get<{ result?: IncludeEntry[] | null; result_info?: { total_count?: number; total_pages?: number; per_page?: number } | null }>(path);
+    if (!Array.isArray(result) || result.some((e) => !e || typeof e !== "object")) throw new Error(`cloudflare GET ${path}: no result list; refusing a partial read`);
+    const full = typeof info?.total_count === "number" ? result.length >= info.total_count : !info?.per_page || result.length < info.per_page;
+    if (!full || (info?.total_pages ?? 1) > 1) throw new Error(`cloudflare GET ${path}: the list comes in pages (${result.length} entries read); refusing a partial read`);
+    return result;
   }
 
   /** `change` gets the list as it is now. Makes no write when it changes nothing. */
@@ -61,6 +71,7 @@ export class DevicesClient {
     if (!before.length) throw new Error("the WARP include list reads as empty; refusing to replace it");
     const next = change(before);
     if (next.length === before.length && next.every((e, i) => e === before[i])) return;
+    if (!next.length) throw new Error("this would leave the WARP include list empty, which would take every device's private access away; refusing to write it");
     await this.cf.api.request("PUT", `${this.acct}/policy/include`, { body: next });
     const rest = [...(await this.listInclude())];
     const lost = next.filter((e) => {

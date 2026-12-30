@@ -95,7 +95,16 @@ export class FakeWorkers {
     // read_only is not in DnsRecord's meta: the tool only reads origin_worker_id.
     const meta = { origin_worker_id: d.id, read_only: true };
     this.addDns({ id: newId("dns"), zone_id: zone.id, name: hostname, type: "AAAA", content: "100::", proxied: true, meta });
+    this.previewRecord(d);
     return d;
+  }
+
+  /** A domain with previews also has a wildcard record of Cloudflare's. */
+  private previewRecord(d: WorkerDomain): void {
+    const records = (this.dns[d.zone_id] ??= []);
+    const at = records.findIndex((r) => r.name === `*.${d.hostname}` && r.meta?.origin_worker_id === d.id);
+    if (at >= 0) records.splice(at, 1);
+    if (d.previews_enabled) this.addDns({ id: newId("dns"), zone_id: d.zone_id, name: `*.${d.hostname}`, type: "AAAA", content: "100::", proxied: true, meta: { origin_worker_id: d.id } });
   }
 
   /** A login the tool already built for a [staff] rule at `dest` (a host, or host/path). */
@@ -171,8 +180,8 @@ export class FakeWorkers {
       if (p === `${acct}/workers/domains`) return ok(this.domains.map((d) => ({ ...d, zone_name: this.zones.find((z) => z.id === d.zone_id)?.name, environment: "production" })));
       if (p === `${acct}/pages/projects`) return page(this.pages.map((name) => ({ name })), 10, true);
       if ((m = p.match(/^\/zones\/([^/]+)\/dns_records$/))) {
-        const exact = u.searchParams.get("name.exact");
-        return all((this.dns[m[1]!] ?? []).filter((r) => exact === null || r.name === exact));
+        const exact = u.searchParams.get("name.exact"), end = u.searchParams.get("name.endswith");
+        return all((this.dns[m[1]!] ?? []).filter((r) => (exact === null || r.name === exact) && (end === null || r.name.endsWith(end))));
       }
     }
 
@@ -180,6 +189,21 @@ export class FakeWorkers {
       if (!Array.isArray(body) || body.some((e) => !!e.address === !!e.host)) return fail(400, 10001, "an entry has an address or a host");
       this.include = body;
       return ok(this.include);
+    }
+    if ((m = p.match(/^\/zones\/([^/]+)\/dns_records(?:\/([^/]+))?$/)) && method !== "GET") {
+      const records = (this.dns[m[1]!] ??= []);
+      if (method === "POST") {
+        if (records.some((r) => r.name === body.name && r.meta?.origin_worker_id)) return fail(400, 81053, "a Worker's record holds the name");
+        const r = { ...body, id: newId("dns") };
+        records.push(r);
+        return ok(r);
+      }
+      const at = records.findIndex((r) => r.id === m![2]);
+      if (at < 0) return fail(404, 81044, "record not found");
+      if (method === "DELETE") {
+        records.splice(at, 1);
+        return ok({ id: m[2] });
+      }
     }
     // Create and first version: from the API's published schema, not observed live.
     if (p === `${acct}/workers/workers` && method === "POST") {
@@ -206,6 +230,7 @@ export class FakeWorkers {
       if (!d) return ok(this.attach(service, hostname, { enabled, previews_enabled }));
       if (d.service !== service && body.override_existing_origin !== true) return fail(409, 100116, "the hostname is attached to another Worker");
       Object.assign(d, { service, enabled, previews_enabled });
+      this.previewRecord(d);
       return ok(d);
     }
     if ((m = p.match(new RegExp(`^${acct}/workers/domains/([^/]+)$`))) && method === "DELETE") {
@@ -213,8 +238,7 @@ export class FakeWorkers {
       if (i < 0) return fail(404, 404, "domain not found");
       this.domains.splice(i, 1);
       for (const records of Object.values(this.dns)) {
-        const at = records.findIndex((r) => r.meta?.origin_worker_id === m![1]);
-        if (at >= 0) records.splice(at, 1);
+        for (let at; (at = records.findIndex((r) => r.meta?.origin_worker_id === m![1])) >= 0; ) records.splice(at, 1);
       }
       return ok({ id: m[1] });
     }

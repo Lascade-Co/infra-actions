@@ -18,7 +18,7 @@ import { fileHosts, stagingHostOf } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
-import { planStaging, stagingPlaces } from "./staging.js";
+import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
@@ -57,7 +57,7 @@ function guardUnits(desired: DesiredState, staging: readonly PlanOp[]): (ops: re
   }
   const ofStaging = new Set(staging);
   return (ops) => new Set(ops.map((op) => {
-    const host = hostPart(op.key);
+    const host = hostPart(op.key).replace(/ \(duplicate$/, "");
     return site.get(host) ?? (ofStaging.has(op) ? host : op);
   })).size;
 }
@@ -225,7 +225,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
       const unlisted: Omit<Diagnostic, "level"> = {
         code: "worker-hostname-unlisted",
         file: w.source,
-        message: `${h} is attached to Worker ${w.name} but is not in its file; add it to hostnames, or detach it in Cloudflare`,
+        message: `${h} is attached to Worker ${w.name} but is not in its file; add it to ${w.staging ? "proxies" : "hostnames"}, or detach it in Cloudflare`,
       };
       if (mode === "drift") diagnostics.push({ level: "warning", ...unlisted });
       else if (isNew(w.name)) hold(w.name, { level: level(w.name), ...unlisted });
@@ -255,7 +255,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const login = logins({ desired, observed, detaching, level });
   diagnostics.push(...login.diagnostics);
   for (const worker of login.held) held.add(worker);
-  const staging = planStaging(desired, observed);
+  const staging = planStaging(desired, observed, mode);
   const loginRefs = new Map(login.ops.map((op) => [refOf(op), op]));
   for (const op of ops) {
     const waits = op.action === "delete" ? [] : (login.waitFor.get(op.key) ?? []);
@@ -289,6 +289,11 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
     });
   }
   diagnostics.push(...changesHeld, ...staging.diagnostics);
+  // Staging that is up behind a lock that is wrong or gone, which the held Worker keeps from being repaired.
+  for (const op of staging.ops) {
+    const wrong = isHeld(op) && op.kind === "access-app" && (op.action === "update" || (op.action === "create" && domains.get(hostPart(op.key))?.service === head.get(op.worker!)?.staging?.worker));
+    if (wrong) diagnostics.push(lockWrong(op.key, `nothing of Worker ${op.worker} changes until its problems above are fixed`, head.get(op.worker!)?.source));
+  }
   let kept = all.filter((op) => !isHeld(op) && !depsOf(op).some((ref) => dropped.has(ref)));
 
   // 6. The delete guard. Only what this pull request causes can fail it: any other login delete is a

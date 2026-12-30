@@ -20,10 +20,10 @@ import type { AccessApp, AccessPolicy } from "../cloudflare/types.js";
 import { NAME_PREFIX, STAGING_APP_PREFIX, STAGING_WARP_DESCRIPTION } from "../core/constants.js";
 import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { Json, PlanOp } from "../core/plan.js";
-import { refOf } from "./deps.js";
+import type { Json, PlanOp, RunMode } from "../core/plan.js";
+import { depsOf, refOf } from "./deps.js";
 import type { DesiredStaging, DesiredWorker } from "./desired.js";
-import { hostPart, servesHost } from "./hosts.js";
+import { coversHost, hostPart, servesHost } from "./hosts.js";
 import { stagingHostOf, stagingWorkerName } from "./names.js";
 import { answersElsewhere, recordsBehind, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
@@ -101,6 +101,31 @@ export const stagingPlaces = (s: Pick<DesiredStaging, "host" | "publicPaths">): 
 
 const isUnder = (name: string, host: string): boolean => name === host || name.endsWith(`.${host}`);
 
+/**
+ * The app can decide who reaches the staging address or a name under it. A wider app on whole hosts can't: Access goes by
+ * the most specific one, which is the lock. One on a path of a wider host might, so it counts.
+ */
+function reachesStaging(a: AccessApp, host: string): boolean {
+  return appDestinations(a).some((d) => {
+    const at = hostPart(d);
+    return isUnder(at, host) || (d.includes("/") && at.includes("*") && (coversHost(at, host) || coversHost(at, `pr-1.${host}`)));
+  });
+}
+
+/** Why the address must not be attached now, from the apps as they are: the plan's own rule, checked again by apply. */
+export function lockProblem(apps: readonly AccessApp[], host: string, bodies: readonly StagingAppBody[]): string | undefined {
+  const right = bodies.map((b) => apps.find((a) => sameApp(a, b)));
+  const missing = bodies.find((_, i) => !right[i]);
+  if (missing) return `Access app "${missing.name}" is not as planned any more`;
+  const other = apps.find((a) => !right.includes(a) && reachesStaging(a, host));
+  return other && `Access app "${other.name ?? other.id}" covers it too`;
+}
+
+export const lockWrong = (place: string, why: string, file?: string): Diagnostic => ({
+  level: "warning", code: "staging-lock-wrong", ...(file ? { file } : {}),
+  message: `the Access app on ${place} is missing or not as it should be, so staging may be open or closed to the wrong people, and it can't be repaired: ${why}`,
+});
+
 const destinationsOf = (a: AccessApp): string => appDestinations(a).sort().join();
 const wantedDestinations = (b: StagingAppBody): string => b.destinations.map((d) => lc(d.uri)).sort().join();
 
@@ -111,6 +136,7 @@ function sameApp(a: AccessApp, b: StagingAppBody): boolean {
     destinationsOf(a) === wantedDestinations(b) &&
     (a.destinations ?? []).every((d) => d.uri && (d.type ?? "public") === "public") &&
     a.app_launcher_visible === b.app_launcher_visible &&
+    !a.options_preflight_bypass &&
     (a.service_auth_401_redirect ?? false) === (b.service_auth_401_redirect ?? false) &&
     samePolicies(a.policies, b.policies)
   );
@@ -128,16 +154,16 @@ const appView = (a: AccessApp): Json =>
     policies: (a.policies ?? []).map(({ id, name, decision, include, exclude, require, precedence }) => ({ id, name, decision, include, ...(exclude?.length ? { exclude } : {}), ...(require?.length ? { require } : {}), precedence })),
   });
 
-export function planStaging(desired: DesiredState, observed: StagingObserved): { ops: PlanOp[]; unchanged: number; diagnostics: Diagnostic[] } {
+export function planStaging(desired: DesiredState, observed: StagingObserved, mode: RunMode = "check"): { ops: PlanOp[]; unchanged: number; diagnostics: Diagnostic[] } {
   const ops: PlanOp[] = [];
   const diagnostics: Diagnostic[] = [];
   let unchanged = 0;
 
-  const op = (o: Pick<PlanOp, "kind" | "key" | "action" | "before" | "after" | "reason"> & { worker?: string | undefined; id?: string | undefined; phase: number; deps?: readonly string[] }): string => {
-    const { worker, id, phase, deps, ...rest } = o;
+  const op = (o: Pick<PlanOp, "kind" | "key" | "action" | "before" | "after" | "reason"> & { worker?: string | undefined; id?: string | undefined; phase: number; deps?: readonly string[]; lock?: string }): string => {
+    const { worker, id, phase, deps, lock, ...rest } = o;
     const made: PlanOp = {
       provider: "cloudflare", module: "workers", ...rest, ...(worker ? { worker } : {}),
-      ids: { phase: String(phase), ...(id ? { id } : {}), ...(deps?.length ? { deps: JSON.stringify(deps) } : {}) },
+      ids: { phase: String(phase), ...(id ? { id } : {}), ...(deps?.length ? { deps: JSON.stringify(deps) } : {}), ...(lock ? { lock } : {}) },
     };
     ops.push(made);
     return refOf(made);
@@ -148,18 +174,26 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
   const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d]));
   const own = observed.apps.filter(isOwnedStagingApp);
   const usedApps = new Set<AccessApp>();
+  /** host -> the ref of its attach. */
+  const attaches = new Map<string, string>();
   /** Hosts whose apps are left as they are this run. */
   const blocked = new Set<string>();
 
   // ---------- what the files ask for ----------
-  const gateway = observed.devices?.posture.filter((p) => p.type === "gateway") ?? [];
-  const posture = gateway.length === 1 ? gateway[0]!.id : undefined;
-  if (wanted.size && !observed.devices) throw new Error("the posture checks and the WARP include list were not read; refusing to plan");
-  if (wanted.size && !posture) {
-    const isNew = (w: DesiredWorker) => !!desired.baseWorkers && !w.frozen && !base.some((b) => b.file.name === w.name && stagingHostOf(b.file) === lc(w.staging!.host));
+  if (wanted.size && !observed.devices?.posture) throw new Error("the posture checks and the WARP include list were not read; refusing to plan");
+  const unread = [observed.devices?.posture, observed.devices?.include].flatMap((x) => (x && "error" in x ? [x.error] : []));
+  const include = observed.devices && !("error" in observed.devices.include) ? observed.devices.include : undefined;
+  const checks = observed.devices?.posture;
+  const gateway = checks && !("error" in checks) ? checks.filter((p) => p.type === "gateway") : [];
+  const posture = !unread.length && gateway.length === 1 ? gateway[0]!.id : undefined;
+  // An error only where it can stop nothing but its own pull request: staging holds up no apply.
+  const isNew = (w: DesiredWorker) => !!desired.baseWorkers && !w.frozen && !base.some((b) => b.file.name === w.name && stagingHostOf(b.file) === lc(w.staging!.host));
+  const level = mode === "check" && [...wanted.values()].some(isNew) ? "error" : "warning";
+  if (unread.length && (wanted.size || own.length || base.some((b) => stagingHostOf(b.file)))) {
+    diagnostics.push({ level, code: "staging-unread", message: `the device posture checks or the WARP include list can't be read, so nothing of any staging address changes (one that a file no longer has is still detached): ${unread.join("; ")}. Everything else goes on` });
+  } else if (wanted.size && !posture) {
     diagnostics.push({
-      // As elsewhere in this module: once on main, an error would block every other change.
-      level: [...wanted.values()].some(isNew) ? "error" : "warning",
+      level,
       code: "staging-no-posture",
       message: `staging needs exactly one device posture check of type gateway (is the device on our WARP?), and Cloudflare has ${gateway.length}; nothing of any staging address changes until that is fixed`,
     });
@@ -170,17 +204,27 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     if (problem) {
       diagnostics.push({ level: "warning", code: problem.code, file: w.source, path: "hostname", message: `${problem.message}. Nothing changes for the staging of Worker ${w.name} until then; its live site isn't held` });
     }
+    // Not repaired this run, so at least said. Without a posture check there is nothing to compare its rule with.
+    if ((!posture || problem) && domains.get(host)?.service === w.staging!.worker) {
+      const lock = own.find((a) => stagingPlaceOf(a) === host);
+      const want = posture && stagingBody(w.staging!, posture, desired.account.cloudflare.service_tokens).app;
+      const strange = !lock || (want ? !sameApp(lock, want) : !lock.service_auth_401_redirect || lock.policies?.some((p) => p.decision !== "non_identity"));
+      if (strange) diagnostics.push(lockWrong(host, "staging is held for the reason above", w.source));
+    }
     // A Worker that doesn't exist is the hostname planner's to report.
     if (!posture || problem || !observed.workers.some((x) => x.name === w.name)) blocked.add(host);
-    else build(w, stagingBody(w.staging!, posture, desired.account.cloudflare.service_tokens));
+    else build(w, include!, stagingBody(w.staging!, posture, desired.account.cloudflare.service_tokens));
   }
 
   /** What holds the staging of a site. */
   function conflict(host: string, w: DesiredWorker): { code: string; message: string } | undefined {
-    const apps = observed.apps.filter((a) => !isOwnedStagingApp(a) && appDestinations(a).some((d) => isUnder(hostPart(d), host)));
+    const apps = observed.apps.filter((a) => !isOwnedStagingApp(a) && reachesStaging(a, host));
     if (apps.length) return { code: "hostname-taken", message: `${host} or a name under it is already covered by ${apps.map((a) => `Access app "${a.name ?? a.id}"`).join(", ")}, which this tool didn't create for it; remove that first` };
-    const routes = [...new Set(observed.workers.flatMap((x) => x.routes).filter((r) => servesHost(r, host) || servesHost(r, `pr-1.${host}`)))];
+    const routes = [...new Set(observed.workers.flatMap((x) => x.routes).filter((r) => routeReaches(r, host)))];
     if (routes.length) return { code: "worker-hostname-route", message: `${host} is served by a Worker route (${routes.join(", ")}); remove the route first` };
+    // The lock closes every name under the address, so one that something answers on is not ours to close.
+    const beneath = answersUnder(host);
+    if (beneath.length) return { code: "hostname-taken", message: `names under ${host} are in use, and its lock would close them: ${beneath.join("; ")}. Move or remove them first` };
     const domain = domains.get(host);
     if (!domain) {
       const records = observed.records[host];
@@ -192,6 +236,19 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     return { code: "worker-hostname-elsewhere", message: `${host} is attached to Worker ${domain.service}; detach it there in Cloudflare first` };
   }
 
+  /** Custom domains of any Worker and address records under the host, but for Cloudflare's own of its domain there. */
+  function answersUnder(host: string): string[] {
+    const found = [...domains].filter(([name]) => name !== host && isUnder(name, host)).map(([name, d]) => `${name} is a custom domain of Worker ${d.service}`);
+    const ofWorkers = new Set([...domains.keys()]);
+    for (const r of observed.under?.[host] ?? []) {
+      const name = lc(r.name);
+      // A custom domain with previews has a wildcard record of its own; a domain's record is told by the domain.
+      const cloudflares = name === `*.${host}` ? domains.has(host) && (!!r.meta?.origin_worker_id || /^0*100:[0:]*$/.test(r.content)) : ofWorkers.has(name);
+      if (["A", "AAAA", "CNAME"].includes(r.type.toUpperCase()) && !cloudflares) found.push(`DNS record ${r.type} ${name} -> ${r.content}`);
+    }
+    return found;
+  }
+
   /** The base had the address on that staging Worker, and its site's file no longer does (nor is it frozen). */
   function movesFrom(service: string, host: string): boolean {
     const from = base.find((b) => stagingWorkerName(b.file.name) === service && stagingHostOf(b.file) === host)?.file.name;
@@ -199,7 +256,7 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     return from !== undefined && !now?.frozen && lc(now?.staging?.host) !== host;
   }
 
-  function build(w: DesiredWorker, body: StagingBody) {
+  function build(w: DesiredWorker, include: readonly IncludeEntry[], body: StagingBody) {
     const { host, worker } = body;
     const on = { worker: w.name };
 
@@ -218,8 +275,14 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     const gates = [...lock];
     for (const [key, open] of body.open) gates.push(...app(key, open, `staging.public_paths: ${key.slice(host.length)} is open to everyone on ${host} and the names under it`, [...made, ...lock]));
 
+    // What left the file closes again before the address goes up.
+    for (const a of own.filter((x) => !usedApps.has(x) && hostPart(stagingPlaceOf(x)) === host && coversOnly(x, host))) {
+      usedApps.add(a);
+      gates.push(remove(a, stagingPlaceOf(a), w.name, `staging.public_paths no longer has ${stagingPlaceOf(a).slice(host.length)}`, lock, PHASE.gate));
+    }
+
     // 3. WARP. An entry someone else wrote for the same host does as well.
-    const missing = body.warp.filter((h) => !hasHost(observed.devices!.include, h));
+    const missing = body.warp.filter((h) => !hasHost(include, h));
     const reached: string[] = [];
     if (missing.length) {
       const after = missing.map((h) => ({ host: h, description: STAGING_WARP_DESCRIPTION }));
@@ -235,7 +298,7 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     const zoneId = domain?.zone_id ?? observed.zones.find((z) => lc(z.name) === w.staging!.zone)?.id;
     if (!zoneId) throw new Error(`the zone of ${host} was not read; refusing to plan`);
     const moving = !!domain && domain.service !== worker;
-    op({
+    attaches.set(host, op({
       ...on,
       id: domain?.id,
       kind: "worker-domain",
@@ -246,7 +309,8 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
       reason: moving ? `move ${host} from Worker ${domain.service} to ${worker}` : domain ? `${host} must serve Worker ${worker} and its previews` : `attach ${host} to Worker ${worker}, with a pull request each one label under it`,
       phase: PHASE.attach,
       deps: [...made, ...gates, ...reached],
-    });
+      lock: JSON.stringify([body.app, ...body.open.values()]),
+    }));
 
     /** The refs of what is planned for it: none when it is right already. */
     function app(key: string, want: StagingAppBody, reason: string, deps: readonly string[]): string[] {
@@ -255,19 +319,20 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
       const found = [...byName, ...byPlace];
       const existing = found.find((a) => sameApp(a, want)) ?? found[0];
       for (const a of found) usedApps.add(a);
-      if (existing && sameApp(existing, want)) {
-        unchanged++;
-        // A second one goes only once the first is right.
-        for (const a of found) if (a !== existing) remove(a, key, w.name, `a second app for ${key}; the first one stays`);
-        return [];
+      const refs: string[] = [];
+      if (existing && sameApp(existing, want)) unchanged++;
+      else {
+        const after = existing ? { ...want, policies: withPolicyIds(want.policies, (existing.policies ?? []).filter((p) => !p.reusable)) } : want;
+        refs.push(op({ ...on, id: existing?.id, kind: "access-app", key, action: existing ? "update" : "create", before: existing ? appView(existing) : null, after: toJson(after), reason, phase: PHASE.gate, deps }));
       }
-      const after = existing ? { ...want, policies: withPolicyIds(want.policies, (existing.policies ?? []).filter((p) => !p.reusable)) } : want;
-      return [op({ ...on, id: existing?.id, kind: "access-app", key, action: existing ? "update" : "create", before: existing ? appView(existing) : null, after: toJson(after), reason, phase: PHASE.gate, deps })];
+      // A second one goes once the first is right. Its key is its own, so that others can wait for each.
+      for (const a of found) if (a !== existing) refs.push(remove(a, `${key} (duplicate ${a.id})`, w.name, `a second app for ${key}; the first one stays`, [...deps, ...refs], PHASE.gate));
+      return refs;
     }
   }
 
-  function remove(a: AccessApp, key: string, worker: string | undefined, reason: string, deps: readonly string[] = []) {
-    op({ worker, id: a.id, kind: "access-app", key, action: "delete", before: appView(a), after: null, reason, phase: PHASE.remove, deps });
+  function remove(a: AccessApp, key: string, worker: string | undefined, reason: string, deps: readonly string[] = [], phase: number = PHASE.remove): string {
+    return op({ worker, id: a.id, kind: "access-app", key, action: "delete", before: appView(a), after: null, reason, phase, deps });
   }
 
   // ---------- what no file asks for any more ----------
@@ -287,13 +352,16 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     }
   }
 
-  const workerOf = (host: string): string | undefined => base.find((b) => stagingHostOf(b.file) === host)?.file.name;
+  // Frozen files too: their op then carries the Worker's name, and the engine only shows it.
+  const workerOf = (host: string): string | undefined => desired.baseWorkers?.find((b) => stagingHostOf(b.file) === host)?.file.name;
   /** Why the lock of an address no file has must stay: what still answers there. */
   const answers = (host: string): string | undefined => {
     const domain = domains.get(host);
     if (domain && !detached.has(host)) return `Worker ${domain.service} still has ${host}`;
-    const route = observed.workers.find((w) => w.routes.some((r) => servesHost(r, host)));
-    if (route) return `a route of Worker ${route.name} serves ${host}`;
+    const route = observed.workers.find((w) => w.routes.some((r) => routeReaches(r, host)));
+    if (route) return `a route of Worker ${route.name} serves ${host} or a name under it`;
+    const [beneath] = answersUnder(host);
+    if (beneath) return beneath;
     const behind = recordsBehind(observed.records, host);
     if (!behind) return `${host} is in no zone of the account, so what answers there can't be checked`;
     const record = behind.records.find((r) => answersElsewhere(r) && r.proxied !== false);
@@ -302,12 +370,24 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
 
   /** host -> the ref of the removal of its WARP entries. */
   const unreached = new Map<string, string>();
-  const ours = (observed.devices?.include ?? []).filter((e): e is IncludeEntry & { host: string } => e.description === STAGING_WARP_DESCRIPTION && !!e.host);
+  let entries = include?.length ?? 0;
+  const ours = (include ?? []).filter((e): e is IncludeEntry & { host: string } => e.description === STAGING_WARP_DESCRIPTION && !!e.host);
   for (const host of new Set(ours.map((e) => lc(e.host).replace(/^\*\./, "")))) {
     if (wanted.has(host) || (domains.has(host) && !detached.has(host))) continue;
+    // A lock that stays needs them: without, it would refuse our own devices as well.
+    if (own.some((a) => hostPart(stagingPlaceOf(a)) === host) && answers(host)) continue;
     const before = ours.filter((e) => warpHosts(host).includes(lc(e.host))).map(({ host: h, description }) => ({ host: h, description: description! }));
     const deps = detached.has(host) ? [detached.get(host)!] : [];
-    unreached.set(host, op({ worker: workerOf(host), kind: "warp-include", key: host, action: "delete", before, after: null, reason: `no file has ${host} any more, so WARP needn't carry it`, phase: PHASE.unreach, deps }));
+    const gone = { worker: workerOf(host), kind: "warp-include" as const, key: host, before, after: null, phase: PHASE.unreach, deps };
+    if (entries - before.length < 1) {
+      // The list may never be left empty: that would take every device's private access away.
+      const reason = `no file has ${host} any more, but nothing else is in the WARP include list, and the tool never empties it; remove the entries by hand if that is right`;
+      op({ ...gone, action: "report", reason });
+      diagnostics.push({ level: "warning", code: "staging-warp-last", message: reason });
+      continue;
+    }
+    entries -= before.length;
+    unreached.set(host, op({ ...gone, action: "delete", reason: `no file has ${host} any more, so WARP needn't carry it` }));
   }
 
   for (const a of own.filter((x) => !usedApps.has(x))) {
@@ -315,19 +395,41 @@ export function planStaging(desired: DesiredState, observed: StagingObserved): {
     const host = hostPart(key);
     const keep = (why: string) =>
       diagnostics.push({ level: "warning", code: "worker-login-kept", message: `Access app "${a.name}" is kept: ${why}. If nothing needs it, delete it in Cloudflare` });
-    if (appDestinations(a).some((d) => !isUnder(hostPart(d), host))) {
+    if (!coversOnly(a, host)) {
       keep("it was edited and now covers more than its staging address");
       continue;
     }
-    const site = wanted.get(host);
-    if (site) {
-      if (!blocked.has(host)) remove(a, key, site.name, `staging.public_paths no longer has ${key.slice(host.length)}`);
-      continue;
-    }
+    // The app of a site whose staging is held, or an address that waits for the WARP list to be readable.
+    if (wanted.has(host) || !include) continue;
     const why = answers(host);
     if (why) keep(`no file asks for it, but ${why}`);
     else remove(a, key, workerOf(host), `no file has ${host} any more`, [...(detached.has(host) ? [detached.get(host)!] : []), ...(unreached.has(host) ? [unreached.get(host)!] : [])]);
   }
 
+  // ---------- an address waits for every other app that could answer for it ----------
+  for (const [host, w] of wanted) {
+    if (blocked.has(host)) continue;
+    const bodies = stagingBody(w.staging!, posture!, desired.account.cloudflare.service_tokens);
+    const attach = ops.find((o) => refOf(o) === attaches.get(host));
+    const inTheWay: string[] = [];
+    for (const a of own.filter((x) => reachesStaging(x, host) && ![bodies.app, ...bodies.open.values()].some((b) => sameApp(x, b)))) {
+      const fix = ops.find((o) => o.kind === "access-app" && o.ids!.id === a.id);
+      if (!fix || Number(fix.ids!.phase) >= PHASE.attach) inTheWay.push(a.name ?? a.id);
+      else if (attach) attach.ids!.deps = JSON.stringify([...new Set([...depsOf(attach), refOf(fix)])]);
+    }
+    if (!inTheWay.length) continue;
+    if (attach) ops.splice(ops.indexOf(attach), 1);
+    diagnostics.push({
+      level: "warning", code: "hostname-taken", file: w.source, path: "hostname",
+      message: `${inTheWay.map((n) => `Access app "${n}"`).join(", ")} was edited and can decide who reaches ${host}; ${attach ? "the address isn't attached" : "staging may be open to the wrong people"} until that is fixed or deleted in Cloudflare`,
+    });
+  }
+
   return { ops, unchanged, diagnostics };
 }
+
+/** A route that serves the address, or some name under it. */
+const routeReaches = (route: string, host: string): boolean => servesHost(route, host) || servesHost(route, `pr-1.${host}`) || isUnder(hostPart(route), host);
+
+/** Nothing but the staging address and names under it. */
+const coversOnly = (a: AccessApp, host: string): boolean => appDestinations(a).every((d) => isUnder(hostPart(d), host));

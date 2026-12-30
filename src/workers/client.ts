@@ -47,6 +47,10 @@ export class WorkersClient {
   listRecords(zoneId: string, name: string): Promise<DnsRecord[]> {
     return this.cf.getAll<DnsRecord>(`/zones/${zoneId}/dns_records`, { "name.exact": name });
   }
+  /** The zone's records of every name under this one, of every type. */
+  listRecordsUnder(zoneId: string, name: string): Promise<DnsRecord[]> {
+    return this.cf.listAll<DnsRecord>(`/zones/${zoneId}/dns_records`, { "name.endswith": `.${name}` }, 1000, true);
+  }
   /** per_page is at most 10 here. */
   listPagesProjects(): Promise<Array<{ name: string }>> {
     return this.cf.listAll<{ name: string }>(`${this.acct}/pages/projects`, {}, 10, true);

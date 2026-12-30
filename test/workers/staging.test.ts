@@ -120,12 +120,15 @@ describe("a site's staging", () => {
     expect(parts(await plan({ head: [without], base: [PLUGIN] }))).toEqual([`delete access-app ${HOST}${PATH}`]);
   });
 
-  it("goes with the old hostnames never: no request more than before, and no op", async () => {
+  it("goes with the old hostnames never: no op, and only the WARP list is read, for entries of the tool's left in it", async () => {
     const old = worker({ hostnames: ["www.example.com"] });
     const p = await plan({ head: [old], base: [old] }, "drift");
     expect(parts(p)).toEqual([]);
-    expect(f.calls.map((c) => c.path).filter((x) => x.includes("/devices/"))).toEqual([]);
+    expect(f.calls.map((c) => c.path).filter((x) => x.includes("/devices/")).map((x) => x.split("/devices/")[1])).toEqual(["policy/include"]);
     expect(problems(p)).toEqual([]);
+    // That it can't be read is no news to a repo without staging.
+    f.failWhen((c) => c.path.includes("/devices/"));
+    expect(problems(await plan({ head: [old], base: [old] }, "drift"))).toEqual([]);
   });
 
   it("is only shown, not applied, for a frozen Worker", async () => {
@@ -273,8 +276,141 @@ describe("the lock is repaired when it was edited", () => {
   it("a second one goes once the first is right", async () => {
     f.apps.push({ ...structuredClone(lock()!), id: "second" });
     const p = await plan({ head: [PLUGIN], base: [PLUGIN] });
-    expect(parts(p)).toEqual([`delete access-app ${HOST}`]);
-    expect(p.ops[0]!.ids!.id).toBe("second");
+    expect(parts(p)).toEqual([`delete access-app ${HOST} (duplicate second)`]);
+    expect((await apply({ head: [PLUGIN], base: [PLUGIN] })).failed).toEqual([]);
+    expect(f.apps.filter((a) => a.name === LOCK)).toHaveLength(1);
+  });
+});
+
+describe("an address waits for every other app that could answer for it", () => {
+  const open = [{ id: "p", name: "open", decision: "bypass" as const, include: [{ everyone: {} }], precedence: 1 }];
+  /** Everything but the address, which failed. */
+  const almost = async (file: WorkerFile) => {
+    let failing = true;
+    f.failWhen((c) => failing && c.method === "PUT" && c.path.endsWith("/workers/domains") && c.body.hostname === HOST);
+    await apply({ head: [file], base: [] });
+    failing = false;
+    expect(attached()).toBeUndefined();
+  };
+
+  it("a public path that left the file closes first, and when that fails the address stays down", async () => {
+    await almost(PLUGIN);
+    let failing = true;
+    f.failWhen((c) => failing && c.method === "DELETE" && c.path.includes("/access/apps/"));
+    const result = await apply({ head: [SITE], base: [PLUGIN] });
+    expect(result.failed.map((x) => x.op.key)).toEqual([HOST + PATH]);
+    expect(attached()).toBeUndefined();
+    failing = false;
+    expect((await apply({ head: [SITE], base: [SITE] })).failed).toEqual([]);
+    expect(attached()).toBeTruthy();
+    expect(f.apps.some((a) => a.name === LOCK + PATH)).toBe(false);
+  });
+
+  it("two edited locks: one is repaired, the other goes, and only then the address goes up", async () => {
+    await almost(SITE);
+    lock()!.policies = structuredClone(open);
+    f.apps.push({ ...structuredClone(lock()!), id: "second" });
+    expect((await apply({ head: [SITE], base: [SITE] })).failed).toEqual([]);
+    const order = f.writes().map((c) => `${c.method} ${c.path.split("/").slice(-2).join("/")}`);
+    expect(order.indexOf("DELETE apps/second")).toBeLessThan(order.lastIndexOf("PUT workers/domains"));
+    expect(f.apps.filter((a) => a.name === LOCK)).toHaveLength(1);
+    expect(attached()).toBeTruthy();
+  });
+
+  it("one of the tool's apps for another place, edited to cover it, holds the address with a warning", async () => {
+    await almost(SITE);
+    f.apps.push({ id: "stray", name: "infra-sync: staging staging.other.example.net", type: "self_hosted", destinations: [{ type: "public", uri: `${HOST}/a` }], policies: open });
+    const p = await plan({ head: [SITE], base: [SITE] });
+    expect(parts(p)).toEqual([]);
+    expect(problems(p)).toContain("warning hostname-taken");
+    // Also once the address is up: someone has to look.
+    f.apps.pop();
+    await apply({ head: [SITE], base: [SITE] });
+    f.apps.push({ id: "stray", name: "infra-sync: staging staging.other.example.net", type: "self_hosted", destinations: [{ type: "public", uri: `${HOST}/a` }], policies: open });
+    expect((await plan({ head: [SITE], base: [SITE] })).diagnostics.map((d) => d.message).join()).toContain("may be open to the wrong people");
+  });
+
+  it("another site's edited lock is repaired first in the same run", async () => {
+    f.addWorker("toys", { devOn: false });
+    const TOYS = worker({ name: "toys", hostname: "toys.example.net" });
+    await apply({ head: [TOYS], base: [] });
+    f.apps.find((a) => a.name === "infra-sync: staging staging.toys.example.net")!.destinations!.push({ type: "public", uri: HOST });
+    const result = await apply({ head: [TOYS, SITE], base: [TOYS] });
+    expect(result.failed).toEqual([]);
+    expect(attached()).toBeTruthy();
+    expect((await plan({ head: [TOYS, SITE], base: [TOYS, SITE] })).ops).toEqual([]);
+  });
+
+  it.each<[string, () => void]>([
+    ["deleted", () => (f.apps = f.apps.filter((a) => a.name !== LOCK))],
+    ["opened", () => (lock()!.policies = structuredClone(open))],
+    ["joined by another app on it", () => f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: `${HOST}/x`, policies: open })],
+  ])("the lock is read again right before: one %s since the plan stops it", async (_, change) => {
+    await almost(SITE);
+    const result = await apply({ head: [SITE], base: [SITE] }, change);
+    expect(result.failed.map((x) => x.error)).toEqual([expect.stringContaining("not attached")]);
+    expect(attached()).toBeUndefined();
+  });
+});
+
+describe("a lock that is wrong but can't be repaired", () => {
+  const spoil = () => (lock()!.policies = [{ id: "p", name: "open", decision: "bypass", include: [{ everyone: {} }], precedence: 1 }]);
+  beforeEach(async () => {
+    await apply({ head: [SITE], base: [] });
+  });
+
+  it("is a warning while the live Worker is held", async () => {
+    f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: "www.example.com/x", policies: [] });
+    expect(problems(await plan({ head: [SITE], base: [SITE] }))).not.toContain("warning staging-lock-wrong");
+    spoil();
+    const p = await plan({ head: [SITE], base: [SITE] });
+    expect(parts(p)).toEqual([]);
+    expect(problems(p)).toContain("warning staging-lock-wrong");
+  });
+
+  it("is a warning while staging itself is held", async () => {
+    f.posture = [];
+    expect(problems(await plan({ head: [SITE], base: [SITE] }))).toEqual(["warning staging-no-posture"]);
+    spoil();
+    expect(problems(await plan({ head: [SITE], base: [SITE] })).sort()).toEqual(["warning staging-lock-wrong", "warning staging-no-posture"]);
+  });
+});
+
+describe("the posture checks or the WARP list can't be read", () => {
+  it.each([["/devices/posture"], ["/devices/policy/include"]])("%s refused: only staging is held, an error in the pull request's check alone", async (path) => {
+    f.failWhen((c) => (c.path.endsWith(path) ? { status: 403 } : false));
+    const p = await plan({ head: [SITE], base: [] });
+    expect(problems(p)).toEqual(["error staging-unread"]);
+    expect(parts(p)).toEqual([]);
+    expect(p.ops.map((o) => o.key)).toContain("www.example.com");
+    // Merged all the same: the apply does everything else.
+    expect(problems(await plan({ head: [SITE], base: [] }, "apply"))).toEqual(["warning staging-unread"]);
+    expect((await apply({ head: [SITE], base: [] })).failed).toEqual([]);
+    expect(attached("www.example.com")).toBeTruthy();
+    expect(problems(await plan({ head: [SITE], base: [SITE] }))).toEqual(["warning staging-unread"]);
+  });
+
+  it("a revert still detaches the address, and keeps the lock until the list can be read", async () => {
+    await apply({ head: [SITE], base: [] });
+    let refused = true;
+    f.failWhen((c) => (refused && c.path.includes("/devices/") ? { status: 403 } : false));
+    const old = worker({ hostnames: ["www.example.com", "example.com"] });
+    const result = await apply({ head: [old], base: [SITE] });
+    expect(result.failed).toEqual([]);
+    expect(attached()).toBeUndefined();
+    expect(lock()).toBeTruthy();
+    refused = false;
+    expect((await apply({ head: [old], base: [old] })).failed).toEqual([]);
+    expect(lock()).toBeUndefined();
+    expect(f.include.some((e) => e.description === OURS)).toBe(false);
+  });
+
+  it("a list that comes in pages is not taken for the whole one", async () => {
+    for (const info of [{ total_count: 40 }, { total_pages: 2 }, { per_page: 2 }]) {
+      f.failWhen((c) => (c.method === "GET" && c.path.endsWith("/include") ? { status: 200, body: { success: true, result: f.include.slice(0, 2), result_info: info } } : false));
+      expect(problems(await plan({ head: [SITE], base: [SITE] })), JSON.stringify(info)).toEqual(["warning staging-unread"]);
+      f = Object.assign(new FakeWorkers(), { workers: f.workers });
+    }
   });
 });
 
@@ -342,6 +478,11 @@ describe("a staging address something else has", () => {
     ["a hand-made app under it", () => f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", destinations: [{ type: "public", uri: `pr-1.${HOST}` }], policies: [] }), "hostname-taken"],
     ["a DNS record", () => f.addDns({ id: "r", zone_id: Z_COM, name: HOST, type: "A", content: "192.0.2.1" }), "hostname-taken"],
     ["another Worker", () => { f.addWorker("other"); f.attach("other", HOST); }, "worker-hostname-elsewhere"],
+    ["a custom domain of another Worker under it", () => { f.addWorker("other"); f.attach("other", `api.${HOST}`); }, "hostname-taken"],
+    ["a record under it", () => f.addDns({ id: "r", zone_id: Z_COM, name: `shop.${HOST}`, type: "CNAME", content: "x.example.net", proxied: false }), "hostname-taken"],
+    ["a wildcard record made by hand under it", () => f.addDns({ id: "r", zone_id: Z_COM, name: UNDER, type: "A", content: "198.51.100.1", proxied: true }), "hostname-taken"],
+    ["a hand-made app on a path of a wider wildcard", () => f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: "*ging.example.com/x", policies: [] }), "hostname-taken"],
+    ["a route of one name under it", () => { f.addWorker("other", { routes: [`api.${HOST}/*`] }); }, "worker-hostname-route"],
     ["a route on the names under it", () => { f.addWorker("other", { routes: [`*.${HOST}/*`] }); }, "worker-hostname-route"],
   ];
   it.each(cases)("%s: a warning that holds only the staging part, also on the pull request that brings it", async (_, arrange, code) => {
@@ -364,6 +505,21 @@ describe("a staging address something else has", () => {
     expect(p.diagnostics).toMatchObject([{ level: "error", code: "worker-preview-domain", message: expect.stringContaining("turn Preview off") }]);
     expect(p.diagnostics[0]!.message).not.toContain("under previews");
     expect(p.ops).toEqual([]);
+  });
+
+  it("names what is in use under it", async () => {
+    f.addWorker("other");
+    f.attach("other", `api.${HOST}`);
+    f.addDns({ id: "r", zone_id: Z_COM, name: `shop.${HOST}`, type: "A", content: "198.51.100.1" });
+    const [d] = (await plan({ head: [SITE], base: [] })).diagnostics;
+    expect(d!.message).toContain(`api.${HOST} is a custom domain of Worker other`);
+    expect(d!.message).toContain(`A shop.${HOST} -> 198.51.100.1`);
+  });
+
+  it("doesn't count Cloudflare's own records of the staging domain, its wildcard included", async () => {
+    await apply({ head: [SITE], base: [] });
+    expect(f.allDns().map((r) => r.name)).toContain(UNDER);
+    expect(await plan({ head: [SITE], base: [SITE] })).toMatchObject({ ops: [], diagnostics: [] });
   });
 
   it("still attaches, moves and detaches the live names of such a site", async () => {
@@ -437,11 +593,54 @@ describe("taking staging down", () => {
     expect(problems(p)).toEqual(["warning worker-login-kept", "warning worker-login-kept"]);
   });
 
-  it("keeps the lock when something else answers there", async () => {
+  it.each<[string, () => void]>([
+    ["a record on it", () => (f.dns[Z_COM] = [{ id: "r", name: HOST, type: "A", content: "192.0.2.1", proxied: true }])],
+    ["a record under it", () => (f.dns[Z_COM] = [{ id: "r", name: `shop.${HOST}`, type: "A", content: "192.0.2.1", proxied: true }])],
+    ["another Worker's domain under it", () => { f.addWorker("other"); f.attach("other", `pr-9.${HOST}`); }],
+    ["a route under it", () => f.addWorker("other", { routes: [`pr-9.${HOST}/*`] })],
+  ])("keeps the lock, and the WARP entries it needs, when %s answers", async (_, arrange) => {
     f.domains = [];
-    f.dns[Z_COM] = [{ id: "r", name: HOST, type: "A", content: "192.0.2.1", proxied: true }];
+    f.dns[Z_COM] = [];
+    arrange();
     const p = await plan({ head: [], base: [PLUGIN] });
-    expect(parts(p)).toEqual([`delete warp-include ${HOST}`]);
+    expect(parts(p)).toEqual([]);
+    expect(problems(p).filter((x) => x === "warning worker-login-kept")).toHaveLength(2);
+  });
+
+  it("never empties the WARP list: that is reported, and the rest goes on", async () => {
+    f.include = f.include.filter((e) => e.description === OURS);
+    const p = await plan({ head: [], base: [PLUGIN] });
+    expect(parts(p)).toContain(`report warp-include ${HOST}`);
+    expect(problems(p)).toContain("warning staging-warp-last");
+    const result = await apply({ head: [], base: [PLUGIN] });
+    expect(result.failed).toEqual([]);
+    expect(f.include).toHaveLength(2);
+    expect([attached(), lock()]).toEqual([undefined, undefined]);
+  });
+
+  it("refuses at the last moment to write an empty list", async () => {
+    const result = await apply({ head: [], base: [PLUGIN] }, () => (f.include = f.include.filter((e) => e.description === OURS)));
+    expect(result.failed.map((x) => x.error)).toEqual([expect.stringContaining("empty")]);
+    expect(f.include).toHaveLength(2);
+  });
+
+  it("clears entries of its own that were left when no file has staging and no lock is left", async () => {
+    f.domains = [];
+    f.apps = [];
+    const old = worker({ name: "third", hostnames: [] });
+    f.addWorker("third");
+    expect(parts(await plan({ head: [old], base: [old] }))).toEqual([`delete warp-include ${HOST}`]);
+  });
+
+  it("only shows it when the removed file was frozen: every part stays", async () => {
+    f.domains = [];
+    f.dns[Z_COM] = [];
+    const frozen = { ...PLUGIN, frozen: true };
+    const { desired, p } = provider({ head: [], base: [frozen] }, "apply");
+    const names = frozenWorkerNames({ workers: [] } as never, { workers: desired.baseWorkers! } as never);
+    const shown = freezeOps(p.diff(desired, await p.observe(desired)), new Set(), names);
+    expect(parts(shown).filter((x) => !x.startsWith("report"))).toEqual([]);
+    expect(parts(shown)).toContain(`report access-app ${HOST}`);
   });
 
   it("does nothing while the live Worker exists: that is the error removed-worker-exists", async () => {

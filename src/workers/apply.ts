@@ -13,7 +13,7 @@ import { STAGING_WARP_DESCRIPTION } from "../core/constants.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
-import { PLACEHOLDER_VERSION } from "./staging.js";
+import { lockProblem, PLACEHOLDER_VERSION, type StagingAppBody } from "./staging.js";
 
 const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
 const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
@@ -51,14 +51,19 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     .sort((a, b) => phaseOf(a.op) - phaseOf(b.op));
   // Both tokens are asked for before the first write, so a missing one leaves nothing half done.
   const domains = run.some(({ op }) => WORKER_KINDS.has(op.kind)) ? domainsClient(ctx) : undefined;
-  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind)) ? cloudflareClient(ctx) : undefined;
+  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind) || op.ids?.lock) ? cloudflareClient(ctx) : undefined;
   const devices = logins && new DevicesClient(logins, ctx.account.cloudflare.account_id);
 
   const perform = async (op: PlanOp): Promise<void> => {
     const id = op.ids?.id ?? "";
     if (op.kind === "worker-domain") {
-      if (op.action === "delete") await domains!.deleteDomain(id);
-      else await domains!.putDomain(op.after);
+      if (op.action === "delete") return domains!.deleteDomain(id);
+      if (op.ids?.lock) {
+        // The last look: someone may have edited the lock since the plan.
+        const problem = lockProblem(await logins!.listAccessApps(true), op.key, JSON.parse(op.ids.lock) as StagingAppBody[]);
+        if (problem) throw new Error(`not attached: ${problem}`);
+      }
+      await domains!.putDomain(op.after);
     } else if (op.kind === "worker") {
       if (op.action !== "create") await domains!.assertNeverDeployed(id);
       await domains!.deployVersion(op.action === "create" ? await domains!.createWorker(op.after as { name: string }) : id, PLACEHOLDER_VERSION);

@@ -289,7 +289,8 @@ export class FakeCloudflare {
       if (method === "GET") {
         const prefix = u.searchParams.get("name.startswith");
         const exact = u.searchParams.get("name.exact") ?? u.searchParams.get("name");
-        return list(recs.filter((r) => (!prefix || r.name.startsWith(prefix)) && (!exact || r.name === exact)));
+        const end = u.searchParams.get("name.endswith");
+        return list(recs.filter((r) => (!prefix || r.name.startsWith(prefix)) && (!exact || r.name === exact) && (!end || r.name.endsWith(end))));
       }
       if (method === "POST") {
         const r = { id: newId("dns"), ...body };

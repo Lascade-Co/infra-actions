@@ -86,6 +86,8 @@ export interface AccessApp {
   allow_authenticate_via_warp?: boolean;
   /** Answer 401 instead of a redirect to the login page. Works only without an Allow policy. */
   service_auth_401_redirect?: boolean;
+  /** Lets CORS preflight requests past the app. */
+  options_preflight_bypass?: boolean;
   policies?: AccessPolicy[];
   target_criteria?: unknown[];
 }

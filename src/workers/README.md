@@ -26,7 +26,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 
 Zones, Workers, scripts (for routes), custom domains, Access apps, and the DNS records of each hostname with no custom domain that a file wants. Those of a hostname no file lists are read too when it has one of the tool's logins and no custom domain, or one this run may detach, and so are the wildcards over it, up to the first that exists (names in no zone of the account aside); `drift` also lists the Pages projects. Every read is strict: hostnames are detached and logins deleted from what these lists say, so a failed read, an answer with no list in it, one with fewer items than its total, or zero zones fails the module. A complete but empty list of Workers, scripts, domains or apps does mean "none". Only a failed read of the Pages projects is kept, and reported. A Worker without a `subdomain.url` is no failure: with a file it is held (`worker-no-dev-name`), without one it is skipped, and a login on a `workers.dev` name that starts with its name is never deleted.
 
-The device posture checks and the WARP include list are read only when a file in the head or the base (not frozen) has `hostname`, or a staging app of the tool's is left. A repo with only the old `hostnames` makes no request it didn't make before.
+The device posture checks, and the records under each staging address, are read only when a file in the head or the base (not frozen) has `hostname`, or a staging app of the tool's is left. The WARP include list is read in every run, since entries of the tool's may be left in it. These two device reads are the only ones that may fail: the error is kept, holds only staging (`staging-unread`), and is not mentioned in a repo without staging.
 
 ## Ownership
 
@@ -46,7 +46,10 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 
 ### Staging
 
-- A conflict on a staging address is always a warning, also on the pull request that brings it, and drops only the staging ops of that site: the live site must not wait for it. Everything is planned again in the next run, so nothing is lost by that. The one error is `staging-no-posture`, on the pull request that brings a new staging address; later it is a warning, since an error on `main` would block every other change.
+- A conflict on a staging address is always a warning, also on the pull request that brings it, and drops only the staging ops of that site: the live site must not wait for it. Everything is planned again in the next run, so nothing is lost by that. The errors are `staging-no-posture` and `staging-unread`, and only in the check of the pull request that brings a new staging address. An apply only warns, so that a merge, or its revert, still applies everything else.
+- The lock closes every name under the address, so a custom domain of any Worker, a route or an address record there is a conflict too, and a reason to keep the lock when staging is taken down. Cloudflare's own records for the staging domain (the name and its wildcard) don't count.
+- The address waits for every other app that could decide who reaches it: a public path that left the file closes first, a second lock goes first, and another site's edited lock is repaired first. One of the tool's apps that can't be fixed in this run holds the address (`hostname-taken`). Right before the attach, apply reads the apps once more and compares them with the plan.
+- A wrong or missing lock on an address that is up, which can't be repaired because the live Worker or the staging is held, is `staging-lock-wrong`.
 - A held or missing live Worker holds its staging too, and a frozen one's ops are only shown.
 - The lock has Service Auth policies only, each with a precedence of its own (Cloudflare refuses two alike): the devices, then the tokens. Any other policy on it is a difference, an Allow policy above all, which would bring the login page back.
 - The placeholder has no bindings, no version message and no schedule. The deploy runner takes over only a Worker that looks like that.
@@ -79,7 +82,7 @@ In phase order. An op runs only when everything it waits for ran and succeeded i
 
 A detach and a move are planned only from the base, so one that failed is not tried again by the next merge, whose base no longer lists the hostname under the old Worker. The hostname and its login stay, and are reported: `worker-hostname-unlisted` (`drift`) and `worker-login-kept` after a detach, `worker-hostname-elsewhere` after a move. How to finish one is in the root [README](../../README.md#the-worker-file). Failed attaches and logins are planned again.
 
-Two ops are not the exact request of the plan. The WARP include list has one write, which replaces all of it, so apply reads the list right before, changes only entries with the tool's description, writes, reads again and compares. It refuses a list that reads as empty. Nobody should edit the list by hand while an apply runs. And a new staging Worker is two requests, a create and then the placeholder, sent only when no Worker has the name right before.
+Two ops are not the exact request of the plan. The WARP include list has one write, which replaces all of it, so apply reads the list right before, changes only entries with the tool's description, writes, reads again and compares. It refuses a list that reads as empty. It never writes an empty list; the entries that would leave it empty are reported (`staging-warp-last`). An answer that comes in pages is refused, since it would be written back cut short. An entry someone adds by hand between that read and the write is lost, and nothing notices: nobody should edit the list while an apply runs. And a new staging Worker is two requests, a create and then the placeholder, sent only when no Worker has the name right before.
 
 ## Drift
 
@@ -106,7 +109,8 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-change-held` | error | it is held already |
 | `worker-login-kept`, `worker-leftover-logins` | warning | no |
 | `worker-previews-taken` | error when the pull request turns the flag on, else warning | no (no previews op) |
-| `staging-no-posture` | error on the pull request that brings a staging address, else warning | only every staging |
+| `staging-no-posture`, `staging-unread` | error in the check of the pull request that brings a staging address, else warning | only every staging |
+| `staging-lock-wrong`, `staging-warp-last` | warning | no |
 | `hostname-taken`, `worker-hostname-route`, `worker-hostname-elsewhere` on a staging address | warning | only that staging |
 | `worker-staging-left` | warning | no |
 | `worker-delete-guard` | error | no |
