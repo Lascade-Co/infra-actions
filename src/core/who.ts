@@ -55,9 +55,15 @@ export interface WorkerKey {
   tokenId?: string;
   /** The hosts whose lists name it. */
   hosts: string[];
+  /** This plan makes its key: the logins that name it take the token right after (workers/waiting-logins.ts). */
+  coming?: true;
   /** Why its key couldn't be read: a login that names it stays as it is. */
   unread?: string;
 }
+
+/** Stands for the token id of a key that is still to be made. Lowercase, as every token id is compared. */
+export const comingToken = (worker: string): string => `(known once ${worker} has its key)`;
+export const comingWorker = (tokenId: string): string | undefined => /^\(known once (\S+) has its key\)$/.exec(tokenId)?.[1];
 
 /** The tokens of the staging Workers a who-list names. One whose key isn't complete is left out; `unread`: nothing can be said. */
 export function workerCallers(keys: ReadonlyMap<string, WorkerKey> | undefined, a: DesiredAccess): { tokenIds: string[] } | { unread: string } {

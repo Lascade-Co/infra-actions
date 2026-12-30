@@ -59,7 +59,7 @@ export interface WorkersObserved {
    * the tool's may be left in it.
    */
   devices?: DeviceSettings;
-  /** The keys of staging Workers. Read only when a list names one, or there is a staging Worker one could be left from; drift always. */
+  /** The keys of staging Workers. The tokens are read in every run, so that one a removal left behind is found again. */
   keys?: KeysObserved;
   /** Pages project names; drift only. */
   pages?: string[] | ReadError;
@@ -157,15 +157,15 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     ]);
     return { ...(posture ? { posture } : {}), include };
   };
-  const readKeys = async (): Promise<KeysObserved | undefined> => {
+  const readKeys = async (): Promise<KeysObserved> => {
     const named = [...wantedKeys(desired).keys()];
-    if (!named.length && !staging.length && !stagingBefore.length && ctx.mode !== "drift") return undefined;
     const at = ctx.now().toISOString();
-    const tokens = await orError(() => listKeyTokens(cf));
+    const found = await orError(() => listKeyTokens(cf));
+    const tokens = "error" in found ? found : found.tokens;
     const ofTokens = "error" in tokens ? [] : tokens.map((t) => parseTokenName(t.name)!.worker);
     const exist = [...new Set([...named, ...ofTokens])].filter((name) => workers.some((w) => w.name === name));
     const stored = await Promise.all(exist.map(async (name) => [name, await orError(() => storedNames(cf, name))] as const));
-    return { tokens, stored: Object.fromEntries(stored), at };
+    return { tokens, ...("error" in found || !found.others.length ? {} : { others: found.others }), stored: Object.fromEntries(stored), at };
   };
   const under: Record<string, DnsRecord[]> = {};
   // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
@@ -213,7 +213,7 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     apps,
     records: Object.fromEntries(records),
     devices,
-    ...(keys ? { keys } : {}),
+    keys,
     ...(stagingHosts.length ? { under } : {}),
     ...(pages ? { pages } : {}),
   };

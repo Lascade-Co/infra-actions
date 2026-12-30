@@ -1,6 +1,7 @@
 // How the plan speaks of servers, people and addresses: short names a reviewer knows, from what the run already read.
 import { KNOWN_AFTER_CREATE } from "../core/constants.js";
 import type { PlanOp } from "../core/plan.js";
+import { comingWorker } from "../core/who.js";
 import type { ReportNames } from "../core/report.js";
 
 export const EVERYONE = "Everyone";
@@ -29,6 +30,7 @@ export class Names {
   /** How many servers read the same without their domain. */
   readonly #seen = new Map<string, number>();
   readonly #tokens: ReadonlyMap<string, string>;
+  readonly #workers = new Map<string, string>();
   readonly #staffPolicy: string | undefined;
 
   constructor(ops: readonly PlanOp[], known: ReportNames | undefined) {
@@ -43,6 +45,13 @@ export class Names {
     }
     this.#staffPolicy = known?.staffPolicy?.trim().toLowerCase();
     this.#tokens = new Map(Object.entries(known?.tokens ?? {}).map(([id, name]) => [id.toLowerCase(), name]));
+    this.#addWorkers(ops, known);
+  }
+
+  /** A staging Worker's key that goes is known by the op that takes it away. */
+  #addWorkers(ops: readonly PlanOp[], known: ReportNames | undefined): void {
+    for (const [id, name] of Object.entries(known?.workers ?? {})) this.#workers.set(id.toLowerCase(), name);
+    for (const op of ops) if (op.kind === "worker-key" && op.ids?.id) this.#workers.set(op.ids.id.toLowerCase(), op.ids.replaced ?? op.key);
   }
 
   server(name: string): string {
@@ -61,6 +70,8 @@ export class Names {
     return owner === undefined || owner === email ? name : email;
   }
   token(id: unknown): string {
+    const worker = comingWorker(String(id)) ?? this.#workers.get(String(id).toLowerCase());
+    if (worker) return `Worker ${worker}`;
     const name = this.#tokens.get(String(id).toLowerCase());
     return name ? `${name} token` : "a service token";
   }

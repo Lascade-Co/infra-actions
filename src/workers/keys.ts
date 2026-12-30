@@ -4,14 +4,16 @@
 //
 // Three secrets hold it, each in two places: on the Worker, and in the settings its Previews start
 // from. The deploy runner reads the same names. Their values can't be read back, so the token's name
-// says how far the tool got: it ends in "(hosts <hash>)" once everything was written, with the hash of
-// the host list. A token without that was never finished; nobody holds it and it is replaced.
+// says how far the tool got. Only names that end like this are the tool's; any other token is left alone:
+//   (unfinished)    just made; nobody holds it unless the next form follows, so it is replaced
+//   (hosts <hash>)  the key is complete, with the hash of the host list that was written
+//   (replaced)      it gave way to a new key, and goes once no login names it
 //
 // The logins (cloudflare/plan.ts, logins.ts) take a token only from WorkerKey, so only once its key is
 // complete; a key goes only when no login has its token any more (key-store.ts looks right before).
 
 import { lc } from "../cloudflare/bodies.js";
-import type { ReadError } from "../cloudflare/types.js";
+import type { AccessApp, ReadError } from "../cloudflare/types.js";
 import { NAME_PREFIX } from "../core/constants.js";
 import type { DesiredAccess, DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
@@ -47,6 +49,8 @@ export interface StoredNames {
 export interface KeysObserved {
   /** The tool's own service tokens for Workers. */
   tokens: ServiceToken[] | ReadError;
+  /** Names of tokens that look like the tool's but aren't. */
+  others?: string[];
   /** By staging Worker, for those that exist and either are named by a list or have a token. */
   stored: Record<string, StoredNames | ReadError>;
   /** When it was read (ISO time). */
@@ -55,15 +59,19 @@ export interface KeysObserved {
 
 const PREFIX = `${NAME_PREFIX} worker `;
 const hashOf = (hosts: readonly string[]): string => peopleSetId(hosts);
-/** A token's name while its key isn't complete, and (with hosts) once it is. */
-export const tokenName = (worker: string, hosts?: readonly string[]): string => `${PREFIX}${worker}${hosts ? ` (hosts ${hashOf(hosts)})` : ""}`;
+/** The three forms of a token's name, the last with the hosts of its key. */
+export const tokenName = (worker: string, state: "unfinished" | "replaced" | readonly string[]): string =>
+  `${PREFIX}${worker} (${typeof state === "string" ? state : `hosts ${hashOf(state)}`})`;
 
-/** The Worker a token of the tool's is for, and the hash of its hosts once its key was complete. */
-export function parseTokenName(name: string): { worker: string; hosts?: string } | undefined {
+/** The staging Worker a token of the tool's is for; undefined for any other token, however alike its name is. */
+export function parseTokenName(name: string): { worker: string; hosts?: string; replaced?: true } | undefined {
   if (!name.startsWith(PREFIX)) return undefined;
-  const m = /^([a-z0-9][a-z0-9_-]*)(?: \(hosts ([0-9a-f]{12})\))?$/.exec(name.slice(PREFIX.length));
-  return m ? { worker: m[1]!, ...(m[2] ? { hosts: m[2] } : {}) } : undefined;
+  const m = /^([a-z0-9][a-z0-9_-]*-staging) \((?:unfinished|(replaced)|hosts ([0-9a-f]{12}))\)$/.exec(name.slice(PREFIX.length));
+  return m ? { worker: m[1]!, ...(m[2] ? { replaced: true as const } : {}), ...(m[3] ? { hosts: m[3] } : {}) } : undefined;
 }
+
+/** Someone else's token, with a name like the tool's. */
+export const looksLikeKey = (name: string): boolean => name.startsWith(PREFIX) && !parseTokenName(name);
 
 /** The staging Workers the lists name, each with every host whose lists do. A list for one path counts for its host. */
 export function wantedKeys(desired: Pick<DesiredState, "droplets" | "workers">): Map<string, string[]> {
@@ -78,6 +86,10 @@ export function wantedKeys(desired: Pick<DesiredState, "droplets" | "workers">):
   return new Map([...found].sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, hosts]) => [name, [...hosts].sort()]));
 }
 
+/** The app lets in one of these tokens, or names it at all. */
+export const namesToken = (a: AccessApp, ids: ReadonlySet<string>): boolean =>
+  !!a.policies?.some((p) => [...(p.include ?? []), ...(p.require ?? []), ...(p.exclude ?? [])].some((r) => ids.has(lc((r as { service_token?: { token_id?: string } }).service_token?.token_id))));
+
 type Repair = "id" | "hosts" | "renew";
 type State =
   | { is: "unread"; why: string }
@@ -91,7 +103,10 @@ function stateOf(keys: KeysObserved | undefined, worker: string, hosts: readonly
   if ("error" in keys.tokens) return { is: "unread", why: `the service tokens: ${keys.tokens.error}` };
   const stored = keys.stored[worker] ?? { worker: [], previews: [] };
   if ("error" in stored) return { is: "unread", why: `the secrets of Worker ${worker}: ${stored.error}` };
-  const mine = keys.tokens.filter((t) => parseTokenName(t.name)?.worker === worker);
+  const mine = keys.tokens.filter((t) => {
+    const parsed = parseTokenName(t.name);
+    return parsed?.worker === worker && !parsed.replaced;
+  });
   if (!mine.length) return { is: "none" };
   if (mine.some((t) => t.enabled === false)) return { is: "off" };
   const token = mine[0]!, hash = parseTokenName(token.name)!.hosts;
@@ -156,18 +171,29 @@ export function planKeys(desired: DesiredState, observed: WorkersObserved, made:
       warn("worker-key-waits", `${worker} gets its key once the Worker is there. Until then the logins of ${hosts.join(", ")} are built without it`);
       continue;
     }
-    op(worker, site.name, PHASE.key, { action: "create", before: null, after: { hosts }, reason: `${worker} gets a ${state.why ? `new key (${state.why})` : "key"} for ${hosts.join(", ")}. Their logins take it in the same apply, once the Worker has it` }, dep ? { deps: JSON.stringify([dep]) } : {});
+    op(worker, site.name, PHASE.key, { action: "create", before: null, after: { hosts }, reason: `${worker} gets a ${state.why ? `new key (${state.why})` : "key"} for ${hosts.join(", ")}. Their logins take it in the same apply, once the Worker has it (each is listed)` }, dep ? { deps: JSON.stringify([dep]) } : {});
+  }
+
+  // The old token of a key that was replaced while a login couldn't change: it goes once none names it.
+  const all = observed.keys && !("error" in observed.keys.tokens) ? observed.keys.tokens : [];
+  for (const t of all) {
+    const { worker, replaced } = parseTokenName(t.name)!;
+    if (!replaced || !wanted.has(worker)) continue;
+    const site = desired.workers.find((w) => w.staging?.worker === worker)?.name;
+    const login = observed.apps.find((a) => namesToken(a, new Set([lc(t.id)])));
+    const rest = { before: { token: t.name }, after: null };
+    if (login) op(`${worker} (old token ${t.id})`, site, PHASE.unkey, { ...rest, action: "report", reason: `the old token of ${worker} is of no use any more, but Access app "${login.name ?? login.id}" still names it: it goes once that login has changed` });
+    else op(`${worker} (old token ${t.id})`, site, PHASE.unkey, { ...rest, action: "delete", reason: `the old token of ${worker}: its key was replaced, and no login names it any more` }, { id: t.id, replaced: worker });
   }
 
   // Only by the tool's own token name, so nothing is read or taken from a Worker that never had a key.
-  const tokens = observed.keys && !("error" in observed.keys.tokens) ? observed.keys.tokens : [];
-  const unused = new Map(tokens.flatMap((t) => {
+  const unused = new Map(all.flatMap((t) => {
     const worker = parseTokenName(t.name)?.worker;
     return worker && !wanted.has(worker) ? [[worker, t.id] as const] : [];
   }));
   for (const [worker, id] of unused) {
     const site = desired.workers.find((w) => w.staging?.worker === worker)?.name ?? desired.baseWorkers?.find((b) => stagingWorkerName(b.file.name) === worker)?.file.name;
-    op(worker, site, PHASE.unkey, { action: "delete", before: { token: tokenName(worker) }, after: null, reason: `no list names ${worker} any more: once no login has its token, the key leaves the Worker and the token is deleted` }, { id });
+    op(worker, site, PHASE.unkey, { action: "delete", before: { tokens: all.filter((t) => parseTokenName(t.name)!.worker === worker).map((t) => t.name) }, after: null, reason: `no list names ${worker} any more: once no login has its token, the key leaves the Worker and the token is deleted` }, { id });
   }
   return { ops, unchanged, diagnostics };
 }

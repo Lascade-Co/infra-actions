@@ -282,6 +282,40 @@ describe("engine: apply", () => {
     });
   });
 
+  it("after a new key, applies only the announced logins that gain its token, and keeps the first plan's report", async () => {
+    const f = fakeModules({ droplets: EXISTING });
+    const applied: string[] = [];
+    let made = false;
+    const login = (key: string, token: string | null, over: Partial<PlanOp> = {}): PlanOp => ({
+      module: "cloudflare", provider: "cloudflare", kind: "access-app", key, action: "update", reason: "test", ids: {},
+      before: { name: key, policies: [] }, after: { name: key, policies: token ? [{ name: "tokens", decision: "non_identity", include: [{ service_token: { token_id: token } }] }] : [] }, ...over,
+    });
+    const plan = (first: PlanOp[], second: PlanOp[], module: "cloudflare" | "workers" | "sshconfig"): Provider<unknown> => ({
+      module,
+      ...(module === "workers" ? { settle: async (d) => ({ ...d, workerKeys: new Map([["a-staging", { worker: "a-staging", hosts: [], ...(made ? { tokenId: "t1" } : { coming: true as const }) }]]) }) } : {}),
+      observe: async () => ({}),
+      diff: () => ({ module, ops: (made ? second : first).map((op) => ({ ...op, module })), unchanged: 0, diagnostics: made ? [] : [{ level: "warning", code: `first-${module}`, message: "seen by the reviewer" }] }),
+      apply: async (ops) => {
+        if (ops.some((op) => op.kind === "worker-key")) made = true;
+        applied.push(`${module}: ${ops.map((op) => `${op.action} ${op.key}`).join()}`);
+        return { module, applied: ops, failed: [], skipped: [], ...(module === "workers" && ops.some((op) => op.kind === "worker-key") ? { newKeys: ["a-staging"] } : {}) };
+      },
+    });
+    const waits = (key: string) => login(key, "(known once a-staging has its key)", { pending: true, ids: { newKeys: '["a-staging"]' } });
+    const surprise = [login("old", null, { action: "delete" }), login("new", "t1", { action: "create" }), login("unannounced", "t1"), login("other", "t2")];
+    const report = await runEngine({
+      mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      modules: (ctx) => ({ ...f.modules(ctx), providers: [
+        plan([waits("api"), waits("other")], [login("api", "t1"), ...surprise], "cloudflare"),
+        plan([], [login("ssh", "t1")], "sshconfig"),
+        plan([{ ...login("a-staging", null), kind: "worker-key", action: "create" }], surprise, "workers"),
+      ] }),
+    });
+    expect(applied).toEqual(["cloudflare: ", "sshconfig: ", "workers: create a-staging", "cloudflare: update api"]);
+    expect(report.applied.flatMap((x) => x.skipped.map((s) => `${s.op.key}: ${s.reason}`))).toEqual(["other: waiting for the key of a-staging; the next apply adds it"]);
+    expect(report.plans.flatMap((x) => x.diagnostics.map((d) => d.code))).toEqual(expect.arrayContaining(["first-cloudflare", "first-sshconfig", "first-workers"]));
+  });
+
   it("stops after creating droplets when the plan made again has an error", async () => {
     const { report, calls } = await run("apply", {
       desiredDiagnostics: (n) => (n === 1 ? [] : [{ level: "error", code: "swarm-region", message: "new member landed in another region" }]),

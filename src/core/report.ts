@@ -77,6 +77,8 @@ export interface ReportNames {
   droplets: Array<{ name: string; id?: number; privateIp?: string; publicIp?: string }>;
   /** Service token id -> its name in account.yaml. The ids are never shown. */
   tokens: Record<string, string>;
+  /** Service token id -> the staging Worker whose key it is. */
+  workers?: Record<string, string>;
   /** The reusable Access policy that lets staff in. */
   staffPolicy?: string;
 }

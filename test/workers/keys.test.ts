@@ -5,9 +5,12 @@ import type { WorkerFile } from "../../src/core/model.js";
 import type { PlanOp, RunMode } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import { applyWorkers } from "../../src/workers/apply.js";
-import { parseTokenName, tokenName, wantedKeys, workerKeys } from "../../src/workers/keys.js";
+import { parseTokenName, tokenName, wantedKeys } from "../../src/workers/keys.js";
+import { workerDriftNotes } from "../../src/workers/drift.js";
 import { observeWorkers } from "../../src/workers/observe.js";
 import { planWorkers } from "../../src/workers/plan.js";
+import { settleKeys } from "../../src/workers/settle.js";
+import { addsOnlyTokens, waitsForKeys } from "../../src/workers/waiting-logins.js";
 import { CF_TOKEN } from "../cloudflare/fake.js";
 import { type Call, ctxFor, desiredWith, FakeWorkers, worker, WORKERS_TOKEN } from "./fake.js";
 
@@ -29,11 +32,11 @@ async function run(head: WorkerFile[], opts: { base?: WorkerFile[]; mode?: RunMo
   const ctx = { ...ctxFor(f, mode), secrets, ...(opts.now ? { now: () => new Date(opts.now!) } : {}) };
   const files = desiredWith({ workers: head, base: opts.base ?? head });
   const observed = await observeWorkers(ctx, files);
-  const desired = { ...files, workerKeys: workerKeys(files, observed) };
+  const desired = settleKeys(files, observed, mode);
   const plan = planWorkers(desired, observed, mode);
   const keyOps = plan.ops.filter((o) => o.kind === "worker-key");
-  const result = mode === "apply" && opts.apply !== false ? await applyWorkers(ctx, plan.ops) : undefined;
-  return { plan, keyOps, result, secrets, codes: plan.diagnostics.map((d) => d.code), text: JSON.stringify([plan, result]) };
+  const result = mode === "apply" && opts.apply !== false ? await applyWorkers(ctx, plan.ops.filter((o) => !o.pending)) : undefined;
+  return { plan, waiting: plan.ops.filter((o) => waitsForKeys(o).length), keyOps, result, secrets, codes: plan.diagnostics.map((d) => d.code), text: JSON.stringify([plan, result]) };
 }
 /** Until nothing changes, as the engine does after a new key. */
 const settle = async (head: WorkerFile[]) => {
@@ -75,7 +78,7 @@ describe("a new key", () => {
     const writes = f.calls.filter(isKeyWrite).map((c) => `${c.method} ${c.path.split("/").slice(-2).join("/")} ${c.token} ${c.body?.name ?? Object.keys(c.body?.previews_base_config?.env ?? {}).join()}`);
     const id = f.serviceTokens[0]!.id;
     expect(writes).toEqual([
-      `POST access/service_tokens access ${tokenName(STAGING)}`,
+      `POST access/service_tokens access ${tokenName(STAGING, "unfinished")}`,
       ...["ID", "SECRET", "HOSTS"].flatMap((n) => [`PUT ${STAGING}/secrets workers STAGING_KEY_${n}`, `PATCH workers/${STAGING} workers STAGING_KEY_${n}`]),
       `PUT service_tokens/${id} access ${tokenName(STAGING, [API])}`,
     ]);
@@ -176,6 +179,109 @@ describe("a new key", () => {
   });
 });
 
+describe("the plan names every login that waits for the key", () => {
+  it("as an op that waits, beside what changes at once, and nothing once the key is there", async () => {
+    const head = [siteFile, api(undefined, [API, "api2.example.net"])];
+    const check = await run(head, { mode: "check" });
+    expect(check.waiting.map((o) => [o.action, o.key, o.pending, waitsForKeys(o)])).toEqual([API, "api2.example.net"].map((h) => ["update", `${h}/v1`, true, [STAGING]]));
+    expect(check.waiting[0]!.reason).toContain(`Worker ${STAGING} can get in`);
+    await run(head);
+    const next = await run(head, { apply: false });
+    expect(next.waiting).toEqual([]);
+    // What is applied then is what was announced: the token, and nothing else.
+    const id = f.serviceTokens[0]!.id;
+    expect(next.plan.ops.map((o) => addsOnlyTokens(o, [id]))).toEqual([true, true]);
+    expect(next.plan.ops.map((o) => addsOnlyTokens(o, ["svc-other"]))).toEqual([false, false]);
+    const more = structuredClone(next.plan.ops[0]!);
+    (more.after as any).policies.push({ name: "x", decision: "allow", include: [{ everyone: {} }] });
+    expect(addsOnlyTokens(more, [id])).toBe(false);
+    const elsewhere = structuredClone(next.plan.ops[0]!);
+    (elsewhere.after as any).options_preflight_bypass = true;
+    (elsewhere.before as any).options_preflight_bypass = false;
+    expect(addsOnlyTokens(elsewhere, [id])).toBe(false);
+  });
+
+  it("not while the site is frozen, since its key isn't made then", async () => {
+    f.addWorker(STAGING);
+    expect((await run([{ ...siteFile, frozen: true }, api()], { mode: "check" })).waiting).toEqual([]);
+  });
+});
+
+describe("reading back after writing", () => {
+  const lagging = (reads: number) => {
+    const answer = f.fetch;
+    let left = reads;
+    f.fetch = async (input, init) => {
+      const r = await answer(input, init);
+      if ((init?.method ?? "GET") !== "GET" || !input.endsWith(`${STAGING}/secrets`) || !f.workers.find((w) => w.name === STAGING)?.secrets?.STAGING_KEY_HOSTS || left-- <= 0) return r;
+      const body = await r.json() as { result: Array<{ name: string }> };
+      return Response.json({ ...body, result: body.result.filter((x) => x.name !== "STAGING_KEY_HOSTS") });
+    };
+  };
+
+  it("looks again for some seconds while a new name isn't listed yet", async () => {
+    f.addWorker(STAGING);
+    lagging(3);
+    expect((await run([siteFile, api()])).result!.failed).toEqual([]);
+    expectKey([API]);
+  });
+
+  it("gives the key up when it never is, and leaves no token", async () => {
+    f.addWorker(STAGING);
+    lagging(Infinity);
+    const r = await run([siteFile, api()]);
+    expect(r.result!.failed[0]!.error).toContain("STAGING_KEY_HOSTS can't be found after writing; the new token was deleted");
+    expect(f.serviceTokens).toEqual([]);
+  });
+
+  it.each([[503, 5], [403, 1]])("a %i is looked at %i times", async (status, times) => {
+    f.addWorker(STAGING);
+    let n = 0;
+    f.failWhen((c) => (c.method === "GET" && c.path.endsWith(`${STAGING}/secrets`) && live().previewEnv?.STAGING_KEY_HOSTS && f.serviceTokens.length && ++n ? { status } : undefined));
+    expect((await run([siteFile, api()])).result!.failed).toHaveLength(1);
+    expect(n).toBe(times);
+  });
+});
+
+describe("a broken key whose token a login still names", () => {
+  // The login can't change now: its update fails, as for a login that is frozen or held.
+  it("gets a new one first; the old token stays until the login has moved, then it goes", async () => {
+    await settle([siteFile, api()]);
+    const old = f.serviceTokens[0]!.id;
+    delete live().previewEnv!.STAGING_KEY_SECRET;
+    let stuck = true;
+    f.failWhen((c) => stuck && c.method === "PUT" && c.path.includes("/access/apps/"));
+    const r = await run([siteFile, api()]);
+    expect(r.result!.failed.map((x) => x.op.kind)).toEqual(["access-app"]);
+    expect(f.calls.some((c) => c.method === "DELETE" && c.path.endsWith(old))).toBe(false);
+    expect(loginTokens()).toEqual([old]);
+    expect(f.serviceTokens.map((t) => t.name).sort()).toEqual([tokenName(STAGING, [API]), tokenName(STAGING, "replaced")]);
+    const fresh = f.serviceTokens.find((t) => t.id !== old)!;
+    expect(live().secrets!.STAGING_KEY_SECRET).toBe(fresh.secret);
+
+    // Still stuck: the old one is shown, not taken.
+    expect((await run([siteFile, api()])).keyOps.map(line)).toEqual([`report ${STAGING} (old token ${old})`]);
+    expect(f.serviceTokens).toHaveLength(2);
+    stuck = false;
+    await run([siteFile, api()]);
+    expect(loginTokens()).toEqual([fresh.id]);
+    expect((await run([siteFile, api()])).keyOps.map(line)).toEqual([`delete ${STAGING} (old token ${old})`]);
+    expectKey([API]);
+    expect(f.serviceTokens[0]!.id).toBe(fresh.id);
+    expect((await run([siteFile, api()])).plan.ops).toEqual([]);
+  });
+
+  it("a refused or failed new key leaves the old token to the login that names it", async () => {
+    await settle([siteFile, api()]);
+    const old = f.serviceTokens[0]!.id;
+    delete live().previewEnv!.STAGING_KEY_SECRET;
+    f.failWhen((c) => (c.method === "PUT" && c.path.includes("/access/apps/")) || (c.method === "PATCH" && !!c.body.previews_base_config.env.STAGING_KEY_SECRET));
+    await run([siteFile, api()]);
+    expect(f.serviceTokens.map((t) => [t.id, t.name])).toEqual([[old, tokenName(STAGING, "replaced")]]);
+    expect(loginTokens()).toEqual([old]);
+  });
+});
+
 describe("a key that is there", () => {
   beforeEach(() => settle([siteFile, api()]));
 
@@ -219,7 +325,7 @@ describe("a key that is there", () => {
     delete live().previewEnv!.STAGING_KEY_SECRET;
     const r = await run([siteFile, api()]);
     // The old token leaves the login first, and is gone before there is another.
-    expect(r.plan.ops.map((o) => `${o.action} ${o.kind}`)).toEqual(["update access-app", "create worker-key"]);
+    expect(r.plan.ops.map((o) => `${o.action} ${o.kind}${o.pending ? " waits" : ""}`)).toEqual(["update access-app", "update access-app waits", "create worker-key"]);
     expectKey([API]);
     expect(f.serviceTokens[0]!.id).not.toBe(id);
     expect(loginTokens()).toEqual([]);
@@ -316,12 +422,22 @@ describe("who names what", () => {
     expect(r.codes.filter((c) => c.startsWith("worker-key"))).toEqual([]);
   });
 
-  it("without any staging and without such an entry, no key is looked for; other tokens are never touched", async () => {
-    f.serviceTokens.push({ id: "svc-hand", name: "infra-sync: something else", client_id: "x", secret: "y", expires_at: "2026-12-01T00:00:00Z" });
-    await run([api(["staff"])]);
-    expect(f.calls.some((c) => c.path.includes("service_tokens"))).toBe(false);
-    await run([siteFile, api(["staff"])]);
-    expect(f.serviceTokens).toHaveLength(1);
-    expect(f.calls.filter(isKeyWrite).filter((c) => c.path.includes("service_tokens"))).toEqual([]);
+  it("a token somebody else made is never touched, however alike its name: drift reports it", async () => {
+    const names = ["infra-sync: worker site-web", "infra-sync: worker previews", `infra-sync: worker ${STAGING}`, "infra-sync: worker site-web (unfinished)", `infra-sync: worker ${STAGING} (hosts mine)`, `infra-sync: worker ${STAGING} (hosts 0123456789ab) old`];
+    const hand = [...names, "infra-sync: something else", "ci"].map((name, i) => ({ id: `svc-hand${i}`, name, client_id: "x", secret: "y", expires_at: "2026-12-01T00:00:00Z" }));
+    f.serviceTokens.push(...structuredClone(hand));
+    for (const head of [[siteFile, api(["staff"])], [siteFile, api()], [siteFile, api()], [siteFile, api(["staff"])], [api(["staff"])]]) await run(head);
+    expect(f.serviceTokens).toEqual(hand);
+    const desired = desiredWith({ workers: [siteFile] });
+    const note = workerDriftNotes(desired, await observeWorkers(ctxFor(f, "drift"), desired)).find((d) => d.code === "worker-key-foreign")!;
+    for (const name of names) expect(note.message).toContain(name);
+    expect(note.message).not.toContain("something else");
+  });
+
+  it("a token nobody uses goes in any apply, also when no site has staging any more", async () => {
+    f.serviceTokens.push({ id: "svc-old", name: tokenName(STAGING, [API]), client_id: "x", secret: "y", expires_at: "2027-12-01T00:00:00Z" });
+    const r = await run([api(["staff"])]);
+    expect(r.keyOps).toMatchObject([{ action: "delete", key: STAGING }]);
+    expect(f.serviceTokens).toEqual([]);
   });
 });

@@ -10,6 +10,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `names.ts` | pure: the names a file stands for, from either form of the file. Everything reads them here, for the head and the base; the UI too |
 | `staging.ts` | pure: a site's staging: its Worker, lock, WARP entries and address |
 | `settle.ts` | pure: which implied names monitoring counts |
+| `waiting-logins.ts` | pure: the logins that take a new key's token, announced in the plan |
 | `keys.ts`, `key-store.ts` | the keys of staging Workers: what to do (pure), and the reads and writes |
 | `second-names.ts` | pure: the second names a site gave up, which get a placeholder record or a warning |
 | `siblings.ts` | pure: leaves out the implied names something else has |
@@ -99,11 +100,12 @@ Two ops are not the exact request of the plan. The WARP include list has one wri
 
 `keys.ts` plans one op of kind `worker-key` per staging Worker that a who-list names; `key-store.ts` performs it. The module's `settle` reads the tokens and the names of the secrets before anything is planned and puts them into `DesiredState.workerKeys`, from which both login planners take a token id (`core/who.ts`). They get one only for a complete key, so no plan ever holds a token that isn't there yet.
 
-- **Complete** means: exactly one token `infra-sync: worker <name>`, its name ending in `(hosts <hash>)`, and all three secrets in both places. The values can't be read back, so the hash in the name says which host list was written, and that everything was. It is written last. A token without it was never finished: it is deleted by its name and replaced.
-- **The same apply.** An apply that made a key returns `newKeys`; the engine then observes and plans once more, under the same rules, and applies only `cloudflare` and `workers` again. If that fails, the next run adds the token.
+- **Complete** means: exactly one token named `infra-sync: worker <name>-staging (hosts <hash>)`, and all three secrets in both places. The values can't be read back, so the hash in the name says which host list was written, and that everything was. It is written last, once the names can be read back; Cloudflare may need a moment to list them, so apply looks up to five times over about eight seconds. A token named `(unfinished)` is deleted and replaced.
+- **The same apply.** `settle` marks a key this plan makes as `coming`, and both login planners add an op that waits (`waiting-logins.ts`, `ids.newKeys`) for each login that will take its token. An apply that made a key returns `newKeys`; the engine then observes and plans once more, under the same rules, and applies only updates that were announced this way and change nothing but the token. The report keeps the first plan. What isn't applied stays listed as skipped, and the next run does it.
+- **Replacing** a broken key looks at the Access apps before it takes anything away. A token no login names is deleted before the new one is made; one that is still named is renamed to `(replaced)`, and a later plan deletes it. Only then may a Worker have two tokens.
 - **Deleting** looks at the Access apps right before, and keeps the key while one still has the token (a frozen server's, or one whose update failed). The delete guard doesn't count it.
 - **Errors** of these writes name the step, the HTTP status and the API's codes, never its text, and the request trace does the same for them. The new secret is masked in the run's output before its first use.
-- **Reads.** `check` and `apply` list the service tokens only when a list names a Worker or a file has staging, `drift` always. The secrets' names are read only for a Worker that is named or has a token.
+- **Reads.** Every run with Worker files lists the service tokens, so a removal that failed is tried again. The secrets' names are read only for a Worker that is named or has a token.
 
 Not tried live: that a rename keeps a token's secret and end date, that `refresh` keeps the secret, how long a token's name may be, and how `previews_base_config` looks when it is read.
 
@@ -114,6 +116,7 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 - `worker-no-file`: live Workers with no file, except the monitoring Worker, which may not have one (`worker-reserved`), and the staging Workers of sites with a file;
 - `worker-dev-on`: live Workers whose staging Worker exists while their own `workers.dev` name or preview URLs are on;
 - `worker-dev-open`: live Workers with no file, the monitoring Worker included, whose `workers.dev` name is on, with no login that keeps people out. The most specific app that covers the whole name decides (the name itself, then the longest wildcard, then an app for that Worker), and a bypass for everyone is no login;
+- `worker-key-foreign`: service tokens whose names look like a staging Worker's key but aren't the tool's;
 - `pages-project`: Pages projects, which the tool doesn't manage; `pages-unread` when they couldn't be listed.
 
 ## Diagnostic codes

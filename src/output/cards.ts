@@ -119,7 +119,7 @@ function audience(app: Json | null, n: Names, reason = ""): Audience {
   return { who: uniq(who), open, noLogin };
 }
 const iconOf = (n: Names) => (name: string): PictureNode["icon"] =>
-  name === EVERYONE ? "globe" : name.endsWith("token") ? "key" : n.isServer(name) || /^[\d.:a-f/]+$/i.test(name) ? "server" : "person";
+  name === EVERYONE ? "globe" : name.endsWith("token") || name.startsWith("Worker ") ? "key" : n.isServer(name) || /^[\d.:a-f/]+$/i.test(name) ? "server" : "person";
 
 /** "Ben can't, and Dana can now." */
 const cutAndLet = (gone: string[], added: string[], cut: string, let_: string) => [gone.length ? `${few(gone, 8)} ${cut}.` : "", added.length ? `${few(added, 8)} ${let_}.` : ""].filter(Boolean).join(" ");
@@ -128,7 +128,7 @@ const boxed = (xs: string[]) => (xs.length === 1 ? xs[0]! : `${xs.length} server
 /** All of them by name, when the title has room for only some. */
 const rest = (xs: string[]): { facts?: [string, string][] } => (xs.length > 5 ? { facts: [["Servers", and(xs)]] } : {});
 /** Two or fewer by name in a title, more as a number. Addresses and tokens are no people. */
-const people = (xs: string[]) => (xs.length <= 2 ? and(xs) : `${xs.length} ${xs.some((x) => / (token|rule)$|^[\d.:a-f/]+$|^(Everyone|Staff)/i.test(x)) ? "callers" : "people"}`);
+const people = (xs: string[]) => (xs.length <= 2 ? and(xs) : `${xs.length} ${xs.some((x) => / (token|rule)$|^[\d.:a-f/]+$|^(Everyone|Staff|Worker )/i.test(x)) ? "callers" : "people"}`);
 /** "a service token can ..." at the start of a sentence. Names of servers keep their own letters. */
 const start = (text: string) => text.replace(/(^|\. )a (?=service|shared|load|Kubernetes|fixed)/g, "$1A ");
 const s = (xs: readonly string[]) => (xs.length === 1 ? "s" : "");
@@ -316,7 +316,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
     const to = lead.find((op) => op.action !== "delete") ?? kept, from = lead.find((op) => op.before !== null);
     // A record alone going or coming is a DNS change: the route may well answer still.
     const how = !routes.length ? "dns" : has("delete") && !to ? "gone" : has("create") && !from ? "live" : "moves";
-    const front = apps.find((op) => op.action !== "delete" && op.key === host);
+    const front = apps.findLast((op) => op.action !== "delete" && op.key === host);
     sites.push({
       host, ops: its, how, where: to ? target(to, "after") : "", from: from ? target(from, "before") : "",
       ...(front ? { front: audience(front.after, n) } : {}),
@@ -367,8 +367,9 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   }
   type Path = { where: string; ops: PlanOp[]; is: PlanOp | undefined; was: Audience; now: Audience };
   const rules = paths.map(([where, its]): Path => {
-    const is = its.find((op) => op.action !== "delete");
-    return { where, ops: its, is, was: audience((is ?? its[0]!).before, n), now: audience(is?.after ?? null, n, is?.reason) };
+    // A login that also waits for a key has a second op, with who gets in at the end.
+    const is = its.find((op) => op.action !== "delete"), last = its.findLast((op) => op.action !== "delete");
+    return { where, ops: its, is, was: audience((is ?? its[0]!).before, n), now: audience(last?.after ?? null, n, is?.reason) };
   });
   for (const group of groupBy(rules, (x) => JSON.stringify([!x.is, x.is?.before === null, x.was, x.now])).values()) {
     // As with sites: from three on, the same rule on many addresses is one decision.

@@ -54,6 +54,7 @@ import { createModules, type Modules } from "./registry.js";
 import { buildSnapshot } from "./snapshot/index.js";
 import { desiredWorkers, frozenWorkerNames } from "./workers/desired.js";
 import { mainHostname } from "./workers/names.js";
+import { addsOnlyTokens, waitsForKeys } from "./workers/waiting-logins.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
 export interface EngineOptions {
@@ -301,6 +302,7 @@ const reportNames = (desired: DesiredState, config: InfraConfig): ReportNames =>
   })),
   tokens: Object.fromEntries(Object.entries(config.account.cloudflare.service_tokens).map(([name, id]) => [id, name])),
   staffPolicy: config.account.cloudflare.staff_policy_id,
+  ...(desired.workerKeys ? { workers: Object.fromEntries([...desired.workerKeys.values()].flatMap((k) => (k.tokenId ? [[k.tokenId, k.worker]] : []))) } : {}),
 });
 
 /** The Worker this repo's ui/ is deployed as (ui/wrangler.jsonc). Its hostname is only in the infra repo. */
@@ -544,7 +546,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         ouWindow = "read";
       });
       if (!res.ok) return false;
-      res.value.skipped.push(...notReady.map((op) => ({ op, reason: "waiting for a droplet that isn't up yet" })));
+      res.value.skipped.push(...notReady.map((op) => ({ op, reason: waitsForKeys(op).length ? `waiting for the key of ${waitsForKeys(op).join(", ")}; the next apply adds it` : "waiting for a droplet that isn't up yet" })));
       report.applied.push(res.value);
       // Deferred errors raised during the apply fail the run, never the module: the modules after it still apply.
       const raised = res.value.diagnostics ?? [];
@@ -589,21 +591,33 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     }
     /**
      * A staging Worker's key is made last, and a login takes its token only once the Worker has it. So the logins are planned
-     * once more, held to the same rules, and only the two modules that write them apply again. If it fails, the next run does it.
+     * once more, held to the same rules. Of that plan only the updates are applied that let in a new key's token, change
+     * nothing else, and were in the first plan as waiting. Anything else it finds is for the next run: nobody has seen it.
      */
-    const applyNewKeys = async (): Promise<void> => {
+    const applyNewKeys = async (made: ReadonlySet<string>): Promise<void> => {
       const WHY = "a staging Worker's new key is not in the logins yet; the next apply adds it";
+      const announced = new Set(state!.others.flatMap((p) => p.plan?.ops ?? []).filter((op) => isChange(op) && waitsForKeys(op).some((w) => made.has(w))).map((op) => `${op.module} ${op.key}`));
+      if (!announced.size) return;
       const firstStage = report.stages.length;
       const again = await plans();
       if (!again) return stages.skip("apply", `reading everything again failed: ${WHY}`);
-      const all = [again.droplets, ...again.others];
-      record(again.desired, all);
+      // The report keeps the first plan, which people reviewed; of this one only what stops it.
+      const found = [...again.desired.diagnostics, ...[again.droplets, ...again.others].flatMap((p) => p.plan?.diagnostics ?? [])];
       const broken = report.stages.slice(firstStage).some((st) => st.status === "failed" || st.status === "not-implemented");
-      if (broken || hasBlockingErrors([...again.desired.diagnostics, ...all.flatMap((p) => p.plan?.diagnostics ?? [])])) {
+      if (broken || hasBlockingErrors(found)) {
+        report.diagnostics.push(...found.filter((d) => d.level === "error"));
         return stages.skip("apply", `the plan made again after a new key has errors or failed stages: ${WHY}`);
       }
-      for (const p of again.others.filter((x) => x.provider.module === "cloudflare" || x.provider.module === "workers")) {
-        if (!(await applyOne(p))) return stages.skip("apply", `applying ${p.provider.module} again failed: ${WHY}`);
+      const tokens = [...made].flatMap((w) => again.desired.workerKeys?.get(w)?.tokenId ?? []);
+      for (const p of again.others) {
+        const ops = (p.plan?.ops ?? []).filter((op) => announced.has(`${op.module} ${op.key}`) && addsOnlyTokens(op, tokens));
+        if (!ops.length) continue;
+        // Each lets someone in and closes nothing, so none has to wait for another.
+        const alone = ops.map((op): PlanOp => ({ ...op, ids: { ...Object.fromEntries(Object.entries(op.ids ?? {}).filter(([k]) => k !== "deps")), newKeys: JSON.stringify([...made]) } }));
+        const ok = await applyOne({ ...p, plan: { ...p.plan!, ops: alone } });
+        const done = new Set(report.applied.at(-1)!.applied.filter((op) => waitsForKeys(op).length).map((op) => `${op.module} ${op.key}`));
+        for (const a of report.applied) a.skipped = a.skipped.filter(({ op }) => !(waitsForKeys(op).length && op.pending && done.has(`${op.module} ${op.key}`)));
+        if (!ok) return stages.skip("apply", `applying ${p.provider.module} again failed: ${WHY}`);
       }
     };
     for (const [i, p] of state.others.entries()) {
@@ -620,7 +634,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       for (const x of independent) await applyOne(x);
       return;
     }
-    if (report.applied.some((a) => a.newKeys?.length)) await applyNewKeys();
+    const made = new Set(report.applied.flatMap((a) => a.newKeys ?? []));
+    if (made.size) await applyNewKeys(made);
   };
   await planAndApply();
 

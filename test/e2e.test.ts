@@ -16,6 +16,8 @@ import { isChange, type PlanOp } from "../src/core/plan.js";
 import { reportPassed, type RunReport } from "../src/core/report.js";
 import { renderDetail, renderTelegram } from "../src/output/index.js";
 import { renderApplySummary } from "../src/output/markdown.js";
+import { headline } from "../src/output/plan-view.js";
+import { planView } from "../src/output/view.js";
 import { runEngine } from "../src/engine.js";
 import { createModules } from "../src/registry.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
@@ -1204,6 +1206,62 @@ access:
         expect(text).not.toContain(sent[0]!.slice(0, 12));
       }
       expect([w.workers.serviceTokens, tokensOf(w, JOBS)]).toEqual([[], []]);
+    });
+
+    it("the pull request names every login the Worker gets into, before and after the key exists", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      const view = planView(await go(w, "check", head, base));
+      const titles = view.cards.map((c) => c.title);
+      expect(titles).toEqual(expect.arrayContaining([`Worker ${NAME} can open ${JOBS}`, `Worker ${NAME} can open shop.example.net/api/jobs`]));
+      expect(headline(view)).toBe(`Merging this changes ${view.cards.length} things`);
+      const applied = await go(w, "apply", head, base);
+      // Nothing is left over as waiting, and the first plan's warnings are all there.
+      expect(applied.applied.flatMap((a) => a.skipped)).toEqual([]);
+      expect(applied.plans.find((p) => p.module === "workers")!.ops.some((op) => op.kind === "worker-key")).toBe(true);
+
+      const file = join(head, "droplets/shop.example.com.yaml"), was = await readFile(file, "utf8");
+      await cp(head, join(tmp!, "before"), { recursive: true });
+      await writeFile(file, was.replace("/internal: [staff]", `/internal: [staff, worker:${NAME}]`));
+      expect(planView(await go(w, "check", head, join(tmp!, "before"))).cards.map((c) => c.title)).toEqual([`Worker ${NAME} can open shop.example.com/internal`]);
+      await writeFile(file, was.replace(`, worker:${NAME}`, ""));
+      const gone = planView(await go(w, "check", head, join(tmp!, "before"))).cards.map((c) => c.title);
+      expect(gone).toEqual(expect.arrayContaining([`Worker ${NAME} can't open ${JOBS} any more`]));
+    });
+
+    /** Runs `then` once, right after the key is complete: before the logins are planned again. */
+    const afterKey = (w: World, then: () => void) => {
+      let done = false;
+      w.cf.failWhen(() => {
+        if (!done && w.workers.serviceTokens.some((t) => t.name.includes("(hosts"))) { done = true; then(); }
+        return undefined;
+      });
+    };
+
+    it("the second pass applies only the announced logins: what else it finds waits for the next run", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      const INTERNAL = "shop.example.com/internal";
+      const drop = () => w.cf.apps.splice(w.cf.apps.findIndex((a) => a.domain === INTERNAL), 1);
+      afterKey(w, drop);
+      const r = await go(w, "apply", head, base);
+      expect(reportPassed(r)).toBe(true);
+      expect(tokensOf(w, JOBS)).toHaveLength(1);
+      expect(w.cf.apps.some((a) => a.domain === INTERNAL)).toBe(false);
+      await go(w, "apply", head, head);
+      expect(w.cf.apps.some((a) => a.domain === INTERNAL)).toBe(true);
+    });
+
+    it("an announced login that someone changed in between waits too, and the run says so", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      afterKey(w, () => { w.cf.apps.find((a) => a.domain === JOBS)!.policies!.push({ id: "hand", name: "by hand", decision: "allow", include: [{ everyone: {} }] }); });
+      const r = await go(w, "apply", head, base);
+      expect(tokensOf(w, JOBS)).toEqual([]);
+      expect(r.applied.flatMap((a) => a.skipped)).toMatchObject([{ op: { key: JOBS }, reason: `waiting for the key of ${NAME}; the next apply adds it` }]);
+      expect(tokensOf(w, "shop.example.net/api/jobs")).toHaveLength(1);
+      await go(w, "apply", head, head);
+      expect(tokensOf(w, JOBS)).toHaveLength(1);
     });
 
     it("tokens that can't be read hold the server's login as it is, and nothing else", async () => {

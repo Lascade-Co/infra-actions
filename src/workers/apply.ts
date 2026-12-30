@@ -185,7 +185,7 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
       if (op.action !== "create") await domains!.assertNeverDeployed(id);
       await domains!.deployVersion(op.action === "create" ? await domains!.createWorker(op.after as { name: string }) : id, PLACEHOLDER_VERSION);
     } else if (op.kind === "worker-key") {
-      await new KeyStore(logins!, workers!, ctx.secrets).perform(op);
+      await new KeyStore(logins!, workers!, ctx.secrets, ctx.sleep).perform(op);
     } else if (op.kind === "dns-record") {
       await keepRecord(op);
     } else if (op.kind === "warp-include") {

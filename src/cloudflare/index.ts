@@ -18,6 +18,7 @@ import { toOps } from "./ops.js";
 import { PHASE } from "./ops.js";
 import { adaptDroplets, buildPlan, cfgFrom, snapshotFrom, type Cfg } from "./plan.js";
 import type { TakenHostname } from "./taken.js";
+import { anyComing, waitingLogins, withComingKeys } from "../workers/waiting-logins.js";
 import { planWaf } from "./waf.js";
 import { planWarp, warpSessionReport } from "./warp.js";
 import type { AccessApp, CloudflareObserved, InstallerObserved, Zone } from "./types.js";
@@ -268,6 +269,11 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   const cfg = { ...cfgFrom(desired.account), ...(staff && "posture" in staff ? { staffDevices: staff.posture } : staff?.pages ? { keepPages: true as const } : {}), ...(desired.workerKeys ? { workerKeys: desired.workerKeys } : {}), ...installerCfg(observed.installer) };
   const plan = buildPlan(snap, cfg, adaptDroplets(desired));
   const built = toOps(plan, snap, desired);
+  // Logins that wait for a key: planned as they will be, and shown as ops of their own.
+  if (anyComing(desired.workerKeys)) {
+    const later = { ...cfg, workerKeys: withComingKeys(desired.workerKeys) };
+    built.ops.push(...waitingLogins(built.ops, toOps(buildPlan(snap, later, adaptDroplets(desired)), snap, desired).ops));
+  }
   // Decision 21: one WAF custom rule per zone, after every other step. A failed WAF read is its own
   // error; it does not count as a read failure of the rest (which would hold every delete back).
   const waf = planWaf(desired, observed, plan.web, {

@@ -65,6 +65,10 @@ export function workerDriftNotes(desired: DesiredState, observed: WorkersObserve
     warn("worker-dev-on", `Workers with a staging Worker whose own workers.dev name or preview URLs are still on: ${list(devOn.map((w) => w.name))}; their project's next deploy should switch them off`);
   }
 
+  if (observed.keys?.others?.length) {
+    warn("worker-key-foreign", `service tokens whose names look like the key of a staging Worker, but which this tool didn't make: ${list(observed.keys.others)}; they are left alone. Rename them to avoid confusion`);
+  }
+
   const { pages } = observed;
   if (pages && "error" in pages) warn("pages-unread", `the Pages projects could not be listed: ${pages.error}`);
   else if (pages?.length) warn("pages-project", `Pages projects, which the tool doesn't manage: ${list(pages)}; move each to a Worker, or delete it`);
