@@ -26,7 +26,7 @@ export interface Built {
 const KIND: Record<PlanOp["kind"], [string, string?]> = {
   droplet: ["server"], "droplet-tags": ["server's tags", "servers' tags"], firewall: ["firewall"], "firewall-rule": ["firewall rule"],
   "infra-target": ["SSH target"], "infra-app": ["SSH access group"], "access-app": ["access rule"], "tunnel-ingress": ["tunnel route"], "dns-record": ["DNS record"],
-  "waf-rule": ["WAF rule"], "gateway-rule": ["WARP rule"], worker: ["staging Worker"], "worker-domain": ["Worker hostname"], "warp-include": ["WARP address"], "team-member": ["OneUptime invite"], "on-call-policy": ["on-call policy", "on-call policies"],
+  "waf-rule": ["WAF rule"], "gateway-rule": ["WARP rule"], worker: ["staging Worker"], "worker-key": ["staging Worker's key", "staging Workers' keys"], "worker-domain": ["Worker hostname"], "warp-include": ["WARP address"], "team-member": ["OneUptime invite"], "on-call-policy": ["on-call policy", "on-call policies"],
   "ssh-config": ["shared SSH config"], "agent-installation": ["monitoring agent"], "monitoring-worker": ["settings", "settings"], "monitoring-worker-code": ["monitoring service"], "agent-record": ["monitoring record"],
 };
 /** Who a device posture rule lets in. */

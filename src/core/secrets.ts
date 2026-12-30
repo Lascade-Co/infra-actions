@@ -56,7 +56,7 @@ export class MissingSecretError extends Error {
 
 export class Secrets {
   readonly #values: Partial<Record<SecretName, string>> = {};
-  readonly #redactions: readonly string[];
+  #redactions: readonly string[];
 
   constructor(env: Record<string, string | undefined>) {
     const redactions = new Set<string>();
@@ -77,6 +77,12 @@ export class Secrets {
     }
     // Remove complete values/lines before their components, including in serialized reports.
     this.#redactions = [...redactions].sort((a, b) => b.length - a.length);
+  }
+
+  /** From now on redact() hides this value too: a secret made during the run, before its first use. */
+  mask(value: string): void {
+    const more = [value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)].filter((v) => v.length >= 4);
+    this.#redactions = [...new Set([...this.#redactions, ...more])].sort((a, b) => b.length - a.length);
   }
 
   has(name: SecretName): boolean {

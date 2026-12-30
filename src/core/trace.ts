@@ -9,6 +9,8 @@ export type Trace = (line: string) => void;
 const MAX_REPLY = 64 * 1024;
 /** Its URLs carry the bot token. */
 const NEVER = new Set(["api.telegram.org"]);
+/** Writes that carry or make a key (workers/key-store.ts): a failure shows its codes only, since a message may repeat the request. */
+const KEYS = /\/access\/service_tokens(\/|$)|\/workers\/scripts\/[^/]+\/secrets|\/workers\/workers\/[^/]+$/;
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 
 async function replyJson(response: Response): Promise<unknown> {
@@ -32,13 +34,14 @@ async function replyJson(response: Response): Promise<unknown> {
   }
 }
 
-function describe(ok: boolean, reply: unknown): string {
+function describe(ok: boolean, reply: unknown, codesOnly: boolean): string {
   if (!object(reply)) return "";
   if (ok) {
     const result = reply["result"];
     return ` reply {${Object.keys(reply).join(",")}}${object(result) ? ` result {${Object.keys(result).join(",")}}` : ""}`;
   }
   const errors = Array.isArray(reply["errors"]) ? reply["errors"].filter(object).slice(0, 5) : [];
+  if (codesOnly) return errors.length ? ` codes ${errors.map((e) => Number(e["code"])).join(", ")}` : "";
   const text = errors.map((e) => `${String(e["code"] ?? "")} ${String(e["message"] ?? "")}`.trim()).join("; ") ||
     (typeof reply["message"] === "string" ? reply["message"] : typeof reply["reason"] === "string" ? reply["reason"] : "");
   return text ? ` ${text.slice(0, 500)}` : "";
@@ -60,7 +63,7 @@ export function traceFetch(fetch: FetchFn, trace: Trace, now: () => Date, always
     }
     const write = method !== "GET" && !url.pathname.endsWith("/get-list");
     if (write || !response.ok || url.origin === always) {
-      line(`${response.status}${write || !response.ok ? describe(response.ok, await replyJson(response)) : ""}`);
+      line(`${response.status}${write || !response.ok ? describe(response.ok, await replyJson(response), write && KEYS.test(url.pathname)) : ""}`);
     }
     return response;
   };

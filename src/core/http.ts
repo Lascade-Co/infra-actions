@@ -50,7 +50,7 @@ export class ApiClient {
    * `read: true` marks a non-GET call that only reads (e.g. an API whose list/query endpoints
    * are POST); it is allowed in read-only runs. Use it only for endpoints documented as reads.
    */
-  async request<T = unknown>(method: string, path: string, opts: { query?: Query; body?: unknown; read?: boolean } = {}): Promise<T> {
+  async request<T = unknown>(method: string, path: string, opts: { query?: Query; body?: unknown; read?: boolean; contentType?: string } = {}): Promise<T> {
     const m = method.toUpperCase();
     if (m !== "GET" && !opts.read && !this.opts.allowWrites) throw new WriteNotAllowedError(m, path);
     const qs = opts.query
@@ -65,7 +65,7 @@ export class ApiClient {
       method: m,
       headers: {
         Accept: "application/json",
-        ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(opts.body !== undefined ? { "Content-Type": opts.contentType ?? "application/json" } : {}),
         ...this.opts.headers,
       },
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),

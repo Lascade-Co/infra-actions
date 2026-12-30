@@ -587,6 +587,25 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         return;
       }
     }
+    /**
+     * A staging Worker's key is made last, and a login takes its token only once the Worker has it. So the logins are planned
+     * once more, held to the same rules, and only the two modules that write them apply again. If it fails, the next run does it.
+     */
+    const applyNewKeys = async (): Promise<void> => {
+      const WHY = "a staging Worker's new key is not in the logins yet; the next apply adds it";
+      const firstStage = report.stages.length;
+      const again = await plans();
+      if (!again) return stages.skip("apply", `reading everything again failed: ${WHY}`);
+      const all = [again.droplets, ...again.others];
+      record(again.desired, all);
+      const broken = report.stages.slice(firstStage).some((st) => st.status === "failed" || st.status === "not-implemented");
+      if (broken || hasBlockingErrors([...again.desired.diagnostics, ...all.flatMap((p) => p.plan?.diagnostics ?? [])])) {
+        return stages.skip("apply", `the plan made again after a new key has errors or failed stages: ${WHY}`);
+      }
+      for (const p of again.others.filter((x) => x.provider.module === "cloudflare" || x.provider.module === "workers")) {
+        if (!(await applyOne(p))) return stages.skip("apply", `applying ${p.provider.module} again failed: ${WHY}`);
+      }
+    };
     for (const [i, p] of state.others.entries()) {
       if (await applyOne(p)) continue;
       const rest = state.others.slice(i + 1);
@@ -601,6 +620,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
       for (const x of independent) await applyOne(x);
       return;
     }
+    if (report.applied.some((a) => a.newKeys?.length)) await applyNewKeys();
   };
   await planAndApply();
 

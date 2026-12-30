@@ -4,6 +4,7 @@ import type { Provider, RunContext } from "../core/plan.js";
 import { applyWorkers } from "./apply.js";
 import { workerDriftNotes } from "./drift.js";
 import { observeWorkers, type WorkersObserved } from "./observe.js";
+import { wantedKeys, workerKeys } from "./keys.js";
 import { planWorkers } from "./plan.js";
 import { needsSettling, settleMonitoring } from "./settle.js";
 
@@ -14,9 +15,12 @@ export function createWorkersProvider(ctx: RunContext): Provider<WorkersObserved
     module: "workers",
     settle: async (desired) => {
       read = undefined;
-      if (!needsSettling(desired)) return desired;
+      const named = wantedKeys(desired).size > 0;
+      if (!named && !needsSettling(desired)) return desired;
       read = await observeWorkers(ctx, desired);
-      return settleMonitoring(desired, read, ctx.mode);
+      // Every module's logins take a staging Worker's token from here.
+      const withKeys = named ? { ...desired, workerKeys: workerKeys(desired, read) } : desired;
+      return needsSettling(desired) ? settleMonitoring(withKeys, read, ctx.mode) : withKeys;
     },
     observe: async (desired) => {
       const observed = read ?? (await observeWorkers(ctx, desired));

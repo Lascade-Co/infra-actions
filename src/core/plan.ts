@@ -34,6 +34,7 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
  *  cloudflare   worker            Worker name (a staging Worker, made with a placeholder; never changed or deleted)
+ *  cloudflare   worker-key        staging Worker name (its service token, and the three secrets that hold it; never a value of them)
  *  cloudflare   worker-domain     hostname (a Worker's custom domain)
  *  cloudflare   warp-include      hostname, in the WARP include list: a staging one (its two entries, <host> and *.<host>), or one
  *                                  whose login people reach over WARP
@@ -60,6 +61,7 @@ export type ResourceKind =
   | "waf-rule"
   | "gateway-rule"
   | "worker"
+  | "worker-key"
   | "worker-domain"
   | "warp-include"
   | "team-member"
@@ -152,6 +154,8 @@ export interface ApplyResult {
    * while the module still counts as applied (no failed op) and the modules after it apply.
    */
   diagnostics?: Diagnostic[];
+  /** Workers whose key this apply completed: the logins that name them can take it now, so the engine plans the logins once more. */
+  newKeys?: string[];
 }
 
 export type RunMode = "check" | "apply" | "drift";

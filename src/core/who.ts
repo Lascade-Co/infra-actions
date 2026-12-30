@@ -48,14 +48,33 @@ export function whoProblem(account: AccountConfig, tokens: Readonly<Record<strin
   return problems.length ? problems.join("; ") : undefined;
 }
 
-/** A who-list resolved, with its droplet callers' addresses. Its tokens and IP groups must all be known (above). */
-export function resolvedWho(account: AccountConfig, tokens: Readonly<Record<string, string>>, a: DesiredAccess, callerIps: readonly string[]): ResolvedWho {
+/** The key of one staging Worker that a who-list names. */
+export interface WorkerKey {
+  worker: string;
+  /** Its service token, only while the Worker has the whole key. */
+  tokenId?: string;
+  /** The hosts whose lists name it. */
+  hosts: string[];
+  /** Why its key couldn't be read: a login that names it stays as it is. */
+  unread?: string;
+}
+
+/** The tokens of the staging Workers a who-list names. One whose key isn't complete is left out; `unread`: nothing can be said. */
+export function workerCallers(keys: ReadonlyMap<string, WorkerKey> | undefined, a: DesiredAccess): { tokenIds: string[] } | { unread: string } {
+  const found = a.who.flatMap((w) => (w.kind === "worker" ? [keys ? keys.get(w.name) : { unread: "not read" }] : []));
+  const unread = found.find((k) => k?.unread !== undefined)?.unread;
+  if (unread !== undefined) return { unread };
+  return { tokenIds: found.flatMap((k) => (k && "tokenId" in k && k.tokenId ? [k.tokenId.toLowerCase()] : [])) };
+}
+
+/** A who-list resolved, with its droplet callers' addresses and its staging Workers' tokens. Its tokens and IP groups must all be known (above). */
+export function resolvedWho(account: AccountConfig, tokens: Readonly<Record<string, string>>, a: DesiredAccess, callerIps: readonly string[], workerTokens: readonly string[] = []): ResolvedWho {
   const ranges = a.who.flatMap((w) => (w.kind === "ip" ? [w.cidr] : w.kind === "ip-group" ? account.ip_groups[w.name]! : []));
   return {
     everyone: a.everyone,
     staff: a.who.some((w) => w.kind === "staff"),
     emails: resolvePeople(account, a.who),
     ips: [...new Set([...ranges.map(canonicalCidr), ...callerIps])].sort(),
-    tokenIds: [...new Set(a.who.flatMap((w) => (w.kind === "token" ? [tokens[w.name]!.toLowerCase()] : [])))].sort(),
+    tokenIds: [...new Set([...a.who.flatMap((w) => (w.kind === "token" ? [tokens[w.name]!.toLowerCase()] : [])), ...workerTokens])].sort(),
   };
 }

@@ -265,7 +265,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   }
   const snap = snapshotFrom(observed);
   const staff = needsPosture(desired.account, dropletSites(desired)) ? staffDevices(desired, dropletSites(desired), observed.apps, observed.devices, mode) : undefined;
-  const cfg = { ...cfgFrom(desired.account), ...(staff && "posture" in staff ? { staffDevices: staff.posture } : staff?.pages ? { keepPages: true as const } : {}), ...installerCfg(observed.installer) };
+  const cfg = { ...cfgFrom(desired.account), ...(staff && "posture" in staff ? { staffDevices: staff.posture } : staff?.pages ? { keepPages: true as const } : {}), ...(desired.workerKeys ? { workerKeys: desired.workerKeys } : {}), ...installerCfg(observed.installer) };
   const plan = buildPlan(snap, cfg, adaptDroplets(desired));
   const built = toOps(plan, snap, desired);
   // Decision 21: one WAF custom rule per zone, after every other step. A failed WAF read is its own

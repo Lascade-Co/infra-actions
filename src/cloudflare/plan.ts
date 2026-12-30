@@ -24,7 +24,7 @@ import {
 import { pathUnder, type DesiredAccess, type DesiredDroplet, type DesiredState, type DesiredWeb } from "../core/desired.js";
 import type { AccountConfig, EnvName, Who } from "../core/model.js";
 import { flattenName } from "../core/naming.js";
-import { dropletCallerAddresses, resolvedWho, whoProblem } from "../core/who.js";
+import { dropletCallerAddresses, resolvedWho, whoProblem, workerCallers, type WorkerKey } from "../core/who.js";
 import { couldBeInstaller, installerDecision, provenSshGate, suspectInstaller, type InstallerAuthority, type InstallerBinding } from "./installer-access.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import {
@@ -117,6 +117,8 @@ export interface Cfg {
   staffDevices?: string;
   /** A device can't stand for staff (who may enrol one lets in more), so every login has its page. */
   keepPages?: true;
+  /** The keys of the staging Workers who-lists name (DesiredState.workerKeys). */
+  workerKeys?: ReadonlyMap<string, WorkerKey>;
   /**
    * Monitoring rollout approval for newly derived installer grants: exactly MONITORING_AGENTS_ENABLED === "true",
    * read once per run by the production provider. Never set from account.yaml (cfgFrom leaves it unset).
@@ -1492,6 +1494,14 @@ export function planWeb(
       continue;
     }
 
+    // Built without it, a login would refuse a Worker that gets in now.
+    const unreadKey = site.access.map((a) => workerCallers(cfg.workerKeys, a)).find((k) => "unread" in k);
+    if (unreadKey) {
+      out.diag("warning", "worker-key-unread", `site ${h} is left as it is: the key of a staging Worker in its lists can't be read (${unreadKey.unread})`, c.name);
+      blockedHosts.add(h);
+      continue;
+    }
+
     // Fail closed: a gating Access app the tool does not own => nothing for this hostname. A site
     // open to everyone with nothing that needs a login has no gating app: it gets its route and
     // CNAME like any other site (decision 37: the route needs no app to prove it is the tool's).
@@ -1521,7 +1531,8 @@ export function planWeb(
       const callers = callerAddresses(a);
       // A list left with nobody (its only callers have no address) is still built: accessPolicies
       // makes it Block everyone, which closes the path and takes a dead caller's address out.
-      return resolvedWho(cfg.account, cfg.serviceTokens, a, callers.ips);
+      const workers = workerCallers(cfg.workerKeys, a);
+      return resolvedWho(cfg.account, cfg.serviceTokens, a, callers.ips, "tokenIds" in workers ? workers.tokenIds : []);
     };
     /**
      * The public addresses of a rule's droplet callers (decision 39): IPv4 /32 and, when DigitalOcean

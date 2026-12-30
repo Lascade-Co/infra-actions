@@ -3,7 +3,7 @@
 // not in the list (the engine filters out pending and report ops) blocks it, and a kind and key that
 // several ops share needs all of them. Only what ids.deps names is waited for: the planners name the
 // logins an attach needs and the detaches a login removal needs. Hostnames and staging Workers are
-// written with CF_WORKERS_TOKEN, logins and WARP entries with CF_API_TOKEN; `after` is sent as
+// written with CF_WORKERS_TOKEN, a key with both (key-store.ts), logins and WARP entries with CF_API_TOKEN; `after` is sent as
 // planned, but for the WARP include list (cloudflare/devices.ts) and a staging Worker's placeholder.
 
 import { CfClient } from "../cloudflare/client.js";
@@ -16,14 +16,15 @@ import { ApiError } from "../core/http.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
+import { KeptError, KeyStore } from "./key-store.js";
 import { answersElsewhere, onlyPlaceholder } from "./observe.js";
 import { lockProblem, PLACEHOLDER_VERSION, type StagingAppBody } from "./staging.js";
 
 const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
 const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
 
-/** Hostnames and staging Workers take CF_WORKERS_TOKEN, the rest CF_API_TOKEN. */
-const WORKER_KINDS = new Set<PlanOp["kind"]>(["worker-domain", "worker"]);
+/** Hostnames, staging Workers and their keys take CF_WORKERS_TOKEN, the rest CF_API_TOKEN. */
+const WORKER_KINDS = new Set<PlanOp["kind"]>(["worker-domain", "worker", "worker-key"]);
 const KINDS = new Set<PlanOp["kind"]>([...WORKER_KINDS, "access-app", "warp-include", "dns-record"]);
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -48,11 +49,8 @@ function checkOp(op: PlanOp): string[] {
   return depsOf(op);
 }
 
-function domainsClient(ctx: RunContext): WorkersClient {
-  const accountId = ctx.account.cloudflare.account_id;
-  const cf = CfClient.create({ token: ctx.secrets.require("CF_WORKERS_TOKEN"), accountId, fetch: ctx.fetch, allowWrites: ctx.allowWrites });
-  return new WorkersClient(cf, accountId);
-}
+const workersClient = (ctx: RunContext): CfClient =>
+  CfClient.create({ token: ctx.secrets.require("CF_WORKERS_TOKEN"), accountId: ctx.account.cloudflare.account_id, fetch: ctx.fetch, allowWrites: ctx.allowWrites });
 
 export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<ApplyResult> {
   const applied: PlanOp[] = [];
@@ -65,8 +63,9 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     .map((op) => ({ op, deps: checkOp(op) }))
     .sort((a, b) => phaseOf(a.op) - phaseOf(b.op));
   // Both tokens are asked for before the first write, so a missing one leaves nothing half done.
-  const domains = run.some(({ op }) => WORKER_KINDS.has(op.kind)) ? domainsClient(ctx) : undefined;
-  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind) || op.ids?.lock || op.ids?.placeholder) ? cloudflareClient(ctx) : undefined;
+  const workers = run.some(({ op }) => WORKER_KINDS.has(op.kind)) ? workersClient(ctx) : undefined;
+  const domains = workers && new WorkersClient(workers, workers.accountId);
+  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind) || op.kind === "worker-key" || op.ids?.lock || op.ids?.placeholder) ? cloudflareClient(ctx) : undefined;
   const devices = logins && new DevicesClient(logins, ctx.account.cloudflare.account_id);
 
   /**
@@ -185,6 +184,8 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     } else if (op.kind === "worker") {
       if (op.action !== "create") await domains!.assertNeverDeployed(id);
       await domains!.deployVersion(op.action === "create" ? await domains!.createWorker(op.after as { name: string }) : id, PLACEHOLDER_VERSION);
+    } else if (op.kind === "worker-key") {
+      await new KeyStore(logins!, workers!, ctx.secrets).perform(op);
     } else if (op.kind === "dns-record") {
       await keepRecord(op);
     } else if (op.kind === "warp-include") {
@@ -214,8 +215,10 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
       applied.push(op);
       left.set(refOf(op), left.get(refOf(op))! - 1);
     } catch (e) {
-      failed.push({ op, error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) });
+      if (e instanceof KeptError) skipped.push({ op, reason: e.message });
+      else failed.push({ op, error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) });
     }
   }
-  return { module: "workers", applied, failed, skipped, ...(diagnostics.length ? { diagnostics } : {}) };
+  const newKeys = applied.filter((op) => op.kind === "worker-key" && op.action === "create").map((op) => op.key);
+  return { module: "workers", applied, failed, skipped, ...(newKeys.length ? { newKeys } : {}), ...(diagnostics.length ? { diagnostics } : {}) };
 }
