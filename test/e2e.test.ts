@@ -15,6 +15,7 @@ import { loadInfraFiles } from "../src/core/loader.js";
 import { isChange, type PlanOp } from "../src/core/plan.js";
 import { reportPassed, type RunReport } from "../src/core/report.js";
 import { renderDetail, renderTelegram } from "../src/output/index.js";
+import { renderApplySummary } from "../src/output/markdown.js";
 import { runEngine } from "../src/engine.js";
 import { createModules } from "../src/registry.js";
 import { CF_TOKEN, defaultDeny, FakeCloudflare } from "./cloudflare/fake.js";
@@ -1154,6 +1155,82 @@ access:
     await writeFile(join(on.head, "account.yaml"), withZones("warp_zones: []"));
     for (let i = 0; i < 2; i++) expect(reportPassed(await go(w, "apply", on.head, on.head))).toBe(true);
     expect(w.workers.include.filter((e) => e.description === "infra-sync: login")).toEqual([]);
+  });
+
+  describe("a staging Worker as a caller", () => {
+    const NAME = "site-web-staging", JOBS = "shop.example.com/api/jobs";
+    const files = async (who = `droplet:worker.example.com, worker:${NAME}`) => {
+      const site = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8"), shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
+      return { [SITE_FILE]: site.replace("hostnames: [www.example.com]", "hostname: www.example.com"), "droplets/shop.example.com.yaml": shop.replace("/api/jobs: [droplet:worker.example.com]", `/api/jobs: [${who}]`) };
+    };
+    const tokensOf = (w: World, place: string) => w.cf.apps.find((a) => a.domain === place)!.policies!.flatMap((p) => p.include.map((r: any) => r.service_token?.token_id)).filter(Boolean);
+    const traced = (w: World, mode: "check" | "apply", infraDir: string, baseDir: string) =>
+      runEngine({ mode, infraDir, baseDir, env: WORKER_ENV, fetch: w.fetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {}, trace: true });
+
+    it("one apply makes the staging Worker and its key, and puts the token in the server's login; the next changes nothing; taken out, all of it goes", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      const checked = await go(w, "check", head, base);
+      expect(reportPassed(checked)).toBe(true);
+      expect(w.cfWrites).toEqual([]);
+      const r = await traced(w, "apply", head, base);
+      expect(reportPassed(r)).toBe(true);
+      const [token] = w.workers.serviceTokens;
+      expect(tokensOf(w, JOBS)).toEqual([token!.id]);
+      // The other hostnames of that site have the same list.
+      expect(JSON.parse(w.workers.workers.find((x) => x.name === NAME)!.secrets!.STAGING_KEY_HOSTS!)).toEqual(["shop.example.com", "shop.example.net"]);
+      for (const text of [JSON.stringify(r), renderDetail(r), renderApplySummary(r), ...renderTelegram(r), ...w.telegram, JSON.stringify(checked)]) expect(text).not.toContain(token!.secret);
+      for (const mode of ["check", "apply", "drift"] as const) expect(changesOf(await go(w, mode, head, head)), mode).toEqual([]);
+
+      await writeFile(join(head, "droplets/shop.example.com.yaml"), (await files("droplet:worker.example.com"))["droplets/shop.example.com.yaml"]!);
+      expect(reportPassed(await go(w, "apply", head, head))).toBe(true);
+      expect([w.workers.serviceTokens, tokensOf(w, JOBS), w.workers.workers.find((x) => x.name === NAME)!.secrets]).toEqual([[], [], {}]);
+    });
+
+    it("an answer that repeats the request puts no secret into the log, the report or a message, and leaves no token", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      const sent: string[] = [];
+      w.workers.failWhen((c) => {
+        if (c.body?.name !== "STAGING_KEY_SECRET") return undefined;
+        sent.push(c.body.text);
+        return { status: 400, body: { success: false, errors: [{ code: 10021, message: `invalid: ${"x".repeat(470)}${JSON.stringify(c.body)}` }] } };
+      });
+      const r = await traced(w, "apply", head, base);
+      expect(reportPassed(r)).toBe(false);
+      expect(sent).toHaveLength(1);
+      expect(r.trace!.join("\n")).toMatch(/secrets 400 codes 10021/);
+      for (const text of [JSON.stringify(r), renderDetail(r), renderApplySummary(r), ...renderTelegram(r), ...w.telegram]) {
+        expect(text).not.toContain(sent[0]!.slice(0, 12));
+      }
+      expect([w.workers.serviceTokens, tokensOf(w, JOBS)]).toEqual([[], []]);
+    });
+
+    it("tokens that can't be read hold the server's login as it is, and nothing else", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+      w.workers.failWhen((c) => (c.path.endsWith("/service_tokens") ? { status: 403 } : undefined));
+      const before = structuredClone(w.cf.apps);
+      const r = await go(w, "apply", head, head);
+      expect(reportPassed(r)).toBe(true);
+      expect(codes(r).filter((c) => c.includes("worker-key"))).toEqual(expect.arrayContaining(["warning worker-key-unread"]));
+      expect([w.cf.apps, w.workers.serviceTokens.length]).toEqual([before, 1]);
+    });
+
+    it("when the second look fails, the run says that the logins still wait, and the next apply adds the token", async () => {
+      const { base, head } = await checkouts({ head: await files() });
+      const w = await settled(base);
+      let down = true;
+      w.cf.failWhen((c) => (down && w.workers.serviceTokens.some((t) => t.name.includes("(hosts")) && c.path.endsWith("/zones") ? { status: 503 } : undefined));
+      const r = await go(w, "apply", head, base);
+      expect(reportPassed(r)).toBe(false);
+      expect(r.stages.find((s) => s.stage === "apply")!.error).toContain("not in the logins yet");
+      expect(tokensOf(w, JOBS)).toEqual([]);
+      down = false;
+      expect(reportPassed(await go(w, "apply", head, head))).toBe(true);
+      expect(tokensOf(w, JOBS)).toEqual([w.workers.serviceTokens[0]!.id]);
+    });
   });
 
   it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {
