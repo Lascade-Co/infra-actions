@@ -13,7 +13,7 @@ import { flattenName, isOneLevel } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
 import { dropletClaims, monitoringClaim, type Claim } from "./claims.js";
-import { checkWorkers } from "./workers.js";
+import { checkWorkerChange, checkWorkers } from "./workers.js";
 import { checkMonitoringChange } from "../monitoring/checks.js";
 import { resolveMonitoring } from "../monitoring/resolve.js";
 
@@ -558,10 +558,11 @@ function whoNamesDroplet(v: string, name: string): boolean {
  *    droplet: caller (error);
  *  - a removed droplet file whose droplet is gone: warning that its Cloudflare side (SSH route,
  *    private name, site, tunnel routes) and ssh config entry will be deleted;
+ *  - a changed Worker file that still lists names the new form has another place for (workers.ts, error);
  *  - a changed profile on an existing droplet: info (create-only; nothing happens).
  */
 export function checkChange(base: InfraConfig, head: InfraConfig, desired?: DesiredState): Diagnostic[] {
-  const out = checkMonitoringChange(base, head);
+  const out = [...checkMonitoringChange(base, head), ...checkWorkerChange(base, head)];
   const headByName = new Map(head.droplets.map((e) => [e.file.name, e]));
 
   for (const b of base.droplets) {

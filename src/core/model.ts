@@ -264,6 +264,13 @@ export interface WorkerAccessBlock {
   rules: AccessRule[];
 }
 
+export interface WorkerStaging {
+  /** Service tokens (keys of cloudflare.service_tokens) let in besides the devices on our WARP. */
+  tokens: string[];
+  /** Paths under /.well-known/ open to everyone. */
+  public_paths: string[];
+}
+
 export interface WorkerFile {
   /** The Worker's name in Cloudflare, equal to the file name without .yaml. */
   name: string;
@@ -272,9 +279,18 @@ export interface WorkerFile {
   repo: string;
   /** Groups and emails, as written. Paged once the Worker opts in to monitoring. */
   owners: string[];
-  /** Custom domains to attach; [] when the file has none. */
+  /**
+   * The site's main address. It implies the other of www and bare, and a staging Worker. Absent in an
+   * old file. Read a file's names through workers/names.ts, which knows both forms.
+   */
+  hostname?: string;
+  /** Other names served as they are: no www, no redirect, no staging. [] unless the file has `hostname`. */
+  proxies: string[];
+  /** Exceptions to who reaches staging. Only beside `hostname`. */
+  staging?: WorkerStaging;
+  /** The old form of hostname and proxies: every custom domain to attach. [] in a file with `hostname`, or with none. */
   hostnames: string[];
-  /** The hostnames that may also serve the Worker's previews, one label under them. */
+  /** The old hostnames that may also serve the Worker's previews, one label under them. */
   previews?: string[];
   /** In file order; [] when the file has no access (it must have one when it has hostnames). */
   access: WorkerAccessBlock[];

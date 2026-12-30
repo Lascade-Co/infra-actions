@@ -3,12 +3,18 @@
 
 import { RESERVED_PREFIXES } from "../core/constants.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { DropletEntry, InfraConfig } from "../core/model.js";
+import type { DropletEntry, InfraConfig, WorkerEntry } from "../core/model.js";
 import { zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { MONITORING_WORKER } from "../monitoring/resolve.js";
 import { bestPattern } from "../workers/desired.js";
+import { baseDomain, fileHosts, stagingHost, stagingWorkerName } from "../workers/names.js";
 import { dropletClaims, monitoringClaim } from "./claims.js";
+
+/** Cloudflare's limit for a Worker's name. */
+const MAX_WORKER_NAME = 63;
+
+const isUnder = (host: string, domain: string): boolean => host === domain || host.endsWith(`.${domain}`);
 
 /** Claimed name -> where. A droplet's own name is set last, so it is the claim reported. */
 function claimedBy(droplets: readonly DropletEntry[]): Map<string, string> {
@@ -21,35 +27,58 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
   const zones = config.account.cloudflare.zones;
   const claims = claimedBy(config.droplets);
+  /** The names a file lists. One that only its hostname implies is no claim: the tool takes it only when nothing else has it. */
+  const listed = (e: WorkerEntry) => fileHosts(e.file, zones).filter((h) => !h.implied);
   /** Every name some file claims, for the ones previews would be served on. */
-  const names = [...claims.keys(), ...config.workers.flatMap((w) => w.file.hostnames)];
+  const names = [...claims.keys(), ...config.workers.flatMap((w) => listed(w).map((h) => h.hostname))];
+  const files = new Map(config.workers.map((w) => [w.file.name, w]));
   // Workers are sorted by name, so a hostname in two files is reported on the later name.
   for (const e of config.workers) {
     const patterns = e.file.access.map((b) => b.pattern);
     const used = new Set<string>();
-    const err = (code: string, segs: Array<string | number>, message: string) =>
-      out.push({ level: "error", code, file: e.source, path: dottedPath(segs), message });
+    const errAt = (code: string, path: string, message: string) => out.push({ level: "error", code, file: e.source, path, message });
+    const err = (code: string, segs: Array<string | number>, message: string) => errAt(code, dottedPath(segs), message);
 
     if (e.file.name === MONITORING_WORKER) {
       err("worker-reserved", ["name"], `${MONITORING_WORKER} is the monitoring Worker: monitoring manages it, its hostname and its versions, so it has no Worker file; remove this one`);
     }
-    e.file.hostnames.forEach((host, i) => {
-      const at = ["hostnames", i];
+    for (const { hostname: host, role, path: at } of listed(e)) {
       if (!zoneOf(host, zones)) {
-        err("not-in-zone", at, `${host} is not in an account zone (zones: ${zones.join(", ")}); use a name in one of them`);
+        errAt("not-in-zone", at, `${host} is not in an account zone (zones: ${zones.join(", ")}); use a name in one of them`);
       }
       if (RESERVED_PREFIXES.some((p) => host.startsWith(p))) {
-        err("reserved-name", at, `${host}: names starting with ${RESERVED_PREFIXES.join(" or ")} are generated for droplets; use another name`);
+        errAt("reserved-name", at, `${host}: names starting with ${RESERVED_PREFIXES.join(" or ")} are generated for droplets; use another name`);
       }
       const reserved = monitoringClaim(config.account, host);
-      if (reserved) err("hostname-claimed", at, reserved);
+      if (reserved) errAt("hostname-claimed", at, reserved);
       const other = claims.get(host);
-      if (other) err("hostname-claimed", at, `${host} is already claimed by ${other}; a name can be served by one thing only, so remove it from one`);
-      else claims.set(host, `${e.source} (${dottedPath(at)})`);
+      if (other) errAt("hostname-claimed", at, `${host} is already claimed by ${other}; a name can be served by one thing only, so remove it from one`);
+      else claims.set(host, `${e.source} (${at})`);
 
       const best = bestPattern(patterns, host);
       if (best !== undefined) used.add(best);
-      else err("worker-hostname-no-access", at, `no access pattern matches ${host}: add one for it (the name, *.<suffix> or "*")`);
+      else errAt("worker-hostname-no-access", at, `no access pattern matches ${host}: add one for it (the name, *.<suffix> or "*")`);
+
+      if (e.file.hostname === undefined || role !== "proxy") continue;
+      const rules = e.file.access.find((b) => b.pattern === best)?.rules ?? [];
+      if (rules.some((r) => r.who.some((w) => w !== "everyone"))) {
+        errAt("worker-proxy-login", at, `${host} is a proxy, so every path on it must be [everyone]: a login there would name the company to its visitors. Give it an access pattern of its own`);
+      }
+      const owner = config.workers.find((w) => w !== e && fileHosts(w.file, zones).some((h) => h.role === "main" && isUnder(host, baseDomain(h.hostname))));
+      if (owner) errAt("worker-proxy-domain", at, `${host} is under the domain of the site in ${owner.source}; a proxy must be on a domain no other file has`);
+    }
+
+    // An implied name takes the main address's rules, or those of a pattern that is exactly that name.
+    const implied = fileHosts(e.file, zones).find((h) => h.implied)?.hostname;
+    if (implied !== undefined && patterns.includes(implied)) used.add(implied);
+
+    if (e.file.name.length + "-staging".length > MAX_WORKER_NAME && e.file.hostname !== undefined) {
+      err("worker-staging-name", ["name"], `the staging Worker's name, ${stagingWorkerName(e.file.name)}, would be over ${MAX_WORKER_NAME} characters; use a shorter name`);
+    }
+    e.file.staging?.tokens.forEach((name, i) => {
+      if (!Object.hasOwn(config.account.cloudflare.service_tokens, name)) {
+        err("unknown-service-token", ["staging", "tokens", i], `"${name}" is not in account.yaml cloudflare.service_tokens; add it there, or correct the name`);
+      }
     });
 
     if (e.file.previews && !config.account.cloudflare.protect_worker_previews) {
@@ -67,5 +96,46 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
       }
     }
   }
+  checkStaging();
   return out;
+
+  /** staging.<domain> and every name under it belong to the site whose file has `hostname`. */
+  function checkStaging() {
+    const owners = new Map<string, WorkerEntry>();
+    for (const e of config.workers) {
+      if (e.file.hostname === undefined) continue;
+      const host = stagingHost(e.file.hostname);
+      const err = (code: string, message: string, at = e) => out.push({ level: "error", code, file: at.source, path: "hostname", message });
+      const first = owners.get(host);
+      if (first) err("worker-staging-claimed", `${host} would be the staging address of ${first.source} too: two files can't share one domain. List this name under proxies there, or use another name`);
+      else owners.set(host, e);
+      const taken = [...claims].filter(([name]) => isUnder(name, host));
+      const reserved = config.account.monitoring?.worker?.hostname;
+      if (reserved !== undefined && isUnder(reserved, host)) taken.push([reserved, "account.yaml (monitoring.worker.hostname)"]);
+      if (taken.length) {
+        err("worker-staging-claimed", `${host} and the names under it are this site's staging addresses, but ${taken.map(([name, where]) => `${name} is claimed by ${where}`).join(", ")}; rename ${taken.length === 1 ? "that" : "those"}`);
+      }
+      const own = files.get(stagingWorkerName(e.file.name));
+      if (own) {
+        out.push({ level: "error", code: "worker-staging-reserved", file: own.source, path: "name", message: `${own.file.name} is the staging Worker of ${e.source}: the tool manages it, so it has no Worker file; remove this one` });
+      }
+    }
+  }
+}
+
+/**
+ * A file with the old `hostnames` keeps working as it is. Once it changes (or is new), names that are not its
+ * address or the www or bare form of it have to move to `proxies`.
+ */
+export function checkWorkerChange(base: InfraConfig, head: InfraConfig): Diagnostic[] {
+  const before = new Map(base.workers.map((w) => [w.file.name, JSON.stringify(w.file)]));
+  return head.workers.flatMap(({ file, source }): Diagnostic[] => {
+    if (file.hostname !== undefined || before.get(file.name) === JSON.stringify(file)) return [];
+    const other = fileHosts(file, head.account.cloudflare.zones).filter((h) => h.role === "proxy");
+    if (!other.length) return [];
+    return [{
+      level: "error", code: "worker-hostnames-many", file: source, path: "hostnames",
+      message: `this file changes, so it must use hostname for the site's main address; ${other.map((h) => h.hostname).join(", ")} can only stay under proxies, or go`,
+    }];
+  });
 }

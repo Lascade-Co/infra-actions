@@ -1,5 +1,6 @@
 // The search in the top bar: every droplet and Worker, by name, description or hostname. "/" focuses it.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { fileHosts } from "../../src/workers/names.js";
 import { builtConfig, data } from "./data";
 import { Icon } from "./live/ui";
 import { toHash } from "./route";
@@ -20,7 +21,7 @@ export function index(): Found[] {
     const f = files.get(name);
     return { name, view: "droplet", note: f ? (f.env ?? "no env") : "no file", text: [name, f?.description, ...(f?.web?.hostnames ?? [])].join(" ").toLowerCase() };
   });
-  const workers = (config?.workers ?? []).map(({ file: f }): Found => ({ name: f.name, view: "worker", note: "Worker", text: [f.name, f.description, ...f.hostnames].join(" ").toLowerCase() }));
+  const workers = (config?.workers ?? []).map(({ file: f }): Found => ({ name: f.name, view: "worker", note: "Worker", text: [f.name, f.description, ...fileHosts(f, config!.account.cloudflare.zones).map((h) => h.hostname)].join(" ").toLowerCase() }));
   return [...droplets, ...workers];
 }
 

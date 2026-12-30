@@ -1076,7 +1076,7 @@ access:
   it("a hostname added to a Worker that an older warning holds fails its pull request, and a droplet-only one passes", async () => {
     const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
     const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
-    const added = file.replace(/hostnames: \[/, "hostnames: [docs.example.com, ");
+    const added = file.replace(/hostnames: \[/, "hostnames: [example.com, ");
     expect(added).not.toBe(file);
     const { base, head } = await checkouts({ head: { [SITE_FILE]: added } });
     const w = await settled(base);

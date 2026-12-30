@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkConfig } from "../../src/checks/index.js";
+import { checkChange, checkConfig } from "../../src/checks/index.js";
 import type { Diagnostic } from "../../src/core/diagnostics.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
 import { MONITORING_WORKER } from "../../src/monitoring/resolve.js";
@@ -31,15 +31,19 @@ interface Worker {
   name?: string;
   owners?: string[];
   hostnames?: string[];
+  /** The new form: in place of hostnames. */
+  hostname?: string;
+  proxies?: string[];
+  staging?: object;
   /** pattern -> who may reach "/". */
   access?: Record<string, string[]>;
   previews?: string[];
 }
 
 /** One Worker file as [path, text]. JSON is YAML. */
-function worker({ name = "api", owners = ["admins"], hostnames = ["api.example.com"], access = { "*": ["staff"] }, previews }: Worker = {}): Record<string, string> {
+function worker({ name = "api", owners = ["admins"], hostname, hostnames = hostname ? undefined : ["api.example.com"], access = { "*": ["staff"] }, ...rest }: Worker = {}): Record<string, string> {
   const blocks = Object.fromEntries(Object.entries(access).map(([p, who]) => [p, { "/": who }]));
-  return { [`workers/${name}.yaml`]: JSON.stringify({ name, repo: "https://github.com/example-org/app", owners, hostnames, access: blocks, ...(previews ? { previews } : {}) }) };
+  return { [`workers/${name}.yaml`]: JSON.stringify({ name, repo: "https://github.com/example-org/app", owners, hostname, hostnames, access: blocks, ...rest }) };
 }
 
 /** Every diagnostic of the example checkout, with only these Worker files. */
@@ -206,5 +210,102 @@ describe("the monitoring Worker", () => {
     const token = /service_tokens:\n\s+(?:#.*\n\s+)*([a-z0-9-]+):/.exec(all["account.yaml"]!)![1]!;
     const file = JSON.stringify({ name: "routes.example.com", repo: "https://github.com/example-org/app", env: "prod", ssh: ["admins"], allow: { tunnel: [{ route: HOST, port: "8080/tcp", who: [`service-token:${token}`] }] } });
     expect(claims(await withEndpoint({ "droplets/routes.example.com.yaml": file }))).toEqual(["hostname-claimed droplets/routes.example.com.yaml allow.tunnel[0].route"]);
+  });
+});
+
+describe("hostname, proxies and staging", () => {
+  const all = { "*": ["everyone"] };
+  const www = { name: "site", hostname: "www.example.com", access: all };
+  const SITE = "workers/site.yaml", TOYS = "workers/toys.yaml";
+  const droplet = (name: string, extra = "") => ({ [`droplets/${name}.yaml`]: `name: ${name}\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [admins]\n${extra}` });
+
+  it("accepts a site with a proxy, tokens and public paths", async () => {
+    expect(await check(worker({ ...www, proxies: ["config.example.net"], staging: { tokens: ["etl"], public_paths: ["/.well-known/x"] } }))).toEqual([]);
+  });
+
+  it("checks hostname and proxies as it does the old hostnames", async () => {
+    const ds = await check(worker({ name: "site", hostname: "www.example.org", proxies: ["ssh-x.example.com", "db.example.com"], access: { "www.example.org": ["everyone"], "ssh-x.example.com": ["everyone"], "x.example.com": ["staff"] } }));
+    expect(pick(ds)).toEqual([
+      error("not-in-zone", "hostname", SITE),
+      error("reserved-name", "proxies[0]", SITE),
+      error("hostname-claimed", "proxies[1]", SITE),
+      error("worker-hostname-no-access", "proxies[1]", SITE),
+      error("worker-pattern-unused", 'access["x.example.com"]', SITE),
+    ]);
+  });
+
+  it("takes a pattern for the bare name as used, and no claim from it", async () => {
+    expect(await check(worker({ ...www, access: { "www.example.com": ["staff"], "example.com": ["everyone"] } }))).toEqual([]);
+    expect(await check({ ...worker(www), ...worker({ name: "toys", hostname: "toys.example.net", proxies: ["example.net"], access: all }) })).toEqual([]);
+    // Another file may list the bare name of a site: the site then does without it.
+    expect(await check({ ...worker(www), ...worker({ name: "bare", hostnames: ["example.com"], access: all }) })).toEqual([]);
+  });
+
+  it.each([["staff"], ["token:etl"], ["ip:192.0.2.1"]])("refuses a proxy with a rule for %s", async (who) => {
+    const ds = await check(worker({ ...www, proxies: ["config.example.net"], access: { "*": ["everyone"], "config.example.net": [who] } }));
+    expect(pick(ds)).toEqual([error("worker-proxy-login", "proxies[0]", SITE)]);
+    // The address itself may have a login.
+    expect(await check(worker({ ...www, proxies: ["config.example.net"], access: { "*": ["everyone"], "www.example.com": [who] } }))).toEqual([]);
+  });
+
+  it.each([
+    ["hostname", { hostname: "www.example.com" }],
+    ["the old hostnames", { hostnames: ["www.example.com"] }],
+  ])("refuses a proxy under the domain of another file with %s", async (_, theirs) => {
+    const toys = worker({ name: "toys", hostname: "toys.example.net", proxies: ["config.example.com"], access: all });
+    expect(pick(await check({ ...toys, ...worker({ name: "site", access: all, ...theirs }) }))).toEqual([error("worker-proxy-domain", "proxies[0]", TOYS)]);
+    expect(await check(toys)).toEqual([]);
+  });
+
+  it.each([
+    ["a droplet on the staging address", droplet("staging.example.com"), "staging.example.com"],
+    ["a droplet's site under it", droplet("x.example.com", "web:\n  hostnames: [pr-1.staging.example.com]\n  access:\n    /: [staff]\n"), "pr-1.staging.example.com"],
+    ["another Worker's old hostname", worker({ name: "toys", hostnames: ["staging.example.com"], access: all }), TOYS],
+    ["another Worker's proxy", worker({ name: "toys", hostname: "toys.example.net", proxies: ["a.staging.example.com"], access: all }), TOYS],
+  ])("keeps the staging names for the site: %s", async (_, other, named) => {
+    const ds = (await check({ ...worker(www), ...other })).filter((d) => d.code !== "worker-proxy-domain");
+    expect(pick(ds)).toEqual([error("worker-staging-claimed", "hostname", SITE)]);
+    expect(ds[0]!.message).toContain(named);
+    // An old file reserves nothing: it has no staging.
+    expect((await check({ ...worker({ name: "site", hostnames: ["www.example.com"], access: all }), ...other })).filter((d) => d.code !== "worker-proxy-domain")).toEqual([]);
+  });
+
+  it("refuses two sites on one domain, whose staging would be the same", async () => {
+    const ds = await check({ ...worker(www), ...worker({ name: "toys", hostname: "example.com", access: all }) });
+    expect(pick(ds)).toEqual([error("worker-staging-claimed", "hostname", TOYS)]);
+  });
+
+  it("refuses a file for a staging Worker, unless its site has no staging", async () => {
+    const file = { "workers/site-staging.yaml": JSON.stringify({ name: "site-staging", repo: "https://github.com/example-org/app", owners: ["admins"] }) };
+    expect(pick(await check({ ...worker(www), ...file }))).toEqual([error("worker-staging-reserved", "name", "workers/site-staging.yaml")]);
+    expect(await check({ ...worker({ name: "site", hostnames: ["www.example.com"], access: all }), ...file })).toEqual([]);
+  });
+
+  it("refuses a name too long for its staging Worker", async () => {
+    const long = "a".repeat(56);
+    expect(pick(await check(worker({ ...www, name: long })))).toEqual([error("worker-staging-name", "name", `workers/${long}.yaml`)]);
+    expect(await check(worker({ ...www, name: "a".repeat(55) }))).toEqual([]);
+  });
+
+  it("refuses a staging token account.yaml doesn't have", async () => {
+    const ds = await check(worker({ ...www, staging: { tokens: ["etl", "nobody", "constructor"] } }));
+    expect(pick(ds)).toEqual([error("unknown-service-token", "staging.tokens[1]", SITE), error("unknown-service-token", "staging.tokens[2]", SITE)]);
+  });
+});
+
+describe("worker-hostnames-many", () => {
+  const load = async (w: Worker) => loadInfraFiles(await exampleWith({ "workers/site-web.yaml": null, ...worker({ access: { "*": ["everyone"] }, ...w }) })).config!;
+  const many = { hostnames: ["www.example.com", "example.com", "qa.example.com"] };
+  const change = async (base: Worker, head: Worker) => pick(checkChange(await load(base), await load(head)).filter((d) => d.code.startsWith("worker-")));
+
+  it("is reported once a file with other names changes, or is new", async () => {
+    expect(await change(many, many)).toEqual([]);
+    expect(await change(many, { ...many, owners: ["shop-team"] })).toEqual([error("worker-hostnames-many", "hostnames")]);
+    expect(await change({ name: "other" }, many)).toEqual([error("worker-hostnames-many", "hostnames")]);
+  });
+
+  it("never on an address with its www or bare form, nor on the new form", async () => {
+    expect(await change(many, { hostnames: ["www.example.com", "example.com"] })).toEqual([]);
+    expect(await change(many, { hostname: "www.example.com", proxies: ["qa.example.net"] })).toEqual([]);
   });
 });

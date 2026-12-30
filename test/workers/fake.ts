@@ -225,6 +225,7 @@ export const worker = (over: Partial<WorkerFile> = {}): WorkerFile => ({
   name: "site-web",
   repo: "https://github.com/example-org/app",
   owners: ["admins"],
+  proxies: [],
   hostnames: [],
   access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }],
   frozen: false,

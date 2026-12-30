@@ -10,6 +10,7 @@ import { desiredAccess, parseWhoList, resolvePeople } from "../core/values.js";
 import { dropletCallerAddresses, resolvedWho, whoProblem } from "../core/who.js";
 import type { EffectiveNode } from "../monitoring/resolve.js";
 import { workerService } from "../monitoring/worker-contract.js";
+import { hostsIn, type HostRole } from "./names.js";
 
 /** A pattern is "*" (every name), *.<suffix> (names under the suffix, not the suffix itself) or a hostname. */
 export function patternMatches(pattern: string, hostname: string): boolean {
@@ -27,6 +28,11 @@ export function bestPattern(patterns: readonly string[], hostname: string): stri
 export interface DesiredWorkerHost {
   hostname: string;
   zone: string;
+  role: HostRole;
+  /** Its file doesn't list it, only its hostname implies it: left alone when anything else has it. */
+  implied?: true;
+  /** Where its file names it, for messages: hostname, proxies[0], hostnames[1]. */
+  path: string;
   /** The rules of the one access block that applies to the hostname, in file order. */
   access: DesiredAccess[];
   /** Its custom domain may also serve the Worker's previews. */
@@ -52,11 +58,14 @@ export interface DesiredWorker {
 export function desiredWorkers(config: InfraConfig, monitored?: ReadonlyMap<string, EffectiveNode>): DesiredWorker[] {
   return config.workers.map(({ file, source }) => {
     const patterns = file.access.map((b) => b.pattern);
-    const hosts = file.hostnames.flatMap((hostname) => {
+    const hosts = hostsIn(config, file).flatMap(({ hostname, role, implied, path }) => {
       const zone = zoneOf(hostname, config.account.cloudflare.zones);
-      const best = bestPattern(patterns, hostname);
+      // An implied name has the main address's rules unless a pattern is exactly that name: a wider pattern
+      // meant for the proxies must not open what the main address keeps closed.
+      const best = implied && !patterns.includes(hostname) ? bestPattern(patterns, file.hostname!) : bestPattern(patterns, hostname);
       const block = file.access.find((b) => b.pattern === best);
-      return zone && block ? [{ hostname, zone, access: desiredAccess(block.rules), ...(file.previews?.includes(hostname) ? { previews: true as const } : {}) }] : [];
+      if (!zone || !block) return [];
+      return [{ hostname, zone, role, path, ...(implied ? { implied } : {}), access: desiredAccess(block.rules), ...(file.previews?.includes(hostname) ? { previews: true as const } : {}) }];
     });
     const monitoring = monitored?.get(workerService(file.name));
     const ownerEmails = resolvePeople(config.account, parseWhoList(file.owners));

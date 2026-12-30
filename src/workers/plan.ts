@@ -14,6 +14,7 @@ import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
 import { servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
+import { fileHosts } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
@@ -47,8 +48,12 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   /** Every hostname a Worker file lists now. */
   const listed = new Set(desired.workers.flatMap((w) => w.hosts.map((h) => lc(h.hostname))));
 
+  const baseNames = (worker: string): string[] => {
+    const file = base.get(worker)?.file;
+    return file ? fileHosts(file, desired.account.cloudflare.zones).map((h) => lc(h.hostname)) : [];
+  };
   const headLists = (worker: string, hostname: string) => !!head.get(worker)?.hosts.some((h) => lc(h.hostname) === hostname);
-  const baseLists = (worker: string, hostname: string) => !!base.get(worker)?.file.hostnames.some((h) => lc(h) === hostname);
+  const baseLists = (worker: string, hostname: string) => !!baseNames(worker).includes(hostname);
   /** By its file, or by its base file when it has none any more (as the engine freezes). */
   const isFrozen = (worker: string) => head.get(worker)?.frozen ?? base.get(worker)?.file.frozen ?? false;
   /** New to the tool: the base has no file for it, or a frozen one. Never without a base. */
@@ -113,13 +118,13 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       });
     }
 
-    w.hosts.forEach(({ hostname, zone, previews }, i) => {
+    w.hosts.forEach(({ hostname, zone, previews, path }) => {
       const h = lc(hostname);
-      const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path: `hostnames[${i}]`, message });
+      const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path, message });
       const domain = domains.get(h);
       // First of all: a move or an update would turn the preview domain into a production one.
       if (domain?.previews_enabled && !(previews && domain.enabled && domain.service === w.name)) {
-        hold(w.name, { level: previewsLevel(w.name, h), code: "worker-preview-domain", file: w.source, path: `hostnames[${i}]`, message: previewDomain(domain, w.name) });
+        hold(w.name, { level: previewsLevel(w.name, h), code: "worker-preview-domain", file: w.source, path, message: previewDomain(domain, w.name) });
         return;
       }
       if (previews) {
@@ -209,7 +214,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       });
     }
     if (file.frozen) continue;
-    for (const h of file.hostnames.map(lc)) {
+    for (const h of baseNames(file.name)) {
       const domain = domains.get(h);
       if (listed.has(h) || domain?.service !== file.name) continue;
       add({ key: h, action: "delete", after: null, reason: `${h} was removed from ${source}`, worker: file.name }, PHASE.detach, domain);

@@ -1863,12 +1863,12 @@ describe("deployment recovery", () => {
     expect(names.has("ssh-shop.example.com")).toBe(true);
     // A Worker file's hostname is declared too, and one that only the base's file has: it is detached after monitoring.
     const claimed = (name: string) => rolloutInputs({ ...desired, droplets: [], workers: [{ name, source: `workers/${name}.yaml`, frozen: false, ownerEmails: [],
-      hosts: [{ hostname: "operator.example.net", zone: "example.net", access: [] }] }] }, { inventory }).declaredHostnames;
+      hosts: [{ hostname: "operator.example.net", zone: "example.net", role: "main", path: "hostname", access: [] }] }] }, { inventory }).declaredHostnames;
     expect(await errorCode(deploy(next(), { declaredHostnames: claimed("site-web") }))).toBe("origin");
     expect(WORKER_SCRIPT).toBe(MONITORING_WORKER);
     expect(claimed(MONITORING_WORKER).has("operator.example.net")).toBe(true);
     for (const frozen of [false, true]) {
-      const file = { name: "site-web", repo: "https://github.com/example-org/app", owners: ["owners"], hostnames: ["operator.example.net"], access: [], frozen };
+      const file = { name: "site-web", repo: "https://github.com/example-org/app", owners: ["owners"], proxies: [], hostnames: ["operator.example.net"], access: [], frozen };
       expect(declaredHostnames({ ...desired, droplets: [], workers: [], baseWorkers: [{ source: "workers/site-web.yaml", file }] })).toEqual(new Set(["operator.example.net"]));
     }
     expect(await errorCode(deploy(next(), { declaredHostnames: names }))).toBe("origin");

@@ -8,6 +8,7 @@ import { zoneOf } from "../core/naming.js";
 import type { RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { wildcardsOver } from "./hosts.js";
+import { fileHosts } from "./names.js";
 
 export interface LiveWorker {
   id: string;
@@ -110,7 +111,7 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
   };
   const hosts = desired.workers.flatMap((w) => w.hosts);
   const listed = new Set(hosts.map((h) => lc(h.hostname)));
-  const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : b.file.hostnames.map(lc))));
+  const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : fileHosts(b.file, desired.account.cloudflare.zones).map((h) => lc(h.hostname)))));
   // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
   // that isn't attached, or that this run may detach. So what answers then is read too: the name's own
   // records or, when it has none but the Worker's, the closest wildcard's.

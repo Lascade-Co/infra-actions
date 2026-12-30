@@ -375,7 +375,7 @@ it("reports retained recordings as information, not as a service to read or pend
 
 it("sends the Drift credential to no hostname that a Worker file claims", async () => {
   const desired = desiredOf(config());
-  const claim = (name: string) => { desired.workers = [{ name, source: `workers/${name}.yaml`, frozen: false, ownerEmails: [], hosts: [{ hostname: new URL(origin).hostname, zone: "example.test", access: [] }] }]; };
+  const claim = (name: string) => { desired.workers = [{ name, source: `workers/${name}.yaml`, frozen: false, ownerEmails: [], hosts: [{ hostname: new URL(origin).hostname, zone: "example.test", role: "main", path: "hostname", access: [] }] }]; };
   const fetch = vi.fn<FetchFn>(async (url, init) => endpoint(url, init).pathname === "/v1/status" ? json(status) : json(page));
   claim("site-web");
   expect((await run(fetch, { desired })).drift).toMatchObject({ services: 1, statusAvailable: 0 });
@@ -392,7 +392,7 @@ function jobs(checks: object = { scheduled_job: { enabled: true, severity: "majo
   const c = config();
   for (const { file } of c.droplets) delete file.monitoring;
   c.monitoringProfiles["jobs"] = { name: "jobs", checks, diagnostics: {}, incident: { recovery_minutes: 30 } } as (typeof c.monitoringProfiles)[string];
-  c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false, monitoring: "jobs" } }];
+  c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], proxies: [], hostnames: [], access: [], frozen: false, monitoring: "jobs" } }];
   return desiredOf(c);
 }
 async function runsDrift(runs: unknown, desired = jobs(), over: object = {}) {

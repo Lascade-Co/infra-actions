@@ -307,7 +307,7 @@ describe("monitoring preview", () => {
     const service = "mail-engine.worker.internal", owners = peopleSetId(["admin@example.com", "ops@example.com"]);
     function withWorker(over: Partial<WorkerFile> = {}): InfraConfig {
       const c = config();
-      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false,
+      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], proxies: [], hostnames: [], access: [], frozen: false,
         monitoring: { profile: "web", checks: { http_unavailable: { enabled: false } } }, ...over } }];
       return c;
     }

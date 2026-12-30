@@ -19,6 +19,7 @@ import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from 
 import { resolveWorkerWho } from "./desired.js";
 import { hostPart, servesHost } from "./hosts.js";
 import { answersElsewhere, type LiveWorker, recordsBehind, type WorkersObserved } from "./observe.js";
+import { fileHosts } from "./names.js";
 import { PHASE } from "./phase.js";
 
 export interface LoginInput {
@@ -274,7 +275,7 @@ export function planLogins(input: LoginInput): LoginPlan {
     observed.workers.find((w) => w.routes.some((r) => servesHost(r, host)))?.name;
   /** The Worker of a hostname no file lists: the base file's, else the one it is attached to. A devHost starts with its Worker's name. */
   const workerOf = (host: string): string | undefined =>
-    desired.baseWorkers?.find((b) => b.file.hostnames.some((h) => lc(h) === host))?.file.name ??
+    desired.baseWorkers?.find((b) => fileHosts(b.file, desired.account.cloudflare.zones).some((h) => lc(h.hostname) === host))?.file.name ??
     domains.get(host) ??
     (isDevName(host) ? files.find((w) => w.name === host.split(".")[0])?.name : undefined);
 

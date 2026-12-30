@@ -721,6 +721,9 @@ interface RawWorker {
   description?: string;
   repo: string;
   owners: string[];
+  hostname?: string;
+  proxies?: string[];
+  staging?: { tokens?: string[]; public_paths?: string[] };
   hostnames?: string[];
   previews?: string[];
   access?: Record<string, Record<string, string[]>>;
@@ -731,11 +734,17 @@ interface RawWorker {
 function toWorker(raw: RawWorker, ctx: FileCtx): WorkerFile {
   // Syntax only, as for droplets; which kinds owners may name is checked in src/checks.
   raw.owners.forEach((w, i) => value(ctx, ["owners", i], () => parseWhoEntry(w)));
+  if (raw.hostname !== undefined && raw.hostnames !== undefined) {
+    ctx.err(["hostnames"], "a file has hostname or the old hostnames, not both: keep hostname, and list names other than its www or bare form under proxies", "worker-hostname-both");
+  }
   return {
     name: raw.name,
     ...(raw.description !== undefined ? { description: raw.description } : {}),
     repo: raw.repo,
     owners: [...raw.owners],
+    ...(raw.hostname !== undefined ? { hostname: raw.hostname } : {}),
+    proxies: [...(raw.proxies ?? [])],
+    ...(raw.staging !== undefined ? { staging: { tokens: [...(raw.staging.tokens ?? [])], public_paths: [...(raw.staging.public_paths ?? [])] } } : {}),
     hostnames: [...(raw.hostnames ?? [])],
     ...(raw.previews !== undefined ? { previews: [...raw.previews] } : {}),
     access: Object.entries(raw.access ?? {}).map(([pattern, rules]) => ({ pattern, rules: accessRules(rules, ["access", pattern], ctx) })),

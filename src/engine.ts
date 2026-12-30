@@ -52,6 +52,7 @@ import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { buildSnapshot } from "./snapshot/index.js";
 import { frozenWorkerNames } from "./workers/desired.js";
+import { mainHostname } from "./workers/names.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
 export interface EngineOptions {
@@ -304,7 +305,8 @@ const reportNames = (desired: DesiredState, config: InfraConfig): ReportNames =>
 /** The Worker this repo's ui/ is deployed as (ui/wrangler.jsonc). Its hostname is only in the infra repo. */
 const INFRA_UI_WORKER = "infra-ui";
 const infraUiUrl = (config: InfraConfig): string | undefined => {
-  const host = config.workers.find(({ file }) => file.name === INFRA_UI_WORKER)?.file.hostnames[0];
+  const file = config.workers.find(({ file }) => file.name === INFRA_UI_WORKER)?.file;
+  const host = file && mainHostname(file);
   return host && `https://${host}/`;
 };
 

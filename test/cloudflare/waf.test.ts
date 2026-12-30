@@ -93,7 +93,7 @@ describe("which Worker hostnames are in the rule", () => {
     name,
     repo: "https://github.com/example-org/app",
     owners: ["admins"],
-    hostnames,
+    proxies: [], hostnames,
     access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],
     frozen: false,
     ...over,

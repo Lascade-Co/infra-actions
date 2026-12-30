@@ -1,4 +1,5 @@
 // Offline resolution only. Neither a valid pin nor installer intent grants access.
+import { fileHosts, hostsIn } from "../workers/names.js";
 import monitoringSchema from "../../schema/monitoring.schema.json" with { type: "json" };
 import eventSchema from "../../schema/monitoring-event.schema.json" with { type: "json" };
 import type { Diagnostic, Level } from "../core/diagnostics.js";
@@ -27,7 +28,10 @@ export { MONITORING_WORKER };
  * hostname this change removes is still attached while monitoring runs.
  */
 export const workerHostnames = (desired: DesiredState): string[] =>
-  [...desired.workers.flatMap((w) => w.hosts.map((h) => h.hostname)), ...(desired.baseWorkers ?? []).flatMap((w) => w.file.hostnames)];
+  [
+    ...desired.workers.flatMap((w) => w.hosts.map((h) => h.hostname)),
+    ...(desired.baseWorkers ?? []).flatMap((w) => fileHosts(w.file, desired.account.cloudflare.zones).map((h) => h.hostname)),
+  ];
 
 const monitoringDomain = new RegExp(monitoringSchema.definitions.domain.pattern);
 const maxHosts = eventSchema.definitions.edge.properties.hosts.maxItems;
@@ -213,7 +217,7 @@ const normalized = (monitoring: MonitoringInput): MonitoringOverrides => typeof 
 
 /** A Worker's file as a service of its own: a root with one node, no agent and nothing to link. */
 function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagnostics: Diagnostic[]): EffectiveNode | undefined {
-  const { name, repo, owners: who, hostnames, monitoring } = file;
+  const { name, repo, owners: who, monitoring } = file;
   if (monitoring === undefined) return undefined;
   let invalid = false;
   const report: Report = (code, path, message, level = "error") => {
@@ -225,10 +229,12 @@ function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagn
   // Cloudflare takes a name such as "mail-", but the monitoring Worker would refuse its whole configuration over it.
   const service = workerService(name);
   if (!monitoringDomain.test(service)) report("monitoring-domain", "name", "Monitoring requires a Worker name that starts and ends with a letter or digit");
-  if (hostnames.length > maxHosts) report("monitoring-host-limit", "hostnames", `Monitoring permits at most ${maxHosts} hosts`);
+  // Its address, the other of www and bare, and the proxies; never its staging.
+  const hosts = hostsIn(config, file);
+  if (hosts.length > maxHosts) report("monitoring-host-limit", file.hostname === undefined ? "hostnames" : "proxies", `Monitoring permits at most ${maxHosts} hosts`);
   else {
-    hostnames.forEach((host, i) => {
-      if (!monitoringDomain.test(host)) report("monitoring-domain", `hostnames[${i}]`, "Monitoring requires a canonical hostname with a final label starting with a letter");
+    hosts.forEach(({ hostname, path }) => {
+      if (!monitoringDomain.test(hostname)) report("monitoring-domain", path, "Monitoring requires a canonical hostname with a final label starting with a letter");
     });
   }
   if (invalid) return undefined;
@@ -237,9 +243,9 @@ function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagn
   if (!settings) return undefined;
   const owners = audience(config.account, who);
   if (!owners) report("monitoring-owners", "owners", "Monitoring requires a service owner set of known groups or internal email addresses");
-  if (!hostnames.length) dropEdgeChecks(settings, input, "hostnames in the Worker's file", report);
+  if (!hosts.length) dropEdgeChecks(settings, input, "hostnames in the Worker's file", report);
   if (invalid || !owners) return undefined;
-  return { node: service, service, mode: input.mode ?? "live", settings, needsAgent: false, workloads: [], ownerSetId: peopleSetId(owners), hosts: [...hostnames] };
+  return { node: service, service, mode: input.mode ?? "live", settings, needsAgent: false, workloads: [], ownerSetId: peopleSetId(owners), hosts: hosts.map((h) => h.hostname) };
 }
 
 /**
