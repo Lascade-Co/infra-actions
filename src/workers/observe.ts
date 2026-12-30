@@ -1,6 +1,7 @@
 // Reads the Workers side of the account. Read-only, with CF_API_TOKEN.
 
-import { appDomains, isOwnedWorkerApp, lc } from "../cloudflare/bodies.js";
+import { appDomains, isOwnedStagingApp, isOwnedWorkerApp, lc, stagingPlaceOf } from "../cloudflare/bodies.js";
+import { DevicesClient, type IncludeEntry, type PostureCheck } from "../cloudflare/devices.js";
 import { cloudflareClient } from "../cloudflare/index.js";
 import type { AccessApp, DnsRecord, ReadError, Zone } from "../cloudflare/types.js";
 import type { DesiredState } from "../core/desired.js";
@@ -8,7 +9,7 @@ import { zoneOf } from "../core/naming.js";
 import type { RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { wildcardsOver } from "./hosts.js";
-import { fileHosts } from "./names.js";
+import { fileHosts, stagingHostOf } from "./names.js";
 
 export interface LiveWorker {
   id: string;
@@ -17,6 +18,8 @@ export interface LiveWorker {
   devHost?: string;
   devOn: boolean;
   previewsOn: boolean;
+  /** false: Cloudflare says it was never deployed, so it has no code. */
+  deployed?: false;
   /** Route patterns. */
   routes: string[];
 }
@@ -44,6 +47,8 @@ export interface WorkersObserved {
    * account, and a workers.dev name, is left out.
    */
   records: Record<string, DnsRecord[]>;
+  /** What staging addresses need; read only when a file has one, or an app of one is left. */
+  devices?: { posture: PostureCheck[]; include: IncludeEntry[] };
   /** Pages project names; drift only. */
   pages?: string[] | ReadError;
 }
@@ -113,6 +118,17 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
   // A name a file only implies is taken when nothing answers there, so it is read as one no file lists.
   const listed = new Set(hosts.filter((h) => !h.implied).map((h) => lc(h.hostname)));
   const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : fileHosts(b.file, desired.account.cloudflare.zones).map((h) => lc(h.hostname)))));
+  // Staging. Only with a file that has one, or one that had: without, not one request more is made.
+  const staging = desired.workers.flatMap((w) => (w.staging ? [lc(w.staging.host)] : []));
+  const stagingBefore = (desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : (stagingHostOf(b.file) ?? [])));
+  for (const h of stagingBefore) inBase.add(h);
+  const stagingApps = apps.filter(isOwnedStagingApp).map((a) => stagingPlaceOf(a).split("/")[0]!);
+  const devicesApi = new DevicesClient(cf, ctx.account.cloudflare.account_id);
+  const readDevices = async () => {
+    const [posture, include] = await Promise.all([devicesApi.listPostureChecks(), devicesApi.listInclude()]);
+    return { posture, include };
+  };
+  const devices = staging.length || stagingBefore.length || stagingApps.length ? readDevices() : undefined;
   // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
   // that isn't attached, or that this run may detach. So what answers then is read too: the name's own
   // records or, when it has none but the Worker's, the closest wildcard's.
@@ -125,10 +141,12 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
       if ((await read(wildcard, zone)).length) return;
     }
   };
-  await Promise.all([
+  const [devicesRead] = await Promise.all([
+    devices,
     ...hosts.filter((h) => !attached.has(lc(h.hostname))).map(async (h) => read(h.hostname, h.zone)),
     ...[...withLogin].map(readUnlisted),
     ...hosts.filter((h) => h.implied).map((h) => readUnlisted(lc(h.hostname))),
+    ...[...new Set([...staging, ...stagingBefore, ...stagingApps])].map(readUnlisted),
   ]);
   const records = await Promise.all([...reads].map(async ([name, found]): Promise<[string, DnsRecord[]]> => [name, await found]));
 
@@ -142,12 +160,14 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
         ...(sub?.url ? { devHost: new URL(sub.url).host } : {}),
         devOn: sub?.enabled ?? false,
         previewsOn: sub?.previews_enabled ?? false,
+        ...(w.deployed_on === null ? { deployed: false as const } : {}),
         routes: routes.get(w.name) ?? [],
       };
     }),
     domains,
     apps,
     records: Object.fromEntries(records),
+    ...(devicesRead ? { devices: devicesRead } : {}),
     ...(pages ? { pages } : {}),
   };
 }

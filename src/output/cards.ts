@@ -26,9 +26,11 @@ export interface Built {
 const KIND: Record<PlanOp["kind"], [string, string?]> = {
   droplet: ["server"], "droplet-tags": ["server's tags", "servers' tags"], firewall: ["firewall"], "firewall-rule": ["firewall rule"],
   "infra-target": ["SSH target"], "infra-app": ["SSH access group"], "access-app": ["access rule"], "tunnel-ingress": ["tunnel route"], "dns-record": ["DNS record"],
-  "waf-rule": ["WAF rule"], "gateway-rule": ["WARP rule"], "worker-domain": ["Worker hostname"], "team-member": ["OneUptime invite"], "on-call-policy": ["on-call policy", "on-call policies"],
+  "waf-rule": ["WAF rule"], "gateway-rule": ["WARP rule"], worker: ["staging Worker"], "worker-domain": ["Worker hostname"], "warp-include": ["WARP address"], "team-member": ["OneUptime invite"], "on-call-policy": ["on-call policy", "on-call policies"],
   "ssh-config": ["shared SSH config"], "agent-installation": ["monitoring agent"], "monitoring-worker": ["settings", "settings"], "monitoring-worker-code": ["monitoring service"], "agent-record": ["monitoring record"],
 };
+/** Who a device posture rule lets in. */
+const OUR_DEVICES = "Our own devices (WARP)";
 const DONE = { create: "created", update: "changed", delete: "removed" } as const;
 type Change = keyof typeof DONE;
 /** Longest raw value kept per operation; the comment and the page show the same text. */
@@ -108,6 +110,7 @@ function audience(app: Json | null, n: Names, reason = ""): Audience {
       } else if (r.email) who.push(n.person(str(obj(r.email).email)));
       else if (r.email_domain) who.push(`Everyone at ${str(obj(r.email_domain).domain)}`);
       else if (r.ip) who.push(n.address(str(obj(r.ip).ip)));
+      else if (r.device_posture) who.push(OUR_DEVICES);
       else if (r.service_token) who.push(n.token(obj(r.service_token).token_id));
       else who.push(Object.keys(r).join(", ").replace(/_/g, " "));
     }
@@ -292,7 +295,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   const target = (op: PlanOp, side: "before" | "after"): string => {
     if (op.kind === "worker-domain") {
       const moved = /from Worker (\S+) to (\S+)$/.exec(op.reason);
-      return `Worker ${side === "before" && moved ? moved[1] : (op.worker ?? "")}`.trim();
+      return `Worker ${side === "before" && moved ? moved[1] : str(obj(op.after).service) || (op.worker ?? "")}`.trim();
     }
     if (op.kind === "dns-record") return n.address(str(obj(op[side]).content));
     // Rules for one path of the site come before the one for the site itself.
@@ -325,7 +328,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
       const same = (k: "where" | "from") => (new Set(some.map((x) => x[k])).size === 1 ? some[0]![k] : "several servers");
       const where = same("where"), from = same("from");
       const its = some.flatMap((x) => x.ops), subject = many ? `${some.length} sites` : host;
-      const guard = !front ? "" : front.open ? ", open to everyone" : front.who.length ? ", behind a login" : ", closed to everyone";
+      const guard = !front ? "" : front.open ? ", open to everyone" : front.who.includes(OUR_DEVICES) ? ", for our own devices" : front.who.length ? ", behind a login" : ", closed to everyone";
       const visitors = front && !front.open ? front.who : ["Visitors"];
       const lost = its.filter((op) => op.kind === "access-app" && op.action === "delete").length;
       const old = str(obj(its[0]!.before).content), now = str(obj(its[0]!.after).content);

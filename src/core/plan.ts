@@ -33,7 +33,9 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   dns-record        "<type> <name>"
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
+ *  cloudflare   worker            Worker name (a staging Worker, made with a placeholder; never changed or deleted)
  *  cloudflare   worker-domain     hostname (a Worker's custom domain)
+ *  cloudflare   warp-include      staging hostname (its two entries, <host> and *.<host>, in the WARP include list)
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId), plus :major or :minor
  *  github       ssh-config        "<repo>@<branch>:<file>"
@@ -56,7 +58,9 @@ export type ResourceKind =
   | "dns-record"
   | "waf-rule"
   | "gateway-rule"
+  | "worker"
   | "worker-domain"
+  | "warp-include"
   | "team-member"
   | "on-call-policy"
   | "ssh-config"

@@ -10,7 +10,7 @@ import { desiredAccess, parseWhoList, resolvePeople } from "../core/values.js";
 import { dropletCallerAddresses, resolvedWho, whoProblem } from "../core/who.js";
 import type { EffectiveNode } from "../monitoring/resolve.js";
 import { workerService } from "../monitoring/worker-contract.js";
-import { hostsIn, type HostRole } from "./names.js";
+import { hostsIn, type HostRole, stagingHost, stagingWorkerName } from "./names.js";
 
 /** A pattern is "*" (every name), *.<suffix> (names under the suffix, not the suffix itself) or a hostname. */
 export function patternMatches(pattern: string, hostname: string): boolean {
@@ -39,6 +39,16 @@ export interface DesiredWorkerHost {
   previews?: true;
 }
 
+/** A site's staging: a Worker of its own, on staging.<domain>, with a pull request each one label under it. */
+export interface DesiredStaging {
+  worker: string;
+  host: string;
+  zone: string;
+  /** Names in cloudflare.service_tokens. */
+  tokens: string[];
+  publicPaths: string[];
+}
+
 export interface DesiredWorker {
   name: string;
   /** workers/<name>.yaml */
@@ -46,6 +56,8 @@ export interface DesiredWorker {
   frozen: boolean;
   /** In file order. A hostname outside every zone or without a pattern is left out (src/checks reports it). */
   hosts: DesiredWorkerHost[];
+  /** Only for a file with `hostname`, in an account zone. */
+  staging?: DesiredStaging;
   /** Opt-in service settings: the Worker is its service's only node. */
   monitoring?: EffectiveNode;
   /** The people owners: names, as for a droplet (DesiredDroplet.ownerEmails). */
@@ -67,10 +79,14 @@ export function desiredWorkers(config: InfraConfig, monitored?: ReadonlyMap<stri
       if (!zone || !block) return [];
       return [{ hostname, zone, role, path, ...(implied ? { implied } : {}), access: desiredAccess(block.rules), ...(file.previews?.includes(hostname) ? { previews: true as const } : {}) }];
     });
+    const zone = file.hostname === undefined ? undefined : zoneOf(file.hostname, config.account.cloudflare.zones);
+    const staging: DesiredStaging | undefined = zone
+      ? { worker: stagingWorkerName(file.name), host: stagingHost(file.hostname!), zone, tokens: file.staging?.tokens ?? [], publicPaths: file.staging?.public_paths ?? [] }
+      : undefined;
     const monitoring = monitored?.get(workerService(file.name));
     const ownerEmails = resolvePeople(config.account, parseWhoList(file.owners));
     return {
-      name: file.name, source, frozen: file.frozen, hosts, ...(monitoring ? { monitoring } : {}),
+      name: file.name, source, frozen: file.frozen, hosts, ...(staging ? { staging } : {}), ...(monitoring ? { monitoring } : {}),
       ownerEmails, ...(ownerEmails.length ? { ownerSetId: peopleSetId(ownerEmails) } : {}),
     };
   });

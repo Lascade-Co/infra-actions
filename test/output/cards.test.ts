@@ -41,6 +41,16 @@ describe("cards", () => {
     expect(c.ops).toHaveLength(3);
   });
 
+  it("says who reaches a new staging address, and which Worker serves it", () => {
+    const host = "staging.example.com";
+    const lock = { policies: [{ name: "devices", decision: "non_identity", include: [{ device_posture: { integration_uid: "x" } }], precedence: 1 }] };
+    const c = one([
+      op({ kind: "access-app", key: host, worker: "site-web", after: lock }),
+      op({ kind: "worker-domain", key: host, worker: "site-web", after: { service: "site-web-staging" } }),
+    ]);
+    expect(c).toMatchObject({ title: "staging.example.com goes live on Worker site-web-staging, for our own devices", say: "Only Our own devices (WARP) can open it." });
+  });
+
   it("makes one card of the same SSH change on many servers, and names them all", () => {
     const access = CHANGES.target.sshAccess!;
     const c = one(["shop", "db", "worker"].map((x) => ({ ...CHANGES.target, key: `${x}.example.com`, droplet: `${x}.example.com`, sshAccess: access })));

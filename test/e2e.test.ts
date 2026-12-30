@@ -1091,6 +1091,21 @@ access:
     expect(relevant(dropletOnly)).toEqual(["warning hostname-taken"]);
   });
 
+  it("a file that goes from hostnames to hostname gets the bare name and its staging, and a second apply finds nothing to do", async () => {
+    const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
+    const { base, head } = await checkouts({ head: { [SITE_FILE]: file.replace("hostnames: [www.example.com]", "hostname: www.example.com") } });
+    const w = await settled(base);
+    const live = JSON.stringify(w.workers.domains);
+    const r = await go(w, "apply", head, base);
+    expect(reportPassed(r)).toBe(true);
+    expect(hostnames(w)).toEqual(expect.arrayContaining(["www.example.com", "example.com", "staging.example.com"]));
+    expect(w.workers.domains.find((d) => d.hostname === "staging.example.com")).toMatchObject({ service: "site-web-staging", previews_enabled: true });
+    expect(JSON.stringify(w.workers.domains.slice(0, JSON.parse(live).length))).toBe(live);
+    expect(w.cf.apps.map((a) => a.name)).toContain("infra-sync: staging staging.example.com");
+    // The next runs: every module leaves staging as it is.
+    for (const mode of ["check", "apply", "drift"] as const) expect(changesOf(await go(w, mode, head, head)), mode).toEqual([]);
+  });
+
   it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {
     const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
     const w = await settled(base);

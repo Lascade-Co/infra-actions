@@ -84,6 +84,8 @@ export interface AccessApp {
   session_duration?: string;
   app_launcher_visible?: boolean;
   allow_authenticate_via_warp?: boolean;
+  /** Answer 401 instead of a redirect to the login page. Works only without an Allow policy. */
+  service_auth_401_redirect?: boolean;
   policies?: AccessPolicy[];
   target_criteria?: unknown[];
 }

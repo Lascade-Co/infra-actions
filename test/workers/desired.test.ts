@@ -7,6 +7,7 @@ import { freezeOps } from "../../src/engine.js";
 import { isFrozenReport } from "../../src/output/common.js";
 import { desiredWorkers, resolveWorkerWho } from "../../src/workers/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
+import { workerHostnames } from "../../src/monitoring/resolve.js";
 import { exampleFiles, observedDroplet } from "../helpers.js";
 
 const base: InfraConfig = (await loadInfraFiles(await exampleFiles())).config!;
@@ -50,6 +51,17 @@ describe("desiredWorkers", () => {
 
     it("stands for its address, the bare name and the proxies", () => {
       expect(names(configWith(main))).toEqual([["main", "www.example.com", false], ["sibling", "example.com", true], ["proxy", "config.example.net", false]]);
+    });
+
+    it("has a staging, which an old file hasn't; the operator tokens never go to either's names", () => {
+      const file = worker({ hostname: "www.example.com", hostnames: [], staging: { tokens: ["etl"], public_paths: ["/.well-known/x"] } });
+      expect(desiredWorkers(configWith(file))[0]!.staging).toEqual({ worker: "site-web-staging", host: "staging.example.com", zone: "example.com", tokens: ["etl"], publicPaths: ["/.well-known/x"] });
+      expect(desiredWorkers(configWith(worker()))[0]).not.toHaveProperty("staging");
+      const names = ["www.example.com", "example.com", "staging.example.com"];
+      expect(workerHostnames(buildDesired(configWith(file), []))).toEqual(names);
+      const removed = buildDesired(configWith(), []);
+      removed.baseWorkers = configWith(file).workers;
+      expect(workerHostnames(removed)).toEqual(names);
     });
 
     it("leaves the implied name to any other file that claims it", () => {

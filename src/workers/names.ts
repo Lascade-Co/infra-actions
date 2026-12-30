@@ -30,6 +30,9 @@ export function siblingName(hostname: string, zone: string): string | undefined 
 export const stagingHost = (hostname: string): string => `staging.${baseDomain(hostname)}`;
 export const stagingWorkerName = (worker: string): string => `${worker}-staging`;
 
+/** The staging address of a file; an old file, or one without an address, has none. */
+export const stagingHostOf = (file: Pick<WorkerFile, "hostname">): string | undefined => file.hostname && stagingHost(file.hostname);
+
 type Names = Pick<WorkerFile, "hostname" | "hostnames" | "proxies">;
 
 /** The site's address; undefined for a Worker with none. */

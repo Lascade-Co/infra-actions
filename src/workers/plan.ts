@@ -14,10 +14,11 @@ import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
 import { servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
-import { fileHosts } from "./names.js";
+import { fileHosts, stagingHostOf } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
+import { planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
@@ -38,6 +39,8 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   const now = loginPlaces(desired.workers);
   const inHead = new Set(desired.workers.map((w) => w.name));
   const removed = new Set(base.map((w) => w.file.name).filter((name) => !inHead.has(name)));
+  for (const { file } of base) for (const place of file.hostname === undefined ? [] : stagingPlaces({ host: stagingHostOf(file)!, publicPaths: file.staging?.public_paths ?? [] })) before.add(place);
+  for (const w of desired.workers) for (const place of w.staging ? stagingPlaces(w.staging) : []) now.add(place);
   return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
 }
 
@@ -93,7 +96,9 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const previewDomain = (d: WorkerDomain, worker: string) =>
     `${lc(d.hostname)} serves previews of Worker ${d.service}, which ${
       d.enabled && d.service === worker
-        ? "its file doesn't ask for: list the hostname under previews, or turn Preview off for it in Cloudflare first"
+        ? head.get(worker)?.staging
+          ? "belong on its staging address instead: turn Preview off for the domain in Cloudflare first"
+          : "its file doesn't ask for: list the hostname under previews, or turn Preview off for it in Cloudflare first"
         : "is supported only beside production, on a hostname of the same Worker's file; remove it in Cloudflare first"
     }`;
 
@@ -232,6 +237,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const login = logins({ desired, observed, detaching, level });
   diagnostics.push(...login.diagnostics);
   for (const worker of login.held) held.add(worker);
+  const staging = planStaging(desired, observed);
   const loginRefs = new Map(login.ops.map((op) => [refOf(op), op]));
   for (const op of ops) {
     const waits = op.action === "delete" ? [] : (login.waitFor.get(op.key) ?? []);
@@ -243,12 +249,12 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
 
   // 5. A held Worker's ops go, and with them any op that waits for one: apply would block it for the
   // missing dep, so the plan shouldn't show it.
-  const all = [...login.ops, ...ops];
+  const all = [...login.ops, ...ops, ...staging.ops];
   const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
   const dropped = new Set(all.filter(isHeld).map(refOf));
   const changesHeld: Diagnostic[] = [];
   // An older problem is a warning, so without this the pull request would pass and its change not happen.
-  for (const op of ops) {
+  for (const op of [...ops, ...staging.ops.filter((o) => o.kind === "worker-domain" && o.action === "delete")]) {
     const worker = op.worker!;
     // Detaches are planned only from the base, so one is always this pull request's.
     const asked = op.action === "delete" ? !isFrozen(worker) : level(worker, op.key) === "error";
@@ -264,7 +270,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
       message: `${op.key} can't be ${verb}: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first${op.action === "delete" || verb === "moved" ? ": once this is merged, no later run makes this change" : ""}`,
     });
   }
-  diagnostics.push(...changesHeld);
+  diagnostics.push(...changesHeld, ...staging.diagnostics);
   let kept = all.filter((op) => !isHeld(op) && !depsOf(op).some((ref) => dropped.has(ref)));
 
   // 6. The delete guard. Only what this pull request causes can fail it: any other login delete is a
@@ -273,7 +279,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const max = desired.account.cloudflare.guards.max_worker_deletes;
   const isCaused = causedLoginDelete(wanted);
   const deletes = kept.filter((op) => op.action === "delete" && !(op.worker && isFrozen(op.worker)));
-  const leftovers = new Set(deletes.filter((op) => op.kind === "access-app" && !isCaused(op.key)));
+  const leftovers = new Set(deletes.filter((op) => (op.kind === "access-app" || op.kind === "warp-include") && !isCaused(op.key)));
   const caused = deletes.length - leftovers.size;
   if (caused > max) {
     diagnostics.push({
@@ -293,5 +299,5 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   }
 
   const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
-  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged, diagnostics };
+  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged + staging.unchanged, diagnostics };
 }

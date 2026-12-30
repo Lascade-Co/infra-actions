@@ -1,23 +1,36 @@
-// Apply Worker hostnames and logins, in phase order (phase.ts). An op runs only when every
+// Apply Worker hostnames, logins and staging, in phase order (phase.ts). An op runs only when every
 // dependency it names (ids.deps) ran and succeeded in this apply: one that failed, was skipped or is
 // not in the list (the engine filters out pending and report ops) blocks it, and a kind and key that
 // several ops share needs all of them. Only what ids.deps names is waited for: the planners name the
-// logins an attach needs and the detaches a login removal needs. Hostnames are written with
-// CF_WORKERS_TOKEN, logins with CF_API_TOKEN; `after` is sent as planned.
+// logins an attach needs and the detaches a login removal needs. Hostnames and staging Workers are
+// written with CF_WORKERS_TOKEN, logins and WARP entries with CF_API_TOKEN; `after` is sent as
+// planned, but for the WARP include list (cloudflare/devices.ts) and a staging Worker's placeholder.
 
 import { CfClient } from "../cloudflare/client.js";
+import { DevicesClient, withHosts, withoutHosts } from "../cloudflare/devices.js";
 import { cloudflareClient } from "../cloudflare/index.js";
+import { STAGING_WARP_DESCRIPTION } from "../core/constants.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
+import { PLACEHOLDER_VERSION } from "./staging.js";
 
 const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
 const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
 
+/** Hostnames and staging Workers take CF_WORKERS_TOKEN, the rest CF_API_TOKEN. */
+const WORKER_KINDS = new Set<PlanOp["kind"]>(["worker-domain", "worker"]);
+const KINDS = new Set<PlanOp["kind"]>([...WORKER_KINDS, "access-app", "warp-include"]);
+
+/** The hosts of a WARP op's entries. */
+const warpHosts = (entries: PlanOp["after"]): string[] => (entries as Array<{ host: string }>).map((e) => e.host);
+
 /** The op's dependencies; throws for an op this module can't perform. Run on every op before anything is written. */
 function checkOp(op: PlanOp): string[] {
-  if (op.kind !== "worker-domain" && op.kind !== "access-app") throw new Error(`workers apply does not handle ${op.kind}`);
-  if (op.action !== "create" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${refOf(op)} has no id`);
+  if (!KINDS.has(op.kind)) throw new Error(`workers apply does not handle ${op.kind}`);
+  if (op.kind === "worker" && op.action === "delete") throw new Error("workers apply never deletes a Worker");
+  // WARP entries have no id: apply finds them by host and description.
+  if (op.action !== "create" && op.kind !== "warp-include" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${refOf(op)} has no id`);
   return depsOf(op);
 }
 
@@ -37,14 +50,22 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     .map((op) => ({ op, deps: checkOp(op) }))
     .sort((a, b) => phaseOf(a.op) - phaseOf(b.op));
   // Both tokens are asked for before the first write, so a missing one leaves nothing half done.
-  const domains = run.some(({ op }) => op.kind === "worker-domain") ? domainsClient(ctx) : undefined;
-  const logins = run.some(({ op }) => op.kind === "access-app") ? cloudflareClient(ctx) : undefined;
+  const domains = run.some(({ op }) => WORKER_KINDS.has(op.kind)) ? domainsClient(ctx) : undefined;
+  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind)) ? cloudflareClient(ctx) : undefined;
+  const devices = logins && new DevicesClient(logins, ctx.account.cloudflare.account_id);
 
   const perform = async (op: PlanOp): Promise<void> => {
     const id = op.ids?.id ?? "";
     if (op.kind === "worker-domain") {
       if (op.action === "delete") await domains!.deleteDomain(id);
       else await domains!.putDomain(op.after);
+    } else if (op.kind === "worker") {
+      if (op.action !== "create") await domains!.assertNeverDeployed(id);
+      await domains!.deployVersion(op.action === "create" ? await domains!.createWorker(op.after as { name: string }) : id, PLACEHOLDER_VERSION);
+    } else if (op.kind === "warp-include") {
+      // From the list as it is now, not as it was planned: a write replaces all of it.
+      if (op.action === "delete") await devices!.changeInclude((list) => withoutHosts(list, warpHosts(op.before), STAGING_WARP_DESCRIPTION));
+      else await devices!.changeInclude((list) => withHosts(list, warpHosts(op.after), STAGING_WARP_DESCRIPTION));
     } else if (op.action === "create") await logins!.createApp(op.after);
     else if (op.action === "update") await logins!.updateApp(id, op.after);
     else await logins!.deleteApp(id);

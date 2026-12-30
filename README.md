@@ -89,8 +89,8 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 
 | Variable | Used by | For |
 |---|---|---|
-| `CF_API_TOKEN` | cloudflare, workers | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules; reading Workers, their custom domains and routes, and Pages projects (permissions below) |
-| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
+| `CF_API_TOKEN` | cloudflare, workers | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules, the WARP include list; reading Workers, their custom domains and routes, device posture checks, and Pages projects (permissions below) |
+| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames, and making staging Workers (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read), firewalls (read, `firewall:create` and `firewall:update`) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch. Not a stored secret: each workflow mints a short-lived token of the infra GitHub App (secrets `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY`), limited to the `infra` repo. The App needs Contents, Pull requests and Commit statuses, read and write |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites and on-call policies (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
@@ -107,12 +107,14 @@ The eight `MONITORING_*` secrets live in the `production` environment, with Infi
 
 `validate` needs none. `check`, `apply` and `drift` need all but `TELEGRAM_BOT_TOKEN`, `CF_WORKERS_TOKEN` (above) and the `MONITORING_*` secrets; a missing one fails that module's read, and the run fails.
 
-**Cloudflare token permissions.** `CF_API_TOKEN` (decision 14; `check` and `drift` only read with it) is used for everything but the Worker hostname writes, which have their own token, `CF_WORKERS_TOKEN`: its permissions are exactly "Workers Scripts Write". Tried with real tokens on 2026-12-24: that one permission attaches and detaches a hostname, and needs no zone permission; the two read permissions below list what they should. API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
+**Cloudflare token permissions.** `CF_API_TOKEN` (decision 14; `check` and `drift` only read with it) is used for everything but the writes of Worker hostnames and staging Workers, which have their own token, `CF_WORKERS_TOKEN`: its permissions are exactly "Workers Scripts Write". Tried with real tokens on 2026-12-24: that one permission attaches and detaches a hostname, and needs no zone permission; the two read permissions below list what they should. API names; the dashboard shows "Write" as "Edit". The rows above Zone WAF are carried over from the infra-sync Worker's setup, which noted that the OpenAPI schema names no group for infrastructure targets (Zero Trust Write comes from a changelog):
 
 | Scope | Permission | For |
 |---|---|---|
 | Account | Access: Apps and Policies Write | Access apps (sites, `ssh-`, tunnel routes, SSH access sets), inline policies |
 | Account | Zero Trust Write | infrastructure targets; Gateway rules (decision 38): listing every rule (Zero Trust Read or Write) and creating, replacing and deleting the tool's `infra-sync: warp …` rules (Zero Trust Write) ([Gateway rules API](https://developers.cloudflare.com/api/resources/zero_trust/subresources/gateway/subresources/rules/)). Without it the Gateway read fails: an error in the check, and nothing is applied. |
+| Account | Zero Trust Write (the same) | the WARP include list of the default device profile, for [staging addresses](#staging): read and replaced as one list (`GET` and `PUT /devices/policy/include`). Cloudflare's API schema names this permission for the write; it names none for the read. Used only once a Worker file has `hostname` |
+| Account | **Access: Device Posture Read** | finding the posture check that says a device is on our WARP (`GET /devices/posture`). Cloudflare's docs name the permission but not which one this request takes, so try the read with the real token first: Zero Trust Write may do. Used under the same condition; without it the Workers module fails, an error in the check, and nothing is applied |
 | Account | Cloudflare Tunnel Write | tunnel configurations (read and written as one document) |
 | Zone, all zones | DNS Write | `ssh-`, `vpc-` and site records; reading every record |
 | Zone, all zones | Zone Read | listing the zones (and their plan, for the WAF rule limit) |
@@ -127,7 +129,7 @@ The eight `MONITORING_*` secrets live in the `production` environment, with Infi
 | `checks` (B2) | rules beyond the schema: names in an account zone, references between files, who-lists (groups, service tokens, email domain, web-only entries, `allow.tunnel` people), owners, monitoring settings, UDP with service tokens, swarm rules, removed files | pure; errors block check and apply |
 | `droplets` (B4) | creates droplets from profiles, untagged | create-only; never writes a tag (decision 20) |
 | `cloudflare` (B1) | SSH targets and one SSH Access app per access set, private (`vpc-`) names, sites (DNS, tunnel routes, Access apps), `allow.tunnel` service-token routes and one Gateway WARP rule per `allow.tunnel` port with people (decision 38), one WAF custom rule per zone that blocks encoded slashes (decision 21) | port of the Worker's reconcile; delete guard rails; UDP routes and port ranges are reported, not built |
-| `workers` | custom domains of Cloudflare Workers and the Access apps in front of them (`infra-sync: worker …`), and the one login on every Worker preview | what `workers/<name>.yaml` asks for ([The Worker file](#the-worker-file)); never deploys a Worker; runs last; see [`src/workers/README.md`](src/workers/README.md) |
+| `workers` | custom domains of Cloudflare Workers and the Access apps in front of them (`infra-sync: worker …`), each site's staging Worker with its lock (`infra-sync: staging …`) and WARP entries, and the one login on every Worker preview | what `workers/<name>.yaml` asks for ([The Worker file](#the-worker-file)); never deploys a Worker's code, but for a staging Worker's first placeholder; runs last; see [`src/workers/README.md`](src/workers/README.md) |
 | `firewall` | DigitalOcean rules implied by `allow:`, `swarm:` and tunnel access | creates and updates [one managed firewall per droplet](src/firewall/README.md); never deletes or detaches one |
 | `oneuptime` (B5, F1) | for each owner set of an opted-in monitoring service, three on-call policies: Critical (owners, then `admins` after 15 minutes, repeating), Major and Minor; owners invited to the project from the check | no monitors: the tool never lists or writes one; `oneuptime.mode: observe` reports changes without writing; owned policies are never deleted, only reported; nobody is ever removed from the project |
 | `sshconfig` (B6) | the generated ssh config and its README on the `ssh-config` branch | the branch holds nothing else |
@@ -350,7 +352,7 @@ See [`examples/infra/`](examples/infra/) for a complete fake checkout.
 
 ## The Worker file
 
-There's one file per Cloudflare Worker whose hostnames, logins or monitoring the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code. The [monitoring](#monitoring) Worker may not have one (`worker-reserved`): the one-time bootstrap made its custom domain and apply deploys its versions. No droplet or Worker file may claim that domain, `monitoring.worker.hostname` in `account.yaml` (`hostname-claimed`).
+There's one file per Cloudflare Worker whose hostnames, logins or monitoring the tool manages: `workers/<worker name>.yaml`. The schema is in [`schema/worker.schema.json`](schema/worker.schema.json). The Worker itself is deployed by its own project; a Worker file never uploads code (but for the placeholder of a new [staging](#staging) Worker). The [monitoring](#monitoring) Worker may not have one (`worker-reserved`): the one-time bootstrap made its custom domain and apply deploys its versions. No droplet or Worker file may claim that domain, `monitoring.worker.hostname` in `account.yaml` (`hostname-claimed`).
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/worker.schema.json
@@ -358,24 +360,33 @@ name: site-web                  # = file name, and the Worker's name in Cloudfla
 description: Marketing site
 repo: https://github.com/example-org/site-web  # what its code is deployed from; required
 owners: [admins]                # who is responsible: groups and emails only; required
-hostnames: [www.example.com, example.com, qa.example.com]  # custom domains, in the account's zones
-previews: [www.example.com]     # optional: hostnames that may also serve this Worker's previews
-access:                         # host pattern -> path -> who-list; required with hostnames
+hostname: www.example.com       # the site's main address; example.com comes with it
+proxies: [config.example.net]   # optional: other names, served as they are; open to everyone only
+staging:                        # optional: exceptions to who reaches staging.example.com
+  tokens: [etl]                 # service tokens, besides the devices on our WARP
+  public_paths: [/.well-known/oauth-protected-resource]  # open to everyone; only under /.well-known/
+access:                         # host pattern -> path -> who-list; required with hostname
   "*":
     /: [everyone]
+  www.example.com:
+    /: [everyone]
     /ops: [staff]
-  qa.example.com:
-    /: [staff]
 frozen: false                   # true: plans show its changes, apply skips them
 ```
 
 Only `name`, `repo` and `owners` are required. A hostname may be the bare zone name or a name at any depth under a zone, and may not start with `ssh-` or `vpc-` or be claimed by another file.
 
+**The other of www and bare.** `www.<zone>` as `hostname` also gets `<zone>`, and `<zone>` also gets `www.<zone>`; a deeper name gets nothing. The tool attaches the other name only when it is free. When anything else has it (a DNS record or a wildcard's, another Worker, a route, an Access app, another file), it is left alone: nothing is held, nothing fails, and `drift` notes it (`worker-sibling-elsewhere`). It has the main address's access rules, or those of a pattern that is exactly that name. The tool never writes a redirect: which of the two is shown is up to the site and its zone's rules.
+
+**Proxies** are names of other brands this Worker serves directly: no redirect, no www, no staging. Every rule on one must be `[everyone]` (`worker-proxy-login`), since a login would name the company there. One may not be under the domain of another Worker file (`worker-proxy-domain`).
+
+**The old form.** `hostnames`, a list, still works and means exactly what it lists, with no staging. A file has one form or the other (`worker-hostname-both`). Once such a file changes, names other than its first one and the www or bare form of it must move to `proxies` or go (`worker-hostnames-many`).
+
 **Which rules apply.** A pattern is a hostname, `*.<suffix>` (names under the suffix, not the suffix itself) or `"*"`. A hostname uses only its most specific pattern (the hostname itself, then the longest suffix, then `"*"`); blocks are never merged. Inside a block, paths and who-lists work as in a droplet's `web.access` ([Web access rules](#web-access-rules)). Every hostname needs a matching pattern, and every pattern must apply to some hostname.
 
 **What the tool creates.**
 
-- **A custom domain** for each hostname, with preview URLs off (see [Previews](#previews-on-a-hostname) for the exception). A hostname moved from one Worker's file to another's in one pull request is moved, not detached and attached again.
+- **A custom domain** for each name, with preview URLs off (see [Previews](#previews-on-a-hostname) for the exception). A hostname moved from one Worker's file to another's in one pull request is moved, not detached and attached again.
 - **One Access app per hostname and path**, `infra-sync: worker <host>` or `infra-sync: worker <host><path>`. `"/": [everyone]` makes no app on the root.
 - **A staff login on the Worker's `workers.dev` name**, for every Worker with a file, even while that name is switched off.
 - **The WAF rule** that blocks encoded slashes covers every Worker hostname with a login path below `/` (see "How Cloudflare matches paths"), at any depth; a hostname gone from the files, or a frozen Worker's, stays in it while its path login is live, so one the pull request removes leaves in the next run.
@@ -384,7 +395,7 @@ Logins are made before the hostname is attached, and a hostname is detached befo
 
 **Removing.** A hostname is detached only when the base checkout's file (not frozen) listed it, no file lists it now and it is still attached to that Worker; without a base nothing is detached. A login is deleted only when its path is no longer wanted on a hostname still in a file, or no Worker serves its hostname any more (by custom domain or route), or the hostname is detached in the same run; otherwise it is kept (warning `worker-login-kept`). It is also kept when something other than a Worker answers there, or will once the hostname is detached: a proxied A, AAAA or CNAME record of that name or, when the name has no record of its own, the closest wildcard record over it (a DNS-only record doesn't count, because Access never sees its traffic). And it is kept when the hostname is in no zone of the account, so that can't be checked. A second login for the same place is deleted too, and one edited by hand to cover something else is kept. The login on a `workers.dev` name stays while a Worker has that name. Removing a Worker's file while the Worker still exists is an error (`removed-worker-exists`; a warning when the base file is frozen).
 
-A pull request that causes more detaches and login deletions, counted together, than `cloudflare.guards.max_worker_deletes` (default 5) fails with `worker-delete-guard`. Every login counts, one per hostname and path: removing one hostname with five path logins is six. Retiring a Worker counts its `workers.dev` login too. Raise the guard first for a larger removal. Leftover logins that the pull request didn't cause never fail it: when they would go over the limit they are kept and reported (warning `worker-leftover-logins`).
+A pull request that causes more detaches, login deletions and WARP removals, counted together, than `cloudflare.guards.max_worker_deletes` (default 5) fails with `worker-delete-guard`. Every login counts, one per hostname and path: removing one hostname with five path logins is six. Retiring a Worker counts its `workers.dev` login too. Raise the guard first for a larger removal. Leftover logins that the pull request didn't cause never fail it: when they would go over the limit they are kept and reported (warning `worker-leftover-logins`).
 
 A detach or a move between Workers that failed, or that was skipped because an earlier module failed, is not tried again by later merges: their base no longer lists the hostname under the Worker it was on. Until it is done the hostname stays where it is with its login. To finish it:
 
@@ -404,7 +415,30 @@ After a failed detach `drift` reports the hostname (`worker-hostname-unlisted`) 
 
 **Until the repo uses it.** While no Worker file exists (in the checkout or the base) and `protect_worker_previews` is off, the tool makes no Workers request, so the new permissions and `CF_WORKERS_TOKEN` aren't needed yet, and a previews app left from before isn't reported.
 
+### Staging
+
+Every Worker whose file has `hostname` gets a staging: `staging.<domain>`, where `<domain>` is the hostname without `www.`, and each pull request at `pr-<n>.staging.<domain>`. There is nothing to set up in the site's file. It is a Worker of its own, `<name>-staging`, so the live Worker is never touched for it. The site's own project deploys to it; until then it says `Nothing is on staging yet.`
+
+Only a device on our WARP gets in, without signing in. Anyone else gets a plain 401: no login page and no redirect, so nothing there names the company. `staging.tokens` and `staging.public_paths` are the only exceptions.
+
+The tool makes four things, in this order, and each waits for the ones before it, so an address is never up without its lock:
+
+1. **The Worker** `<name>-staging`, with its `workers.dev` name and preview URLs off. One that exists is used as it is: its code and settings are never written.
+2. **The lock**, the Access app `infra-sync: staging <host>` on `<host>` and `*.<host>`, and one more app for each public path. It needs exactly one device posture check of type `gateway` in the account (`staging-no-posture`). An edited lock is put back.
+3. **WARP**: `<host>` and `*.<host>` in the include list of the default device profile, with the description `infra-sync: staging`. An entry someone else wrote for the same host is taken as enough. The API replaces the whole list, so apply reads it right before writing, keeps every other entry in its place, and reads it again to compare. Don't edit the list while an apply runs. A new entry takes about 30 seconds to reach a device; until then the address answers it 401 as well.
+4. **The custom domain** on `<host>`, with previews on. Its certificate can take some minutes.
+
+**When something else has the address** (a hand-made Access app on it or under it, a DNS record, a route, another Worker), every run warns (`hostname-taken`, `worker-hostname-route`, `worker-hostname-elsewhere`) and nothing of that staging changes. The live site goes on as usual.
+
+**Taking it down.** When the site's file goes, or its domain changes, the address is detached first, then the WARP entries go, then the lock. The staging Worker stays, reported as `worker-staging-left`: delete it in Cloudflare. All of it counts for `max_worker_deletes`: a removed site with both www and bare is six (three addresses, one WARP change, the lock and the `workers.dev` login), one more than the default.
+
+No other file may claim a name at or under `staging.<domain>` (`worker-staging-claimed`), and `<name>-staging` has no file (`worker-staging-reserved`). Monitoring never counts staging.
+
+`drift` warns while a live Worker's own `workers.dev` name or preview URLs are still on beside its staging (`worker-dev-on`).
+
 ### Previews on a hostname
+
+Only for a file with the old `hostnames`; a file with `hostname` has [staging](#staging) instead.
 
 A custom domain can serve production at its own name and the Worker's previews one label under it: with `previews: [www.example.com]`, the preview `staging` is at `staging.www.example.com`. The file must name the hostname; the tool accepts the setting but **never switches it**, because that would be a write to the domain that serves production.
 
@@ -425,7 +459,7 @@ The previews stay behind the staff login on every Worker preview. `access` doesn
 
 If that login is deleted or edited by hand, the next `apply` repairs it. The daily `drift` run only reports it, so until then the previews may be open: start `apply.yml` by hand on `main`, with `sha` = the current head of infra's `main`.
 
-[Monitoring](#monitoring-a-worker) counts only requests to the listed hostnames, so a preview is never counted as the site.
+[Monitoring](#monitoring-a-worker) counts only requests to the file's own names, so a preview is never counted as the site.
 
 ### Monitoring a Worker
 
@@ -469,7 +503,7 @@ incident: { recovery_minutes: 30 }
 diagnostics: {}
 ```
 
-**What is refused.** `workloads`, `service`, `agent` and `diagnostics` describe a server, so a Worker file can't have them. Its file can't tune a droplet's agent check (`monitoring-worker-check`), and its profile can't turn on an agent check or diagnostics (`monitoring-worker-profile`; `{ enabled: false }` in the file switches such a check off). The four traffic checks cover the file's `hostnames`. A Worker without hostnames gets only the other checks, and tuning a traffic check in its file is an error (`monitoring-edge`).
+**What is refused.** `workloads`, `service`, `agent` and `diagnostics` describe a server, so a Worker file can't have them. Its file can't tune a droplet's agent check (`monitoring-worker-check`), and its profile can't turn on an agent check or diagnostics (`monitoring-worker-profile`; `{ enabled: false }` in the file switches such a check off). The four traffic checks cover the site's address, the other of www and bare, and the proxies. A Worker without hostnames gets only the other checks, and tuning a traffic check in its file is an error (`monitoring-edge`).
 
 **The three Worker checks**, with the settings above:
 

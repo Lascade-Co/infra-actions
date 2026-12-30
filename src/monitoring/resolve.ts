@@ -1,5 +1,5 @@
 // Offline resolution only. Neither a valid pin nor installer intent grants access.
-import { fileHosts, hostsIn } from "../workers/names.js";
+import { fileHosts, hostsIn, stagingHostOf } from "../workers/names.js";
 import monitoringSchema from "../../schema/monitoring.schema.json" with { type: "json" };
 import eventSchema from "../../schema/monitoring-event.schema.json" with { type: "json" };
 import type { Diagnostic, Level } from "../core/diagnostics.js";
@@ -29,8 +29,9 @@ export { MONITORING_WORKER };
  */
 export const workerHostnames = (desired: DesiredState): string[] =>
   [
-    ...desired.workers.flatMap((w) => w.hosts.map((h) => h.hostname)),
+    ...desired.workers.flatMap((w) => [...w.hosts.map((h) => h.hostname), ...(w.staging ? [w.staging.host] : [])]),
     ...(desired.baseWorkers ?? []).flatMap((w) => fileHosts(w.file, desired.account.cloudflare.zones).map((h) => h.hostname)),
+    ...(desired.baseWorkers ?? []).flatMap((w) => stagingHostOf(w.file) ?? []),
   ];
 
 const monitoringDomain = new RegExp(monitoringSchema.definitions.domain.pattern);

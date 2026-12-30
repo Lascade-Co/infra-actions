@@ -61,6 +61,16 @@ export class CfClient {
     return out;
   }
 
+  /** A list that comes in one response. Strict: an answer with no list in it, or with fewer items than its total, throws. */
+  async getAll<T>(path: string, query?: Record<string, string>): Promise<T[]> {
+    const body = await this.api.get<{ result?: T[] | null; result_info?: { total_count?: number } }>(path, query);
+    const { result, result_info } = body;
+    if (!Array.isArray(result)) throw new Error(`cloudflare GET ${path}: no result list; refusing a partial read`);
+    const total = result_info?.total_count ?? 0;
+    if (result.length < total) throw new Error(`cloudflare GET ${path}: ${result.length} of ${total} read; refusing a partial read`);
+    return result;
+  }
+
   private async result<T>(method: string, path: string, body?: unknown): Promise<T> {
     const res = await this.api.request<Envelope<T>>(method, path, body === undefined ? {} : { body });
     return res.result as T;
