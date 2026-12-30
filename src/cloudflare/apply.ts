@@ -15,6 +15,8 @@
 import type { ApplyResult, OpFailure, PlanOp } from "../core/plan.js";
 import { LOGIN_WARP_DESCRIPTION } from "../core/constants.js";
 import type { CfClient } from "./client.js";
+import { lc } from "./bodies.js";
+import { asksForDevice } from "./login-form.js";
 import { covered, DevicesClient, withHosts, withoutHosts } from "./devices.js";
 import { mergeIngress, rulesFor, sameGroup, type UpsertTarget } from "./ingress.js";
 import { PHASE } from "./ops.js";
@@ -133,14 +135,6 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
         else await cf.deleteWafRule(zone, rs, id);
         return;
       }
-      case "warp-include": {
-        // From the list as it is now, not as it was planned: a write replaces all of it.
-        const hosts = ((op.action === "delete" ? op.before : op.after) as Array<{ host: string }>).map((e) => e.host);
-        const devices = new DevicesClient(cf, cf.accountId);
-        if (op.action === "delete") await devices.changeInclude((list) => withoutHosts(list, hosts, LOGIN_WARP_DESCRIPTION));
-        else await devices.changeInclude((list) => withHosts(list, hosts.filter((h) => !covered(list, h)), LOGIN_WARP_DESCRIPTION));
-        return;
-      }
       case "gateway-rule":
         // `after` is the whole rule (a PUT replaces it).
         if (op.action === "create") await cf.createGatewayRule(op.after);
@@ -149,6 +143,40 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
         return;
       default:
         throw new Error(`cloudflare apply does not handle ${op.kind}`);
+    }
+  };
+
+  /**
+   * The WARP entries of one phase, in one write: it replaces the whole list, so the fewer the better. From the list as it
+   * is now, not as it was planned. An entry whose address still has a login that asks for a device stays; the next run
+   * plans it again.
+   */
+  const warpPhase = async (phaseOps: PlanOp[]) => {
+    let run = phaseOps.filter(ready);
+    const hostsOf = (op: PlanOp) => ((op.action === "delete" ? op.before : op.after) as Array<{ host: string }>).map((e) => e.host);
+    const hosts = (action: PlanOp["action"]) => run.filter((op) => op.action === action).flatMap(hostsOf);
+    if (!run.length) return;
+    try {
+      if (run.some((op) => op.action === "delete")) {
+        const apps = await cf.listAccessApps(true);
+        run = run.filter((op) => {
+          const login = op.action === "delete" ? apps.find((a) => hostsOf(op).some((h) => asksForDevice(a, lc(h)))) : undefined;
+          if (!login) return true;
+          skipped.push({ op, reason: `kept for now: Access app "${login.name ?? login.id}" still asks for a device on WARP there` });
+          status.set(ref(op), "skipped");
+          return false;
+        });
+      }
+      const gone = hosts("delete"), wanted = hosts("create");
+      if (run.length) {
+        await new DevicesClient(cf, cf.accountId).changeInclude((list) => {
+          const rest = gone.length ? withoutHosts(list, gone, LOGIN_WARP_DESCRIPTION) : list;
+          return withHosts(rest, wanted.filter((h) => !covered(rest, h)), LOGIN_WARP_DESCRIPTION);
+        });
+      }
+      run.forEach(ok);
+    } catch (e) {
+      for (const op of run) fail(op, errText(e));
     }
   };
 
@@ -255,6 +283,10 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
     const phaseOps = ops.filter((op) => phaseOf(op) === p);
     if (p === PHASE.ingress || p === PHASE.moved) {
       await tunnelPhase(phaseOps, p === PHASE.ingress);
+      continue;
+    }
+    if (p === PHASE.loginWarp || p === PHASE.loginWarpDelete) {
+      await warpPhase(phaseOps);
       continue;
     }
     for (const op of phaseOps) {

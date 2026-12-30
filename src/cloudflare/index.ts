@@ -282,7 +282,8 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     ...(plan.deletionBlockReason ? { deletionBlockReason: plan.deletionBlockReason } : {}),
   });
   // The addresses people reach over WARP, before the logins on them change.
-  const login = planLoginWarp(desired, observed, plan.web, { add: PHASE.loginWarp, remove: PHASE.loginWarpDelete });
+  const login = planLoginWarp(desired, observed, plan.web, { add: PHASE.loginWarp, remove: PHASE.loginWarpDelete },
+    new Set(built.ops.flatMap((op) => (op.kind === "access-app" && isChange(op) && op.ids?.id ? [op.ids.id] : []))));
   // A login that loses its page waits for its address to be on WARP, or it would refuse our own devices.
   const added = new Set(login.ops.filter((op) => op.action === "create").map((op) => op.key));
   for (const op of built.ops) {

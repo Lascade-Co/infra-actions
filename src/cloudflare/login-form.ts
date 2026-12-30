@@ -13,6 +13,8 @@ import type { DesiredAccess, DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { AccountConfig } from "../core/model.js";
 import { zoneOf } from "../core/naming.js";
+import { servesHost } from "../workers/hosts.js";
+import { appDestinations } from "./bodies.js";
 import type { AccessApp, AccessPolicy, DeviceSettings } from "./types.js";
 
 /** What webAccessAppBody needs to know beyond the who-list. Undefined: not the tool's to say, so an app keeps what it has. */
@@ -99,6 +101,11 @@ export function staffDevices(account: AccountConfig, apps: readonly AccessApp[],
   if (checks.length !== 1) return { problem: { level: "warning", code: "web-login-held", message: `a login without a page needs exactly one device posture check of type gateway, and Cloudflare has ${checks.length}` } };
   return { posture: checks[0]!.id };
 }
+
+/** The app lets in a device on our WARP somewhere on this host, so the host has to stay on the WARP list. */
+export const asksForDevice = (a: AccessApp, host: string): boolean =>
+  !!a.policies?.some((p) => [...(p.include ?? []), ...(p.require ?? [])].some((r) => "device_posture" in (r as object))) &&
+  appDestinations(a).some((d) => servesHost(d, host));
 
 /** People signed in on this app until now, and won't any more. */
 export const losesPage = (existing: AccessApp | undefined, body: { service_auth_401_redirect?: boolean }): boolean =>

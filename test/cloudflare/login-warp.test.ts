@@ -147,6 +147,73 @@ describe("cloudflare.warp_zones", () => {
   });
 });
 
+describe("an entry stays while a login on its address still asks for a WARP device", () => {
+  const PAGELESS = testAccount({ login_zones: ["example.com", "example.org"] }), BACK = testAccount({ warp_zones: [], login_zones: ["example.com", "example.net", "example.org"] });
+  const pageless = async (more: string[] = []) => {
+    const f = site({ "/": ["staff"] }, [BRAND, ...more]);
+    f.apps.push({ id: "enrol", name: "Warp Login App", type: "warp", policies: [{ name: "who", decision: "allow", include: [{ email_domain: { domain: "example.com" } }] }] });
+    await run(f, { account: PAGELESS });
+    expect(ours(f)).toContain(BRAND);
+    return f;
+  };
+
+  it("when the login's update fails; the next run finishes both", async () => {
+    const f = await pageless();
+    let broken = true;
+    f.failWhen((c) => (broken && c.method === "PUT" && c.path.includes("/access/apps/") && c.body.domain === BRAND ? { status: 500 } : undefined));
+    const r = await run(f, { account: BACK });
+    expect(app(f, BRAND).service_auth_401_redirect).toBe(true);
+    expect(ours(f)).toEqual([BRAND]);
+    expect(r.result.skipped).toMatchObject([{ op: { kind: "warp-include", key: BRAND }, reason: expect.stringContaining("still asks for a device on WARP") }]);
+    broken = false;
+    await run(f, { account: BACK });
+    expect(app(f, BRAND).service_auth_401_redirect).toBe(false);
+    expect(ours(f)).toEqual([]);
+  });
+
+  it("when its site is held: the plan doesn't take it, and does once the site is free", async () => {
+    const f = await pageless();
+    f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: BRAND, policies: [] });
+    const r = await run(f, { account: BACK });
+    expect(warpOps(r.plan)).toEqual([]);
+    expect(ours(f)).toEqual([BRAND]);
+    f.apps.splice(f.apps.findIndex((a) => a.id === "hand"), 1);
+    await run(f, { account: BACK });
+    expect(ours(f)).toEqual([]);
+  });
+
+  it("the login changes before the entry goes, and the logins are read again right before", async () => {
+    const f = await pageless();
+    f.calls.length = 0;
+    const r = await run(f, { account: BACK });
+    expect(r.result.failed).toEqual([]);
+    const at = (method: string, end: string) => f.calls.findLastIndex((c) => c.method === method && c.path.includes(end));
+    const taken = at("PUT", "/policy/include"), login = at("PUT", "/access/apps/"), read = at("GET", "/access/apps");
+    expect(login).toBeGreaterThan(-1);
+    expect(login < read && read < taken).toBe(true);
+  });
+
+  it("a run's entries come and go in one write each", async () => {
+    const f = site(STAFF, [BRAND, "staging-two.example.net"]);
+    const puts = () => f.calls.filter((c) => c.method === "PUT" && c.path.endsWith("/include")).length;
+    await run(f, { account: zones("example.net") });
+    expect([puts(), ours(f)]).toEqual([1, ["staging-shop.example.net", "staging-two.example.net"]]);
+    const r = await run(f, { account: zones() });
+    expect([puts(), ours(f), r.result.failed]).toEqual([2, [], []]);
+  });
+
+  it("an entry that covers the address by the time of the write is enough", async () => {
+    const f = site(STAFF);
+    let reads = 0;
+    f.failWhen((c) => {
+      if (c.method === "GET" && c.path.endsWith("/include") && ++reads === 2) f.include.push({ host: "*.example.net", description: "by hand" });
+      return undefined;
+    });
+    await run(f, { account: zones("example.net") });
+    expect(ours(f)).toEqual([]);
+  });
+});
+
 describe("a Worker's address", () => {
   const account = zones("example.com", "example.net");
   const observed = (over: Partial<CloudflareObserved> = {}): CloudflareObserved => ({ zones: [], targets: [], apps: [], tunnels: {}, dns: {}, waf: {}, gateway: [], devices: { include: [{ host: "*.example.org" }] }, ...over });
@@ -159,6 +226,13 @@ describe("a Worker's address", () => {
     const record = { id: "r", name: "example.com", type: "AAAA", content: "100::", meta: { origin_worker_id: "d" } };
     expect(plan(observed({ dns: { [Z_COM]: [record] } }))).toEqual(["create example.com site-web", "create www.example.com site-web"]);
     expect(plan(observed(), [worker({ hostname: "www.example.com" })])).toEqual([]);
+  });
+
+  it("keeps its entry until its own login, changed later in the run, has its page back", () => {
+    const include = [{ host: "*.example.org" }, { host: "www.example.com", description: LOGIN }];
+    const login = { id: "a", name: "infra-sync: worker www.example.com", type: "self_hosted", domain: "www.example.com", policies: [{ name: "d", decision: "non_identity" as const, include: [{ device_posture: { integration_uid: "x" } }] }] };
+    expect(plan(observed({ devices: { include }, apps: [login] }), [])).toEqual([]);
+    expect(plan(observed({ devices: { include }, apps: [{ ...login, policies: [] }] }), [])).toEqual(["delete www.example.com undefined"]);
   });
 
   it("goes with it, under the Worker's name, so that a frozen one stays", () => {

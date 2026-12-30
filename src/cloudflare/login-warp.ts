@@ -1,6 +1,6 @@
 // Pure: the addresses people reach over WARP (login-form.ts), on the include list of the default device
 // profile. One entry per address that no entry covers yet, with the tool's description; it goes when the
-// address goes or its zone leaves the setting. Entries of anyone else, and those of staging addresses
+// address goes or its zone leaves the setting, once no login there asks for a device on WARP any more. Entries of anyone else, and those of staging addresses
 // (workers/staging.ts), are never touched.
 
 import { LOGIN_WARP_DESCRIPTION } from "../core/constants.js";
@@ -10,13 +10,14 @@ import { zoneOf } from "../core/naming.js";
 import type { PlanOp } from "../core/plan.js";
 import { lc } from "./bodies.js";
 import { covered, type IncludeEntry } from "./devices.js";
-import { hasLoginZones, warpAddress } from "./login-form.js";
+import { asksForDevice, hasLoginZones, warpAddress } from "./login-form.js";
 import type { WebSitePlan } from "./plan.js";
 import type { CloudflareObserved } from "./types.js";
 
 type Owner = Pick<PlanOp, "droplet" | "worker">;
 
-export function planLoginWarp(desired: DesiredState, observed: CloudflareObserved, sites: readonly WebSitePlan[], phases: { add: number; remove: number }): { ops: PlanOp[]; unchanged: number; diagnostics: Diagnostic[] } {
+/** `changing`: the ids of the apps this plan updates or deletes, which may stop asking for a device. */
+export function planLoginWarp(desired: DesiredState, observed: CloudflareObserved, sites: readonly WebSitePlan[], phases: { add: number; remove: number }, changing: ReadonlySet<string> = new Set()): { ops: PlanOp[]; unchanged: number; diagnostics: Diagnostic[] } {
   const { account } = desired;
   const none = { ops: [], unchanged: 0, diagnostics: [] };
   if (!hasLoginZones(account)) return none;
@@ -78,6 +79,8 @@ export function planLoginWarp(desired: DesiredState, observed: CloudflareObserve
   for (const e of include) {
     const host = lc(e.host);
     if (e.description !== LOGIN_WARP_DESCRIPTION || !host || wanted.has(host) || kept.has(host)) continue;
+    // Without it that login would refuse our own devices. Apply looks again, right before the write.
+    if (observed.apps.some((a) => !changing.has(a.id) && asksForDevice(a, host))) continue;
     const why = `no login on ${host} is reached over WARP any more`;
     if (--left > 0) {
       ops.push(op(host, "delete", [e], why, ownerOf(host)));
