@@ -81,6 +81,22 @@ describe("cloudflare.login_zones", () => {
     expect(r.result.applied.some((o) => o.kind === "tunnel-ingress")).toBe(false);
   });
 
+  it("a new login without a page waits for its address too", async () => {
+    const f = site({ "/": ["staff"] });
+    f.failWhen((c) => (c.method === "PUT" && c.path.endsWith("/include") ? { status: 500 } : undefined));
+    const r = await run(f, { account: ACCOUNT });
+    expect(r.result.skipped.map((x) => `${x.op.kind} ${x.op.key}`)).toContain(`access-app ${BRAND}`);
+    expect(app(f, BRAND)).toBeUndefined();
+    expect(Object.values(f.tunnels).flatMap((t) => t.config?.ingress ?? []).some((x) => x.hostname === BRAND)).toBe(false);
+  });
+
+  it("puts the 401 back when someone takes it off", async () => {
+    const f = site({ "/": ["staff"] });
+    await run(f, { account: ACCOUNT });
+    app(f, BRAND).service_auth_401_redirect = false;
+    expect(opKeys(await planOnly(f, ACCOUNT))).toEqual([`update access-app ${BRAND}`]);
+  });
+
   it.each([["a group", "admins"], ["a person", "dev@example.com"]])("%s keeps the page, alone or beside staff", async (_, who) => {
     for (const list of [[who], ["staff", who]]) {
       const f = site({ "/": list });

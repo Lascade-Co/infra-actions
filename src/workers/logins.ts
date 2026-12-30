@@ -9,7 +9,7 @@
 //  - deletes come last, after all of those and the move, and each after the deletes above it.
 
 import { appDestinations, isLink, isOwnedWorkerApp, lc, samePolicies, sameWebApp, withPolicyIds, type WebAppBody } from "../cloudflare/bodies.js";
-import { type LoginForm, loginForm, losesPage, needsPosture, PAGE_GONE, staffDevices, workerSites } from "../cloudflare/login-form.js";
+import { asksForDevice, type LoginForm, loginForm, losesPage, needsPosture, PAGE_GONE, staffDevices, workerSites } from "../cloudflare/login-form.js";
 import type { AccessApp } from "../cloudflare/types.js";
 import { WORKER_APP_PREFIX } from "../core/constants.js";
 import { type DesiredAccess, type DesiredState, pathUnder } from "../core/desired.js";
@@ -138,6 +138,8 @@ function appOp(o: {
   worker?: string;
   pending?: boolean;
   deps?: string[];
+  /** Apply builds it only while this address is on the WARP include list. */
+  warp?: string;
 }): PlanOp {
   return {
     provider: "cloudflare",
@@ -154,6 +156,7 @@ function appOp(o: {
       phase: String(o.phase),
       ...(o.existing ? { id: o.existing.id } : {}),
       ...(o.deps?.length ? { deps: JSON.stringify(o.deps) } : {}),
+      ...(o.warp ? { warp: o.warp } : {}),
     },
   };
 }
@@ -260,6 +263,8 @@ export function planLogins(input: LoginInput): LoginPlan {
               ? `access: the path ${key} needs a login`
               : `access: the path ${key} is open without a login (everyone, service tokens, IP ranges or droplet callers)`)
           + (body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : ""),
+        // One that asks for a device already takes any change: someone may have to leave the list.
+        ...(body.service_auth_401_redirect && !(existing && asksForDevice(existing, host)) ? { warp: host } : {}),
         ...(existing ? { existing } : {}),
         body: existing ? keepPolicyIds(body, existing) : body,
         worker,

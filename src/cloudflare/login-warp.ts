@@ -11,6 +11,8 @@ import type { PlanOp } from "../core/plan.js";
 import { lc } from "./bodies.js";
 import { covered, type IncludeEntry } from "./devices.js";
 import { asksForDevice, hasLoginZones, warpAddress } from "./login-form.js";
+import { wildcardsOver } from "../workers/hosts.js";
+import { answersElsewhere, onlyPlaceholder, recordsBehind } from "../workers/observe.js";
 import type { WebSitePlan } from "./plan.js";
 import type { CloudflareObserved } from "./types.js";
 
@@ -44,12 +46,19 @@ export function planLoginWarp(desired: DesiredState, observed: CloudflareObserve
       if (zone && warpAddress(account, zone, d.web!) && (!d.web!.rootOpen || h === d.name)) kept.add(lc(h));
     }
   }
-  // A name a file only implies counts once the Worker has it.
+  // A name a file only implies counts once the Worker has it, or when nothing answers there: then this run attaches it.
   const workerRecords = new Set(Object.values(observed.dns).flatMap((r) => ("error" in r ? [] : r.filter((x) => x.meta?.origin_worker_id).map((x) => lc(x.name)))));
+  const isFree = (host: string, zone: string): boolean => {
+    const id = observed.zones.find((z) => lc(z.name) === zone)?.id;
+    const all = id === undefined ? undefined : observed.dns[id];
+    if (!all || "error" in all) return false;
+    const behind = recordsBehind(Object.fromEntries([host, ...wildcardsOver(host)].map((name) => [name, all.filter((r) => lc(r.name) === name)])), host);
+    return !!behind && ((behind.name === host && !!onlyPlaceholder(behind.records)) || !behind.records.some(answersElsewhere));
+  };
   for (const w of desired.workers) {
     for (const h of w.hosts) {
       if (!warpAddress(account, h.zone, h)) continue;
-      if (h.implied && !workerRecords.has(lc(h.hostname))) kept.add(lc(h.hostname));
+      if (h.implied && !workerRecords.has(lc(h.hostname)) && !isFree(lc(h.hostname), h.zone)) kept.add(lc(h.hostname));
       else wanted.set(lc(h.hostname), { worker: w.name });
     }
   }

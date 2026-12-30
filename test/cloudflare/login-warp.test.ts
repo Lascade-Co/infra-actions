@@ -225,6 +225,12 @@ describe("a Worker's address", () => {
     expect(plan(observed())).toEqual(["create www.example.com site-web"]);
     const record = { id: "r", name: "example.com", type: "AAAA", content: "100::", meta: { origin_worker_id: "d" } };
     expect(plan(observed({ dns: { [Z_COM]: [record] } }))).toEqual(["create example.com site-web", "create www.example.com site-web"]);
+    // Free, or with nothing but a placeholder: this run attaches it. Not when something else answers there, by itself or by a wildcard.
+    const both = ["create example.com site-web", "create www.example.com site-web"], main = ["create www.example.com site-web"];
+    const second = (...records: Array<Record<string, unknown>>) => plan(observed({ zones: [{ id: Z_COM, name: "example.com" }], dns: { [Z_COM]: records.map((r, i) => ({ id: `${i}`, name: "example.com", type: "A", content: "192.0.2.9", proxied: true, ...r })) } }));
+    expect(second()).toEqual(both);
+    expect(second({})).toEqual(both);
+    expect(second({ content: "198.51.100.4" })).toEqual(main);
     expect(plan(observed(), [worker({ hostname: "www.example.com" })])).toEqual([]);
   });
 

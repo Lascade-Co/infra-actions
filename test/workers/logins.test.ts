@@ -4,6 +4,7 @@ import { KNOWN_AFTER_CREATE } from "../../src/core/constants.js";
 import type { DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, WorkerFile } from "../../src/core/model.js";
 import type { PlanOp } from "../../src/core/plan.js";
+import { applyWorkers } from "../../src/workers/apply.js";
 import { workerAppBody } from "../../src/workers/bodies.js";
 import { type LoginInput, type LoginPlan, planLogins } from "../../src/workers/logins.js";
 import { observeWorkers } from "../../src/workers/observe.js";
@@ -76,6 +77,29 @@ describe("logins of a Worker's hostnames", () => {
       expect(op(p, "create", DEV).after).toMatchObject({ policies: [{ id: STAFF_POLICY }] });
       await perform(f, p);
       expect((await plan(f, { head, base: head, account })).ops).toEqual([]);
+    });
+
+    const apply = (p: LoginPlan) => applyWorkers(ctxFor(f, "apply"), p.ops);
+
+    it("no login starts without a page, or loses it, while its address isn't on WARP at that moment", async () => {
+      enrol();
+      const created = await apply(await plan(f, { head, base: [], account }));
+      expect(created.failed).toMatchObject([{ op: { key: `${WWW}/ops` }, error: expect.stringContaining("isn't on the WARP include list") }]);
+      expect(f.apps.some((a) => a.domain === `${WWW}/ops`)).toBe(false);
+
+      await perform(f, await plan(f, { head, base: [] }));
+      const loses = await plan(f, { head, base: head, account });
+      await apply(loses);
+      const ops = () => f.apps.find((a) => a.domain === `${WWW}/ops`)!;
+      expect(ops().policies).toMatchObject([{ id: STAFF_POLICY }]);
+      f.include.push({ host: `*.${WWW.split(".").slice(1).join(".")}` });
+      expect((await apply(loses)).failed).toEqual([]);
+      expect(ops().service_auth_401_redirect).toBe(true);
+
+      // One that has no page already takes other changes, or someone couldn't be taken off the list.
+      f.include.pop();
+      const more = [site({ "/": ["everyone"], "/ops": ["staff", "token:etl"], "/team": ["admins"] })];
+      expect((await apply(await plan(f, { head: more, base: head, account }))).failed).toEqual([]);
     });
 
     it("names the address that loses its page", async () => {

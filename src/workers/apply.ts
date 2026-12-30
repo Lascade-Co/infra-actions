@@ -7,7 +7,7 @@
 // planned, but for the WARP include list (cloudflare/devices.ts) and a staging Worker's placeholder.
 
 import { CfClient } from "../cloudflare/client.js";
-import { DevicesClient, withHosts, withoutHosts } from "../cloudflare/devices.js";
+import { covered, DevicesClient, withHosts, withoutHosts } from "../cloudflare/devices.js";
 import { cloudflareClient } from "../cloudflare/index.js";
 import { STAGING_WARP_DESCRIPTION } from "../core/constants.js";
 import type { DnsRecord } from "../cloudflare/types.js";
@@ -171,6 +171,8 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
 
   const perform = async (op: PlanOp): Promise<void> => {
     const id = op.ids?.id ?? "";
+    // The cloudflare module puts the address on the list; without that, this login would refuse our own devices.
+    if (op.ids?.warp && !covered(await devices!.listInclude(), op.ids.warp)) throw new Error(`${op.ids.warp} isn't on the WARP include list, so its login can't go without a page yet; the next apply tries again`);
     if (op.kind === "worker-domain") {
       if (op.action === "delete") return domains!.deleteDomain(id);
       if (op.ids?.lock) {

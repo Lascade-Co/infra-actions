@@ -284,11 +284,11 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   // The addresses people reach over WARP, before the logins on them change.
   const login = planLoginWarp(desired, observed, plan.web, { add: PHASE.loginWarp, remove: PHASE.loginWarpDelete },
     new Set(built.ops.flatMap((op) => (op.kind === "access-app" && isChange(op) && op.ids?.id ? [op.ids.id] : []))));
-  // A login that loses its page waits for its address to be on WARP, or it would refuse our own devices.
+  // A login that goes up without a page, or loses it, waits for its address to be on WARP, or it would refuse our own devices.
   const added = new Set(login.ops.filter((op) => op.action === "create").map((op) => op.key));
   for (const op of built.ops) {
     const host = op.key.split("/")[0]!;
-    if (op.kind !== "access-app" || op.action !== "update" || !added.has(host) || !(op.after as { service_auth_401_redirect?: boolean }).service_auth_401_redirect) continue;
+    if (op.kind !== "access-app" || !["create", "update"].includes(op.action) || !added.has(host) || !(op.after as { service_auth_401_redirect?: boolean }).service_auth_401_redirect) continue;
     op.ids = { ...op.ids, deps: JSON.stringify([...(op.ids?.deps ? (JSON.parse(op.ids.deps) as string[]) : []), `warp-include ${host}`]) };
   }
   const ops = [...built.ops, ...login.ops, ...waf.ops, ...warp.ops];
