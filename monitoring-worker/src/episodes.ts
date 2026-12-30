@@ -296,6 +296,11 @@ export function retire(state: ServiceState): ServiceState {
     pending: null, recoveredAt: null, recoverAfter: 0, idleSince: null, lastLateMinute: null };
 }
 
+/** A writer whose open incident moved to another one has nothing left to announce or resolve. */
+export function release(state: ServiceState, at: number): ServiceState {
+  return { ...state, ...incident(), dismissed: {}, closedAt: at };
+}
+
 /** A restored writer heard no beats while it was in the rollback slot. Each node without raised silence
  * gets a full window from the restore: continued silence pages after it, as for a newly enrolled agent. */
 export function rearm(state: ServiceState, at: number, root: Settings, nodes: Record<string, Settings> = {}): Transition {

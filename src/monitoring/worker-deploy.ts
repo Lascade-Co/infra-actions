@@ -220,7 +220,7 @@ interface Status {
   highWater: number;
   activeHash: string | null;
   candidate: { generation: number; hash: string; preparedAt: number; heartbeats: Record<string, Beat> } | null;
-  /** The live writer has an open incident, so it refuses any activation until that closes. Absent from an older Worker. */
+  /** The live writer has an open incident. It refuses an activation that can't take the incident over. Absent from an older Worker. */
   openIncident?: boolean;
 }
 export function parseStatus(x: unknown): Status | undefined {

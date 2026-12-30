@@ -279,9 +279,10 @@ function workerOutcome(service: string, pass: BuiltApplier["pass"], pending: Rea
 /** The Worker's new code did not go live. The next apply finds that by itself. */
 export const CODE_FAILED = (why: string): string => `the new Worker code is not live (${why}): the previous version still runs. Run apply again`;
 
-/** A live service keeps its settings while it has an open incident, so that nothing it is still paging about is orphaned. */
-export const OPEN_INCIDENT = "not live yet: this service has an open incident, and its settings can't change until that closes. " +
-  "Resolve the incident in OneUptime, wait a minute, then run apply again. The previous settings stay active until then";
+/** An open incident moves to a live service's new settings. It holds them back only when they would never see it end:
+ * a server, hostname, workload or check that it is about is no longer watched. */
+export const OPEN_INCIDENT = "not live yet: this service has an open incident about something the new settings no longer watch " +
+  "(a server, hostname, workload or check). Run apply again once the incident closes. The previous settings stay active until then";
 
 /** A pending row whose activation never landed: the Worker serves the previous slot, so the pass cleared the row. */
 export const RESTORED = "not deployed: the earlier run's activation never landed and the Worker serves the previous config; " +
