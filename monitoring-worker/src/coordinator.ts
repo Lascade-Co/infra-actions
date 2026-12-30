@@ -5,11 +5,11 @@ import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, workerOf, type ActivationP
 import { observation, permits, sha256, trust } from "./auth.js";
 import { isDataQuality, SETTLE_MINUTES, settledEnd } from "./edge.js";
 import { createOneUptimeProvider, type DeliveryCode, type DeliveryEvent, type OneUptimeEnv, type ProviderFactory } from "./delivery.js";
-import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, sequenceOf, type Effect } from "./episodes.js";
+import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, release, sequenceOf, type Effect, type ServiceState } from "./episodes.js";
 import { carryRuns, emptyRuns, restoreRuns } from "./runs.js";
 import { runsTarget } from "./runs-collect.js";
 import { observeQuality } from "./shadow.js";
-import { MINUTE, ordered, rank } from "./signals.js";
+import { edgeCheck, MINUTE, ordered, rank, type Symptom } from "./signals.js";
 import { AGENT_RESERVE, applyTransition, CapacityError, cohortBeat, counters, EDGE_RESERVE, HISTORY_BUDGET, historyBytes, OUTBOX_LIMIT,
   linkedPending, nextProviderWork, readShadow, SETTLE_RESERVE, SHADOW_PAGE_SIZE, shared, snapshot, STATE_LIMIT, STORAGE_KEY, transact, type Active, type ConfigCommand,
   type Deployment, type Links, type Recording, type ServiceConfig, type ServiceStatus, type ShadowPage, type Snapshot } from "./storage.js";
@@ -57,9 +57,10 @@ const runsOf = (a: Active, now: number, pipeline?: Snapshot["pipeline"]) =>
 const same = (a: Deployment, b: Deployment) => a.service === b.service && a.generation === b.generation && canonicalJson(a) === canonicalJson(b);
 /** A live writer with an open incident or queued work. Only the serving writer receives events, ticks
  * and alarms, so a switch away would strand its queued cancel or resolve and every cancel or resolve it
- * has yet to produce, leaving OneUptime calling. A ready live-to-shadow activation therefore first closes
- * the incident out on the still-serving writer (cancel, note, resolve; 409 "closing-out" until drained).
- * Every other switch, and any restore, is refused (409) until the incident resolves. A reviewed retirement (a revoke
+ * has yet to produce, leaving OneUptime calling. A switch or restore to another live writer therefore moves the
+ * incident with everything still to send (see `carry`), or is refused (409) when the other writer couldn't close it.
+ * A ready live-to-shadow activation first closes the incident out on the still-serving writer (cancel, note, resolve;
+ * 409 "closing-out" until drained), and a restore to shadow is refused until it resolves. A reviewed retirement (a revoke
  * under a trusted tombstone) closes out the same way before it lands. Only a writer no longer installed is suspended. */
 const unresolved = (a?: Active) => a?.config.mode === "live" && (a.state.peak !== null || a.outbox.length > 0);
 /** Only the serving generation keeps a lookback. A restored one refills it; lastAt still fences replays. */
@@ -93,10 +94,73 @@ function ready(d: NonNullable<Snapshot["candidate"]>, current: Active | undefine
 const REPLAY_LIMIT = 1024;
 class SwitchConflict extends Error {}
 
+/** What tells a severity apart in OneUptime. The people paged may change under an open incident; these may not. */
+const severityIds = (d: Deployment) => canonicalJson(Object.fromEntries(Object.entries(d.routing ?? {}).map(([s, r]) => [s, [r.severityId, r.alertSeverityId]])));
+const hostNames = (d: Deployment) => canonicalJson(d.hosts.map((h) => h.name).sort());
+
+/** Move a live writer's open incident, with everything it still has to send, to another live writer of the same service.
+ * A new agent version or setting rotates every agent, so nodes are matched by name, not by verifier. Refused unless the
+ * other writer still watches everything the incident is about: only then can it see the recovery and stop the calls. */
+function carry(from: Active, to: Active, now: number) {
+  const { state } = from, dest = to.state, settings = nodeSettings(to.config), web = root(to.config).settings;
+  const nodes = new Map(to.config.nodes.filter((n) => n.version).map((n) => [n.node, n]));
+  const sameHosts = hostNames(from.config) === hostNames(to.config);
+  const watched = (c: Symptom): boolean => {
+    if (c.source === "edge") return sameHosts && !!web.checks[c.check]?.enabled;
+    if (c.source === "runs") return !!web.checks[c.check]?.enabled;
+    if (!("node" in c.evidence)) return false;
+    const e = c.evidence, n = nodes.get(e.node);
+    if (!n || !settings[e.node]?.checks[c.check]?.enabled) return false;
+    if (!("workload" in e)) return true;
+    // The agent reports a recovery only for a workload it still follows, from a source that is still on.
+    const before = from.config.nodes.find((m) => m.node === e.node)?.settings.diagnostics ?? {};
+    return (e.workload === "host" || n.workloads.includes(e.workload)) &&
+      Object.entries(before).every(([k, on]) => on !== true || n.settings.diagnostics[k as keyof typeof before] === true);
+  };
+  const lookback = Math.max(5, ...[...from.config.nodes, ...to.config.nodes].map((n) => n.settings.checks.restart_loop?.window_minutes ?? 0));
+  const losses = state.losses.filter((l) => l.at > now - lookback * MINUTE);
+  // Lost tasks name no node, so those of a node that leaves can't be told apart: wait out their window.
+  const leaving = from.config.nodes.some((n) => n.version && !nodes.has(n.node));
+  if (unresolved(to) || severityIds(from.config) !== severityIds(to.config) || (state.peak && state.hasWeb !== dest.hasWeb) ||
+      !Object.values(state.active).every(watched) || (leaving && losses.length) ||
+      !state.edgeChecks.every((key) => sameHosts && web.checks[edgeCheck(key)]?.enabled)) throw new SwitchConflict();
+
+  const cutoff = now - 5 * MINUTE;
+  // An unchanged agent keeps its token, so its receipts still answer a replay.
+  const kept = (node: string) => shared(from.config, to.config, node);
+  to.ids = [...to.ids.filter((i) => i.at >= cutoff && !kept(i.node)), ...from.ids.filter((i) => i.at >= cutoff && kept(i.node))];
+  if (to.ids.length > REPLAY_LIMIT) throw new CapacityError("replay capacity exceeded");
+  const dismissed = Object.fromEntries(Object.entries(state.dismissed).filter(([, c]) => watched(c)));
+  const heartbeats = Object.fromEntries(Object.entries(dest.heartbeats).map(([node, beat]) => {
+    const prior = state.heartbeats[node], latest = prior && prior.at > beat.at ? prior : beat;
+    // Raised silence ends with the next beat. An armed deadline would say that it never happened.
+    const silent = `agent_silent:${node}`;
+    return [node, state.active[silent] || dismissed[silent] ? { at: latest.at, deadline: null } : latest];
+  }));
+  const merged: ServiceState = { ...state, hasWeb: dest.hasWeb, edge: sameHosts ? state.edge : dest.edge, heartbeats, dismissed, losses,
+    hostTimes: Object.fromEntries(Object.entries(state.hostTimes).filter(([key]) => nodes.has(key.split(":", 2)[1]!))),
+    seen: state.seen.filter((i) => i.at >= cutoff && nodes.has(i.node)) };
+  delete merged.runs;
+  if (dest.runs) merged.runs = dest.runs;
+
+  // A send in flight belongs to the old revision: its reply is dropped, and its claim makes the next try a lookup.
+  const { outbox, links, sync, confirmed, resolvedThrough, outboundPages, skippedReopens } = from;
+  Object.assign(to, { outbox, links, resolvedThrough, outboundPages, carried: true },
+    sync && { sync }, confirmed && { confirmed }, skippedReopens && { skippedReopens });
+  from.state = release(state, now);
+  from.wakeAt = null;
+  from.outbox = [];
+  from.links = {};
+  delete from.sync; delete from.confirmed; delete from.tickRetryAt;
+  // As in `handoff`: recompute the wake-up without advancing the incident clock.
+  applyTransition(to, reduceEdgeBatch(merged, { recent: [], baseline: [] }, web, settings));
+}
+
 /** Transfer one-shot host state with its replay fence, in either direction. Never feed
  * old observations back through the reducer: a recovery or failure has already taken
  * effect exactly once. The destination owns its own edge history and rotated agents. */
 function handoff(from: Active, to: Active, now: number) {
+  if (unresolved(from) && to.config.mode === "live") return carry(from, to, now);
   const members = new Set(Object.keys(to.config.verifiers).filter((n) => shared(from.config, to.config, n)));
   if (!members.size) return;
   const state = from.state, dest = to.state;
@@ -291,8 +355,9 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
           return 200;
         }
         if (!s.active || !same(s.active.config, config) || (s.previous && !this.installed(s.previous.config, trusted.deployments))) return 409;
-        if (unresolved(s.active)) return 409; // see unresolved(): only this writer can stop its ladder
-        if (s.previous) handoff(s.active, s.previous, now);
+        // see unresolved(): only this writer can stop its ladder, unless the one it goes back to takes the incident over
+        if (unresolved(s.active) && (s.active.closingOut || s.previous?.config.mode !== "live")) return 409;
+        if (s.previous) { delete s.previous.carried; handoff(s.active, s.previous, now); }
         suspend(s, s.active);
         const replaced = s.active.state.runs;
         s.active = s.previous; delete s.previous; delete s.pipeline;
@@ -322,9 +387,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         // The same request completes the switch once the closed-out incident's work has drained.
         if (a.closingOut.generation !== generation) return 409;
         if (draining(a)) return "closing-out";
-      } else if (a && unresolved(a)) {
-        // Only a ready live-to-shadow switch closes out; any other switch over live work is refused.
-        if (config.mode !== "shadow") return 409;
+      } else if (a && unresolved(a) && config.mode === "shadow") {
+        // Only a ready live-to-shadow switch closes out. To another live writer the incident moves with the switch.
         a.closingOut = { generation, since: now, incident: a.state.generation };
         applyTransition(a, closeOut(a.state, now, root(a.config).settings));
         return "closing-out";
@@ -342,8 +406,12 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     const authorized = (d: Deployment) => permits(d, input, proof) && this.installed(d, deployments);
     return transact(this.ctx.storage, now, (s, history): Receipt | number => {
       const active = s.active && authorized(s.active.config) ? s.active : undefined;
-      const candidate = input.kind === "heartbeat" && s.candidate && input.at >= s.candidate.preparedAt &&
-        authorized(s.candidate.config) ? s.candidate : undefined;
+      const prepared = s.candidate && input.at >= s.candidate.preparedAt && authorized(s.candidate.config) ? s.candidate : undefined;
+      const served = !active && !!prepared && !!s.active && !s.active.closingOut && this.installed(s.active.config, deployments) &&
+        input.at >= s.active.activatedAt && s.active.config.nodes.some((m) => m.node === input.node && m.version);
+      // The prepared generation itself judges nothing yet: a switched agent's failures and recoveries are for the live
+      // writer that still serves. Agents don't resend a refused event, and an incident would never see its recovery.
+      const candidate = input.kind === "heartbeat" || (served && s.active!.config.mode === "live") ? prepared : undefined;
       const slot = active ?? candidate;
       if (!slot || input.at < slot.preparedAt) return 409;
       const n = slot.config.nodes.find((n) => n.node === input.node)!;
@@ -353,7 +421,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       slot.ids = slot.ids.filter((i) => i.at >= now - 5 * MINUTE);
       const replay = slot.ids.find((i) => i.id === input.id && i.node === input.node);
       if (replay) return replay.receipt;
-      if (active && input.at < active.activatedAt) return 409;
+      // An incident moved here is still about what happened before the switch.
+      if (active && input.at < active.activatedAt && !active.carried) return 409;
       if (slot.ids.length >= REPLAY_LIMIT) return 429;
       if (input.kind === "heartbeat") {
         for (const target of [active, candidate]) {
@@ -373,10 +442,9 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         }
       }
       const serving = s.active;
-      if (!active && candidate && serving && !serving.closingOut && this.installed(serving.config, deployments) &&
-          input.at >= serving.activatedAt && serving.config.nodes.some((m) => m.node === input.node && m.version)) {
+      if (served && serving) {
         // A switched agent beats only the prepared generation until the rest of its service has switched too. It is alive,
-        // so the serving writer must not call it silent: the incident that opens would then refuse the switch.
+        // so the serving writer must not call it silent.
         applyTransition(serving, reduce(serving.state, input, root(serving.config).settings, nodeSettings(serving.config), now),
           AGENT_RESERVE.outbox, history);
       }
@@ -448,8 +516,10 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       if (web) {
         // A minute newer than the settling margin may still be loading; it is never judged or recorded.
         if (batch.recent.length > 5 || batch.baseline.length > 5 || batch.recent.some((e) => e.at > settledEnd(at))) return false;
-        // Only minutes that began after activation or restore belong to this generation.
-        const recent = batch.recent.filter((e) => e.payload.minute >= a.activatedAt);
+        // Only minutes that began after activation or restore belong to this generation. With an incident that moved here,
+        // so do the settled ones its last writer hadn't judged yet: they may hold its recovery.
+        const since = a.carried ? a.state.edge.lastAt ?? a.activatedAt : a.activatedAt;
+        const recent = batch.recent.filter((e) => e.payload.minute >= Math.min(since, a.activatedAt));
         applyTransition(a, reduceEdgeBatch(a.state, { recent, baseline: batch.baseline }, root(a.config).settings, nodeSettings(a.config)),
           EDGE_RESERVE.outbox, history);
         if (history) recordQuality(history, a, at, recent);

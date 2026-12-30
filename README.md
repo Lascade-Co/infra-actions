@@ -527,7 +527,7 @@ All problems of one Worker share one incident, so a crash that also shows as a 5
 
 **When changes take effect.**
 
-- While a live Worker has an open incident, a change to its monitoring settings or hostnames doesn't go live: the apply says "not live yet: this service has an open incident". Run apply again once it closes. `mode: shadow`, or removing `monitoring:`, closes the incident first.
+- An open incident moves to the new monitoring settings, with its calls. A change waits only when it stops watching what the incident is about, such as a check that is turned off or, for a site problem, any change to the list of hostnames: the apply says "not live yet: this service has an open incident". Run apply again once it closes. `mode: shadow`, or removing `monitoring:`, closes the incident first.
 - After a settings change, each job continues from its last decided run, at most 30 minutes back, and its count of failures starts again.
 - A hostname that moves to a Worker from another monitored service, as when a Worker with hostnames is renamed, leaves the new owner's monitoring waiting until the next apply at the earliest. See "Retiring a service" in the [rollout runbook](docs/monitoring-rollout.md#retiring-a-service-from-the-worker).
 - A Worker's service deploys only while `MONITORING_AGENTS_ENABLED` is `true`. With it off, the plan has no row for the Worker, only the monitoring preview.

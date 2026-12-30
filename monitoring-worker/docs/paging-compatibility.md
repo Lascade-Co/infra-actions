@@ -155,7 +155,7 @@ Read from OneUptime 18.0.0's source, not live-tested. No capability depends on i
 - **Any other failure.** Only an effect's first claim names owners. After a timeout or a 5xx the usual lookup runs, and the next create goes out without them.
 - **People who left or have not accepted** are skipped by OneUptime. If nobody is left, it tells the project owners, as for a record with no owners.
 - **Who is told what.** A person's own notification settings decide the channel (email unless they changed it). "Created" is left out for an owner whom a page of the same record already reached: the incident's own policy for Minor, the alert's for the rest. So for Major and Critical an owner gets the page and a "New Incident" notice. State changes are told to every owner, for the incident and for each alert.
-- **An open incident** keeps the owners it was created with, and its service keeps its deployed configuration until it closes. The next Worker pass after that publishes the owners.
+- **An open incident** keeps the owners it was created with. New settings take the incident over: what it creates from then on, such as the alert of a worse problem, gets the new owners and on-call policy, while a call already running keeps the old ones.
 - **Going back.** An older validator refuses a configuration with `owners`, so do not revert the contract while a slot has them. Stop publishing them (`worker-config.ts`) and deploy that first.
 
 ## Links to a Worker's logs

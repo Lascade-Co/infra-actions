@@ -200,7 +200,7 @@ export function runsSignals(s: Sources & { siteRecoveredAt?: number }, input: Ru
   return [...jobs.signals, ...crashes];
 }
 
-function edgeCheck(key: string): Symptom["check"] {
+export function edgeCheck(key: string): Symptom["check"] {
   if (key.startsWith("brand_unreachable:")) return "brand_unreachable";
   if (key === "http_5xx" || key === "http_unavailable" || key === "http_4xx_spike") return key;
   throw new Error("unknown edge check");

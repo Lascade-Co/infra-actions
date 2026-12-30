@@ -52,6 +52,8 @@ export interface Active extends Prepared {
   resolvedThrough: number;
   shadow: Record<Effect["kind"], number>;
   outboundPages: number;
+  /** An open incident moved here from another live writer, so evidence from before this activation still counts. */
+  carried?: true;
   /** A switch to shadow (candidate `generation`) or a reviewed retirement (`retiring`, tombstone `generation`),
    * requested at `since`, is closing out this live writer's incident. Effects up to incident generation
    * `incident` drain; later ones are held, never sent, unless the switch or retirement is withdrawn (a restore
@@ -85,7 +87,7 @@ export interface ServiceStatus {
   heartbeats: Beats;
   candidate: { generation: number; hash: string; preparedAt: number; heartbeats: Beats } | null;
   incidentGeneration: number;
-  /** A live writer with an open incident or work still to send. It keeps its settings until that is over. */
+  /** A live writer with an open incident or work still to send. New settings take it over, or wait when they can't. */
   openIncident: boolean;
   activeSeverity: Severity | null;
   pendingSeverity: Severity | null;

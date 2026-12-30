@@ -53,7 +53,7 @@ it.each([false, true])("retains new shared failures, recovery clocks and the lat
   });
 });
 
-it("holds a shared rollback with unresolved live work instead of suspending or duplicating its incident", async () => {
+it("moves unresolved live work back on a shared rollback instead of suspending or duplicating its incident", async () => {
   await runtime({ bindings: sharedPair("live") }, async ({ activate, command, event, control, status, calls }) => {
     await activate();
     expect((await command("prepare", 2)).status).toBe(200);
@@ -61,8 +61,8 @@ it("holds a shared rollback with unresolved live work instead of suspending or d
     expect((await event(heartbeat(root, 1, start + min))).status).toBe(200);
     expect((await command("activate", 2)).status).toBe(200);
     expect((await event(host(start + min))).status).toBe(200);
-    expect((await command("restore", 2)).status).toBe(409);
-    expect(await status()).toMatchObject({ generation: 2, activeSeverity: "major", suspended: false });
+    expect((await command("restore", 2)).status).toBe(200);
+    expect(await status()).toMatchObject({ generation: 1, activeSeverity: "major", suspended: false, queued: 2 });
     await control("alarm", start + min); await control("alarm", start + min);
     expect(calls.map((c) => c.kind)).toEqual(["open", "page"]);
   });
@@ -1033,15 +1033,15 @@ describe("switching away from a live writer with unresolved work", () => {
     });
   });
 
-  it("still refuses a live-to-live switch over an open incident without closing it", async () => {
+  it("moves an open incident with a live-to-live switch without closing it (more in carry.test.ts)", async () => {
     await runtime({ bindings: fixture([target("live"), target("live", 2)]) }, async (c) => {
       const { activate, event, control, calls, status } = c;
       await activate(); await event(host()); await control("alarm"); await control("alarm");
       await prepared(c, start + min);
-      expect(await switchTo(c, start + min)).toEqual({ status: 409, body: { ok: false } });
+      expect(await switchTo(c, start + min)).toEqual({ status: 200, body: { ok: true } });
       for (let i = 0; i < 2; i++) await control("alarm", start + min);
       expect(calls.map((e) => e.kind)).toEqual(["open", "page"]);
-      expect(await status()).toMatchObject({ generation: 1, activeSeverity: "major", pendingSeverity: "major", queued: 0 });
+      expect(await status()).toMatchObject({ generation: 2, activeSeverity: "major", pendingSeverity: "major", queued: 0 });
     });
   });
 
