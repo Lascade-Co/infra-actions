@@ -307,6 +307,15 @@ describe("who names what", () => {
     expect([...wantedKeys(desired)]).toEqual([["b-staging", [API, "x.example.net"]], [STAGING, [API, "c.example.net", "x.example.net"]]]);
   });
 
+  it.each(["check", "apply", "drift"] as const)("%s: without such an entry, a refused list of tokens changes nothing and isn't mentioned", async (mode) => {
+    await settle([siteFile, api(["staff"])]);
+    const before = await run([siteFile, api(["staff"])], { mode });
+    f.failWhen((c) => (c.path.endsWith("/service_tokens") ? { status: 403 } : undefined));
+    const r = await run([siteFile, api(["staff"])], { mode });
+    expect(r.plan).toEqual(before.plan);
+    expect(r.codes.filter((c) => c.startsWith("worker-key"))).toEqual([]);
+  });
+
   it("without any staging and without such an entry, no key is looked for; other tokens are never touched", async () => {
     f.serviceTokens.push({ id: "svc-hand", name: "infra-sync: something else", client_id: "x", secret: "y", expires_at: "2026-12-01T00:00:00Z" });
     await run([api(["staff"])]);
