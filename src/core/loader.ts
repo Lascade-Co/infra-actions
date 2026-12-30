@@ -521,6 +521,7 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
       ...cf,
       zones: [...cf.zones].sort(),
       ...(cf.warp_zones ? { warp_zones: [...cf.warp_zones] } : {}),
+      ...(cf.login_zones ? { login_zones: [...cf.login_zones] } : {}),
       guards: {
         max_deletes: cf.guards?.max_deletes ?? 20,
         max_delete_fraction: cf.guards?.max_delete_fraction ?? 0.3,
@@ -569,6 +570,7 @@ interface RawDroplet {
     origin?: string;
     hostnames?: string[];
     access: Record<string, string[]>;
+    login?: boolean;
   };
   monitoring?: MonitoringInput;
   allow?: {
@@ -634,6 +636,7 @@ function toWeb(raw: NonNullable<RawDroplet["web"]>, name: string, ctx: FileCtx):
     ...(raw.origin !== undefined ? { origin: raw.origin } : {}),
     hostnames: [...hostnames],
     access,
+    ...(raw.login ? { login: true as const } : {}),
   };
 }
 

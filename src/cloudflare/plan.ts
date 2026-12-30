@@ -76,7 +76,7 @@ import {
   withPolicyIds,
 } from "./bodies.js";
 import { servesHost } from "../workers/hosts.js";
-import { loginForm } from "./login-form.js";
+import { type LoginForm, loginForm, losesPage, PAGE_GONE } from "./login-form.js";
 import { findDependents, type SiteHosts } from "./dependents.js";
 import { hostnamesIn, type IngressTarget, NOT_FOUND_SERVICE } from "./ingress.js";
 import { foreignAppsByHost, isToolApp, type TakenHostname, takenHostnames } from "./taken.js";
@@ -113,6 +113,8 @@ export interface Cfg {
   tunnelsByRegion: Record<string, string>;
   /** account.yaml groups and email_domain (who-lists). */
   account: AccountConfig;
+  /** The posture check for logins without a page (login-form.ts staffDevices). Unset: none can be built now. */
+  staffDevices?: string;
   /**
    * Monitoring rollout approval for newly derived installer grants: exactly MONITORING_AGENTS_ENABLED === "true",
    * read once per run by the production provider. Never set from account.yaml (cfgFrom leaves it unset).
@@ -1480,6 +1482,14 @@ export function planWeb(
       pathApps.push({ kind: a.needsLogin ? "admin" : "exception", rule: a, dest: h + a.norm, gating });
     }
 
+    // A login without a page needs the posture check. Without it nothing changes here, and nothing opens.
+    const formOf = (rule: DesiredAccess): LoginForm => ({ ...loginForm(cfg.account, zone, site, rule), ...(cfg.staffDevices ? { posture: cfg.staffDevices } : {}) });
+    if (!cfg.staffDevices && [...(rootRule ? [rootRule] : []), ...pathApps.map((x) => x.rule)].some((rule) => formOf(rule).page === false)) {
+      out.diag("warning", "web-login-held", `site ${h} is left as it is: its login should go without a page, and that isn't possible now`, c.name);
+      blockedHosts.add(h);
+      continue;
+    }
+
     // Fail closed: a gating Access app the tool does not own => nothing for this hostname. A site
     // open to everyone with nothing that needs a login has no gating app: it gets its route and
     // CNAME like any other site (decision 37: the route needs no app to prove it is the tool's).
@@ -1549,6 +1559,7 @@ export function planWeb(
       // Inline policies keep their app-scoped ids (matched by name); reusable ones are never carried over.
       const inlineExisting = (existing.policies ?? []).filter((p) => !p.reusable);
       const policies = body.policies.map((p) => (isLink(p) ? p : withPolicyIds([p], inlineExisting)[0]!));
+      if (losesPage(existing, body)) out.diag("warning", "web-login-page-gone", `${destination} ${PAGE_GONE}`, c.name);
       return apps.push({ ...base, op: "update", existingId: existing.id, ...ek, existing, body: { ...body, policies } });
     };
     // Paths open without a login first, then the gating apps. On a host that is already proxied the
@@ -1566,7 +1577,7 @@ export function planWeb(
         out.warn(`${h}${x.rule.path}: ${who}; its Access app is not built`, c.name);
         continue;
       }
-      addApp(x.kind, x.dest, webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId, loginForm(cfg.account, zone, site.access, x.rule)), false);
+      addApp(x.kind, x.dest, webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId, formOf(x.rule)), false);
     }
     // A gating app that can't be resolved blocks the hostname's new route (fail closed): the apps
     // already there stay as they are, and the route only goes up with every gating app in place.
@@ -1578,7 +1589,7 @@ export function planWeb(
         unresolved = `${h}${x.rule.path === "/" ? "" : x.rule.path}: ${who}`;
         break;
       }
-      gatingApps.push({ kind: x.kind, dest: x.dest, body: webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId, loginForm(cfg.account, zone, site.access, x.rule)) });
+      gatingApps.push({ kind: x.kind, dest: x.dest, body: webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId, formOf(x.rule)) });
     }
     if (unresolved) {
       out.warn(`${unresolved}; nothing created for ${h}`, c.name);

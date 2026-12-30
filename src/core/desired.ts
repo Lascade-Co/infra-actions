@@ -49,6 +49,8 @@ export interface DesiredWeb {
   rootOpen: boolean;
   /** web.access opens /healthcheck/ to everyone: the public healthcheck app on the droplet's own name. */
   publicHealthcheck: boolean;
+  /** web.login: the login page stays on every zone. */
+  login?: true;
 }
 
 export interface DesiredDroplet {
@@ -162,6 +164,7 @@ export function desiredWeb(spec: DropletFile): DesiredWeb | undefined {
     access,
     rootOpen: !!root?.everyone,
     publicHealthcheck,
+    ...(w.login ? { login: true as const } : {}),
   };
 }
 

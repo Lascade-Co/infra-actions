@@ -23,7 +23,7 @@ import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off", "worker-second-name-lost"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>

@@ -152,6 +152,7 @@ export class FakeCloudflare {
   gateway: GatewayRule[] = [];
   /** The WARP include list, with entries made by hand. */
   include: any[] = [{ address: "10.0.0.0/8", description: "private" }, { host: "*.example.org" }];
+  /** Device posture checks: "gateway" is the one that says a device is on our WARP. */
   posture: any[] = [{ id: "00000000-0000-4000-8000-0000000000aa", type: "gateway" }, { id: "os", type: "os_version" }];
   calls: Call[] = [];
   failers: Failer[] = [];

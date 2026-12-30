@@ -93,6 +93,8 @@ Op keys and kinds: see `ResourceKind` in `src/core/plan.ts`. Always set `droplet
 
 ## Web access rules (decision 19)
 
+**How a login behaves on a zone** is decided in `login-form.ts`, for `planWeb` and the `workers` module alike, from `cloudflare.warp_zones` and `cloudflare.login_zones`. With neither key, no body carries `options_preflight_bypass` or `service_auth_401_redirect`, so no app is compared on them. With either, both are written on every site app, `false` included, so that leaving a list takes them back. `login-warp.ts` plans the WARP include entries (kind `warp-include`): created before the site apps, deleted after them, one read and one write each. An app that loses its page depends on its address's entry. When a login can't go without its page (`staffDevices`), its hostname is blocked like one with a conflict: it keeps what it has, and a new one isn't built.
+
 `planWeb` builds each hostname's apps from `web.access` (`bodies.ts` `webAccessAppBody`, `accessPolicies`):
 
 | Who-list (one path, one hostname) | Access app |

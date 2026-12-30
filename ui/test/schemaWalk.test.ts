@@ -168,7 +168,7 @@ describe("optionalKeys", () => {
     expect(fieldAt("droplet", ["firewall"])).toMatchObject({ kind: "enum", required: false, schema: { enum: ["enforce"] } });
     expect(fieldAt("droplet", ["firewall", "droplet_id"])).toBeUndefined();
     expect(keys.find((k) => k.key === "env")?.description).toMatch(/^Environment/);
-    expect(optionalKeys("droplet", ["web"], ["access"]).map((k) => k.key)).toEqual(["origin", "hostnames"]);
+    expect(optionalKeys("droplet", ["web"], ["access"]).map((k) => k.key)).toEqual(["origin", "hostnames", "login"]);
   });
 
   it("offers one hostname and a list of proxies for a Worker, not the old hostnames and previews", () => {

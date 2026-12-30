@@ -115,6 +115,9 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-sibling-elsewhere` | info, `drift` only | no |
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
+| `web-login-enrolment` | error | yes |
+| `web-login-held` | warning | yes |
+| `web-login-page-gone` | warning | no |
 | `removed-worker-exists` | error; warning when the base file is frozen | yes |
 | `worker-change-held` | error | it is held already |
 | `worker-login-kept`, `worker-leftover-logins` | warning | no |

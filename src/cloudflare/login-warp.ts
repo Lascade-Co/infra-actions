@@ -31,22 +31,23 @@ export function planLoginWarp(desired: DesiredState, observed: CloudflareObserve
   const kept = new Set<string>();
   const webOf = new Map(desired.droplets.map((d) => [d.name, d.web]));
   for (const s of sites) {
-    const access = webOf.get(s.name)?.access ?? [];
-    if (!warpAddress(account, s.zone, access)) continue;
+    const web = webOf.get(s.name);
+    // On an extra hostname of an open site a path's login is a 404, so only the apps say whether there is one.
+    if (!web || !warpAddress(account, s.zone, web) || (s.rootOpen && !s.apps.some((a) => a.body.service_auth_401_redirect))) continue;
     if (s.pending) kept.add(s.hostname);
     else wanted.set(s.hostname, { droplet: s.name });
   }
   for (const d of desired.droplets) {
     for (const h of d.web?.hostnames ?? []) {
       const zone = zoneOf(h, account.cloudflare.zones);
-      if (zone && warpAddress(account, zone, d.web!.access)) kept.add(lc(h));
+      if (zone && warpAddress(account, zone, d.web!) && (!d.web!.rootOpen || h === d.name)) kept.add(lc(h));
     }
   }
   // A name a file only implies counts once the Worker has it.
   const workerRecords = new Set(Object.values(observed.dns).flatMap((r) => ("error" in r ? [] : r.filter((x) => x.meta?.origin_worker_id).map((x) => lc(x.name)))));
   for (const w of desired.workers) {
     for (const h of w.hosts) {
-      if (!warpAddress(account, h.zone, h.access)) continue;
+      if (!warpAddress(account, h.zone, h)) continue;
       if (h.implied && !workerRecords.has(lc(h.hostname))) kept.add(lc(h.hostname));
       else wanted.set(lc(h.hostname), { worker: w.name });
     }

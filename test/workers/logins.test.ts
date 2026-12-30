@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { AccessApp } from "../../src/cloudflare/types.js";
+import type { AccessApp, AccessPolicy } from "../../src/cloudflare/types.js";
 import { KNOWN_AFTER_CREATE } from "../../src/core/constants.js";
 import type { DesiredState } from "../../src/core/desired.js";
 import type { AccountConfig, WorkerFile } from "../../src/core/model.js";
@@ -9,7 +9,7 @@ import { type LoginInput, type LoginPlan, planLogins } from "../../src/workers/l
 import { observeWorkers } from "../../src/workers/observe.js";
 import { PHASE } from "../../src/workers/phase.js";
 import { desiredFor, FakeCloudflare, STAFF_POLICY, testAccount } from "../cloudflare/fake.js";
-import { ctxFor, desiredWith, FakeWorkers, site, worker } from "./fake.js";
+import { ctxFor, desiredWith, FakeWorkers, POSTURE, site, worker } from "./fake.js";
 
 const WWW = "www.example.com";
 const DEV = "site-web.team.workers.dev";
@@ -60,6 +60,43 @@ describe("logins of a Worker's hostnames", () => {
     const flag = (key: string) => (op(p, "create", key).after as { options_preflight_bypass?: boolean }).options_preflight_bypass;
     expect([WWW, `${WWW}/hooks`, DEV].map(flag)).toEqual([true, false, undefined]);
     expect(JSON.stringify((await plan(f, { head, base: [] })).ops)).not.toContain("preflight");
+  });
+
+  describe("outside cloudflare.login_zones", () => {
+    const account = testAccount({ login_zones: ["example.net"] });
+    const head = [site({ "/": ["everyone"], "/ops": ["staff"], "/team": ["admins"] })];
+    const enrol = (include: AccessPolicy["include"] = [{ email_domain: { domain: "example.com" } }]) => f.apps.push({ id: "enrol", type: "warp", policies: [{ name: "who may enrol", decision: "allow", include }] });
+
+    it("staff get in by their device, without a page; a group keeps it, and so does the workers.dev name", async () => {
+      enrol();
+      const p = await plan(f, { head, base: [], account });
+      expect(op(p, "create", `${WWW}/ops`).after).toMatchObject({ service_auth_401_redirect: true, options_preflight_bypass: true, policies: [{ decision: "non_identity", include: [{ device_posture: { integration_uid: POSTURE } }], precedence: 1 }] });
+      expect(op(p, "create", `${WWW}/ops`).after).not.toHaveProperty("allow_authenticate_via_warp");
+      expect(op(p, "create", `${WWW}/team`).after).toMatchObject({ service_auth_401_redirect: false, allow_authenticate_via_warp: true });
+      expect(op(p, "create", DEV).after).toMatchObject({ policies: [{ id: STAFF_POLICY }] });
+      await perform(f, p);
+      expect((await plan(f, { head, base: head, account })).ops).toEqual([]);
+    });
+
+    it("names the address that loses its page", async () => {
+      enrol();
+      await perform(f, await plan(f, { head, base: [] }));
+      const p = await plan(f, { head, base: head, account });
+      expect(p.diagnostics).toMatchObject([{ level: "warning", code: "web-login-page-gone", message: expect.stringContaining(`${WWW}/ops`) }]);
+      expect(p.held.size).toBe(0);
+    });
+
+    it("holds the Worker when a device on WARP can't stand for staff", async () => {
+      enrol([{ everyone: {} }]);
+      const wide = await plan(f, { head, base: [], account });
+      expect([diag(wide), wide.ops, [...wide.held]]).toEqual([["error web-login-enrolment"], [], ["site-web"]]);
+      f.apps = [];
+      enrol();
+      f.posture = [];
+      expect(diag(await plan(f, { head, base: [], account }))).toEqual(["warning web-login-held"]);
+      // Nobody looks for a Worker without such a login.
+      expect(diag(await plan(f, { head: [site({ "/": ["admins"] })], base: [], account }))).toEqual([]);
+    });
   });
 
   it("a public site with a login path", async () => {

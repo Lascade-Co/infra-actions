@@ -10,7 +10,7 @@ import { StateBranchError, type StateBranch } from "../monitoring/state-branch.j
 import { applyOps } from "./apply.js";
 import { CfClient } from "./client.js";
 import { DevicesClient } from "./devices.js";
-import { hasLoginZones } from "./login-form.js";
+import { dropletSites, hasLoginZones, keepsLoginPage, needsPosture, staffDevices } from "./login-form.js";
 import { planLoginWarp } from "./login-warp.js";
 import { unrecordedKeep, type ReadInstaller } from "./installer-access.js";
 import { attachmentGone, installerView, RECORD_HOLDS, type InstallerReadShare } from "./installer-inventory.js";
@@ -83,7 +83,11 @@ export async function observeCloudflare(ctx: RunContext, opts: { desired?: Desir
     gateway = kept(e);
   }
   let devices: CloudflareObserved["devices"];
-  if (hasLoginZones(ctx.account)) devices = { include: await new DevicesClient(cf, ctx.account.cloudflare.account_id).listInclude().catch(kept) };
+  if (hasLoginZones(ctx.account)) {
+    const api = new DevicesClient(cf, ctx.account.cloudflare.account_id);
+    devices = { include: await api.listInclude().catch(kept) };
+    if (ctx.account.cloudflare.zones.some((z) => !keepsLoginPage(ctx.account, z))) devices.posture = await api.listPostureChecks().catch(kept);
+  }
   return { zones, targets, apps, tunnels, dns, waf, gateway, ...(devices ? { devices } : {}), ...(installer ? { installer } : {}) };
 }
 
@@ -260,7 +264,9 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     };
   }
   const snap = snapshotFrom(observed);
-  const plan = buildPlan(snap, { ...cfgFrom(desired.account), ...installerCfg(observed.installer) }, adaptDroplets(desired));
+  const staff = needsPosture(desired.account, dropletSites(desired)) ? staffDevices(desired.account, observed.apps, observed.devices) : undefined;
+  const cfg = { ...cfgFrom(desired.account), ...(staff && "posture" in staff ? { staffDevices: staff.posture } : {}), ...installerCfg(observed.installer) };
+  const plan = buildPlan(snap, cfg, adaptDroplets(desired));
   const built = toOps(plan, snap, desired);
   // Decision 21: one WAF custom rule per zone, after every other step. A failed WAF read is its own
   // error; it does not count as a read failure of the rest (which would hold every delete back).
@@ -277,6 +283,13 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   });
   // The addresses people reach over WARP, before the logins on them change.
   const login = planLoginWarp(desired, observed, plan.web, { add: PHASE.loginWarp, remove: PHASE.loginWarpDelete });
+  // A login that loses its page waits for its address to be on WARP, or it would refuse our own devices.
+  const added = new Set(login.ops.filter((op) => op.action === "create").map((op) => op.key));
+  for (const op of built.ops) {
+    const host = op.key.split("/")[0]!;
+    if (op.kind !== "access-app" || op.action !== "update" || !added.has(host) || !(op.after as { service_auth_401_redirect?: boolean }).service_auth_401_redirect) continue;
+    op.ids = { ...op.ids, deps: JSON.stringify([...(op.ids?.deps ? (JSON.parse(op.ids.deps) as string[]) : []), `warp-include ${host}`]) };
+  }
   const ops = [...built.ops, ...login.ops, ...waf.ops, ...warp.ops];
   const unchanged = built.unchanged + login.unchanged + waf.unchanged + warp.unchanged;
   const sourceOf = new Map(desired.droplets.map((d) => [d.name, d.source]));
@@ -291,6 +304,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   diagnostics.push(...waf.diagnostics);
   diagnostics.push(...warp.diagnostics);
   diagnostics.push(...login.diagnostics);
+  if (staff && "problem" in staff) diagnostics.push({ ...staff.problem, file: "account.yaml", path: "cloudflare.login_zones" });
   diagnostics.push(...warpSessionReport(observed.apps));
   diagnostics.push(...hostnameTaken(desired, plan.taken));
   diagnostics.push(...installerDiagnostics(observed.installer, sourceOf));

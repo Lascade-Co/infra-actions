@@ -3,30 +3,105 @@
 //
 //   cloudflare.warp_zones   people reach the logins of these zones over WARP: the address goes on the WARP
 //                           include list (login-warp.ts), and a browser's CORS preflight gets past the login
+//   cloudflare.login_zones  zones that keep the login page. On any other, a list whose only people are staff
+//                           lets in a device on our WARP instead, and answers anyone else 401. Those zones
+//                           are over WARP too: without that, our own devices would be refused.
 //
-// Without the key nothing changes: no address is added and no setting of an app is compared.
+// Without these keys nothing changes: no address is added and no setting of an app is compared.
 
-import type { DesiredAccess } from "../core/desired.js";
+import type { DesiredAccess, DesiredState } from "../core/desired.js";
+import type { Diagnostic } from "../core/diagnostics.js";
 import type { AccountConfig } from "../core/model.js";
+import { zoneOf } from "../core/naming.js";
+import type { AccessApp, AccessPolicy, DeviceSettings } from "./types.js";
 
-/** What webAccessAppBody needs to know beyond the who-list. */
+/** What webAccessAppBody needs to know beyond the who-list. Undefined: not the tool's to say, so an app keeps what it has. */
 export interface LoginForm {
-  /** options_preflight_bypass. Undefined: not the tool's to say, so an app keeps what it has. */
+  /** options_preflight_bypass. */
   preflight?: boolean;
+  /** false: staff get in by their device, without a login page. Needs `posture`. */
+  page?: boolean;
+  /** The id of the posture check that says a device is on our WARP. */
+  posture?: string;
 }
 
-/** account.yaml says how logins behave per zone. Emptying a list takes its settings back; removing the key only stops looking. */
-export const hasLoginZones = (account: AccountConfig): boolean => account.cloudflare.warp_zones !== undefined;
-
-const overWarp = (account: AccountConfig, zone: string): boolean => !!account.cloudflare.warp_zones?.includes(zone);
-
-/** People reach this address over WARP: its zone says so, and a login is on the whole of it. */
-export function warpAddress(account: AccountConfig, zone: string, access: readonly DesiredAccess[]): boolean {
-  return overWarp(account, zone) && access.some((a) => a.norm === "" && !a.everyone);
+/** The rules of an address, and whether its file insists on the login page (web.login). */
+export interface LoginSite {
+  access: readonly DesiredAccess[];
+  login?: boolean;
 }
 
-/** The form of one rule's app on an address with these rules. */
-export function loginForm(account: AccountConfig, zone: string, access: readonly DesiredAccess[], rule: DesiredAccess): LoginForm {
+/** account.yaml says how logins behave per zone. Emptying warp_zones takes its settings back; removing the key only stops looking. */
+export const hasLoginZones = (account: AccountConfig): boolean => account.cloudflare.warp_zones !== undefined || account.cloudflare.login_zones !== undefined;
+
+export const keepsLoginPage = (account: AccountConfig, zone: string): boolean => account.cloudflare.login_zones?.includes(zone) ?? true;
+
+const overWarp = (account: AccountConfig, zone: string): boolean => !!account.cloudflare.warp_zones?.includes(zone) || !keepsLoginPage(account, zone);
+
+/** A person named one by one, or by a group: their login needs to know who they are. */
+export const namesPeople = (rule: DesiredAccess): boolean => rule.who.some((w) => w.kind === "group" || w.kind === "email");
+
+/** Staff get in by their device on this rule, with no login page. */
+export const withoutPage = (account: AccountConfig, zone: string, site: LoginSite, rule: DesiredAccess): boolean =>
+  rule.needsLogin && !namesPeople(rule) && !site.login && !keepsLoginPage(account, zone);
+
+/** People reach this address over WARP: its zone says so, and there is a login on the whole of it, or one without a page. */
+export function warpAddress(account: AccountConfig, zone: string, site: LoginSite): boolean {
+  return overWarp(account, zone) && site.access.some((a) => (a.norm === "" && !a.everyone) || withoutPage(account, zone, site, a));
+}
+
+/** The form of one rule's app. */
+export function loginForm(account: AccountConfig, zone: string, site: LoginSite, rule: DesiredAccess): LoginForm {
   if (!hasLoginZones(account)) return {};
-  return { preflight: rule.needsLogin && warpAddress(account, zone, access) };
+  const page = !withoutPage(account, zone, site, rule);
+  const root = site.access.some((a) => a.norm === "" && !a.everyone);
+  return { preflight: rule.needsLogin && overWarp(account, zone) && (root || !page), page };
 }
+
+/** Some address of these has a login without a page, so the posture check is needed. */
+export const needsPosture = (account: AccountConfig, sites: Iterable<{ hostname: string } & LoginSite>): boolean =>
+  [...sites].some((s) => {
+    const zone = zoneOf(s.hostname.toLowerCase(), account.cloudflare.zones);
+    return !!zone && s.access.some((a) => withoutPage(account, zone, s, a));
+  });
+
+export const dropletSites = (desired: Pick<DesiredState, "droplets">) => desired.droplets.flatMap((d) => (d.web ? d.web.hostnames.map((hostname) => ({ hostname, access: d.web!.access, login: !!d.web!.login })) : []));
+export const workerSites = (desired: Pick<DesiredState, "workers">) => desired.workers.flatMap((w) => w.hosts);
+
+/**
+ * Why "a device on our WARP" can't stand for staff: who may enrol a device is a policy of its own (the Access app of type
+ * "warp"), and everyone it lets in would count.
+ */
+export function enrolmentProblem(account: AccountConfig, apps: readonly AccessApp[]): string | undefined {
+  const enrolment = apps.filter((a) => a.type === "warp");
+  const policies = enrolment.length === 1 ? (enrolment[0]!.policies ?? []) : [];
+  if (!policies.length) return "who may enrol a device in WARP can't be read";
+  const domain = account.email_domain.toLowerCase();
+  const staffRule = (r: object): boolean => {
+    const { email_domain, email } = r as { email_domain?: { domain?: string }; email?: { email?: string } };
+    return Object.keys(r).length === 1 && (email_domain?.domain?.toLowerCase() === domain || !!email?.email?.toLowerCase().endsWith(`@${domain}`));
+  };
+  const onlyStaff = (p: AccessPolicy): boolean =>
+    p.id?.toLowerCase() === account.cloudflare.staff_policy_id.toLowerCase() || (p.decision === "allow" && !!p.include?.length && p.include.every(staffRule));
+  const wide = policies.filter((p) => p.decision !== "deny" && !onlyStaff(p));
+  return wide.length ? `the WARP enrolment lets in more than staff (policy ${wide.map((p) => `"${p.name ?? p.id}"`).join(", ")})` : undefined;
+}
+
+/** The posture check to use for a login without a page, or why there can be none now. */
+export function staffDevices(account: AccountConfig, apps: readonly AccessApp[], devices: DeviceSettings | undefined): { posture: string } | { problem: Pick<Diagnostic, "level" | "code" | "message"> } {
+  const wide = enrolmentProblem(account, apps);
+  if (wide) {
+    return { problem: { level: "error", code: "web-login-enrolment", message: `${wide}, so a device on WARP can't stand for staff: no login may go without its page. Correct the enrolment policy, or list every zone in cloudflare.login_zones` } };
+  }
+  const unread = [devices?.posture ?? { error: "the posture checks were not read" }, devices?.include ?? { error: "the WARP include list was not read" }].flatMap((x) => ("error" in x ? [x.error] : []));
+  if (unread.length) return { problem: { level: "warning", code: "web-login-held", message: `the device settings can't be read (${unread.join("; ")})` } };
+  const checks = (devices!.posture as Array<{ id: string; type: string }>).filter((p) => p.type === "gateway");
+  if (checks.length !== 1) return { problem: { level: "warning", code: "web-login-held", message: `a login without a page needs exactly one device posture check of type gateway, and Cloudflare has ${checks.length}` } };
+  return { posture: checks[0]!.id };
+}
+
+/** People signed in on this app until now, and won't any more. */
+export const losesPage = (existing: AccessApp | undefined, body: { service_auth_401_redirect?: boolean }): boolean =>
+  !!body.service_auth_401_redirect && !!existing?.policies?.some((p) => p.decision === "allow");
+
+export const PAGE_GONE = "has no login page any more: staff get in with a device on our WARP, everyone else the list doesn't name gets a 401, and the site is no longer told who the person is";

@@ -26,7 +26,7 @@ describe("schemas", () => {
     expect(s.definitions.firewall).toMatchObject({ enum: ["enforce"] });
     expect(s.definitions.firewall!.properties).toBeUndefined();
     // health_path and health_accept_app_404 are deprecated: in the schema only (test/core/deprecated-health.test.ts).
-    expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "origin"].sort());
+    expect(Object.keys(s.definitions.web!.properties!).sort()).toEqual(["access", "health_accept_app_404", "health_path", "hostnames", "login", "origin"].sort());
     expect(Object.keys(s.definitions.allow!.properties!).sort()).toEqual(["droplet", "ip", "tunnel"]);
     expect(Object.keys(s.definitions.swarm!.properties!).sort()).toEqual(["cluster", "encrypted_overlay", "role"]);
   });
@@ -52,7 +52,7 @@ describe("schemas", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "ip_groups", "monitoring", "oneuptime", "ssh_config", "telegram"]);
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
-      ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "warp_zones", "zones"].sort(),
+      ["account_id", "guards", "login_zones", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "warp_zones", "zones"].sort(),
     );
     expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "project_id", "team_id", "url"]);
   });

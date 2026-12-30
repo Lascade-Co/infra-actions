@@ -1,9 +1,10 @@
 // Reads the Workers side of the account. Read-only, with CF_API_TOKEN.
 
 import { appDomains, isOwnedStagingApp, isOwnedWorkerApp, lc, stagingPlaceOf } from "../cloudflare/bodies.js";
-import { DevicesClient, type IncludeEntry, type PostureCheck } from "../cloudflare/devices.js";
+import { DevicesClient } from "../cloudflare/devices.js";
+import { needsPosture, workerSites } from "../cloudflare/login-form.js";
 import { cloudflareClient } from "../cloudflare/index.js";
-import type { AccessApp, DnsRecord, ReadError, Zone } from "../cloudflare/types.js";
+import type { AccessApp, DeviceSettings, DnsRecord, ReadError, Zone } from "../cloudflare/types.js";
 import type { DesiredState } from "../core/desired.js";
 import { zoneOf } from "../core/naming.js";
 import type { RunContext } from "../core/plan.js";
@@ -52,10 +53,10 @@ export interface WorkersObserved {
   under?: Record<string, DnsRecord[]>;
   /**
    * What staging addresses need, each kept as { error } when it can't be read: staging never gets in the way of the
-   * rest. The posture checks are read only for a file that has staging or had it; the WARP list always, since entries of
+   * rest. The posture checks are read only for a file that has staging or had it, and for a login without a page; the WARP list always, since entries of
    * the tool's may be left in it.
    */
-  devices?: { posture?: PostureCheck[] | ReadError; include: IncludeEntry[] | ReadError };
+  devices?: DeviceSettings;
   /** Pages project names; drift only. */
   pages?: string[] | ReadError;
 }
@@ -147,7 +148,7 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
   const devicesApi = new DevicesClient(cf, ctx.account.cloudflare.account_id);
   const readDevices = async () => {
     const [posture, include] = await Promise.all([
-      staging.length || stagingBefore.length ? orError(() => devicesApi.listPostureChecks()) : undefined,
+      staging.length || stagingBefore.length || needsPosture(desired.account, workerSites(desired)) ? orError(() => devicesApi.listPostureChecks()) : undefined,
       orError(() => devicesApi.listInclude()),
     ]);
     return { ...(posture ? { posture } : {}), include };
