@@ -16,7 +16,7 @@ import { hostPart, servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
 import { fileHosts, stagingHostOf } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
-import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
+import { answersElsewhere, onlyPlaceholder, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
 import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
@@ -189,7 +189,9 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
         const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
         const records = observed.records[hostname];
         if (!zoneId || !records) throw new Error(`the zone or DNS records of ${h} were not read; refusing to plan`);
-        const taken = records.filter(answersElsewhere);
+        // Only for a name the file doesn't list: the record a redirect rule needs, which the attach replaces.
+        const placeholder = implied && onlyPlaceholder(records);
+        const taken = placeholder ? [] : records.filter(answersElsewhere);
         if (taken.length) {
           problem(
             "hostname-taken",
@@ -197,7 +199,11 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
           );
         }
         // No override_existing_origin: Cloudflare then refuses a name attached after this plan.
-        add({ key: h, action: "create", after: body(zoneId), reason: `attach ${h} to Worker ${w.name}`, worker: w.name }, PHASE.attach);
+        const instead = placeholder
+          ? ` in place of its placeholder record (${placeholder.type} ${h} -> ${placeholder.content}). Make sure the site redirects this name to its main address itself; a redirect rule of the zone is not changed and goes on working`
+          : "";
+        add({ key: h, action: "create", after: body(zoneId), reason: `attach ${h} to Worker ${w.name}${instead}`, worker: w.name }, PHASE.attach);
+        if (placeholder) ops.at(-1)!.ids!.placeholder = placeholder.id;
       } else if (domain.service !== w.name) {
         const from = domain.service;
         if (!givesUp(desired, from, h)) {

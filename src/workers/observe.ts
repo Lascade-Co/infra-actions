@@ -68,6 +68,19 @@ const isNotWorkers = (r: DnsRecord): boolean => !r.meta?.origin_worker_id;
 /** The record sends its name's traffic to something other than a Worker's custom domain. */
 export const answersElsewhere = (r: DnsRecord): boolean => ADDRESS_TYPES.has(r.type.toUpperCase()) && isNotWorkers(r);
 
+/** A proxied record to an address that never answers (192.0.2.0/24 or 100::): it is there for a redirect rule only. */
+export function isPlaceholder(r: DnsRecord): boolean {
+  if (r.proxied !== true || !isNotWorkers(r)) return false;
+  if (r.type === "A") return /^192\.0\.2\.\d{1,3}$/.test(r.content);
+  return r.type === "AAAA" && /^0*100:[0:]*$/.test(r.content);
+}
+
+/** The placeholder, when it is the only record that sends the name's traffic anywhere. */
+export function onlyPlaceholder(records: readonly DnsRecord[]): DnsRecord | undefined {
+  const all = records.filter(answersElsewhere);
+  return all.length === 1 && isPlaceholder(all[0]!) ? all[0] : undefined;
+}
+
 /**
  * The records that decide what answers on a name without a custom domain: its own or, when it has
  * none, the closest wildcard's. undefined: they were not read.

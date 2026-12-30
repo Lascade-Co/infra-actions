@@ -1,6 +1,6 @@
 // Pure: the names a hostname only implies (the other of www and bare). Such a name may have been
-// something else's long before the site moved here: a redirect, another host, a hand-made record. So
-// one that is not free is left out of the plan, as if no file had asked for it. That never holds the
+// something else's long before the site moved here: another host, a hand-made record. So one that is
+// not free (a placeholder record, there only for a redirect rule, doesn't count) is left out of the plan, as if no file had asked for it. That never holds the
 // Worker and never fails a run; drift mentions it.
 
 import { appDestinations, lc } from "../cloudflare/bodies.js";
@@ -9,7 +9,7 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import { servesHost } from "./hosts.js";
 import { isOwnLogin } from "./logins.js";
 import { fileHosts } from "./names.js";
-import { answersElsewhere, recordsBehind, type WorkersObserved } from "./observe.js";
+import { answersElsewhere, onlyPlaceholder, recordsBehind, type WorkersObserved } from "./observe.js";
 
 /** This change takes the hostname from Worker `from`: its base file listed it, its head file (if any) doesn't, and neither is frozen. */
 export function givesUp(desired: DesiredState, from: string, hostname: string): boolean {
@@ -36,6 +36,7 @@ function holder(desired: DesiredState, observed: WorkersObserved, worker: string
   // A wildcard counts as well: attaching the name would take its traffic.
   const behind = recordsBehind(observed.records, host);
   if (!behind) throw new Error(`the DNS records of ${host} were not read; refusing to plan`);
+  if (behind.name === host && onlyPlaceholder(behind.records)) return undefined;
   const record = behind.records.find(answersElsewhere);
   return record && `DNS record ${record.type} ${behind.name} -> ${record.content} answers there`;
 }

@@ -13,6 +13,7 @@ import { STAGING_WARP_DESCRIPTION } from "../core/constants.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
+import { answersElsewhere, onlyPlaceholder } from "./observe.js";
 import { lockProblem, PLACEHOLDER_VERSION, type StagingAppBody } from "./staging.js";
 
 const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
@@ -51,8 +52,37 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     .sort((a, b) => phaseOf(a.op) - phaseOf(b.op));
   // Both tokens are asked for before the first write, so a missing one leaves nothing half done.
   const domains = run.some(({ op }) => WORKER_KINDS.has(op.kind)) ? domainsClient(ctx) : undefined;
-  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind) || op.ids?.lock) ? cloudflareClient(ctx) : undefined;
+  const logins = run.some(({ op }) => !WORKER_KINDS.has(op.kind) || op.ids?.lock || op.ids?.placeholder) ? cloudflareClient(ctx) : undefined;
   const devices = logins && new DevicesClient(logins, ctx.account.cloudflare.account_id);
+
+  /**
+   * Cloudflare's published API has no field that lets the attach replace a DNS record, so the placeholder goes first and
+   * comes back if the attach fails. In between the name has no record for a moment.
+   */
+  const attachOverPlaceholder = async (op: PlanOp): Promise<void> => {
+    const zone = (op.after as { zone_id: string }).zone_id;
+    const reads = new WorkersClient(logins!, ctx.account.cloudflare.account_id);
+    const records = await reads.listRecords(zone, op.key);
+    const record = onlyPlaceholder(records);
+    if (record?.id !== op.ids!.placeholder && records.some(answersElsewhere)) throw new Error(`the DNS record of ${op.key} has changed since the plan; nothing was touched`);
+    if (record) await logins!.deleteDns(zone, record.id);
+    try {
+      await domains!.putDomain(op.after);
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      // An unclear answer: it may be attached after all.
+      const domain = await reads.listDomains().then((all) => all.find((d) => d.hostname.toLowerCase() === op.key), () => undefined);
+      if (domain?.service === op.worker && domain?.enabled) return;
+      if (!record) throw e;
+      const { type, name, content, proxied, ttl, comment, tags, settings } = record;
+      try {
+        await logins!.createDns(zone, { type, name, content, proxied, ttl: ttl ?? 1, ...(comment ? { comment } : {}), ...(tags?.length ? { tags } : {}), ...(settings ? { settings } : {}) });
+      } catch (again) {
+        throw new Error(`${why}; and its placeholder record could not be put back (${again instanceof Error ? again.message : String(again)}): add a proxied ${type} record ${name} -> ${content} by hand now, or the name answers nothing`);
+      }
+      throw new Error(`${why}; its placeholder record was put back`);
+    }
+  };
 
   const perform = async (op: PlanOp): Promise<void> => {
     const id = op.ids?.id ?? "";
@@ -63,7 +93,8 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
         const problem = lockProblem(await logins!.listAccessApps(true), op.key, JSON.parse(op.ids.lock) as StagingAppBody[]);
         if (problem) throw new Error(`not attached: ${problem}`);
       }
-      await domains!.putDomain(op.after);
+      if (op.ids?.placeholder) await attachOverPlaceholder(op);
+      else await domains!.putDomain(op.after);
     } else if (op.kind === "worker") {
       if (op.action !== "create") await domains!.assertNeverDeployed(id);
       await domains!.deployVersion(op.action === "create" ? await domains!.createWorker(op.after as { name: string }) : id, PLACEHOLDER_VERSION);

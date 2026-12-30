@@ -122,6 +122,8 @@ export interface DnsRecord {
   proxied?: boolean;
   comment?: string | null;
   ttl?: number;
+  tags?: string[];
+  settings?: Record<string, unknown>;
   /** origin_worker_id: a Worker custom domain's own record (workers module). */
   meta?: { origin_worker_id?: string };
 }
