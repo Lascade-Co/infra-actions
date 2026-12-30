@@ -34,8 +34,56 @@
         "$ref": "#/definitions/whoEntry"
       }
     },
+    "hostname": {
+      "description": "The site's main address, in one of the account's zones. www.<zone> also gets <zone>, and <zone> also gets www.<zone>, unless something else has that name. Leave out for a Worker with no address. Needs access.",
+      "$ref": "#/definitions/domain"
+    },
+    "proxies": {
+      "description": "Other names this Worker serves directly: no redirect, no www, no staging. Open to everyone only, since a login would name the company there. Needs hostname.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-error": "proxies must list at least one name, each once",
+      "items": {
+        "$ref": "#/definitions/domain"
+      }
+    },
+    "staging": {
+      "description": "Exceptions to who reaches the site's staging addresses (staging.<domain> and the names under it). Without it only devices on our WARP do. Needs hostname.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "x-error": "staging must have tokens or public_paths",
+      "properties": {
+        "tokens": {
+          "description": "Service tokens that get in as well: keys of cloudflare.service_tokens in account.yaml.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "x-error": "staging.tokens must list at least one token, each once",
+          "items": {
+            "description": "A key of cloudflare.service_tokens in account.yaml.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]*$"
+          }
+        },
+        "public_paths": {
+          "description": "Paths open to everyone, on staging.<domain> and on every pull request's address. Only under /.well-known/. A path covers everything under it.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "x-error": "staging.public_paths must list at least one path, each once",
+          "items": {
+            "description": "A lowercase path under /.well-known/, such as /.well-known/oauth-protected-resource (no trailing slash, wildcard or dot segment).",
+            "type": "string",
+            "pattern": "^/\\.well-known(/[a-z0-9_~-][a-z0-9._~-]*)+$"
+          }
+        }
+      }
+    },
     "hostnames": {
-      "description": "Custom domains to attach to this Worker, in the account's zones. Leave out for a Worker with none. Needs access.",
+      "description": "The old form of hostname and proxies: every custom domain to attach to this Worker. Still accepted, never beside hostname, and without a staging address.",
+      "deprecated": true,
       "type": "array",
       "uniqueItems": true,
       "items": {
@@ -43,7 +91,8 @@
       }
     },
     "previews": {
-      "description": "Those of the hostnames whose custom domain may also have previews on: each preview is then at <preview>.<hostname>. The tool accepts the setting but never changes it: someone turns it on in Cloudflare. Needs cloudflare.protect_worker_previews in account.yaml, which puts the staff login on every preview; access doesn't apply to previews.",
+      "deprecated": true,
+      "description": "Only beside the old hostnames. Those of the hostnames whose custom domain may also have previews on: each preview is then at <preview>.<hostname>. The tool accepts the setting but never changes it: someone turns it on in Cloudflare. Needs cloudflare.protect_worker_previews in account.yaml, which puts the staff login on every preview; access doesn't apply to previews.",
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
@@ -94,6 +143,55 @@
           "access"
         ],
         "x-error": "access is required when hostnames are listed: say who may reach them"
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "hostname"
+        ]
+      },
+      "then": {
+        "required": [
+          "access"
+        ],
+        "x-error": "access is required with a hostname: say who may reach it"
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "proxies"
+            ]
+          },
+          {
+            "required": [
+              "staging"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "hostname"
+        ],
+        "x-error": "proxies and staging need hostname, the site's main address"
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "hostname",
+          "previews"
+        ]
+      },
+      "then": {
+        "required": [
+          "hostnames"
+        ],
+        "x-error": "previews goes with the old hostnames only: a site with hostname has its staging addresses instead, so remove previews"
       }
     }
   ],

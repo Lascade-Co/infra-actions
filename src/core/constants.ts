@@ -41,6 +41,10 @@ export const WEB_ADMIN_APP_PREFIX = "infra-sync: web-admin ";
 export const WEB_EXCEPTION_APP_PREFIX = "infra-sync: web-exception ";
 /** Access apps of Cloudflare Workers: the workers module's, never the droplet planner's. */
 export const WORKER_APP_PREFIX = "infra-sync: worker ";
+/** Access apps of the Workers' staging addresses: the workers module's too. */
+export const STAGING_APP_PREFIX = "infra-sync: staging ";
+/** Description of the WARP include entries the tool owns. An entry with any other is never changed. */
+export const STAGING_WARP_DESCRIPTION = "infra-sync: staging";
 /**
  * Decision 21: the description of the one WAF custom rule per zone the tool owns (it blocks
  * percent-encoded slashes on hostnames with a path-level login app). Rules with any other

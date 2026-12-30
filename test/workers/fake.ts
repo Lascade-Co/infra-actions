@@ -6,11 +6,14 @@
 
 import type { AccessApp, DnsRecord, Zone } from "../../src/cloudflare/types.js";
 import { buildDesired, type DesiredState } from "../../src/core/desired.js";
-import type { AccountConfig, WorkerEntry, WorkerFile } from "../../src/core/model.js";
+import type { AccountConfig, InfraConfig, WorkerEntry, WorkerFile } from "../../src/core/model.js";
 import type { RunContext, RunMode } from "../../src/core/plan.js";
 import { workerAppBody } from "../../src/workers/bodies.js";
 import type { WorkerDomain } from "../../src/workers/observe.js";
 import { ACCOUNT, CF_TOKEN, expandPolicies, type FakeCloudflare, json, newId, STAFF_POLICY, testAccount, testContext, testReusablePolicies, testZones } from "../cloudflare/fake.js";
+
+/** The id of the fake's posture check of type gateway. */
+export const POSTURE = "00000000-0000-4000-8000-0000000000aa";
 
 /** The token of the custom-domain writes; CF_TOKEN is everything else's. */
 export const WORKERS_TOKEN = "cf-workers-test-token-value";
@@ -33,6 +36,8 @@ export interface FakeWorker {
   previewsOn: boolean;
   /** Route patterns. */
   routes: string[];
+  /** The body of its first version, once this fake got one; null for a Worker that was never deployed. */
+  version?: any;
 }
 
 export class FakeWorkers {
@@ -42,6 +47,11 @@ export class FakeWorkers {
   apps: AccessApp[] = [];
   /** By zone id, as FakeCloudflare's. */
   dns: Record<string, DnsRecord[]> = {};
+  posture: any[] = [{ id: POSTURE, type: "gateway", name: "On our WARP" }, { id: "posture-os", type: "os_version", name: "macOS" }];
+  /** The WARP include list, with entries made by hand. */
+  include: any[] = [{ address: "10.0.0.0/8", description: "private" }, { host: "*.tools.example.net" }];
+  /** What a domain PUT with override_existing_dns_record does to a record on the name. Not known for the live API. */
+  overrideRecord: "refuses" | "replaces" | "leaves beside" = "refuses";
   /** Pages project names. */
   pages: string[] = [];
   calls: Call[] = [];
@@ -60,7 +70,7 @@ export class FakeWorkers {
 
   /** The endpoints FakeCloudflare doesn't have. */
   static serves(input: string): boolean {
-    return /\/accounts\/[^/]+\/(workers|pages)\//.test(new URL(input).pathname);
+    return /\/accounts\/[^/]+\/(workers|pages|devices)\//.test(new URL(input).pathname);
   }
 
   /** Adds records to the zone their zone_id names. */
@@ -87,7 +97,16 @@ export class FakeWorkers {
     // read_only is not in DnsRecord's meta: the tool only reads origin_worker_id.
     const meta = { origin_worker_id: d.id, read_only: true };
     this.addDns({ id: newId("dns"), zone_id: zone.id, name: hostname, type: "AAAA", content: "100::", proxied: true, meta });
+    this.previewRecord(d);
     return d;
+  }
+
+  /** A domain with previews also has a wildcard record of Cloudflare's. */
+  private previewRecord(d: WorkerDomain): void {
+    const records = (this.dns[d.zone_id] ??= []);
+    const at = records.findIndex((r) => r.name === `*.${d.hostname}` && r.meta?.origin_worker_id === d.id);
+    if (at >= 0) records.splice(at, 1);
+    if (d.previews_enabled) this.addDns({ id: newId("dns"), zone_id: d.zone_id, name: `*.${d.hostname}`, type: "AAAA", content: "100::", proxied: true, meta: { origin_worker_id: d.id } });
   }
 
   /** A login the tool already built for a [staff] rule at `dest` (a host, or host/path). */
@@ -149,24 +168,57 @@ export class FakeWorkers {
     if (method === "GET") {
       if (p === "/zones") return all(this.zones);
       if (p === `${acct}/workers/workers`) {
-        const items = this.workers.map((w) => ({
-          id: w.id,
-          name: w.name,
-          subdomain: { enabled: w.devOn, previews_enabled: w.previewsOn, url: `https://${w.name}.team.workers.dev`, preview_url_suffix: `-${w.name}.team.workers.dev` },
-        }));
-        return page(items, 100, false);
+        return page(this.workers.map(workerView), 100, false);
       }
+      if ((m = p.match(new RegExp(`^${acct}/workers/workers/([^/]+)$`)))) {
+        const w = this.workers.find((x) => x.id === m![1] || x.name === m![1]);
+        return w ? ok(workerView(w)) : fail(404, 10007, "no such Worker");
+      }
+      if (p === `${acct}/devices/posture`) return all(this.posture);
+      if (p === `${acct}/devices/policy/include`) return all(this.include);
       if (p === `${acct}/workers/scripts`) {
         return ok(this.workers.map((w) => ({ id: w.name, tag: w.id, routes: w.routes.length ? w.routes.map((pattern, i) => ({ id: `${w.id}-route-${i}`, pattern, script: w.name })) : null })));
       }
       if (p === `${acct}/workers/domains`) return ok(this.domains.map((d) => ({ ...d, zone_name: this.zones.find((z) => z.id === d.zone_id)?.name, environment: "production" })));
       if (p === `${acct}/pages/projects`) return page(this.pages.map((name) => ({ name })), 10, true);
       if ((m = p.match(/^\/zones\/([^/]+)\/dns_records$/))) {
-        const exact = u.searchParams.get("name.exact");
-        return all((this.dns[m[1]!] ?? []).filter((r) => exact === null || r.name === exact));
+        const exact = u.searchParams.get("name.exact"), end = u.searchParams.get("name.endswith");
+        return all((this.dns[m[1]!] ?? []).filter((r) => (exact === null || r.name === exact) && (end === null || r.name.endsWith(end))));
       }
     }
 
+    if (p === `${acct}/devices/policy/include` && method === "PUT") {
+      if (!Array.isArray(body) || body.some((e) => !!e.address === !!e.host)) return fail(400, 10001, "an entry has an address or a host");
+      this.include = body;
+      return ok(this.include);
+    }
+    if ((m = p.match(/^\/zones\/([^/]+)\/dns_records(?:\/([^/]+))?$/)) && method !== "GET") {
+      const records = (this.dns[m[1]!] ??= []);
+      if (method === "POST") {
+        if (records.some((r) => r.name === body.name && r.meta?.origin_worker_id)) return fail(400, 81053, "a Worker's record holds the name");
+        const r = { ...body, id: newId("dns") };
+        records.push(r);
+        return ok(r);
+      }
+      const at = records.findIndex((r) => r.id === m![2]);
+      if (at < 0) return fail(404, 81044, "record not found");
+      if (method === "DELETE") {
+        records.splice(at, 1);
+        return ok({ id: m[2] });
+      }
+    }
+    // Create and first version: from the API's published schema, not observed live.
+    if (p === `${acct}/workers/workers` && method === "POST") {
+      if (this.workers.some((w) => w.name === body.name)) return fail(409, 10040, "a Worker with this name exists");
+      const w = this.addWorker(body.name, { devOn: body.subdomain?.enabled ?? true, previewsOn: body.subdomain?.previews_enabled ?? true, version: null });
+      return ok(workerView(w));
+    }
+    if ((m = p.match(new RegExp(`^${acct}/workers/workers/([^/]+)/versions$`))) && method === "POST") {
+      const w = this.workers.find((x) => x.id === m![1]);
+      if (!w) return fail(404, 10007, "no such Worker");
+      if (u.searchParams.get("deploy") === "true") w.version = body;
+      return ok({ id: newId("version"), number: 1, urls: [], created_on: "2026-12-30T00:00:00Z" });
+    }
     if (p === `${acct}/workers/domains` && method === "PUT") {
       const { hostname, service, zone_id, enabled, previews_enabled } = body;
       if (!hostname || !service || !zone_id) return fail(400, 10001, "hostname, service and zone_id are required");
@@ -174,11 +226,17 @@ export class FakeWorkers {
       const zone = this.zones.find((z) => z.id === zone_id);
       if (!zone || (hostname !== zone.name && !hostname.endsWith(`.${zone.name}`))) return fail(400, 10001, `${hostname} is not in zone ${zone_id}`);
       if (!this.workers.some((w) => w.name === service)) return fail(404, 10007, `no Worker ${service}`);
-      if (this.allDns().some((r) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id)) return fail(409, 10001, `a DNS record already holds ${hostname}`);
+      if (this.workers.find((w) => w.name === service)!.version === null) return fail(400, 10001, `Worker ${service} was never deployed`);
+      const holds = (r: DnsRecord) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id;
+      if (this.allDns().some(holds)) {
+        if (body.override_existing_dns_record !== true || this.overrideRecord === "refuses") return fail(409, 100117, `${hostname} already has externally managed DNS records`);
+        if (this.overrideRecord === "replaces") this.dns[zone_id] = this.dns[zone_id]!.filter((r) => !holds(r));
+      }
       const d = this.domains.find((x) => x.hostname === hostname);
       if (!d) return ok(this.attach(service, hostname, { enabled, previews_enabled }));
       if (d.service !== service && body.override_existing_origin !== true) return fail(409, 100116, "the hostname is attached to another Worker");
       Object.assign(d, { service, enabled, previews_enabled });
+      this.previewRecord(d);
       return ok(d);
     }
     if ((m = p.match(new RegExp(`^${acct}/workers/domains/([^/]+)$`))) && method === "DELETE") {
@@ -186,12 +244,16 @@ export class FakeWorkers {
       if (i < 0) return fail(404, 404, "domain not found");
       this.domains.splice(i, 1);
       for (const records of Object.values(this.dns)) {
-        const at = records.findIndex((r) => r.meta?.origin_worker_id === m![1]);
-        if (at >= 0) records.splice(at, 1);
+        for (let at; (at = records.findIndex((r) => r.meta?.origin_worker_id === m![1])) >= 0; ) records.splice(at, 1);
       }
       return ok({ id: m[1] });
     }
 
+    // Observed on 2026-12-30: two policies with one precedence are refused.
+    if (p.startsWith(`${acct}/access/apps`) && body?.policies) {
+      const order = body.policies.map((x: any) => x.precedence).filter((x: unknown) => x !== undefined);
+      if (new Set(order).size !== order.length) return fail(400, 12130, "policy precedence must be unique");
+    }
     if (p === `${acct}/access/apps`) {
       if (method === "GET") return all(this.apps);
       if (method === "POST") {
@@ -216,6 +278,13 @@ export class FakeWorkers {
   }
 }
 
+const workerView = (w: FakeWorker) => ({
+  id: w.id,
+  name: w.name,
+  deployed_on: w.version === null ? null : "2026-12-01T00:00:00Z",
+  subdomain: { enabled: w.devOn, previews_enabled: w.previewsOn, url: `https://${w.name}.team.workers.dev`, preview_url_suffix: `-${w.name}.team.workers.dev` },
+});
+
 const fail = (status: number, code: number, message: string) => json({ success: false, errors: [{ code, message }] }, status);
 
 // ---------- Worker files ----------
@@ -225,6 +294,7 @@ export const worker = (over: Partial<WorkerFile> = {}): WorkerFile => ({
   name: "site-web",
   repo: "https://github.com/example-org/app",
   owners: ["admins"],
+  proxies: [],
   hostnames: [],
   access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }],
   frozen: false,
@@ -238,8 +308,8 @@ export const site = (rules: Record<string, string[]>, over: Partial<WorkerFile> 
 const entries = (files: WorkerFile[]): WorkerEntry[] => files.map((file) => ({ file, source: `workers/${file.name}.yaml` }));
 
 /** The desired state of a checkout with only these Worker files; `base` as the engine sets it from --base. */
-export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig }): DesiredState {
-  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: entries(opts.workers) }, []);
+export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig; monitoringProfiles?: InfraConfig["monitoringProfiles"]; droplets?: InfraConfig["droplets"] }): DesiredState {
+  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: opts.monitoringProfiles ?? {}, agentReleases: {}, droplets: opts.droplets ?? [], workers: entries(opts.workers) }, []);
   if (opts.base) desired.baseWorkers = entries(opts.base);
   return desired;
 }

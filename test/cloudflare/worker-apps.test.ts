@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isOwnedApp, isOwnedWorkerApp } from "../../src/cloudflare/bodies.js";
+import { isOwnedApp, isOwnedStagingApp, isOwnedWorkerApp } from "../../src/cloudflare/bodies.js";
 import type { ModulePlan } from "../../src/core/plan.js";
 import { droplet, exampleFixture, FakeCloudflare, planOnly, testAccount, Z_COM } from "./fake.js";
 
@@ -22,6 +22,17 @@ describe("Worker apps", () => {
       id: "previews", name: "infra-sync: worker previews", type: "self_hosted", destinations: [{ type: "all_preview_workers" }], policies,
     });
     expect(await planOnly(f)).toEqual(before); // ops, unchanged and diagnostics
+  });
+
+  it("of staging addresses are not the droplet planner's either: it would delete them as ssh- apps no droplet has", async () => {
+    const a = { ...app("infra-sync: staging staging.example.com"), destinations: [{ type: "public", uri: "staging.example.com" }, { type: "public", uri: "*.staging.example.com" }] };
+    expect(isOwnedStagingApp(a)).toBe(true);
+    expect(isOwnedWorkerApp(a)).toBe(false);
+    expect(isOwnedApp(a)).toBe(false);
+    const f = exampleFixture();
+    const before = await planOnly(f);
+    f.apps.push({ ...a, domain: "staging.example.com", policies: [{ name: "edited", decision: "allow" as const, include: [{ everyone: {} }] }] });
+    expect(await planOnly(f)).toEqual(before);
   });
 
   it("keep their hostname: a droplet with a site can't introduce it", async () => {

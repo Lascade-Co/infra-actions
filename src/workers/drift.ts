@@ -45,15 +45,24 @@ export function workerDriftNotes(desired: DesiredState, observed: WorkersObserve
   const warn = (code: string, message: string) => out.push({ level: "warning", code, message });
 
   const inHead = new Set(desired.workers.map((w) => w.name));
+  /** The site's name by its staging Worker's. */
+  const staging = new Map(desired.workers.flatMap((w) => (w.staging ? [[w.staging.worker, w.name] as const] : [])));
   const noFile = observed.workers.filter((w) => !inHead.has(w.name));
-  // Monitoring manages its own Worker, which may have no file.
-  const unexpected = noFile.filter((w) => w.name !== MONITORING_WORKER);
+  // Monitoring manages its own Worker, which may have no file, and this module the staging Workers.
+  const unexpected = noFile.filter((w) => w.name !== MONITORING_WORKER && !staging.has(w.name));
   if (unexpected.length) {
     warn("worker-no-file", `Workers with no file in workers/: ${list(unexpected.map((w) => w.name))}; the tool decides no hostname or login of theirs`);
   }
   const open = noFile.filter((w) => w.devOn && !guardsDevName(observed.apps, w));
   if (open.length) {
     warn("worker-dev-open", `Workers whose workers.dev name is on, with no file and no login on it: ${list(open.map((w) => w.name))}; anyone can reach them there`);
+  }
+
+  const live = new Set(observed.workers.map((w) => w.name));
+  const sites = new Set([...staging].filter(([worker]) => live.has(worker)).map(([, site]) => site));
+  const devOn = observed.workers.filter((w) => sites.has(w.name) && (w.devOn || w.previewsOn));
+  if (devOn.length) {
+    warn("worker-dev-on", `Workers with a staging Worker whose own workers.dev name or preview URLs are still on: ${list(devOn.map((w) => w.name))}; their project's next deploy should switch them off`);
   }
 
   const { pages } = observed;

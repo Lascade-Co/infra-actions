@@ -179,7 +179,7 @@ describe("workerConfig", () => {
     input.account.cloudflare.account_id = accountId;
     input.monitoringProfiles.jobs = structuredClone(jobs);
     input.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["owners"], frozen: false,
-      hostnames: ["www.example.org", "mail.eu.example.com"], access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], monitoring: "jobs", ...over } }];
+      proxies: [], hostnames: ["www.example.org", "mail.eu.example.com"], access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], monitoring: "jobs", ...over } }];
     return input;
   }
   const withMail = () => inputs({ generations: new Map([[shop, 7], [blog, 4], [mail, 3]]) });

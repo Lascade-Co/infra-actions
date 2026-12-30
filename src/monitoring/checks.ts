@@ -48,7 +48,7 @@ type Resolved = Pick<ReturnType<typeof resolveMonitoring>, "nodes" | "workers">;
  */
 function hostnameMoves(head: InfraConfig, before: Resolved, after: Resolved): Diagnostic[] {
   if (!before.workers.size && !after.workers.size) return [];
-  const owners = ({ nodes, workers }: Resolved) => new Map([...nodes.values(), ...workers.values()].flatMap((n) => [n.node, ...n.hosts].map((name) => [name, n.service] as const)));
+  const owners = ({ nodes, workers }: Resolved) => new Map([...nodes.values(), ...workers.values()].flatMap((n) => [n.node, ...n.hosts, ...(n.impliedHost === undefined ? [] : [n.impliedHost])].map((name) => [name, n.service] as const)));
   const old = owners(before), now = owners(after);
   /** new owner -> old owner -> what moves. */
   const moves = new Map<string, Map<string, string[]>>();

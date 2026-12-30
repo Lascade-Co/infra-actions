@@ -41,6 +41,25 @@ describe("cards", () => {
     expect(c.ops).toHaveLength(3);
   });
 
+  it("says who reaches a new staging address, and which Worker serves it", () => {
+    const host = "staging.example.com";
+    const lock = { policies: [{ name: "devices", decision: "non_identity", include: [{ device_posture: { integration_uid: "x" } }], precedence: 1 }] };
+    const c = one([
+      op({ kind: "access-app", key: host, worker: "site-web", after: lock }),
+      op({ kind: "worker-domain", key: host, worker: "site-web", after: { service: "site-web-staging" } }),
+    ]);
+    expect(c).toMatchObject({ title: "staging.example.com goes live on Worker site-web-staging, for our own devices", say: "Only Our own devices (WARP) can open it." });
+  });
+
+  it("a second name that is given up isn't called offline: a placeholder takes its place", () => {
+    const c = one([
+      op({ module: "workers", kind: "worker-domain", key: "example.com", action: "delete", worker: "site-web", before: { service: "site-web" }, after: null }),
+      op({ module: "workers", kind: "dns-record", key: "AAAA example.com", worker: "site-web", after: { content: "100::" }, reason: "a proxied placeholder keeps the zone's rules working there" }),
+    ]);
+    expect(c.title).toBe("example.com moves from Worker site-web to a placeholder record, for the zone's own rules");
+    expect(c.say).toContain("placeholder");
+  });
+
   it("makes one card of the same SSH change on many servers, and names them all", () => {
     const access = CHANGES.target.sshAccess!;
     const c = one(["shop", "db", "worker"].map((x) => ({ ...CHANGES.target, key: `${x}.example.com`, droplet: `${x}.example.com`, sshAccess: access })));

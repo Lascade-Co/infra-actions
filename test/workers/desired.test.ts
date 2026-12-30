@@ -7,6 +7,7 @@ import { freezeOps } from "../../src/engine.js";
 import { isFrozenReport } from "../../src/output/common.js";
 import { desiredWorkers, resolveWorkerWho } from "../../src/workers/desired.js";
 import { loadInfraFiles } from "../../src/core/loader.js";
+import { workerHostnames } from "../../src/monitoring/resolve.js";
 import { exampleFiles, observedDroplet } from "../helpers.js";
 
 const base: InfraConfig = (await loadInfraFiles(await exampleFiles())).config!;
@@ -15,7 +16,7 @@ const worker = (over: Partial<WorkerFile> = {}): WorkerFile => ({
   name: "site-web",
   repo: "https://github.com/example-org/app",
   owners: ["admins"],
-  hostnames: ["www.example.com"],
+  proxies: [], hostnames: ["www.example.com"],
   access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }],
   frozen: false,
   ...over,
@@ -37,11 +38,53 @@ describe("desiredWorkers", () => {
         name: "site-web",
         source: "workers/site-web.yaml",
         frozen: true,
-        hosts: [{ hostname: "www.example.com", zone: "example.com", access: [{ path: "/", norm: "", who: [{ kind: "everyone" }], everyone: true, needsLogin: false }] }],
+        hosts: [{ hostname: "www.example.com", zone: "example.com", role: "main", path: "hostnames[0]", access: [{ path: "/", norm: "", who: [{ kind: "everyone" }], everyone: true, needsLogin: false }] }],
         ownerEmails: ["admin@example.com", "ops@example.com"],
         ownerSetId: peopleSetId(["admin@example.com", "ops@example.com"]),
       },
     ]);
+  });
+
+  describe("a file with hostname", () => {
+    const names = (config: InfraConfig, name = "site-web") => desiredWorkers(config).find((w) => w.name === name)!.hosts.map((h) => [h.role, h.hostname, !!h.implied]);
+    const main = worker({ hostname: "www.example.com", hostnames: [], proxies: ["config.example.net"] });
+
+    it("stands for its address, the bare name and the proxies", () => {
+      expect(names(configWith(main))).toEqual([["main", "www.example.com", false], ["sibling", "example.com", true], ["proxy", "config.example.net", false]]);
+    });
+
+    it("has a staging, which an old file hasn't; the operator tokens never go to either's names", () => {
+      const file = worker({ hostname: "www.example.com", hostnames: [], staging: { tokens: ["etl"], public_paths: ["/.well-known/x"] } });
+      expect(desiredWorkers(configWith(file))[0]!.staging).toEqual({ worker: "site-web-staging", host: "staging.example.com", zone: "example.com", tokens: ["etl"], publicPaths: ["/.well-known/x"] });
+      expect(desiredWorkers(configWith(worker()))[0]).not.toHaveProperty("staging");
+      const names = ["www.example.com", "example.com", "staging.example.com"];
+      expect(workerHostnames(buildDesired(configWith(file), []))).toEqual(names);
+      const removed = buildDesired(configWith(), []);
+      removed.baseWorkers = configWith(file).workers;
+      expect(workerHostnames(removed)).toEqual(names);
+    });
+
+    it("leaves the implied name to any other file that claims it", () => {
+      const other = worker({ name: "zz-other", hostnames: ["example.com"] });
+      expect(names(configWith(main, other)).map((n) => n[1])).not.toContain("example.com");
+      expect(names(configWith(main, other), "zz-other").map((n) => n[1])).toEqual(["example.com"]);
+      const [droplet] = base.droplets;
+      const claimed = { ...configWith(main), droplets: [{ ...droplet!, file: { ...droplet!.file, name: "example.com" } }] };
+      expect(names(claimed).map((n) => n[1])).not.toContain("example.com");
+      const monitored = structuredClone(configWith(main));
+      monitored.account.monitoring = { ...monitored.account.monitoring, worker: { hostname: "example.com" } } as InfraConfig["account"]["monitoring"];
+      expect(names(monitored).map((n) => n[1])).not.toContain("example.com");
+    });
+
+    it("gives the implied name its address's rules, or those of a pattern that is exactly it", () => {
+      const rule = (who: string) => [{ path: "/", who: [who] }];
+      const open = (access: WorkerFile["access"]) => desiredWorkers(configWith(worker({ hostname: "www.example.com", hostnames: [], access })))[0]!.hosts.map((h) => [h.hostname, h.access[0]!.everyone]);
+      const staff = { pattern: "www.example.com", rules: rule("staff") }, all = { pattern: "*", rules: rule("everyone") };
+      expect(open([staff])).toEqual([["www.example.com", false], ["example.com", false]]);
+      // A wide pattern meant for the proxies must not open on the bare name what the address keeps closed.
+      expect(open([all, staff])).toEqual([["www.example.com", false], ["example.com", false]]);
+      expect(open([staff, { pattern: "example.com", rules: rule("everyone") }])).toEqual([["www.example.com", false], ["example.com", true]]);
+    });
   });
 
   it("leaves out a hostname outside every zone or without a pattern (offline errors), and keeps the Worker", () => {

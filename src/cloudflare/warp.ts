@@ -24,7 +24,7 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import type { PortSpec, Who, WhoEntry } from "../core/model.js";
 import type { Json, PlanOp } from "../core/plan.js";
 import { formatPort } from "../core/values.js";
-import { isOwnedWorkerApp, lc } from "./bodies.js";
+import { isOwnedStagingApp, isOwnedWorkerApp, lc } from "./bodies.js";
 import { isToolApp } from "./taken.js";
 import type { AccessApp, CloudflareObserved, GatewayRule, ReadError } from "./types.js";
 
@@ -130,7 +130,7 @@ function isDefaultDeny(r: GatewayRule): boolean {
 export function warpSessionReport(apps: readonly AccessApp[]): Diagnostic[] {
   const out: Diagnostic[] = [];
   for (const a of apps) {
-    if (isToolApp(a) || isOwnedWorkerApp(a) || a.type !== "self_hosted" || a.allow_authenticate_via_warp === true) continue;
+    if (isToolApp(a) || isOwnedWorkerApp(a) || isOwnedStagingApp(a) || a.type !== "self_hosted" || a.allow_authenticate_via_warp === true) continue;
     if (!(a.policies ?? []).some((p) => p.decision === "allow")) continue;
     const where = a.domain ?? a.self_hosted_domains?.[0] ?? a.destinations?.[0]?.uri ?? a.id;
     out.push({

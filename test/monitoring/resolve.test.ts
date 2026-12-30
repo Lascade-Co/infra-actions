@@ -391,7 +391,7 @@ describe("Worker files", () => {
     c.monitoringProfiles.jobs = structuredClone(profile);
     const hostnames = over.hostnames ?? ["www.example.com", "example.net"];
     c.workers = [{ source: `workers/${over.name ?? name}.yaml`, file: {
-      name, repo: "https://github.com/example-org/app", owners: ["shop-team"], hostnames, frozen: false, monitoring: "jobs",
+      name, repo: "https://github.com/example-org/app", owners: ["shop-team"], proxies: [], hostnames, frozen: false, monitoring: "jobs",
       access: hostnames.length ? [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }] : [], ...over,
     } }];
     return c;
@@ -572,15 +572,25 @@ describe("Worker files", () => {
     rejected(c, worker, "monitoring.service");
   });
 
+  it("counts the address and the proxies, keeps the other of www and bare apart, and never counts staging", () => {
+    const c = withWorker({ hostname: "www.example.com", hostnames: [], proxies: ["config.example.net"], staging: { tokens: ["etl"], public_paths: [] } });
+    expect([...resolveMonitoring(c).workers.values()]).toMatchObject([{ hosts: ["www.example.com", "config.example.net"], impliedHost: "example.com" }]);
+    const old = withWorker({ hostnames: ["www.example.com", "example.com"] });
+    expect([...resolveMonitoring(old).workers.values()][0]).toMatchObject({ hosts: ["www.example.com", "example.com"] });
+    expect([...resolveMonitoring(old).workers.values()][0]).not.toHaveProperty("impliedHost");
+  });
+
   it("changing a Worker's owners between base and head gives the monitoring-audience warning", () => {
-    const base = withWorker(), head = withWorker({ owners: ["admins"] });
+    // hostnames: a changed file may keep only its address there (worker-hostnames-many).
+    const hostnames = ["www.example.com"];
+    const base = withWorker({ hostnames }), head = withWorker({ hostnames, owners: ["admins"] });
     const [warning, ...rest] = checkChange(base, head);
     expect(rest).toEqual([]);
     expect(warning).toMatchObject({ level: "warning", code: "monitoring-audience", file: source, path: "owners" });
     expect(warning).not.toHaveProperty("droplet");
     expect(warning!.message).toContain(name);
     expect(warning!.message).not.toContain("worker.internal");
-    expect(checkChange(base, withWorker({ owners: ["dev@example.com"] }))).toEqual([]);
+    expect(checkChange(base, withWorker({ hostnames, owners: ["dev@example.com"] }))).toEqual([]);
     head.account.groups["shop-team"] = ["new@example.com"];
     head.workers = structuredClone(base.workers);
     expect(checkChange(base, head).map((d) => d.code)).toEqual(["monitoring-audience"]);
@@ -616,7 +626,7 @@ describe("Worker files", () => {
   it("joins the desired state apart from the droplets, which monitoredMembers lists first", () => {
     const c = withWorker({ frozen: true });
     root(c).monitoring = "web";
-    c.workers.unshift({ source: "workers/api.yaml", file: { name: "api", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false } });
+    c.workers.unshift({ source: "workers/api.yaml", file: { name: "api", repo: "https://github.com/example-org/app", owners: ["admins"], proxies: [], hostnames: [], access: [], frozen: false } });
     const desired = buildDesired(c, []);
     const [plain, monitored] = desired.workers;
     expect(plain).toMatchObject({ name: "api", ownerEmails: ["admin@example.com", "ops@example.com"] });

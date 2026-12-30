@@ -1,6 +1,7 @@
 // Reads the Workers side of the account. Read-only, with CF_API_TOKEN.
 
-import { appDomains, isOwnedWorkerApp, lc } from "../cloudflare/bodies.js";
+import { appDomains, isOwnedStagingApp, isOwnedWorkerApp, lc, stagingPlaceOf } from "../cloudflare/bodies.js";
+import { DevicesClient, type IncludeEntry, type PostureCheck } from "../cloudflare/devices.js";
 import { cloudflareClient } from "../cloudflare/index.js";
 import type { AccessApp, DnsRecord, ReadError, Zone } from "../cloudflare/types.js";
 import type { DesiredState } from "../core/desired.js";
@@ -8,6 +9,8 @@ import { zoneOf } from "../core/naming.js";
 import type { RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { wildcardsOver } from "./hosts.js";
+import { fileHosts, stagingHostOf } from "./names.js";
+import { givenUpSecondNames } from "./second-names.js";
 
 export interface LiveWorker {
   id: string;
@@ -16,6 +19,8 @@ export interface LiveWorker {
   devHost?: string;
   devOn: boolean;
   previewsOn: boolean;
+  /** false: Cloudflare says it was never deployed, so it has no code. */
+  deployed?: false;
   /** Route patterns. */
   routes: string[];
 }
@@ -43,6 +48,14 @@ export interface WorkersObserved {
    * account, and a workers.dev name, is left out.
    */
   records: Record<string, DnsRecord[]>;
+  /** By staging address (as `records`): the records of every name under it. */
+  under?: Record<string, DnsRecord[]>;
+  /**
+   * What staging addresses need, each kept as { error } when it can't be read: staging never gets in the way of the
+   * rest. The posture checks are read only for a file that has staging or had it; the WARP list always, since entries of
+   * the tool's may be left in it.
+   */
+  devices?: { posture?: PostureCheck[] | ReadError; include: IncludeEntry[] | ReadError };
   /** Pages project names; drift only. */
   pages?: string[] | ReadError;
 }
@@ -55,6 +68,19 @@ const isNotWorkers = (r: DnsRecord): boolean => !r.meta?.origin_worker_id;
 
 /** The record sends its name's traffic to something other than a Worker's custom domain. */
 export const answersElsewhere = (r: DnsRecord): boolean => ADDRESS_TYPES.has(r.type.toUpperCase()) && isNotWorkers(r);
+
+/** A proxied record to an address that never answers (192.0.2.0/24 or 100::): nothing but the zone's rules can answer on its name. */
+export function isPlaceholder(r: DnsRecord): boolean {
+  if (r.proxied !== true || !isNotWorkers(r)) return false;
+  if (r.type === "A") return /^192\.0\.2\.\d{1,3}$/.test(r.content);
+  return r.type === "AAAA" && /^0*100:[0:]*$/.test(r.content);
+}
+
+/** The placeholder, when it is the only record that sends the name's traffic anywhere. */
+export function onlyPlaceholder(records: readonly DnsRecord[]): DnsRecord | undefined {
+  const all = records.filter(answersElsewhere);
+  return all.length === 1 && isPlaceholder(all[0]!) ? all[0] : undefined;
+}
 
 /**
  * The records that decide what answers on a name without a custom domain: its own or, when it has
@@ -81,13 +107,14 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
   if (!workersInUse(desired)) return { zones: [], workers: [], domains: [], apps: [], records: {} };
   const cf = cloudflareClient(ctx);
   const api = new WorkersClient(cf, ctx.account.cloudflare.account_id);
-  const readPages = async (): Promise<string[] | ReadError> => {
+  const orError = async <T>(read: () => Promise<T>): Promise<T | ReadError> => {
     try {
-      return (await api.listPagesProjects()).map((p) => p.name);
+      return await read();
     } catch (e) {
       return { error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) };
     }
   };
+  const readPages = () => orError(async () => (await api.listPagesProjects()).map((p) => p.name));
   const [zones, workers, scripts, domains, apps, pages] = await Promise.all([
     cf.listZones(true),
     api.listWorkers(),
@@ -109,8 +136,23 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     return found;
   };
   const hosts = desired.workers.flatMap((w) => w.hosts);
-  const listed = new Set(hosts.map((h) => lc(h.hostname)));
-  const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : b.file.hostnames.map(lc))));
+  // A name a file only implies is taken when nothing answers there, so it is read as one no file lists.
+  const listed = new Set(hosts.filter((h) => !h.implied).map((h) => lc(h.hostname)));
+  const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : fileHosts(b.file, desired.account.cloudflare.zones).map((h) => lc(h.hostname)))));
+  const staging = desired.workers.flatMap((w) => (w.staging ? [lc(w.staging.host)] : []));
+  const stagingBefore = (desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : (stagingHostOf(b.file) ?? [])));
+  for (const h of stagingBefore) inBase.add(h);
+  const stagingApps = apps.filter(isOwnedStagingApp).map((a) => stagingPlaceOf(a).split("/")[0]!);
+  const stagingHosts = [...new Set([...staging, ...stagingBefore, ...stagingApps])];
+  const devicesApi = new DevicesClient(cf, ctx.account.cloudflare.account_id);
+  const readDevices = async () => {
+    const [posture, include] = await Promise.all([
+      staging.length || stagingBefore.length ? orError(() => devicesApi.listPostureChecks()) : undefined,
+      orError(() => devicesApi.listInclude()),
+    ]);
+    return { ...(posture ? { posture } : {}), include };
+  };
+  const under: Record<string, DnsRecord[]> = {};
   // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
   // that isn't attached, or that this run may detach. So what answers then is read too: the name's own
   // records or, when it has none but the Worker's, the closest wildcard's.
@@ -123,9 +165,17 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
       if ((await read(wildcard, zone)).length) return;
     }
   };
-  await Promise.all([
+  const readUnder = async (host: string) => {
+    const z = zones.find((x) => lc(x.name) === zoneOf(host, zoneNames));
+    if (z) under[host] = await api.listRecordsUnder(z.id, host);
+  };
+  const [devices] = await Promise.all([
+    readDevices(),
     ...hosts.filter((h) => !attached.has(lc(h.hostname))).map(async (h) => read(h.hostname, h.zone)),
     ...[...withLogin].map(readUnlisted),
+    ...hosts.filter((h) => h.implied).map((h) => readUnlisted(lc(h.hostname))),
+    ...givenUpSecondNames(desired, new Set(workers.map((w) => w.name))).map((n) => readUnlisted(n.host)),
+    ...stagingHosts.flatMap((h) => [readUnlisted(h), readUnder(h)]),
   ]);
   const records = await Promise.all([...reads].map(async ([name, found]): Promise<[string, DnsRecord[]]> => [name, await found]));
 
@@ -139,12 +189,15 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
         ...(sub?.url ? { devHost: new URL(sub.url).host } : {}),
         devOn: sub?.enabled ?? false,
         previewsOn: sub?.previews_enabled ?? false,
+        ...(w.deployed_on === null ? { deployed: false as const } : {}),
         routes: routes.get(w.name) ?? [],
       };
     }),
     domains,
     apps,
     records: Object.fromEntries(records),
+    devices,
+    ...(stagingHosts.length ? { under } : {}),
     ...(pages ? { pages } : {}),
   };
 }

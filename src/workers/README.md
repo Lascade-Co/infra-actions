@@ -1,13 +1,19 @@
-# workers: Cloudflare Workers' hostnames and logins
+# workers: Cloudflare Workers' hostnames, logins and staging
 
-Each `workers/<name>.yaml` decides one Worker's custom domains and the Access apps in front of them. The Worker is deployed by its own project: this module never uploads code. What the file means to the people who write it is in the root [README](../../README.md#the-worker-file); this is how the module works. It runs last, so a Worker change that fails stops no other module.
+Each `workers/<name>.yaml` decides one Worker's custom domains, the Access apps in front of them and, with `hostname`, its staging. The Worker is deployed by its own project: this module uploads no code but the placeholder of a new staging Worker. What the file means to the people who write it is in the root [README](../../README.md#the-worker-file); this is how the module works. It runs last, so a Worker change that fails stops no other module.
 
 With no Worker file in the head or the base and `protect_worker_previews` off, it makes no request, plans nothing and reports nothing (`workersInUse`).
 
 | File | Does |
 |---|---|
 | `desired.ts` | pure: what a file asks for (the matching of host patterns, who a rule lets in); the UI runs it too |
-| `observe.ts`, `client.ts` | reads with `CF_API_TOKEN`; the domain writes |
+| `names.ts` | pure: the names a file stands for, from either form of the file. Everything reads them here, for the head and the base; the UI too |
+| `staging.ts` | pure: a site's staging: its Worker, lock, WARP entries and address |
+| `settle.ts` | pure: which implied names monitoring counts |
+| `second-names.ts` | pure: the second names a site gave up, which get a placeholder record or a warning |
+| `siblings.ts` | pure: leaves out the implied names something else has |
+| `observe.ts`, `client.ts` | reads with `CF_API_TOKEN`; the domain and staging Worker writes |
+| `../cloudflare/devices.ts` | the posture checks, and the one careful write of the WARP include list |
 | `plan.ts` | pure: hostnames, their problems, the delete guard, and joining them with the logins |
 | `logins.ts`, `bodies.ts` | pure: the Access apps |
 | `previews.ts` | pure: the Access apps that go before the previews login on a hostname's previews |
@@ -21,9 +27,11 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 
 Zones, Workers, scripts (for routes), custom domains, Access apps, and the DNS records of each hostname with no custom domain that a file wants. Those of a hostname no file lists are read too when it has one of the tool's logins and no custom domain, or one this run may detach, and so are the wildcards over it, up to the first that exists (names in no zone of the account aside); `drift` also lists the Pages projects. Every read is strict: hostnames are detached and logins deleted from what these lists say, so a failed read, an answer with no list in it, one with fewer items than its total, or zero zones fails the module. A complete but empty list of Workers, scripts, domains or apps does mean "none". Only a failed read of the Pages projects is kept, and reported. A Worker without a `subdomain.url` is no failure: with a file it is held (`worker-no-dev-name`), without one it is skipped, and a login on a `workers.dev` name that starts with its name is never deleted.
 
+The device posture checks, and the records under each staging address, are read only when a file in the head or the base (not frozen) has `hostname`, or a staging app of the tool's is left. The WARP include list is read in every run, since entries of the tool's may be left in it. These two device reads are the only ones that may fail: the error is kept, holds only staging (`staging-unread`), and is not mentioned in a repo without staging.
+
 ## Ownership
 
-A self-hosted Access app is the tool's when its name starts with `infra-sync: worker `; the previews login is `infra-sync: worker previews`. The `cloudflare` module leaves these alone. One edited by hand to cover something else is never changed or deleted unless a file wants a login at the one place it now covers: it is reported (`worker-login-kept`). When it covers more than one place, a wanted hostname among them, it also counts as someone else's app there (`hostname-taken`). A custom domain can't carry a marker, so nothing is guessed: a hostname is detached only when the base file (not frozen) listed it, no file lists it now and it is attached to that same Worker.
+A self-hosted Access app is the tool's when its name starts with `infra-sync: worker `; the previews login is `infra-sync: worker previews`. The `cloudflare` module leaves these alone. One edited by hand to cover something else is never changed or deleted unless a file wants a login at the one place it now covers: it is reported (`worker-login-kept`). When it covers more than one place, a wanted hostname among them, it also counts as someone else's app there (`hostname-taken`). A staging app's name starts with `infra-sync: staging ` and says its place; one edited in any other way is put back, and one renamed to something else is a hand-made app. A WARP entry is the tool's by its description, `infra-sync: staging`. A staging Worker carries no marker: it is never changed or deleted. A custom domain can't carry a marker, so nothing is guessed: a hostname is detached only when the base file (not frozen) listed it, no file lists it now and it is attached to that same Worker.
 
 ## Plan
 
@@ -32,9 +40,36 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 - A login of a hostname no file lists goes only when nothing it protects answers there after this plan: no Worker (custom domain, route or `workers.dev` name) and no proxied A, AAAA or CNAME record of anything else. The name's own records decide (the Worker's own aside, since they go with the detach) or, when it has none, the closest wildcard's. A DNS-only record never counts, because its traffic doesn't pass Access, but it hides a wildcard like any other. When the hostname is in no zone of the account that can't be checked, so the login is kept.
 - An attach, move or detach that a pull request asks for, dropped because its Worker is held by a warning, is the error `worker-change-held`. Without it the pull request would pass and the change not happen; a lost detach or move isn't planned again either. Not when the Worker already has an error, or is frozen.
 - `worker-previews-taken` is an error only when the base checkout has `protect_worker_previews` off, that is, on the pull request that turns it on.
+- A name that `hostname` only implies (the other of www and bare) is attached when it is free, and moves and goes with its site. It isn't free when anything else has it: an A, AAAA or CNAME record (the closest wildcard's too; a [placeholder](#placeholder-records) of its own doesn't count), another Worker's custom domain, a route, an Access app that isn't a login of the tool's, or a custom domain someone switched off. It is then left out before anything is planned, so it gets no login, no op, no hold and no error, only the note `worker-sibling-elsewhere` in `drift`. The WAF rule goes by the files alone and still counts it; monitoring doesn't (see [Monitoring](#monitoring)).
 - A hostname moved between two files is one `update`, never a detach and an attach, and only its body has `override_existing_origin`. A create never has it: Cloudflare's 409 is what stops the tool taking a name attached after the plan.
 - `previews_enabled` is only ever written as `false`, on a domain that has it off already or is being attached. A domain with preview URLs on is never touched: it is accepted when it serves production too, belongs to the Worker and is in its file's `previews`, and refused otherwise.
-- The delete guard counts detaches and login deletions that the pull request causes. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
+- The delete guard counts detaches and login deletions that the pull request causes; what comes with a site's `hostname` without being listed (the implied name and the staging, with their logins and WARP entries) counts once per site. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
+
+### Placeholder records
+
+A zone's rules, such as a redirect, need a proxied record on their name, often to an address that never answers (`192.0.2.0/24` or `100::`). The tool reads none of these rules, so the plan says to check them for this name. When such a record is the only A, AAAA or CNAME record of a name that `hostname` implies, the name counts as free, and the attach takes the record's place. Any other record, two placeholders, or one that isn't proxied, leaves the name alone.
+
+Apply reads the record again and sends the attach once with `override_existing_dns_record: true`, never with `override_existing_origin`. Wrangler replaces a record that way, on another endpoint; for `PUT /workers/domains` the field isn't in Cloudflare's published schema. If it works, the name is never without a record. If Cloudflare answers with code 100117, that the record is in the way, apply reads the record once more, deletes it, attaches, and puts the record back as it was if that fails; for that moment the name has none. Any other error, another 409 too, changes nothing further. Putting a record back is tried again only after a 5xx, three times at most, and never after any 4xx, nor when the name has another record by then or can't be read. Afterwards apply reads back that the name is attached to this Worker (an error if not) and that the old record is gone (warning `worker-placeholder-left`; `worker-placeholder-unchecked` when it can't be read). No other name is ever sent with the field. If the record can't be put back, the error says which record to add by hand; the next run attaches the name anyway, since nothing has it then. No rule of the zone is ever read or written. Nothing can prove beforehand that the site itself redirects the name, so the plan says to make sure.
+
+**Giving a second name up.** When a file goes back to the old `hostnames`, or its main address changes, the implied name is detached while its site stays. Cloudflare's record goes with the domain, and the zone's rules with it. So a proxied placeholder (`AAAA 100::`) follows the detach. There is none when the whole site is retired, when another file takes the name, or when a record or wildcard answers there. The old main address of a changed file gets none, which the plan says. If writing it fails, the error names the record to add by hand, and the same commits run again repair it. No later run writes it, since only the base proves that the site gave the name up. While a file without `hostname` has a Worker named `<name>-staging` and its second name answers nowhere, every run warns instead (`worker-second-name-lost`): add the record, or delete that Worker.
+
+### Staging
+
+- A conflict on a staging address is always a warning, also on the pull request that brings it, and drops only the staging ops of that site: the live site must not wait for it. Everything is planned again in the next run, so nothing is lost by that. The errors are `staging-no-posture` and `staging-unread`, and only in the check of the pull request that brings a new staging address. An apply only warns, so that a merge, or its revert, still applies everything else.
+- The lock closes every name under the address, so a custom domain of any Worker, a route or an address record there is a conflict too, and a reason to keep the lock when staging is taken down. Cloudflare's own records for the staging domain (the name and its wildcard) don't count.
+- The address waits for every other app that could decide who reaches it: a public path that left the file closes first, a second lock goes first, and another site's edited lock is repaired first. One of the tool's apps that can't be fixed in this run holds the address (`hostname-taken`). Right before the attach, apply reads the apps once more and compares them with the plan.
+- A wrong or missing lock on an address that is up, which can't be repaired because the live Worker or the staging is held, is `staging-lock-wrong`.
+- A held or missing live Worker holds its staging too, and a frozen one's ops are only shown.
+- The lock has Service Auth policies only, each with a precedence of its own (Cloudflare refuses two alike): the devices, then the tokens. Any other policy on it is a difference, an Allow policy above all, which would bring the login page back.
+- The placeholder has no bindings, no version message and no schedule. The deploy runner takes over only a Worker that looks like that.
+- A staging Worker that was made but whose upload failed (`deployed_on` is null) gets the placeholder in the next run. Apply asks Cloudflare again before it uploads.
+- Detaching a staging address needs the base, as for any hostname. What is left after a failure goes in later runs, once nothing answers on the address: the WARP entries by their description, the lock by its name.
+
+### Monitoring
+
+Traffic on a name that something else serves must never raise or hold an alert here. The files can't tell whether a site serves the name its hostname only implies, so `resolveMonitoring` keeps it apart (`impliedHost`) and counts only what the file lists. Before any module observes, the engine asks this module to `settle` the desired state: it reads the account and plans once, and adds the name for every module when it is attached to this Worker, or when this very plan attaches it. That reading is then used for the module's own plan, so nothing is read twice. If it fails, the name isn't counted and nothing is applied. Without a monitored site that has such a name, nothing is read.
+
+A pull request that moves a file from `hostnames: [www…, bare]` to `hostname` therefore changes nothing in monitoring while both are attached. The offline preview of monitoring changes says nothing about such a name; when it starts or stops being counted, the plan shows the service's own update, because the committed settings then differ.
 
 ## Order
 
@@ -46,19 +81,25 @@ Access applies the most specific path, so on each hostname:
 2. A login waits for every planned one under it that isn't open to everyone: nothing opens over a missing login. It doesn't wait for an open path, which must not stop a login from going up.
 3. While a hostname is moving between Workers, logins open to everyone wait for the move and all others go before it.
 4. Deletes wait for the hostname's creates and updates, and for its detach or move. On a hostname still in a file they go from the shortest path to the longest, each waiting for the deletes above it.
-5. A second login for the same place is deleted only once the first one is right, so in a later run when the first is still to be changed.
+5. A placeholder record waits for the detach of its name.
+6. A second login for the same place is deleted only once the first one is right, so in a later run when the first is still to be changed.
+
+A staging address goes up as Worker, lock, public paths, WARP entries, custom domain, and comes down as custom domain, WARP entries, lock. Each step waits for all the ones before it.
 
 ## Apply
 
-In phase order. An op runs only when everything it waits for ran and succeeded in this apply. Domains are written with `CF_WORKERS_TOKEN`, Access apps with `CF_API_TOKEN`; each token the plan needs is asked for before this module's first write, so a missing one leaves none of its changes half done (the modules before it have already written).
+In phase order. An op runs only when everything it waits for ran and succeeded in this apply. Domains and staging Workers are written with `CF_WORKERS_TOKEN`, Access apps and the WARP include list with `CF_API_TOKEN`; each token the plan needs is asked for before this module's first write, so a missing one leaves none of its changes half done (the modules before it have already written).
 
 A detach and a move are planned only from the base, so one that failed is not tried again by the next merge, whose base no longer lists the hostname under the old Worker. The hostname and its login stay, and are reported: `worker-hostname-unlisted` (`drift`) and `worker-login-kept` after a detach, `worker-hostname-elsewhere` after a move. How to finish one is in the root [README](../../README.md#the-worker-file). Failed attaches and logins are planned again.
+
+Two ops are not the exact request of the plan. The WARP include list has one write, which replaces all of it, so apply reads the list right before, changes only entries with the tool's description, writes, reads again and compares. It refuses a list that reads as empty. It never writes an empty list; the entries that would leave it empty are reported (`staging-warp-last`). An answer that comes in pages is refused, since it would be written back cut short. An entry someone adds by hand between that read and the write is lost, and nothing notices: nobody should edit the list while an apply runs. And a new staging Worker is two requests, a create and then the placeholder, sent only when no Worker has the name right before.
 
 ## Drift
 
 Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each as one warning:
 
-- `worker-no-file`: live Workers with no file, except the monitoring Worker, which may not have one (`worker-reserved`);
+- `worker-no-file`: live Workers with no file, except the monitoring Worker, which may not have one (`worker-reserved`), and the staging Workers of sites with a file;
+- `worker-dev-on`: live Workers whose staging Worker exists while their own `workers.dev` name or preview URLs are on;
 - `worker-dev-open`: live Workers with no file, the monitoring Worker included, whose `workers.dev` name is on, with no login that keeps people out. The most specific app that covers the whole name decides (the name itself, then the longest wildcard, then an app for that Worker), and a bypass for everyone is no login;
 - `pages-project`: Pages projects, which the tool doesn't manage; `pages-unread` when they couldn't be listed.
 
@@ -71,13 +112,20 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-not-found`, `worker-no-dev-name`, `worker-preview-domain`, `worker-hostname-route`, `worker-hostname-elsewhere`, `hostname-taken` | error when new, else warning | yes |
 | `worker-previews-open` | as above; adding a hostname to `previews`, or taking it out, also makes it new (for `worker-preview-domain` too) | yes |
 | `worker-previews-off` | warning | no |
+| `worker-sibling-elsewhere` | info, `drift` only | no |
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
 | `removed-worker-exists` | error; warning when the base file is frozen | yes |
 | `worker-change-held` | error | it is held already |
 | `worker-login-kept`, `worker-leftover-logins` | warning | no |
 | `worker-previews-taken` | error when the pull request turns the flag on, else warning | no (no previews op) |
+| `staging-no-posture`, `staging-unread` | error in the check of the pull request that brings a staging address, else warning | only every staging |
+| `staging-lock-wrong`, `staging-warp-last` | warning | no |
+| `worker-second-name-lost` | warning | no |
+| `worker-placeholder-left`, `worker-placeholder-unchecked` | warning, from apply | no |
+| `hostname-taken`, `worker-hostname-route`, `worker-hostname-elsewhere` on a staging address | warning | only that staging |
+| `worker-staging-left` | warning | no |
 | `worker-delete-guard` | error | no |
-| `worker-no-file`, `worker-dev-open`, `pages-project`, `pages-unread` | warning, `drift` only | no |
+| `worker-no-file`, `worker-dev-on`, `worker-dev-open`, `pages-project`, `pages-unread` | warning, `drift` only | no |
 
-The offline codes (`worker-reserved`, `worker-hostname-no-access`, `worker-pattern-unused`, `worker-previews-…` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).
+The offline codes (`worker-reserved`, `worker-hostname-no-access`, `worker-pattern-unused`, `worker-hostnames-many`, `worker-proxy-…`, `worker-staging-claimed`, `worker-previews-…` and the shared ones) are in [`src/checks/README.md`](../checks/README.md#diagnostic-codes).

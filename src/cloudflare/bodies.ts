@@ -24,6 +24,7 @@ import {
   WEB_ADMIN_APP_PREFIX,
   WEB_APP_PREFIX,
   WEB_EXCEPTION_APP_PREFIX,
+  STAGING_APP_PREFIX,
   WORKER_APP_PREFIX,
 } from "../core/constants.js";
 import type { EnvName, Who } from "../core/model.js";
@@ -57,6 +58,10 @@ export const isOwnedWebApp = (a: AccessApp) => a.type === "self_hosted" && webAp
 export const isOwnedRouteApp = (a: AccessApp) => a.type === "self_hosted" && (a.name ?? "").startsWith(TUNNEL_APP_PREFIX);
 /** The workers module's Access apps for Cloudflare Workers: "infra-sync: worker …". */
 export const isOwnedWorkerApp = (a: AccessApp) => a.type === "self_hosted" && (a.name ?? "").startsWith(WORKER_APP_PREFIX);
+/** The workers module's Access apps for staging addresses: "infra-sync: staging …". */
+export const isOwnedStagingApp = (a: AccessApp) => a.type === "self_hosted" && (a.name ?? "").startsWith(STAGING_APP_PREFIX);
+/** What a staging app is for, by its name: a host, or host/path. */
+export const stagingPlaceOf = (a: AccessApp): string => lc(a.name).slice(STAGING_APP_PREFIX.length).replace(/\/+$/, "");
 /** The tool's ssh- apps (not the infrastructure app, not healthcheck, site, tunnel-route or Cloudflare Workers apps). */
 export const isOwnedApp = (a: AccessApp) =>
   (a.name ?? "").startsWith(NAME_PREFIX) &&
@@ -65,7 +70,8 @@ export const isOwnedApp = (a: AccessApp) =>
   !isOwnedHealthApp(a) &&
   !isOwnedWebApp(a) &&
   !isOwnedRouteApp(a) &&
-  !isOwnedWorkerApp(a);
+  !isOwnedWorkerApp(a) &&
+  !isOwnedStagingApp(a);
 export const isOwnedTarget = (t: InfraTarget) => t.tags?.[TARGET_TAG_KEY] === TARGET_TAG_VALUE;
 export const isOwnedDns = (r: DnsRecord) => (r.comment ?? "").startsWith(DNS_COMMENT_MARKER);
 export const isOwnedVpcDns = (r: DnsRecord) => isOwnedDns(r) && lc(r.name).startsWith(VPC_PREFIX);

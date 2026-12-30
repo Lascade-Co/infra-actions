@@ -171,6 +171,15 @@ describe("optionalKeys", () => {
     expect(optionalKeys("droplet", ["web"], ["access"]).map((k) => k.key)).toEqual(["origin", "hostnames"]);
   });
 
+  it("offers one hostname and a list of proxies for a Worker, not the old hostnames and previews", () => {
+    expect(optionalKeys("worker", [], ["name", "repo", "owners"]).map((k) => k.key)).toEqual(["description", "hostname", "proxies", "staging", "access", "frozen", "monitoring"]);
+    expect(fieldAt("worker", ["hostname"])).toMatchObject({ kind: "domain", schema: { type: "string" } });
+    expect(fieldAt("worker", ["proxies"])).toMatchObject({ kind: "domain", schema: { type: "array" } });
+    expect(optionalKeys("worker", ["staging"], []).map((k) => k.key)).toEqual(["tokens", "public_paths"]);
+    // A file that still has them can be edited.
+    expect(fieldAt("worker", ["hostnames"])?.kind).toBe("domain");
+  });
+
   it("maps and leaves have no fixed keys", () => {
     expect(optionalKeys("droplet", ["web", "access"], ["/"])).toEqual([]);
     expect(optionalKeys("droplet", ["name"], [])).toEqual([]);

@@ -8,7 +8,7 @@ import type { WorkerFile } from "../../src/core/model.js";
 import type { ModulePlan, PlanOp, RunMode } from "../../src/core/plan.js";
 import { observeWorkers } from "../../src/workers/observe.js";
 import { PHASE } from "../../src/workers/phase.js";
-import type { LoginInput, planLogins } from "../../src/workers/logins.js";
+import { type LoginInput, planLogins } from "../../src/workers/logins.js";
 import { planWorkers } from "../../src/workers/plan.js";
 import { Z_COM, Z_NET } from "../cloudflare/fake.js";
 import { ctxFor, desiredWith, FakeWorkers, site, worker } from "./fake.js";
@@ -64,6 +64,8 @@ const login = (action: "create" | "delete", key: string, over: Partial<PlanOp> =
   ids: { phase: String(action === "create" ? PHASE.gate : PHASE.remove) },
   ...over,
 });
+
+const planAll = plan;
 
 describe("attaching", () => {
   it.each([["on the introducing pull request", []], ["without a base", undefined]])("attaches a wanted hostname %s", async (_, base) => {
@@ -191,6 +193,112 @@ describe("problems", () => {
   ])("route %s serves the hostname: %s", async (pattern, serves) => {
     f.workers[1]!.routes = [pattern]; // any Worker's route counts
     expect(problems(await plan({ head: [SITE], base: [] }))).toEqual(serves ? ["error worker-hostname-route"] : []);
+  });
+});
+
+// The name a hostname implies. It may have been something else's long before (a redirect, another
+// host, a hand-made record): the tool takes it when it is free, and otherwise never touches it.
+describe("the other of www and bare", () => {
+  const BARE = "example.com";
+  const NEW = worker({ hostname: WWW });
+  const OTHER = worker({ name: "other", hostname: "other.example.net" });
+  /** Without the site's staging (staging.test.ts): what happens to the names themselves. */
+  const plan = async (o: Opts): Promise<ModulePlan> => {
+    const p = await planAll(o);
+    return { ...p, ops: p.ops.filter((x) => x.kind !== "worker" && x.kind !== "warp-include" && !x.key.startsWith("staging.")) };
+  };
+  const real = { logins: planLogins };
+
+  it.each([["www", WWW, BARE], ["bare", BARE, WWW]])("is attached when nothing has it (%s is the address)", async (_, hostname, other) => {
+    const p = await plan({ head: [worker({ hostname })], base: [], ...real });
+    expect(p.diagnostics).toEqual([]);
+    expect(opKeys(p).filter((k) => k.includes("worker-domain"))).toEqual([`create worker-domain ${hostname}`, `create worker-domain ${other}`]);
+  });
+
+  it("is attached beside the zone's mail records", async () => {
+    record("MX", BARE);
+    record("TXT", BARE);
+    expect(opKeys(await plan({ head: [NEW], base: [] }))).toContain(`create worker-domain ${BARE}`);
+  });
+
+  it("changes nothing for a file that goes from hostnames to hostname with both attached", async () => {
+    f.attach("site-web", WWW);
+    f.attach("site-web", BARE);
+    const base = [worker({ hostnames: [WWW, BARE] })];
+    expect(await plan({ head: [NEW], base })).toMatchObject({ ops: [], diagnostics: [] });
+    // And nothing later, when the base has the new form too.
+    expect(await plan({ head: [NEW], base: [NEW] })).toMatchObject({ ops: [], diagnostics: [] });
+  });
+
+  const taken: Array<[string, () => void]> = [
+    ["a proxied A record", () => record("A", BARE)],
+    ["a DNS-only CNAME", () => f.addDns({ id: "dns-only", zone_id: Z_COM, name: BARE, type: "CNAME", content: "x.example.net", proxied: false })],
+    ["another Worker's custom domain", () => f.attach("other", BARE)],
+    ["a preview domain of another Worker", () => f.attach("other", BARE, { enabled: false, previews_enabled: true })],
+    ["a route", () => (f.workers[1]!.routes = [`${BARE}/*`])],
+    ["a hand-made Access app", () => f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: `${BARE}/partners`, policies: [] })],
+    ["a custom domain of its own Worker, switched off by hand", () => f.attach("site-web", BARE, { enabled: false })],
+    ["its own Worker's custom domain under a hand-made app", () => {
+      f.attach("site-web", BARE);
+      f.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: BARE, policies: [] });
+    }],
+  ];
+  it.each(taken)("is left alone when it is %s: a note in drift, and the Worker is still managed", async (_, arrange) => {
+    arrange();
+    for (const base of [[], [NEW], [worker({ hostnames: [WWW, BARE] })], undefined]) {
+      const p = await plan({ head: [NEW], base, ...real });
+      expect(p.diagnostics).toEqual([]);
+      expect(opKeys(p)).toContain(`create worker-domain ${WWW}`);
+      expect(p.ops.filter((o) => o.key.split("/")[0] === BARE)).toEqual([]);
+    }
+    const drift = await plan({ head: [NEW], mode: "drift", ...real });
+    expect(drift.diagnostics).toEqual([{ level: "info", code: "worker-sibling-elsewhere", file: "workers/site-web.yaml", path: "hostname", message: expect.stringContaining(BARE) }]);
+  });
+
+  it("is left alone when only a wildcard record answers on it", async () => {
+    record("CNAME", "*.example.com");
+    const p = await plan({ head: [worker({ hostname: BARE })], base: [], mode: "drift" });
+    expect(opKeys(p)).toEqual([`create worker-domain ${BARE}`]);
+    expect(problems(p)).toEqual(["info worker-sibling-elsewhere"]);
+  });
+
+  it("the same names in the old hostnames are still an error: the file asks for them", async () => {
+    record("A", BARE);
+    const p = await plan({ head: [worker({ hostnames: [WWW, BARE] })], base: [] });
+    expect(problems(p)).toEqual(["error hostname-taken"]);
+    expect(p.ops).toEqual([]);
+  });
+
+  it("moves with its site to another Worker's file, and is detached with it", async () => {
+    f.attach("site-web", WWW);
+    f.attach("site-web", BARE);
+    const moved = await plan({ head: [EMPTY, worker({ name: "other", hostname: WWW })], base: [NEW] });
+    expect(moved.diagnostics).toEqual([]);
+    expect(opKeys(moved)).toEqual([`update worker-domain ${WWW}`, `update worker-domain ${BARE}`]);
+    const gone = await plan({ head: [EMPTY], base: [NEW] });
+    expect(opKeys(gone)).toEqual([`delete worker-domain ${WWW}`, `delete worker-domain ${BARE}`]);
+  });
+
+  it("keeps a login the tool made there while a wildcard answers", async () => {
+    f.addDns({ id: "wild", zone_id: Z_COM, name: "*.example.com", type: "CNAME", content: "x.example.net", proxied: true });
+    f.ownLogin(WWW);
+    const p = await plan({ head: [worker({ hostname: BARE, access: site({ "/": ["staff"] }).access })], base: [], ...real });
+    expect(opKeys(p).filter((k) => k.startsWith("delete"))).toEqual([]);
+    expect(problems(p)).toEqual(["warning worker-login-kept"]);
+  });
+
+  it("proxies are attached, moved, detached and refused as any hostname the file lists", async () => {
+    const PROXY = "config.example.net";
+    const withProxy = worker({ hostname: "app.example.com", proxies: [PROXY] }), without = worker({ hostname: "app.example.com" });
+    f.attach("site-web", "app.example.com");
+    expect((await plan({ head: [withProxy], base: [without] })).ops).toMatchObject([{ action: "create", key: PROXY, after: body(PROXY, "site-web", Z_NET) }]);
+    f.addDns({ id: "hand", zone_id: Z_NET, name: PROXY, type: "A", content: "192.0.2.1" });
+    expect((await plan({ head: [withProxy], base: [without] })).diagnostics).toMatchObject([{ level: "error", code: "hostname-taken", path: "proxies[0]" }]);
+    f.dns[Z_NET] = [];
+    f.attach("site-web", PROXY);
+    expect(opKeys(await plan({ head: [without], base: [withProxy] }))).toEqual([`delete worker-domain ${PROXY}`]);
+    const taker = worker({ name: "other", hostname: "other.example.net", proxies: [PROXY] });
+    expect(opKeys(await plan({ head: [without, taker], base: [withProxy, OTHER] }))).toContain(`update worker-domain ${PROXY}`);
   });
 });
 

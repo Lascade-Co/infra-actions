@@ -12,14 +12,18 @@ import type { Diagnostic } from "../core/diagnostics.js";
 import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
 import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
-import { servesHost } from "./hosts.js";
+import { hostPart, servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
+import { fileHosts, stagingHostOf, stagingWorkerName } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
-import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
+import { answersElsewhere, onlyPlaceholder, recordsBehind, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
+import { givenUpSecondNames, placeholderBody } from "./second-names.js";
+import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
+import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off", "worker-second-name-lost"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -36,19 +40,44 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   const now = loginPlaces(desired.workers);
   const inHead = new Set(desired.workers.map((w) => w.name));
   const removed = new Set(base.map((w) => w.file.name).filter((name) => !inHead.has(name)));
+  for (const { file } of base) for (const place of file.hostname === undefined ? [] : stagingPlaces({ host: stagingHostOf(file)!, publicPaths: file.staging?.public_paths ?? [] })) before.add(place);
+  for (const w of desired.workers) for (const place of w.staging ? stagingPlaces(w.staging) : []) now.add(place);
   return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
 }
 
-export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
+/**
+ * What the delete guard counts as one. What comes with a site without being listed in its file (the other of www and
+ * bare, and all of its staging, with their logins and WARP entries) counts once per site; anything else counts by itself.
+ */
+function guardUnits(desired: DesiredState, staging: readonly PlanOp[]): (ops: readonly PlanOp[]) => number {
+  const site = new Map<string, string>();
+  for (const { file } of desired.baseWorkers ?? []) {
+    for (const h of fileHosts(file, desired.account.cloudflare.zones)) if (h.implied) site.set(lc(h.hostname), file.name);
+    const host = stagingHostOf(file);
+    if (host) site.set(host, file.name);
+  }
+  const ofStaging = new Set(staging);
+  return (ops) => new Set(ops.map((op) => {
+    const host = hostPart(op.key.replace(/ \(duplicate .*\)$/, ""));
+    return site.get(host) ?? (ofStaging.has(op) ? host : op);
+  })).size;
+}
+
+export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
+  const { desired, left, notes } = withoutTakenSiblings(wanted, observed);
   const head = new Map(desired.workers.map((w) => [w.name, w]));
   const base = new Map((desired.baseWorkers ?? []).map((w) => [w.file.name, w]));
   const live = new Set(observed.workers.map((w) => w.name));
   const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d]));
-  /** Every hostname a Worker file lists now. */
-  const listed = new Set(desired.workers.flatMap((w) => w.hosts.map((h) => lc(h.hostname))));
+  /** Every hostname a Worker file stands for now, those left alone too: none of them is detached. */
+  const listed = new Set(wanted.workers.flatMap((w) => w.hosts.map((h) => lc(h.hostname))));
 
+  const baseNames = (worker: string): string[] => {
+    const file = base.get(worker)?.file;
+    return file ? fileHosts(file, desired.account.cloudflare.zones).map((h) => lc(h.hostname)) : [];
+  };
   const headLists = (worker: string, hostname: string) => !!head.get(worker)?.hosts.some((h) => lc(h.hostname) === hostname);
-  const baseLists = (worker: string, hostname: string) => !!base.get(worker)?.file.hostnames.some((h) => lc(h) === hostname);
+  const baseLists = (worker: string, hostname: string) => !!baseNames(worker).includes(hostname);
   /** By its file, or by its base file when it has none any more (as the engine freezes). */
   const isFrozen = (worker: string) => head.get(worker)?.frozen ?? base.get(worker)?.file.frozen ?? false;
   /** New to the tool: the base has no file for it, or a frozen one. Never without a base. */
@@ -68,7 +97,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   };
 
   const ops: PlanOp[] = [];
-  const diagnostics: Diagnostic[] = [];
+  const diagnostics: Diagnostic[] = mode === "drift" ? [...notes] : [];
   const held = new Set<string>();
   let unchanged = 0;
 
@@ -86,7 +115,9 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   const previewDomain = (d: WorkerDomain, worker: string) =>
     `${lc(d.hostname)} serves previews of Worker ${d.service}, which ${
       d.enabled && d.service === worker
-        ? "its file doesn't ask for: list the hostname under previews, or turn Preview off for it in Cloudflare first"
+        ? head.get(worker)?.staging
+          ? "belong on its staging address instead: turn Preview off for the domain in Cloudflare first"
+          : "its file doesn't ask for: list the hostname under previews, or turn Preview off for it in Cloudflare first"
         : "is supported only beside production, on a hostname of the same Worker's file; remove it in Cloudflare first"
     }`;
 
@@ -113,13 +144,17 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       });
     }
 
-    w.hosts.forEach(({ hostname, zone, previews }, i) => {
+    w.hosts.forEach(({ hostname, zone, previews, path, implied }) => {
       const h = lc(hostname);
-      const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path: `hostnames[${i}]`, message });
+      const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path, message });
       const domain = domains.get(h);
+      if (implied && domain?.service === w.name) {
+        unchanged++;
+        return;
+      }
       // First of all: a move or an update would turn the preview domain into a production one.
       if (domain?.previews_enabled && !(previews && domain.enabled && domain.service === w.name)) {
-        hold(w.name, { level: previewsLevel(w.name, h), code: "worker-preview-domain", file: w.source, path: `hostnames[${i}]`, message: previewDomain(domain, w.name) });
+        hold(w.name, { level: previewsLevel(w.name, h), code: "worker-preview-domain", file: w.source, path, message: previewDomain(domain, w.name) });
         return;
       }
       if (previews) {
@@ -155,7 +190,9 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
         const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
         const records = observed.records[hostname];
         if (!zoneId || !records) throw new Error(`the zone or DNS records of ${h} were not read; refusing to plan`);
-        const taken = records.filter(answersElsewhere);
+        // Only for a name the file doesn't list: a record that only the zone's rules can answer for, which the attach replaces.
+        const placeholder = implied && onlyPlaceholder(records);
+        const taken = placeholder ? [] : records.filter(answersElsewhere);
         if (taken.length) {
           problem(
             "hostname-taken",
@@ -163,10 +200,16 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
           );
         }
         // No override_existing_origin: Cloudflare then refuses a name attached after this plan.
-        add({ key: h, action: "create", after: body(zoneId), reason: `attach ${h} to Worker ${w.name}`, worker: w.name }, PHASE.attach);
+        const instead = placeholder
+          ? ` in place of its proxied placeholder record (${placeholder.type} ${h} -> ${placeholder.content}). Check the zone's rules for this name, which the tool neither reads nor changes. Make sure the site redirects this name to its main address itself`
+          : "";
+        // The field is Wrangler's, and not in the published schema of this request: apply.ts says what if it isn't honoured.
+        const after = { ...body(zoneId), ...(placeholder ? { override_existing_dns_record: true } : {}) };
+        add({ key: h, action: "create", after, reason: `attach ${h} to Worker ${w.name}${instead}`, worker: w.name }, PHASE.attach);
+        if (placeholder) ops.at(-1)!.ids!.placeholder = placeholder.id;
       } else if (domain.service !== w.name) {
         const from = domain.service;
-        if (!baseLists(from, h) || headLists(from, h) || base.get(from)?.file.frozen || isFrozen(from)) {
+        if (!givesUp(desired, from, h)) {
           const inItsFile = head.has(from) && (headLists(from, h) || baseLists(from, h));
           problem(
             "worker-hostname-elsewhere",
@@ -185,13 +228,13 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
 
     // 2. What is attached to the Worker but not in its file.
     for (const [h, domain] of domains) {
-      if (domain.service !== w.name || headLists(w.name, h)) continue;
+      if (domain.service !== w.name || headLists(w.name, h) || left.has(h)) continue;
       if (domain.previews_enabled) hold(w.name, { level: level(w.name, h), code: "worker-preview-domain", file: w.source, message: previewDomain(domain, w.name) });
       if (domain.previews_enabled && !domain.enabled) continue;
       const unlisted: Omit<Diagnostic, "level"> = {
         code: "worker-hostname-unlisted",
         file: w.source,
-        message: `${h} is attached to Worker ${w.name} but is not in its file; add it to hostnames, or detach it in Cloudflare`,
+        message: `${h} is attached to Worker ${w.name} but is not in its file; add it to ${w.staging ? "proxies" : "hostnames"}, or detach it in Cloudflare`,
       };
       if (mode === "drift") diagnostics.push({ level: "warning", ...unlisted });
       else if (isNew(w.name)) hold(w.name, { level: level(w.name), ...unlisted });
@@ -209,11 +252,34 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       });
     }
     if (file.frozen) continue;
-    for (const h of file.hostnames.map(lc)) {
+    for (const h of baseNames(file.name)) {
       const domain = domains.get(h);
       if (listed.has(h) || domain?.service !== file.name) continue;
-      add({ key: h, action: "delete", after: null, reason: `${h} was removed from ${source}`, worker: file.name }, PHASE.detach, domain);
+      add({ key: h, action: "delete", after: null, reason: `${h} was removed from ${source}${h === lc(file.hostname) && head.has(file.name) ? "; it has no record of its own then, so no rule of the zone works there" : ""}`, worker: file.name }, PHASE.detach, domain);
     }
+  }
+
+  // Nor may a second name end without a record while its site stays (second-names.ts).
+  for (const { host, zone, worker, earlier } of givenUpSecondNames(wanted, live)) {
+    const domain = domains.get(host);
+    const detach = ops.find((op) => op.action === "delete" && op.key === host);
+    const behind = recordsBehind(observed.records, host);
+    const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
+    if ((domain && !detach) || !zoneId || !behind || behind.records.some(answersElsewhere)) continue;
+    const after = placeholderBody(host);
+    if (earlier) {
+      diagnostics.push({
+        level: "warning", code: "worker-second-name-lost", file: head.get(worker)!.source,
+        message: `Worker ${stagingWorkerName(worker)} exists, though the file has no hostname, and ${host} has no record. If the site gave ${host} up and a rule of the zone, such as a redirect, should work there, add a proxied ${after.type} record ${host} -> ${after.content} by hand. If not, delete Worker ${stagingWorkerName(worker)}, if nothing else uses it`,
+      });
+      continue;
+    }
+    if (detach) detach.reason += `; a proxied placeholder record (${after.type} ${host} -> ${after.content}) takes its place, so that a rule of the zone, such as a redirect, still works there`;
+    ops.push({
+      provider: "cloudflare", module: "workers", kind: "dns-record", key: `${after.type} ${host}`, action: "create", before: null, after, worker,
+      reason: `${host} has no record ${detach ? "once" : "now that"} it is detached: a proxied placeholder keeps the zone's rules, such as a redirect, working there`,
+      ids: { phase: String(PHASE.keep), zone: zoneId, ...(detach ? { deps: JSON.stringify([refOf(detach)]) } : {}) },
+    });
   }
 
   // 4. The logins, then what each op waits for.
@@ -221,8 +287,10 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   const login = logins({ desired, observed, detaching, level });
   diagnostics.push(...login.diagnostics);
   for (const worker of login.held) held.add(worker);
+  const staging = planStaging(desired, observed, mode);
   const loginRefs = new Map(login.ops.map((op) => [refOf(op), op]));
   for (const op of ops) {
+    if (op.kind === "dns-record") continue;
     const waits = op.action === "delete" ? [] : (login.waitFor.get(op.key) ?? []);
     if (!waits.length) continue;
     op.ids = { ...op.ids, deps: JSON.stringify(waits) };
@@ -232,12 +300,12 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
 
   // 5. A held Worker's ops go, and with them any op that waits for one: apply would block it for the
   // missing dep, so the plan shouldn't show it.
-  const all = [...login.ops, ...ops];
+  const all = [...login.ops, ...ops, ...staging.ops];
   const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
   const dropped = new Set(all.filter(isHeld).map(refOf));
   const changesHeld: Diagnostic[] = [];
   // An older problem is a warning, so without this the pull request would pass and its change not happen.
-  for (const op of ops) {
+  for (const op of [...ops.filter((o) => o.kind !== "dns-record"), ...staging.ops.filter((o) => o.kind === "worker-domain" && o.action === "delete")]) {
     const worker = op.worker!;
     // Detaches are planned only from the base, so one is always this pull request's.
     const asked = op.action === "delete" ? !isFrozen(worker) : level(worker, op.key) === "error";
@@ -253,24 +321,31 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       message: `${op.key} can't be ${verb}: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first${op.action === "delete" || verb === "moved" ? ": once this is merged, no later run makes this change" : ""}`,
     });
   }
-  diagnostics.push(...changesHeld);
+  diagnostics.push(...changesHeld, ...staging.diagnostics);
+  // Staging that is up behind a lock that is wrong or gone, which the held Worker keeps from being repaired.
+  for (const op of staging.ops) {
+    const wrong = isHeld(op) && op.kind === "access-app" && (op.action === "update" || (op.action === "create" && domains.get(hostPart(op.key))?.service === head.get(op.worker!)?.staging?.worker));
+    if (wrong) diagnostics.push(lockWrong(op.key, `nothing of Worker ${op.worker} changes until its problems above are fixed`, head.get(op.worker!)?.source));
+  }
   let kept = all.filter((op) => !isHeld(op) && !depsOf(op).some((ref) => dropped.has(ref)));
 
   // 6. The delete guard. Only what this pull request causes can fail it: any other login delete is a
   // leftover, planned again on every run, and an error would block every later pull request. A
   // frozen Worker's deletes don't count: apply skips them.
   const max = desired.account.cloudflare.guards.max_worker_deletes;
-  const isCaused = causedLoginDelete(desired);
+  const isCaused = causedLoginDelete(wanted);
   const deletes = kept.filter((op) => op.action === "delete" && !(op.worker && isFrozen(op.worker)));
-  const leftovers = new Set(deletes.filter((op) => op.kind === "access-app" && !isCaused(op.key)));
-  const caused = deletes.length - leftovers.size;
+  const leftovers = new Set(deletes.filter((op) => (op.kind === "access-app" || op.kind === "warp-include") && !isCaused(op.key)));
+  const count = guardUnits(desired, staging.ops);
+  const causing = deletes.filter((op) => !leftovers.has(op));
+  const caused = count(causing);
   if (caused > max) {
     diagnostics.push({
       level: "error",
       code: "worker-delete-guard",
-      message: `this pull request would detach hostnames and delete logins of Workers ${caused} times in all (more than guards.max_worker_deletes=${max}); nothing is applied. If this is intended, raise cloudflare.guards.max_worker_deletes in account.yaml in its own pull request`,
+      message: `this pull request would detach hostnames and delete logins of Workers ${caused} times in all (more than guards.max_worker_deletes=${max}${caused < causing.length ? "; what comes with a site's hostname, such as its staging, counts once" : ""}); nothing is applied. If this is intended, raise cloudflare.guards.max_worker_deletes in account.yaml in its own pull request`,
     });
-  } else if (deletes.length > max) {
+  } else if (count(deletes) > max) {
     kept = kept.map((op) =>
       leftovers.has(op) ? { ...op, action: "report", heldAction: "delete", reason: `${op.reason}; not deleted: over guards.max_worker_deletes=${max}` } : op,
     );
@@ -282,5 +357,5 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   }
 
   const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
-  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged, diagnostics };
+  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged + staging.unchanged, diagnostics };
 }

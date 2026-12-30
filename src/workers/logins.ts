@@ -19,6 +19,7 @@ import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from 
 import { resolveWorkerWho } from "./desired.js";
 import { hostPart, servesHost } from "./hosts.js";
 import { answersElsewhere, type LiveWorker, recordsBehind, type WorkersObserved } from "./observe.js";
+import { fileHosts } from "./names.js";
 import { PHASE } from "./phase.js";
 
 export interface LoginInput {
@@ -81,6 +82,9 @@ function placeOf(a: AccessApp): string | undefined {
   const onlyPublic = (a.destinations ?? []).every((d) => d.uri && (d.type ?? "public") === "public");
   return a.name !== PREVIEWS_APP_NAME && onlyPublic && all.length === 1 && !hostPart(all[0]!).includes("*") ? all[0] : undefined;
 }
+
+/** A login of the tool's that is still for just one place. Any other app is someone else's wherever it covers a wanted name. */
+export const isOwnLogin = (a: AccessApp): boolean => isOwnedWorkerApp(a) && !isPreviewsApp(a) && placeOf(a) !== undefined;
 
 const isNamedFor = (a: AccessApp, place: string): boolean => lc(a.name).slice(WORKER_APP_PREFIX.length).replace(/\/+$/, "") === place;
 
@@ -167,7 +171,7 @@ export function planLogins(input: LoginInput): LoginPlan {
   const own = new Map<string, AccessApp[]>();
   const foreign: AccessApp[] = [];
   for (const a of observed.apps) {
-    const place = isOwnedWorkerApp(a) && !isPreviewsApp(a) ? placeOf(a) : undefined;
+    const place = isOwnLogin(a) ? placeOf(a) : undefined;
     if (place) own.set(place, [...(own.get(place) ?? []), a]);
     else foreign.push(a);
   }
@@ -274,7 +278,7 @@ export function planLogins(input: LoginInput): LoginPlan {
     observed.workers.find((w) => w.routes.some((r) => servesHost(r, host)))?.name;
   /** The Worker of a hostname no file lists: the base file's, else the one it is attached to. A devHost starts with its Worker's name. */
   const workerOf = (host: string): string | undefined =>
-    desired.baseWorkers?.find((b) => b.file.hostnames.some((h) => lc(h) === host))?.file.name ??
+    desired.baseWorkers?.find((b) => fileHosts(b.file, desired.account.cloudflare.zones).some((h) => lc(h.hostname) === host))?.file.name ??
     domains.get(host) ??
     (isDevName(host) ? files.find((w) => w.name === host.split(".")[0])?.name : undefined);
 

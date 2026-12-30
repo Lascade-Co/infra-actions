@@ -1076,7 +1076,7 @@ access:
   it("a hostname added to a Worker that an older warning holds fails its pull request, and a droplet-only one passes", async () => {
     const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
     const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
-    const added = file.replace(/hostnames: \[/, "hostnames: [docs.example.com, ");
+    const added = file.replace(/hostnames: \[/, "hostnames: [example.com, ");
     expect(added).not.toBe(file);
     const { base, head } = await checkouts({ head: { [SITE_FILE]: added } });
     const w = await settled(base);
@@ -1089,6 +1089,42 @@ access:
     const dropletOnly = await go(w, "check", head, base);
     expect(reportPassed(dropletOnly)).toBe(true);
     expect(relevant(dropletOnly)).toEqual(["warning hostname-taken"]);
+  });
+
+  it("a file that goes from hostnames to hostname gets the bare name and its staging, and a second apply finds nothing to do", async () => {
+    const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
+    const { base, head } = await checkouts({ head: { [SITE_FILE]: file.replace("hostnames: [www.example.com]", "hostname: www.example.com") } });
+    const w = await settled(base);
+    const live = JSON.stringify(w.workers.domains);
+    const r = await go(w, "apply", head, base);
+    expect(reportPassed(r)).toBe(true);
+    expect(hostnames(w)).toEqual(expect.arrayContaining(["www.example.com", "example.com", "staging.example.com"]));
+    expect(w.workers.domains.find((d) => d.hostname === "staging.example.com")).toMatchObject({ service: "site-web-staging", previews_enabled: true });
+    expect(JSON.stringify(w.workers.domains.slice(0, JSON.parse(live).length))).toBe(live);
+    expect(w.cf.apps.map((a) => a.name)).toContain("infra-sync: staging staging.example.com");
+    // The next runs: every module leaves staging as it is.
+    for (const mode of ["check", "apply", "drift"] as const) expect(changesOf(await go(w, mode, head, head)), mode).toEqual([]);
+  });
+
+  it("a token that may not read the device settings holds only staging: the merge applies the rest, and so does its revert", async () => {
+    const file = await readFile(join(EXAMPLE_DIR, SITE_FILE), "utf8");
+    const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
+    const { base, head } = await checkouts({ head: {
+      [SITE_FILE]: file.replace("hostnames: [www.example.com]", "hostname: www.example.com"),
+      "droplets/shop.example.com.yaml": shop.replace("    /internal: [staff]\n", "    /internal: [staff]\n    /reports: [staff]\n"),
+    } });
+    const w = await settled(base);
+    w.workers.failWhen((c) => (c.path.includes("/devices/") ? { status: 403 } : false));
+    const checked = await go(w, "check", head, base);
+    expect(reportPassed(checked)).toBe(false);
+    expect(codes(checked).filter((c) => c.startsWith("error"))).toEqual(["error staging-unread"]);
+    const merged = await go(w, "apply", head, base);
+    expect(reportPassed(merged)).toBe(true);
+    expect(w.cf.apps.some((a) => (a.domain ?? "").endsWith("/reports"))).toBe(true);
+    expect(hostnames(w)).toContain("example.com");
+    expect(hostnames(w)).not.toContain("staging.example.com");
+    expect(reportPassed(await go(w, "apply", base, head))).toBe(true);
+    expect(hostnames(w)).not.toContain("example.com");
   });
 
   it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {

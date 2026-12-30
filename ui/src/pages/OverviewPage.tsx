@@ -1,6 +1,7 @@
 // The first page: how the whole fleet is doing now, and which service to look at.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { builtConfig, data } from "../data";
+import { mainHostname } from "../../../src/workers/names.js";
 import { amount, percent, when } from "../live/format";
 import { serviceHealth, urgency, workerHealth, type Health } from "../live/health";
 import { Card, Chart, Choice, Figure, OutLink, Pill, RangePicker, Spark, Waiting } from "../live/ui";
@@ -140,7 +141,7 @@ export function OverviewPage({ range, onRange }: { range: Range; onRange(r: Rang
                       <tr key={file.name}>
                         <th scope="row">
                           <a href={toHash({ view: "worker", name: file.name })}>{file.name}</a>
-                          {file.hostnames[0] ? <small>{file.hostnames[0]}</small> : null}
+                          {mainHostname(file) ? <small>{mainHostname(file)}</small> : null}
                         </th>
                         <td><Pill health={workerHealth(s, open.filter((i) => i.service === file.name))} /></td>
                         <td class="wide-only">{s ? <Spark values={s.trend} /> : null}</td>

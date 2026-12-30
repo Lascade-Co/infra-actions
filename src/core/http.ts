@@ -10,6 +10,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The API's own error codes (Cloudflare). */
+    readonly codes: readonly number[] = [],
   ) {
     super(message);
     this.name = "ApiError";
@@ -92,7 +94,7 @@ export async function readJson(res: Response, what: string): Promise<unknown> {
       : typeof b?.message === "string"
         ? b.message
         : "";
-    throw new ApiError(`${what}: HTTP ${res.status}${msgs ? ` (${msgs})` : ""}`, res.status);
+    throw new ApiError(`${what}: HTTP ${res.status}${msgs ? ` (${msgs})` : ""}`, res.status, Array.isArray(b?.errors) ? b.errors.flatMap((e) => (typeof e.code === "number" ? [e.code] : [])) : []);
   }
   return body;
 }

@@ -307,7 +307,7 @@ describe("monitoring preview", () => {
     const service = "mail-engine.worker.internal", owners = peopleSetId(["admin@example.com", "ops@example.com"]);
     function withWorker(over: Partial<WorkerFile> = {}): InfraConfig {
       const c = config();
-      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: [], access: [], frozen: false,
+      c.workers = [{ source: "workers/mail-engine.yaml", file: { name: "mail-engine", repo: "https://github.com/example-org/app", owners: ["admins"], proxies: [], hostnames: [], access: [], frozen: false,
         monitoring: { profile: "web", checks: { http_unavailable: { enabled: false } } }, ...over } }];
       return c;
     }
@@ -324,6 +324,17 @@ describe("monitoring preview", () => {
       expect(previewMonitoring(config(), withWorker())).toEqual(r.monitoring);
       expect(previewMonitoring(withWorker(), config())).toMatchObject([{ node: service, kind: "removed", oldMode: "live" }]);
       expect(previewMonitoring(withWorker(), withWorker())).toEqual([]);
+    });
+
+    it("says nothing of a name only a hostname implies: the files don't tell whether it is counted", () => {
+      const both = withWorker({ hostnames: ["www.example.com", "example.com"] }), www = withWorker({ hostnames: ["www.example.com"] });
+      const next = withWorker({ hostname: "www.example.com" });
+      expect(previewMonitoring(both, next)).toEqual([]);
+      expect(previewMonitoring(www, next)).toEqual([]);
+      expect(previewMonitoring(next, next)).toEqual([]);
+      expect(previewMonitoring(next, withWorker({ hostname: "www.example.com", proxies: ["config.example.net"] }))).toMatchObject([{ kind: "changed", changedPaths: ["hosts"] }]);
+      expect(previewMonitoring(withWorker({ hostnames: ["www.example.com", "qa.example.com"] }), next)).toMatchObject([{ changedPaths: ["hosts"] }]);
+      expect(previewMonitoring(both, www)).toMatchObject([{ changedPaths: ["hosts"] }]);
     });
 
     it("shows a changed setting, and a frozen file as held", () => {

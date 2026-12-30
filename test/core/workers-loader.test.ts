@@ -23,7 +23,7 @@ describe("workers/", () => {
   it("loads a Worker with defaults", async () => {
     const { config } = await load({ "workers/site-web.yaml": FILE });
     expect(config!.workers).toEqual([{ source: "workers/site-web.yaml", file: {
-      name: "site-web", repo: "https://github.com/example-org/app", owners: ["admins"], hostnames: ["www.example.com"],
+      name: "site-web", repo: "https://github.com/example-org/app", owners: ["admins"], proxies: [], hostnames: ["www.example.com"],
       access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }, { path: "/ops", who: ["staff"] }] }],
       frozen: false } }]);
     expect(config!.account.cloudflare).toMatchObject({ protect_worker_previews: false, guards: { max_worker_deletes: 5 } });
@@ -36,6 +36,32 @@ describe("workers/", () => {
   it.each(["true", "[]", "[www.example.com, www.example.com]", '["*.example.com"]'])("rejects previews: %s", async (value) => {
     const { diagnostics } = await load({ "workers/site-web.yaml": `${FILE}previews: ${value}\n` });
     expect(diagnostics.filter((d) => d.level === "error").map((d) => d.code)).toContain("schema");
+  });
+  const NEW = FILE.replace("hostnames: [www.example.com]", "hostname: www.example.com");
+  const codesOf = async (text: string) => (await load({ "workers/site-web.yaml": text })).diagnostics.filter((d) => d.level === "error").map((d) => d.code);
+  it("loads hostname, proxies and staging", async () => {
+    const { config } = await load({ "workers/site-web.yaml": `${NEW}proxies: [config.example.net]\nstaging:\n  tokens: [etl]\n  public_paths: [/.well-known/oauth-protected-resource/mcp]\n` });
+    expect(config!.workers[0]!.file).toMatchObject({
+      hostname: "www.example.com", hostnames: [], proxies: ["config.example.net"],
+      staging: { tokens: ["etl"], public_paths: ["/.well-known/oauth-protected-resource/mcp"] },
+    });
+    const plain = (await load({ "workers/site-web.yaml": NEW })).config!.workers[0]!.file;
+    expect(plain).toMatchObject({ hostname: "www.example.com", proxies: [], hostnames: [] });
+    expect(plain).not.toHaveProperty("staging");
+  });
+  it("refuses hostname beside the old hostnames", async () => {
+    expect(await codesOf(`${NEW}hostnames: [example.com]\n`)).toEqual(["worker-hostname-both"]);
+  });
+  it.each([
+    ["previews beside hostname", `${NEW}previews: [www.example.com]\n`],
+    ["proxies beside the old hostnames", `${FILE}proxies: [example.net]\n`],
+    ["staging beside the old hostnames", `${FILE}staging: { tokens: [etl] }\n`],
+    ["hostname without access", NEW.split("access:")[0]!],
+    ["an empty staging", `${NEW}staging: {}\n`],
+    ["a list as hostname", NEW.replace("hostname: www.example.com", "hostname: [www.example.com]")],
+    ...["/", "/admin", "/.well-known", "/.well-known/", "/.well-known/../admin", "/.well-known/*", "/.well-known/a%2Fb", "/.well-known/a//b", "/.well-known/a/"].map((p) => [`public path ${p}`, `${NEW}staging: { public_paths: ["${p}"] }\n`]),
+  ])("refuses %s", async (_, text) => {
+    expect(await codesOf(text!)).toEqual(["schema"]);
   });
   it("workers/ is optional", async () => {
     expect((await load({ "workers/site-web.yaml": null })).config!.workers).toEqual([]);

@@ -6,11 +6,14 @@
 
 import type { CfClient } from "../cloudflare/client.js";
 import type { DnsRecord } from "../cloudflare/types.js";
+import { ApiError } from "../core/http.js";
 import type { WorkerDomain } from "./observe.js";
 
 export interface ApiWorker {
   id: string;
   name: string;
+  /** When it was last deployed; null when it never was, so it has no code. */
+  deployed_on?: string | null;
   /** url is there even when the workers.dev address is off. */
   subdomain?: { enabled: boolean; previews_enabled: boolean; url?: string };
 }
@@ -31,34 +34,51 @@ export class WorkersClient {
     this.acct = `/accounts/${accountId}`;
   }
 
-  private async getAll<T>(path: string, query?: Record<string, string>): Promise<T[]> {
-    const body = await this.cf.api.get<{ result?: T[] | null; result_info?: { total_count?: number } }>(path, query);
-    const { result, result_info } = body;
-    if (!Array.isArray(result)) throw new Error(`cloudflare GET ${path}: no result list; refusing a partial read`);
-    const total = result_info?.total_count ?? 0;
-    if (result.length < total) throw new Error(`cloudflare GET ${path}: ${result.length} of ${total} read; refusing a partial read`);
-    return result;
-  }
-
   listWorkers(): Promise<ApiWorker[]> {
     return this.cf.listAll<ApiWorker>(`${this.acct}/workers/workers`, {}, 100, true);
   }
   listScripts(): Promise<ApiScript[]> {
-    return this.getAll<ApiScript>(`${this.acct}/workers/scripts`);
+    return this.cf.getAll<ApiScript>(`${this.acct}/workers/scripts`);
   }
   listDomains(): Promise<WorkerDomain[]> {
-    return this.getAll<WorkerDomain>(`${this.acct}/workers/domains`);
+    return this.cf.getAll<WorkerDomain>(`${this.acct}/workers/domains`);
   }
   /** The zone's records of exactly this name, of every type. */
   listRecords(zoneId: string, name: string): Promise<DnsRecord[]> {
-    return this.getAll<DnsRecord>(`/zones/${zoneId}/dns_records`, { "name.exact": name });
+    return this.cf.getAll<DnsRecord>(`/zones/${zoneId}/dns_records`, { "name.exact": name });
+  }
+  /** The zone's records of every name under this one, of every type. */
+  listRecordsUnder(zoneId: string, name: string): Promise<DnsRecord[]> {
+    return this.cf.listAll<DnsRecord>(`/zones/${zoneId}/dns_records`, { "name.endswith": `.${name}` }, 1000, true);
   }
   /** per_page is at most 10 here. */
   listPagesProjects(): Promise<Array<{ name: string }>> {
     return this.cf.listAll<{ name: string }>(`${this.acct}/pages/projects`, {}, 10, true);
   }
 
-  // The writes of custom domains take CF_WORKERS_TOKEN: apply.ts builds a client of its own for them.
+  // The writes below take CF_WORKERS_TOKEN: apply.ts builds a client of its own for them.
+
+  /** Creates only: throws when the name exists by now, so no Worker's settings or code are ever replaced. */
+  async createWorker(body: { name: string }): Promise<string> {
+    const found = await this.cf.api.get(`${this.acct}/workers/workers/${body.name}`).catch((e: unknown) => {
+      if (e instanceof ApiError && e.status === 404) return undefined;
+      throw e;
+    });
+    if (found) throw new Error(`Worker ${body.name} exists since the plan; it is left as it is`);
+    const { result } = await this.cf.api.request<{ result?: ApiWorker }>("POST", `${this.acct}/workers/workers`, { body });
+    if (!result?.id) throw new Error("cloudflare: the new Worker has no id");
+    if (result.deployed_on) throw new Error(`Worker ${body.name} has been deployed already; its code is not replaced`);
+    return result.id;
+  }
+  /** Throws unless Cloudflare still says the Worker was never deployed. */
+  async assertNeverDeployed(id: string): Promise<void> {
+    const { result } = await this.cf.api.get<{ result?: ApiWorker }>(`${this.acct}/workers/workers/${id}`);
+    if (result?.deployed_on !== null) throw new Error("the Worker has been deployed since the plan; its code is not replaced");
+  }
+  /** Uploads the version and deploys it. Only for a Worker without code: just made, or never deployed. */
+  async deployVersion(id: string, version: unknown): Promise<void> {
+    await this.cf.api.request("POST", `${this.acct}/workers/workers/${id}/versions`, { query: { deploy: true }, body: version });
+  }
 
   /** Attaches, or changes what is attached; 409 for another Worker's hostname without override_existing_origin. */
   async putDomain(body: unknown): Promise<void> {

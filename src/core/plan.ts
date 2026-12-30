@@ -30,10 +30,12 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   infra-app         Access app name
  *  cloudflare   access-app        Access app destination (host or host/path, lowercase)
  *  cloudflare   tunnel-ingress    "<tunnel id> <hostname>[ <path>]"
- *  cloudflare   dns-record        "<type> <name>"
+ *  cloudflare   dns-record        "<type> <name>" (from the workers module: a placeholder on a name a site gave up)
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
+ *  cloudflare   worker            Worker name (a staging Worker, made with a placeholder; never changed or deleted)
  *  cloudflare   worker-domain     hostname (a Worker's custom domain)
+ *  cloudflare   warp-include      staging hostname (its two entries, <host> and *.<host>, in the WARP include list)
  *  oneuptime    team-member       the person's email (an invite, sent by the PR check only)
  *  oneuptime    on-call-policy    the owner set id (DesiredDroplet.ownerSetId), plus :major or :minor
  *  github       ssh-config        "<repo>@<branch>:<file>"
@@ -56,7 +58,9 @@ export type ResourceKind =
   | "dns-record"
   | "waf-rule"
   | "gateway-rule"
+  | "worker"
   | "worker-domain"
+  | "warp-include"
   | "team-member"
   | "on-call-policy"
   | "ssh-config"
@@ -273,6 +277,11 @@ export class RunResults implements RunResultsReader, RunResultsWriter {
  */
 export interface Provider<O> {
   readonly module: ModuleName;
+  /**
+   * Called before any module observes: fills in what the files leave open and only this module's live state tells, for
+   * every module. Makes no request when nothing is open.
+   */
+  settle?(desired: DesiredState): Promise<DesiredState>;
   observe(desired: DesiredState): Promise<O>;
   diff(desired: DesiredState, observed: O): ModulePlan;
   apply(ops: PlanOp[], observed: O): Promise<ApplyResult>;

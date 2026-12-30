@@ -1,4 +1,5 @@
 import { useMemo } from "preact/hooks";
+import { mainHostname, stagingHost } from "../../../src/workers/names.js";
 import { builtConfig } from "../data";
 import { amount } from "../live/format";
 import { workerHealth } from "../live/health";
@@ -22,6 +23,8 @@ const OUTCOME: Record<string, string> = {
   internalError: "Cloudflare error",
 };
 
+const Site = ({ host }: { host: string }) => <a href={`https://${host}`} target="_blank" rel="noopener noreferrer">{host}</a>;
+
 export function WorkerPage({ name, range, onRange }: { name: string; range: Range; onRange(r: Range): void }) {
   const config = builtConfig();
   const file = config?.workers.find((w) => w.file.name === name)?.file;
@@ -30,6 +33,7 @@ export function WorkerPage({ name, range, onRange }: { name: string; range: Rang
   const all = usePanel<WorkerSummary[]>(file ? "/api/workers" : null);
   const incidents = panel(pick(useLive<Overview>(monitored ? "/api/overview?range=1h" : null), (o) => o.incidents));
   if (!config || !file) return <div class="page"><p class="callout">There is no Worker file named {name}. <a href="#overview">Overview</a></p></div>;
+  const main = mainHostname(file);
   const w = dataOf(live);
   const open = dataOf(incidents)?.open.filter((i) => i.service === name) ?? [];
   const cloudflare = `https://dash.cloudflare.com/${config.account.cloudflare.account_id}/workers/services/view/${encodeURIComponent(name)}/production`;
@@ -39,7 +43,7 @@ export function WorkerPage({ name, range, onRange }: { name: string; range: Rang
         <div>
           <p class="crumbs"><a href="#overview">Overview</a> / Worker</p>
           <h1>{name} <Pill health={workerHealth(dataOf(all)?.find((x) => x.name === name), open)} /></h1>
-          <p class="quiet">Cloudflare Worker{file.hostnames[0] ? ` at ${file.hostnames[0]}` : ""}.{file.description ? ` ${file.description}` : ""}</p>
+          <p class="quiet">Cloudflare Worker{main ? ` at ${main}` : ""}.{file.description ? ` ${file.description}` : ""}</p>
         </div>
         <div class="page-tools">
           <OutLink button href={`https://github.com/${config.account.github.infra_repo}/blob/main/workers/${name}.yaml`}>File on GitHub</OutLink>
@@ -75,7 +79,13 @@ export function WorkerPage({ name, range, onRange }: { name: string; range: Rang
         <Card title="Access and owners">
           <dl class="kv">
             <dt>owners</dt><dd>{file.owners.join(", ")}</dd>
-            {file.hostnames.length ? <><dt>hosts</dt><dd>{file.hostnames.map((h) => <div key={h}><a href={`https://${h}`} target="_blank" rel="noopener noreferrer">{h}</a></div>)}</dd></> : null}
+            {file.hostname !== undefined ? (
+              <>
+                <dt>hostname</dt><dd><Site host={file.hostname} /></dd>
+                {file.proxies.length ? <><dt>proxies</dt><dd>{file.proxies.map((h) => <div key={h}><Site host={h} /></div>)}</dd></> : null}
+                <dt>staging</dt><dd><Site host={stagingHost(file.hostname)} /></dd>
+              </>
+            ) : file.hostnames.length ? <><dt>hosts</dt><dd>{file.hostnames.map((h) => <div key={h}><Site host={h} /></div>)}</dd></> : null}
             {file.access.flatMap((b) => b.rules.map((r) => <><dt key={`${b.pattern}${r.path}`}>{b.pattern === "*" ? "" : b.pattern}{r.path}</dt><dd>{r.who.join(", ")}</dd></>))}
           </dl>
         </Card>
