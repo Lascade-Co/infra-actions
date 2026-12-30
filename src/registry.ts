@@ -69,7 +69,7 @@ export function createModules(ctx: RunContext, results?: RunResultsWriter): Modu
         ...(results ? { results: { publishCloudflare: (zones) => results.publishCloudflare(zones) } } : {}),
         installer: { ...createProductionInstallerDeps(ctx), share: installerReads },
       }),
-      createOneUptimeProvider(ctx, results && { publishOneUptime: (routes) => results.publishOneUptime(routes) }),
+      createOneUptimeProvider(ctx, results && { publishOneUptime: (routes, owners) => results.publishOneUptime(routes, owners) }),
       createSshConfigProvider(ctx),
       // After every droplet route and grant. Observe reads Monitoring state read-only; only apply's applier writes it.
       createMonitoringProvider(ctx, createProductionMonitoringDeps(ctx, process.env, { installerReads })),

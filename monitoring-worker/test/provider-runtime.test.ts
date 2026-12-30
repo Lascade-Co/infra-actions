@@ -504,3 +504,18 @@ it("retains the possible write claim across expired and inconclusive lookups, re
     expect(r.calls.map((e) => e.kind)).toEqual(["open", "open"]);
   });
 });
+
+it("hands each delivery the service's own owners and how often it was claimed", async () => {
+  const config = { ...target("live"), owners: ["user-1", "user-2"] };
+  const seen: unknown[] = [];
+  let refused = false;
+  await runtime({ bindings: fixture([config]), provider: async ({ effect, context }) => {
+    if (effect) seen.push([effect.kind, context.owners, context.attempts]);
+    if (effect?.kind === "open" && !refused) { refused = true; return { disposition: "rejected" }; }
+    return effect?.kind === "page" ? linked : confirmed;
+  } }, async (r) => {
+    await page(r);
+    for (let i = 1; i <= 3; i++) await r.control("alarm", start + i * 10_000);
+    expect(seen).toEqual([["open", config.owners, 1], ["open", config.owners, 2], ["page", config.owners, 1]]);
+  });
+});

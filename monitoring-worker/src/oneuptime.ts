@@ -12,7 +12,8 @@
 // Safety properties, all enforced here rather than by callers:
 //   - One fixed, validated HTTPS origin from deployment config. Credentials go only there, on every request, and never
 //     across a redirect (redirect: "manual"; a 3xx is a refusal, not followed).
-//   - Only allowlisted models and operations: no public notes, status pages, subscribers or owners can be addressed.
+//   - Only allowlisted models and operations: no public notes, status pages or subscribers can be addressed. Owners are
+//     only named with an incident or alert as it is created.
 //   - Every request has a hard timeout, and one client (one deliver/reconcile) a hard total budget, enforced with a race
 //     so a fetch that ignores its abort signal cannot hold the coordinator's alarm.
 //   - Bodies are size-bounded and never surfaced: results carry only codes, statuses and validated IDs.
@@ -211,9 +212,10 @@ export class OneUptimeClient {
     return { ok: true, value: { rows: value.data as Row[], count } };
   }
 
-  async create(model: Model, data: Record<string, unknown>): Promise<Result<{ id: string }>> {
+  /** `owners`: user ids OneUptime makes owners of the new row, quietly. Without the permission it refuses the whole create. */
+  async create(model: Model, data: Record<string, unknown>, owners?: readonly string[]): Promise<Result<{ id: string }>> {
     if (!this.allowed(model, "create")) return { ok: false, applied: "no", failure: "forbidden_route" };
-    const result = await this.request("POST", model, "", { data }, true);
+    const result = await this.request("POST", model, "", { data, ...(owners && { miscDataProps: { ownerUsers: owners } }) }, true);
     if (!result.ok) return result;
     const value = result.value;
     const id = value && typeof value === "object" && !Array.isArray(value) ? rowId(value as Row) : undefined;

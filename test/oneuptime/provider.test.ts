@@ -67,12 +67,17 @@ describe("run results (read only by monitoring)", () => {
     expect(refs.monitoringIds("aaaaaaaaaaaa")).toBeUndefined();
     refs.monitoringIds(setId)!.critical.policyId = "tampered";
     expect(results.oneuptimeRefs()!.monitoringIds(setId)).toEqual(routes);
+    // The owners' user ids alone, not the admins' nor an email.
+    const users = [...ou.people.users].filter(([, email]) => d.droplets[0]!.ownerEmails.includes(email)).map(([id]) => id).sort();
+    expect(refs.ownerUserIds!(setId)).toEqual(users);
+    expect(refs.ownerUserIds!("aaaaaaaaaaaa")).toBeUndefined();
 
     // A converged re-plan has routes at plan time; the results have none until its own apply.
     const next = await p.observe(d);
     expect(results.oneuptimeRefs()).toBeUndefined();
     const again = p.diff(d, next);
     expect(p.monitoringIds(setId)).toEqual(routes);
+    expect(p.ownerUserIds(setId)).toEqual(users);
     expect(results.oneuptimeRefs()).toBeUndefined();
     expect((await p.apply(changes(again.ops), next)).failed).toEqual([]);
     expect(results.oneuptimeRefs()!.monitoringIds(setId)).toEqual(routes);

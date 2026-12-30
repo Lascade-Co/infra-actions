@@ -39,7 +39,7 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 
 class FakeOneUptime {
   now = T0;
-  requests: { method: string; path: string; body: { data?: Row; query?: Record<string, unknown> } | undefined }[] = [];
+  requests: { method: string; path: string; body: { data?: Row; query?: Record<string, unknown>; miscDataProps?: { ownerUsers?: string[] } } | undefined }[] = [];
   incidents: Row[] = [];
   notes: Row[] = [];
   alerts: Row[] = [];
@@ -1256,4 +1256,100 @@ it("says why a close-out closed the incident: a switch to shadow, or monitoring 
     "at 2026-01-01T00:00:00.000Z: active severity none, peak critical.");
   expect(note("switched_to_shadow")).toBe("**Switched to shadow: monitoring no longer pages for this service, so this incident is closed** " +
     "at 2026-01-01T00:00:00.000Z: active severity none, peak critical.");
+});
+
+describe("owners", () => {
+  const OWNERS = ["user-1", "user-2"];
+  /** Any answer OneUptime may give: its own refusal is a 422, before anything is saved. */
+  const refuse = (status: number, headers?: Record<string, string>) => () => json({ message: "not allowed" }, status, headers);
+  const owned = (h: ReturnType<typeof harness>, model: "incident" | "alert") =>
+    h.fake.requests.filter((r) => r.path === `/api/${model}`).map((r) => r.body!.miscDataProps?.ownerUsers);
+  const deliver = (h: ReturnType<typeof harness>, effect: Effect, attempts: number, owners: string[] | null = OWNERS) =>
+    h.factory({ routing: ROUTING, ...(owners && { owners }), ...h.links, effect, attempts, lastWriteAt: effect.at })!.deliver(effect);
+
+  it("names the service's owners on the incident and on each alert that pages, and nothing else changes", async () => {
+    const h = harness(), plain = harness();
+    const opened = await deliver(h, h.open("major"), 1);
+    expect(opened).toEqual({ disposition: "confirmed", incidentId: "i1" });
+    h.links.incidentId = "i1";
+    expect(await deliver(h, h.page("major"), 1)).toMatchObject({ disposition: "confirmed", pageId: "a1" });
+    await plain.run(plain.open("major"));
+    await plain.run(plain.page("major"));
+    expect(owned(h, "incident")).toEqual([OWNERS]);
+    expect(owned(h, "alert")).toEqual([OWNERS]);
+    // Beside the data, never in it: the rows and the on-call policy are what they are without owners.
+    expect(h.fake.incidents).toEqual(plain.fake.incidents);
+    expect(h.fake.alerts).toEqual(plain.fake.alerts);
+    expect(h.fake.alerts[0]!.onCallDutyPolicies).toEqual([{ _id: "policy-major" }]);
+    expect(h.events).toEqual([]);
+  });
+
+  it("names them on an incident that opens as Minor, beside the policy it pages itself", async () => {
+    const h = harness();
+    await deliver(h, h.minor().open, 1);
+    expect(owned(h, "incident")).toEqual([OWNERS]);
+    expect(h.fake.incidents[0]!.onCallDutyPolicies).toEqual([{ _id: "policy-minor" }]);
+  });
+
+  it("names nobody when the service's owners are not known", async () => {
+    for (const owners of [null, []]) {
+      const h = harness();
+      expect(await deliver(h, h.open("major"), 1, owners)).toMatchObject({ disposition: "confirmed" });
+      expect(h.fake.requests.at(-1)!.body).not.toHaveProperty("miscDataProps");
+    }
+  });
+
+  it.each([400, 401, 403, 422])("still opens and pages, in the same delivery, when OneUptime refuses the owners with %i", async (status) => {
+    const h = harness();
+    h.fake.fail("POST", "/api/incident", refuse(status));
+    h.fake.fail("POST", "/api/alert", refuse(status));
+    expect(await deliver(h, h.open("critical"), 1)).toEqual({ disposition: "confirmed", incidentId: "i1" });
+    h.links.incidentId = "i1";
+    expect(await deliver(h, h.page("critical"), 1)).toMatchObject({ disposition: "confirmed", pageId: "a1" });
+    expect(owned(h, "incident")).toEqual([OWNERS, undefined]);
+    expect(owned(h, "alert")).toEqual([OWNERS, undefined]);
+    expect(h.fake.incidents).toHaveLength(1);
+    expect(h.fake.phoneCalls(T0)).toEqual([{ alertId: "a1", at: T0 }]);
+    expect(h.events).toMatchObject([{ code: "owners_refused", kind: "open", status }, { code: "owners_refused", kind: "page", status }]);
+    expect(leaks(h.events)).toEqual([]);
+  });
+
+  it("gives up only when the create without owners is refused too", async () => {
+    const h = harness();
+    h.fake.fail("POST", "/api/incident", refuse(422), 2);
+    expect(await deliver(h, h.open(), 1)).toEqual({ disposition: "rejected" });
+    expect(owned(h, "incident")).toEqual([OWNERS, undefined]);
+    expect(h.fake.incidents).toEqual([]);
+  });
+
+  it("does not send a second create after a rate limit, a redirect, a lost claim or an answer that may have saved it", async () => {
+    const answers: [Mode, object][] = [
+      [refuse(429, { "retry-after": "7" }), { disposition: "rejected", retryAfterMs: 7000 }],
+      [() => new Response(null, { status: 302 }), { disposition: "rejected" }],
+      [refuse(500), { disposition: "uncertain" }],
+      ["commit-then-hang", { disposition: "uncertain" }],
+    ];
+    for (const [mode, receipt] of answers) {
+      const h = harness();
+      h.fake.fail("POST", "/api/incident", mode);
+      expect(await deliver(h, h.open(), 1)).toMatchObject(receipt);
+      expect(owned(h, "incident")).toEqual([OWNERS]);
+      expect(h.events.map((e) => e.code)).not.toContain("owners_refused");
+    }
+    const h = harness(), e = h.open();
+    const lost = h.factory({ routing: ROUTING, owners: OWNERS, effect: e, attempts: 1, canWrite: async () => false })!;
+    expect(await lost.deliver(e)).toEqual({ disposition: "rejected" });
+    expect(h.fake.creates).toBe(0);
+    expect(h.events.map((x) => x.code)).not.toContain("owners_refused");
+  });
+
+  it("names them only on an effect's first claim, so a create that keeps failing with them goes out without", async () => {
+    const h = harness(), e = h.open("critical");
+    h.fake.fail("POST", "/api/incident", refuse(500));
+    expect(await deliver(h, e, 1)).toMatchObject({ disposition: "uncertain" });
+    h.fake.now += QUIET;
+    expect(await h.factory({ routing: ROUTING, owners: OWNERS, effect: e, attempts: 2, lastWriteAt: e.at })!.reconcile(e.id)).toMatchObject({ disposition: "rejected" });
+    expect(await deliver(h, e, 3)).toEqual({ disposition: "confirmed", incidentId: "i1" });
+    expect(owned(h, "incident")).toEqual([OWNERS, undefined]);
+  });
 });

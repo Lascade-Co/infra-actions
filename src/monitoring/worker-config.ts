@@ -1,6 +1,6 @@
 // The monitoring Worker's public deployment data (MONITORING_CONFIG), built from reviewed desired
-// state. Pure and deterministic. It holds no credentials, origins, URLs, owners or addresses: routing
-// ids come only from the verified OneUptime getter and zone tags only from observed account zones.
+// state. Pure and deterministic. It holds no credentials, origins, URLs or addresses: routing
+// and owners' user ids come only from the verified OneUptime getter and zone tags only from observed account zones.
 // Both packages use the same data-only contracts; the Worker keeps its Cloudflare globals separate.
 import type { Zone } from "../cloudflare/types.js";
 import { monitoredMembers, type DesiredState, type MonitoredMember } from "../core/desired.js";
@@ -11,11 +11,11 @@ import { createHash } from "node:crypto";
 import { canonicalJson, configHash } from "./canonical.js";
 import type { EffectiveNode } from "./resolve.js";
 import type { Settings } from "./types.js";
-import { validRouting, workerOf, type ApprovedHost, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-contract.js";
+import { validOwners, validRouting, workerOf, type ApprovedHost, type ServiceConfig, type Tombstone, type WorkerConfigV1, type WorkerNode } from "./worker-contract.js";
 export type { ApprovedHost, ServiceConfig, Tombstone, VerifierMaterial, WorkerConfigV1, WorkerNode } from "./worker-contract.js";
 
 /** Pass the OneUptime provider after a successful apply (its verified getter), not refs built from a raw snapshot. */
-export type RoutingSource = Pick<OneUptimeRefs, "monitoringIds">;
+export type RoutingSource = Pick<OneUptimeRefs, "monitoringIds" | "ownerUserIds">;
 
 export interface WorkerConfigInputs {
   /**
@@ -194,18 +194,21 @@ export function workerConfig(desired: DesiredState, refs: RoutingSource, inputs:
     }
 
     // Live routing only from the verified getter; shadow neither asks for nor carries routes.
-    let routing: RoutingIds | undefined;
+    let routing: RoutingIds | undefined, owners: string[] | undefined;
     if (mode === "live") {
       const ids = refs.monitoringIds(ownerSetId);
       if (validRouting(ids)) routing = ids;
       else fail("monitoring-worker-routing", "Live monitoring needs distinct verified incident severity, alert severity and policy ids for each level", at);
+      // Who hears of an incident never decides whether it is monitored: without usable ids OneUptime tells its project owners.
+      const people = [...refs.ownerUserIds?.(ownerSetId) ?? []].sort(byText);
+      if (validOwners(people)) owners = people;
     }
 
     if (!generation(serviceGeneration) || nodes.length !== members.length || hosts.length !== new Set(approved).size) continue;
     if (mode === "live" && !routing) continue;
     const { env } = root;
     const service: ServiceConfig = { service: name, ...(env === undefined ? {} : { environment: env }),
-      generation: serviceGeneration, mode, nodes, hosts, ...(routing ? { routing } : {}) };
+      generation: serviceGeneration, mode, nodes, hosts, ...(routing ? { routing } : {}), ...(owners ? { owners } : {}) };
     if (historyBytes(service) > HISTORY_BUDGET) {
       fail("monitoring-worker-history", "The edge lookback for these hostnames and check windows exceeds the Worker's history budget", at);
       continue;

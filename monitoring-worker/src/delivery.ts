@@ -1,8 +1,9 @@
 // OneUptime delivery adapter for the incident coordinator (spec §§8–9, 16; docs/paging-compatibility.md).
 //
 // Route: one private incident per incident generation (the timeline: internal notes, severity, resolution) plus one
-// linked notification alert per page effect (the paging source). The incident never carries an on-call policy or
-// owners, so nothing is paged twice. Cancel resolves the page's alert; OneUptime owns every call, including Major's
+// linked notification alert per page effect (the paging source). The incident carries an on-call policy only when it
+// opens as Minor, so nothing is paged twice. Both name the service's owners: OneUptime tells a record's owners what
+// happens to it, and its project owners when it has none. Cancel resolves the page's alert; OneUptime owns every call, including Major's
 // +15 call, which the Worker never schedules. Native incident paging is modelled but not used: an open incident has no
 // operation that stops its ladder without closing the timeline.
 //
@@ -58,7 +59,7 @@ export interface CapabilityRecord {
 export const CAPABILITIES: CapabilityRecord = {
   verifiedVersion: "18.0.0",
   timeline: {
-    privateCreate: { status: "verified", note: "An incident created without a policy, monitors, labels or owners notified nobody (no page, call or email) and got its created state from the server." },
+    privateCreate: { status: "verified", note: "An incident created without a policy, monitors, labels or owners paged nobody and got its created state from the server. OneUptime does tell the project owners of a record without owners." },
     noSubscriberNotice: { status: "verified", note: "isVisibleOnStatusPage=false and shouldStatusPageSubscribersBeNotifiedOnIncidentCreated=false stored as sent; subscriber notification recorded as skipped." },
     internalNote: { status: "verified", note: "The note is internal and notified nobody. A repeated delivery left exactly one note." },
     severityChange: { status: "verified", note: "The peak raised the incident from Major to Critical. It notified nobody and left the later ACK interval usable." },
@@ -121,7 +122,7 @@ export interface OneUptimeEnv {
 export type DeliveryCode =
   | "refused" | "request_failed" | "internal" | "hold_ambiguous" | "hold_unreliable" | "incident_unknown" | "incident_mismatch"
   | "incident_deleted" | "states_unusable" | "human_closure" | "incident_ack_covered" | "page_covered_by_ack" | "page_by_incident"
-  | "cancel_nothing_sent" | "absent_after_quiet" | "link_pending" | "ack_cleanup_pending";
+  | "cancel_nothing_sent" | "absent_after_quiet" | "link_pending" | "ack_cleanup_pending" | "owners_refused";
 /** Redacted operational event: codes, statuses and local effect IDs only. Never headers or bodies. */
 export interface DeliveryEvent { code: DeliveryCode; kind: Effect["kind"] | "sync"; effectId: string; failure?: Failure; status?: number }
 
@@ -388,6 +389,23 @@ class Attempt {
     return retry === undefined ? { disposition: "rejected" } : { disposition: "rejected", retryAfterMs: retry };
   }
 
+  /**
+   * Creates an incident or alert owned by the service's owners. Owners never keep one from opening: when OneUptime
+   * refuses the create (it then saved nothing), the same create goes out at once without them, and only an effect's
+   * first claim names them at all, so whatever else kept that one from landing, the next is sent as if there were none.
+   * A person who left the project or has not accepted the invitation is skipped by OneUptime itself.
+   */
+  private async createOwned(model: "incident" | "alert", data: Record<string, unknown>): Promise<Result<{ id: string }>> {
+    const { owners, attempts = 1 } = this.ctx;
+    if (owners?.length && attempts === 1) {
+      const result = await this.client.create(model, data, owners);
+      // Only OneUptime's own answer. A rate limit, a redirect, a lost claim or an unknown outcome stays what it is.
+      if (result.ok || result.status === undefined || (result.failure !== "auth" && result.failure !== "refused")) return result;
+      this.log("owners_refused", result);
+    }
+    return this.client.create(model, data);
+  }
+
   // ---------- effects ----------
 
   private async open(e: Of<"open">): Promise<ReceiptFromProvider> {
@@ -396,7 +414,7 @@ class Attempt {
     const found = await this.incidentsByMarker(marker);
     if (found.length > 1) throw held("hold_ambiguous");
     if (found[0]) return this.confirmed(found[0]);
-    const created = this.need(await this.client.create("incident", {
+    const created = this.need(await this.createOwned("incident", {
       title: incidentTitle(e),
       description: incidentDescription(e, marker, await generationTag(e.service, e.generation), this.dashboard, this.s.account),
       telemetryQuery: telemetryQuery(e) ?? undefined,
@@ -453,7 +471,7 @@ class Attempt {
     const tag = await alertTag(v.inc.id);
     const marker = await pageMarker(v.inc.id, e.id);
     // The only paging source. callAt is descriptive: OneUptime's rules place Major's +15 call, never the Worker.
-    const created = this.need(await this.client.create("alert", {
+    const created = this.need(await this.createOwned("alert", {
       title: alertTitle(e),
       description: alertDescription(e, v.inc.id, tag, marker, this.dashboard, this.s.account),
       telemetryQuery: telemetryQuery(e) ?? undefined,

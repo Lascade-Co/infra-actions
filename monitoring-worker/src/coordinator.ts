@@ -30,7 +30,11 @@ export interface Provider {
 }
 export interface ProviderContext extends Links {
   routing: NonNullable<ServiceConfig["routing"]>;
+  /** OneUptime user ids who own the service's incidents and alerts. */
+  owners?: ServiceConfig["owners"];
   effect: Effect | null;
+  /** Claims of this effect so far, this one included. */
+  attempts?: number;
   lastWriteAt?: number;
   /** Revalidate the durable lease immediately before each provider mutation. */
   canWrite?: () => Promise<boolean>;
@@ -38,7 +42,7 @@ export interface ProviderContext extends Links {
 }
 const LEASE_MS = 30_000;
 const holds: ReadonlySet<DeliveryCode> = new Set(["hold_ambiguous", "hold_unreliable", "incident_unknown", "incident_mismatch",
-  "states_unusable", "link_pending", "ack_cleanup_pending", "incident_deleted"]);
+  "states_unusable", "link_pending", "ack_cleanup_pending", "incident_deleted", "owners_refused"]);
 const root = (d: ServiceConfig) => d.nodes.find((n) => n.node === d.service)!;
 const nodeSettings = (d: Deployment) => Object.fromEntries(d.nodes.map((n) => [n.node, n.settings]));
 function hasWeb(d: Deployment) {
@@ -544,8 +548,8 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
     let receipt: ReceiptFromProvider | null = null;
     let hold: DeliveryCode | undefined;
     try {
-      const adapter = this.provider({ routing: work.routing, ...work.links, effect: work.effect,
-        canWrite, ...(work.effect && { lastWriteAt: work.lastWriteAt }),
+      const adapter = this.provider({ routing: work.routing, owners: work.config.owners, ...work.links, effect: work.effect,
+        attempts: work.attempts, canWrite, ...(work.effect && { lastWriteAt: work.lastWriteAt }),
         log: ({ code }) => { if (holds.has(code)) hold = code; } });
       if (adapter) {
         if (!work.effect) receipt = await adapter.sync(work.target);

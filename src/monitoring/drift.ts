@@ -24,7 +24,7 @@ const BOOT_ID = new RegExp(events.definitions.id.pattern);
 const VERSION = new RegExp(releases.definitions.version.pattern);
 const DELIVERY_CODES = new Set(["refused", "request_failed", "internal", "hold_ambiguous", "hold_unreliable", "incident_unknown",
   "incident_mismatch", "incident_deleted", "states_unusable", "human_closure", "incident_ack_covered", "page_covered_by_ack",
-  "cancel_nothing_sent", "absent_after_quiet", "link_pending", "ack_cleanup_pending"]);
+  "cancel_nothing_sent", "absent_after_quiet", "link_pending", "ack_cleanup_pending", "owners_refused"]);
 const DELIVERY_KINDS = new Set(["open", "note", "page", "resolve", "cancel", "sync"]);
 
 export interface LegacyShadowRead {

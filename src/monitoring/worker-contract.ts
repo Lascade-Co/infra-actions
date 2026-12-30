@@ -41,6 +41,9 @@ export interface ServiceConfig {
   hosts: ApprovedHost[];
   /** Live services only. */
   routing?: RoutingIds;
+  /** Live services only: the OneUptime ids of the people who own the service, sorted. Its incidents and alerts are theirs,
+   * so OneUptime tells them, not the project's owners. Absent when not known: nothing else depends on it. */
+  owners?: string[];
 }
 type ServiceGeneration = Pick<ServiceConfig, "service" | "generation">;
 export type Tombstone = ServiceGeneration;
@@ -140,9 +143,12 @@ const routes = fields({ critical: route, major: route, minor: route });
 export function validRouting(ids: unknown): ids is RoutingIds {
   return routes(ids) && distinctRoutingIds(Object.values(ids as RoutingIds).flatMap((r) => [r.severityId, r.alertSeverityId, r.policyId]));
 }
+/** Distinct OneUptime user ids: at least one, at most this many. */
+export const MAX_OWNERS = 32;
+export const validOwners: Check = (x) => array(id, MAX_OWNERS)(x) && (x as string[]).length > 0 && distinctRoutingIds(x as string[]);
 const service = fields({ service: domain, generation, mode: oneOf("live", "shadow"), hosts: array(approved, 128),
   nodes: array(fields({ node: domain, settings, configHash: digest, workloads: array(workload, 128) }, { version }), 64),
-}, { environment: oneOf("prod", "staging", "internal"), routing: validRouting });
+}, { environment: oneOf("prod", "staging", "internal"), routing: validRouting, owners: validOwners });
 const config = fields({ v: oneOf(1), services: array(service, 128), tombstones: array(fields({ service: domain, generation }), 64) },
   { account: cloudflareId });
 const verifiers = array(fields({ service: domain, node: domain, generation, sha256: digest }), 512);
@@ -174,7 +180,7 @@ export function trust(env: object) {
     const root = s.nodes.find((n) => n.node === s.service);
     check(root && new Set(s.nodes.map((n) => n.node)).size === s.nodes.length);
     check(new Set(s.hosts.map((h) => h.name)).size === s.hosts.length);
-    check((s.mode === "live") === !!s.routing);
+    check((s.mode === "live") === !!s.routing && (!s.owners || s.mode === "live"));
     // A Worker has no droplet: it is its own only node, runs no agent, and is read through the account's API.
     if (workerOf(s.service) !== undefined) check(data.account && s.nodes.length === 1 && !root.version);
     const scoped: Record<string, string> = {};

@@ -6,10 +6,11 @@ How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneu
 
 ## Route
 
-- **One private incident per incident generation.** This is the timeline. `open` creates it with the active severity, a title naming the service and symptom, and a description with bounded evidence. The description and each alert link to the logs: for a droplet its logs and traces in OneUptime around that time, for a Worker its logs at Cloudflare ("Links to a Worker's logs" below). Notes are internal only. A `note` raises the incident severity to the peak, even while acknowledged, and never lowers it. `resolve` moves the incident to the resolved state. The incident carries no owners, monitors, labels or status pages. It carries an on-call policy only when it opens as Minor (next point).
-- **An incident that opens as Minor sends its first message itself**, through the Minor policy, so the message links to the incident and OneUptime leaves out its own "New Incident" notice for the people it reached. The `open` effect names that page (`pageId`), the description records it as `page: <effect id>`, and the `page` effect then creates no alert. This is safe only for Minor: it messages once, so there is never a pending call to stop. An ACK of such an incident covers Minor. When the same Minor problem comes back in the same incident it is only a note there. Another Minor problem is sent as an alert.
+- **One private incident per incident generation.** This is the timeline. `open` creates it with the active severity, a title naming the service and symptom, and a description with bounded evidence. The description and each alert link to the logs: for a droplet its logs and traces in OneUptime around that time, for a Worker its logs at Cloudflare ("Links to a Worker's logs" below). Notes are internal only. A `note` raises the incident severity to the peak, even while acknowledged, and never lowers it. `resolve` moves the incident to the resolved state. The incident carries no monitors, labels or status pages. It carries an on-call policy only when it opens as Minor (next point).
+- **An incident that opens as Minor sends its first message itself**, through the Minor policy, so the message links to the incident and OneUptime leaves out its own "New Incident" notice for the people it reached. The `open` effect names that page (`pageId`), the description records it as `page: <effect id>`, and the `page` effect then creates no alert. This is safe only for Minor: it messages once, so there is never a pending call to stop. That covers its owners too, since they are the people the policy pages. An ACK of such an incident covers Minor. When the same Minor problem comes back in the same incident it is only a note there. Another Minor problem is sent as an alert.
 - **One linked notification alert per other page effect.** This is the paging source. `page` creates an alert with the page's alert severity and the routed on-call policy, then links it to the incident (`IncidentAlert`). The page is confirmed as soon as the alert exists; a failed link is logged (`link_pending`) and repaired by a later call. `cancel` moves that page's alert to the resolved state. At most one alert per incident has a running ladder: the coordinator cancels the pending page before it sends a new one. Minor alerts are one-shot (policy without repeats, T12).
 - **A person may act on the incident instead of the alert.** The incident severity is a historical peak, not the severity the responder answered. An incident ACK covers the highest severity among owned alerts that were open **when the person acknowledged the incident**, even if cleanup has since resolved them. The adapter stops those ladders, never a later promotion. A resolved or deleted incident is a closure: the adapter resolves every owned alert and reports `resolved:true`. This happens on the next effect, or on `sync` (below) with no effect at all.
+- **Every incident and alert belongs to the service's owners** (`owners` in `MONITORING_CONFIG`, the user ids of the droplet or Worker file's `owners`). OneUptime tells a record's owners when it is created and when its state changes, and tells the **project owners** instead when a record has none. See "Owners" below.
 - **OneUptime owns every call**, including Major's call at +15 minutes. That call comes from each person's notification rules for the alert severity. The Worker never schedules a call, and `page.callAt` is descriptive only.
 - **Native incident paging is not used above Minor.** An open incident has no API operation that stops its pending ladder without acknowledging or resolving the whole timeline (spec §8 readiness gate). So "prefer one private timeline plus one linked notification alert" applies.
 
@@ -24,7 +25,7 @@ How the incident coordinator delivers to OneUptime (`src/delivery.ts`, `src/oneu
 
 | Group | Capability | Status | What must hold |
 |---|---|---|---|
-| timeline | privateCreate | verified | An incident created without a policy, owners or monitors notifies nobody, and the server assigns its created state. |
+| timeline | privateCreate | verified | An incident created without a policy, owners or monitors pages nobody, and the server assigns its created state. (It does tell the project owners: "Owners" below.) |
 | timeline | noSubscriberNotice | verified | `isVisibleOnStatusPage:false`, `shouldStatusPageSubscribersBeNotifiedOnIncidentCreated:false`, no status pages, and resolution with `shouldStatusPageSubscribersBeNotified:false` publish or email nothing. |
 | timeline | internalNote | verified | `incident-internal-note` stays private and notifies nobody. |
 | timeline | severityChange | verified | Raising `incidentSeverityId` on a policy-free incident notifies nobody and does not start a new ACK interval. |
@@ -73,7 +74,9 @@ The live test on 18.0.0 confirmed the shapes below that the adapter uses. The in
 | Cancel | `alert-state-timeline` `{alertId, alertStateId}` | Upstream SDK `AlertStateTimeline.ts` |
 | Lookup | `query:{description:{_type:"Search", value}}`; `{incidentId, note:{_type:"Search", value}}`; `{_id}`; `{incidentId, alertId}` | Upstream `packages/Common/Types/BaseDatabase/Search.ts`. Semantics unverified. |
 
-The client refuses every other model or operation before sending, so public notes, status pages, subscribers and owners can't be reached.
+| Owners | `miscDataProps: {ownerUsers: [<user id>]}` beside `data`, in the create of an `incident` or `alert` | OneUptime 18.0.0 `BaseAPI.ts`, `IncidentService.ts`, `AlertService.ts` and `OwnerRuleAssignment.ts`. Not live-tested. |
+
+The client refuses every other model or operation before sending, so public notes, status pages and subscribers can't be reached. Owners are only ever named in a create.
 
 ## Correlation and reconciliation
 
@@ -137,7 +140,23 @@ Secrets: `ONEUPTIME_API_KEY`, `ONEUPTIME_ACCESS_CLIENT_ID`, `ONEUPTIME_ACCESS_CL
 - `ReadAlertState`, `ReadAlertStateTimeline`, `CreateAlertStateTimeline`
 - `ReadIncidentAlert`, `CreateIncidentAlert`
 
-Leave out every public-note, status-page, subscriber, owner, member and policy permission. The live test ran with exactly these permissions.
+The live test ran with exactly these permissions. Two more let it name owners; without them every incident still opens and pages, with no owner:
+
+- `CreateIncidentOwnerUser` ("Create Incident User Owner")
+- `CreateAlertOwnerUser` ("Create Alert User Owner")
+
+Leave out every public-note, status-page, subscriber, member and policy permission.
+
+## Owners
+
+Read from OneUptime 18.0.0's source, not live-tested. No capability depends on it, because owners never decide whether an incident opens or pages:
+
+- **Refused owners.** OneUptime checks the permission before it saves anything and refuses the whole create (422). The adapter then sends the same create without owners, in the same delivery, and logs `owners_refused`, which `GET /v1/status` shows as the latest hold. Only a 4xx other than 429 counts: a rate limit, a redirect, a lost claim and an unknown outcome keep their meaning in the failure contract.
+- **Any other failure.** Only an effect's first claim names owners. After a timeout or a 5xx the usual lookup runs, and the next create goes out without them.
+- **People who left or have not accepted** are skipped by OneUptime. If nobody is left, it tells the project owners, as for a record with no owners.
+- **Who is told what.** A person's own notification settings decide the channel (email unless they changed it). "Created" is left out for an owner whom a page of the same record already reached: the incident's own policy for Minor, the alert's for the rest. So for Major and Critical an owner gets the page and a "New Incident" notice. State changes are told to every owner, for the incident and for each alert.
+- **An open incident** keeps the owners it was created with, and its service keeps its deployed configuration until it closes. The next Worker pass after that publishes the owners.
+- **Going back.** An older validator refuses a configuration with `owners`, so do not revert the contract while a slot has them. Stop publishing them (`worker-config.ts`) and deploy that first.
 
 ## Links to a Worker's logs
 
@@ -150,7 +169,7 @@ An incident of a Worker, and each of its alerts, links to `https://dash.cloudfla
 
 ## Not notifying twice
 
-- The incident has no policy or owners. The alert is the only source the adapter pages through.
+- The incident has a policy only when it opens as Minor. Otherwise the alert is the only source the adapter pages through. Owners get notices, not pages.
 - infra-actions no longer manages website monitors in OneUptime. A hand-made monitor that pages for the same service would still notify a second time.
 - People's own "incident created" or "alert created" notification settings are outside the adapter's control. The onboarding note should say which rules to set.
 
@@ -202,6 +221,6 @@ The coordinator commits the next minute and a 30 s lease before calling `sync` o
 
 Before **every** mutation, including alert cleanup and link repair, the client rechecks the live deployment and durable claim. A sync must still target the same pending ladder, and a page must still be current. A separately claimed cancellation can stop its target after recovery. Losing authority between writes cannot turn an earlier possibly applied write into a definite refusal. A request already sent cannot be retracted; recovery after that final check still needs the normal cancellation path.
 
-Authenticated `GET /v1/status` returns `delivery: null` or the latest hold for this service as `{code, kind, attempts, at}`. A per-claim callback retains only `hold_ambiguous`, `hold_unreliable`, `incident_unknown`, `incident_mismatch`, `states_unusable`, `link_pending`, `ack_cleanup_pending` or `incident_deleted`. This is a last diagnostic, not a history or proof of a current failure. No effect ID, identity, status body or credentials are copied into it.
+Authenticated `GET /v1/status` returns `delivery: null` or the latest hold for this service as `{code, kind, attempts, at}`. A per-claim callback retains only `hold_ambiguous`, `hold_unreliable`, `incident_unknown`, `incident_mismatch`, `states_unusable`, `link_pending`, `ack_cleanup_pending`, `owners_refused` or `incident_deleted`. This is a last diagnostic, not a history or proof of a current failure. No effect ID, identity, status body or credentials are copied into it.
 
 `test/provider-runtime.test.ts` exercises the alarm, recovery, eviction and fencing with a synthetic provider in local Miniflare. `test/delivery.test.ts` simulates OneUptime's HTTP behavior and timing assumptions separately. Neither test makes a real call or establishes that an installed build cancels a ladder.
