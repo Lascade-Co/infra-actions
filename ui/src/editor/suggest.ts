@@ -48,6 +48,7 @@ export function suggestWho(context: WhoContext, account: AccountConfig, typed: s
       add("ip:", "an address or CIDR");
     }
     if (context === "web") add("droplet:", "another droplet, by its public address");
+    if (context === "web") add("worker:", "a site's staging Worker, as <name>-staging");
     for (const e of emails) add(e);
     if (context === "web") for (const e of account.external_people ?? []) if (!emails.includes(e)) add(e, "outside address");
   }

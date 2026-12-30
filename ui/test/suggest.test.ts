@@ -70,6 +70,7 @@ describe("suggestWho", () => {
     expect(s.find((x) => x.value === "droplet:")!.detail).toBe("another droplet, by its public address");
     for (const ctx of ["ssh", "owners", "tunnel"] as const) expect(values(ctx).some((x) => x.startsWith("droplet:"))).toBe(false);
     expect(values("web", "drop")).toEqual(["droplet:"]);
+    expect(values("web", "worker:")).toEqual(["worker:"]);
   });
 
   it("after droplet: the droplet file names complete, this droplet last", () => {

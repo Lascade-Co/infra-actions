@@ -15,7 +15,7 @@ import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../c
 import { dropletClaims, monitoringClaim, type Claim } from "./claims.js";
 import { hasLoginZones, keepsLoginPage, namesPeople } from "../cloudflare/login-form.js";
 import { desiredWorkers } from "../workers/desired.js";
-import { checkWorkerChange, checkWorkers } from "./workers.js";
+import { checkWorkerChange, checkWorkers, workerCallerProblem } from "./workers.js";
 import { checkMonitoringChange } from "../monitoring/checks.js";
 import { resolveMonitoring } from "../monitoring/resolve.js";
 
@@ -329,14 +329,14 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             "owners-not-person",
             e,
             p,
-            `${list[i]} can't own ${isWorker(e) ? "a Worker: owners are the people responsible for it" : "a droplet: owners are the people paged for its monitoring service"}, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, token:, ip: or droplet:)`,
+            `${list[i]} can't own ${isWorker(e) ? "a Worker: owners are the people responsible for it" : "a droplet: owners are the people paged for its monitoring service"}, so list groups from account.yaml groups or @${domain} emails (not staff, everyone, worker:, token:, ip: or droplet:)`,
           ),
         );
       } else if (w.kind === "token" && !(w.name in tokens)) {
         out.push(diag("error", "unknown-service-token", e, p, `service token "${w.name}" is not in account.yaml cloudflare.service_tokens (${tokenHint})`));
       } else if (where === "web" && w.kind === "ip-group" && !Object.hasOwn(account.ip_groups, w.name)) {
         out.push(diag("error", "unknown-ip-group", e, p, `IP group "${w.name}" is not in account.yaml ip_groups (${ipGroupHint})`));
-      } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip" || w.kind === "ip-group" || w.kind === "droplet")) {
+      } else if (where === "ssh" && (w.kind === "everyone" || w.kind === "ip" || w.kind === "ip-group" || w.kind === "droplet" || w.kind === "worker")) {
         out.push(
           diag(
             "error",
@@ -347,7 +347,7 @@ function checkWho(config: InfraConfig): Diagnostic[] {
               ? "everyone is web only: SSH always needs a login (a group, an email or staff) or a service token"
               : w.kind === "ip" || w.kind === "ip-group"
                 ? `${list[i]}: an IP range is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`
-                : `${list[i]}: a droplet caller is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`,
+                : `${list[i]}: a ${w.kind === "worker" ? "staging Worker" : "droplet caller"} is web only; SSH goes through Cloudflare, which can't see the caller's own address. Use a service token (token:<name>) for a machine`,
           ),
         );
       } else if (where === "web" && w.kind === "droplet" && !names.has(w.name)) {
@@ -360,6 +360,9 @@ function checkWho(config: InfraConfig): Diagnostic[] {
             `${w.name} has no droplet file (${fileOf(w.name)}); a droplet caller must be a managed droplet (use ip:<address> for an outside address)`,
           ),
         );
+      } else if (where === "web" && w.kind === "worker") {
+        const problem = workerCallerProblem(config, w.name);
+        if (problem) out.push(diag("error", "worker-caller", e, p, `${list[i]}: ${problem}`));
       }
     });
     if (where !== "owners" && parsed.some((w) => w?.kind === "everyone") && list.length > 1) {

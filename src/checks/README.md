@@ -113,7 +113,8 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `ssh-missing` | error | `ssh` (empty list; the schema catches it first in a file) |
 | `who-list-empty` | error | `web.access["<path>"]`, `allow.tunnel[i].who` (the schema catches it first in a file) |
 | `everyone-mixed` | error | the list |
-| `ssh-web-only` | error | `ssh[i]` (`everyone`, `ip:`, `droplet:`) |
+| `ssh-web-only` | error | `ssh[i]` (`everyone`, `ip:`, `droplet:`, `worker:`) |
+| `worker-caller` | error | `web.access["<path>"][i]`, a Worker file's `access` (`worker:` that is not a site's staging Worker) |
 | `group-empty`, `group-reserved-name` | error | `groups.<name>` in `account.yaml` (the schema catches both first in a file) |
 | `ci-token-no-healthcheck` | warning | `web.access` |
 | `login-zone-unknown` | error | `cloudflare.warp_zones[i]`, `cloudflare.login_zones[i]` in `account.yaml` |

@@ -144,7 +144,8 @@ export interface Profile extends ProfileFile {
  *  - token:    a named Access service token (a key of account.cloudflare.service_tokens);
  *  - ip:       a fixed address range, normalised CIDR (web only);
  *  - ip-group: named address ranges (a key of account.yaml ip_groups), written ip:<name> (web only);
- *  - droplet:  a droplet caller (decision 39): another droplet file, by its public addresses (web only).
+ *  - droplet:  a droplet caller (decision 39): another droplet file, by its public addresses (web only);
+ *  - worker:   a site's staging Worker, with a service token of its own (workers/keys.ts; web only).
  */
 export type WhoEntry =
   | { kind: "group"; name: string }
@@ -154,7 +155,8 @@ export type WhoEntry =
   | { kind: "token"; name: string }
   | { kind: "ip"; cidr: string }
   | { kind: "ip-group"; name: string }
-  | { kind: "droplet"; name: string };
+  | { kind: "droplet"; name: string }
+  | { kind: "worker"; name: string };
 
 /** One web.access rule: a path and who may reach everything under it. */
 export interface AccessRule {

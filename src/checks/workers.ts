@@ -3,7 +3,7 @@
 
 import { RESERVED_PREFIXES } from "../core/constants.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { DropletEntry, InfraConfig, WorkerEntry } from "../core/model.js";
+import type { DropletEntry, InfraConfig, WorkerEntry, WorkerFile } from "../core/model.js";
 import { zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { MONITORING_WORKER } from "../monitoring/resolve.js";
@@ -148,4 +148,17 @@ export function checkWorkerChange(base: InfraConfig, head: InfraConfig): Diagnos
       message: `this file changes, so it must use hostname for the site's main address; ${other.map((h) => h.hostname).join(", ")} can only stay under proxies, or go`,
     }];
   });
+}
+
+/** Why worker:<name> can't stand in a who-list, and what to write instead; undefined for the staging Worker of a site. */
+export function workerCallerProblem(config: InfraConfig, name: string): string | undefined {
+  const files = config.workers.map((w) => w.file);
+  const hasStaging = (f: WorkerFile) => f.hostname !== undefined && zoneOf(f.hostname, config.account.cloudflare.zones) !== undefined;
+  const none = (f: WorkerFile) => `Worker ${f.name} has no staging Worker, since workers/${f.name}.yaml has no hostname in a zone of the account. Give it one, or use a service token (token:<name>)`;
+  const site = files.find((f) => stagingWorkerName(f.name) === name);
+  if (site) return hasStaging(site) ? undefined : none(site);
+  const live = files.find((f) => f.name === name);
+  if (live) return `this is the live Worker, and only a staging Worker can be a caller; ${hasStaging(live) ? `write worker:${stagingWorkerName(name)}` : none(live)}`;
+  const base = name.endsWith("-staging") ? name.slice(0, -"-staging".length) : name;
+  return `there is no Worker file workers/${base}.yaml. Write worker:<name>-staging, with the name of a Worker file that has a hostname, or use a service token (token:<name>)`;
 }
