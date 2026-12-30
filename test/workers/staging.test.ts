@@ -746,6 +746,6 @@ describe("drift", () => {
 
   it("reports a Worker named like a staging one whose site has none", async () => {
     f.addWorker(STAGING, { devOn: false });
-    expect(problems(await plan({ head: [worker({ hostnames: ["www.example.com"] })] }, "drift"))).toEqual(["warning worker-no-file"]);
+    expect(problems(await plan({ head: [worker({ hostnames: ["www.example.com"] })] }, "drift"))).toEqual(["warning worker-second-name-lost", "warning worker-no-file"]);
   });
 });

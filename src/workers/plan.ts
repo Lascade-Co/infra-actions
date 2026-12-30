@@ -14,7 +14,7 @@ import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
 import { hostPart, servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
-import { fileHosts, stagingHostOf } from "./names.js";
+import { fileHosts, stagingHostOf, stagingWorkerName } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, onlyPlaceholder, recordsBehind, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
@@ -23,7 +23,7 @@ import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off", "worker-second-name-lost"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -255,22 +255,29 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
     for (const h of baseNames(file.name)) {
       const domain = domains.get(h);
       if (listed.has(h) || domain?.service !== file.name) continue;
-      add({ key: h, action: "delete", after: null, reason: `${h} was removed from ${source}`, worker: file.name }, PHASE.detach, domain);
+      add({ key: h, action: "delete", after: null, reason: `${h} was removed from ${source}${h === lc(file.hostname) && head.has(file.name) ? "; it has no record of its own then, so no rule of the zone works there" : ""}`, worker: file.name }, PHASE.detach, domain);
     }
   }
 
   // Nor may a second name end without a record while its site stays (second-names.ts).
-  for (const { host, zone, worker } of givenUpSecondNames(wanted, live)) {
+  for (const { host, zone, worker, earlier } of givenUpSecondNames(wanted, live)) {
     const domain = domains.get(host);
     const detach = ops.find((op) => op.action === "delete" && op.key === host);
     const behind = recordsBehind(observed.records, host);
     const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
     if ((domain && !detach) || !zoneId || !behind || behind.records.some(answersElsewhere)) continue;
     const after = placeholderBody(host);
+    if (earlier) {
+      diagnostics.push({
+        level: "warning", code: "worker-second-name-lost", file: head.get(worker)!.source,
+        message: `Worker ${stagingWorkerName(worker)} exists, though the file has no hostname, and ${host} has no record. If the site gave ${host} up and a rule of the zone, such as a redirect, should work there, add a proxied ${after.type} record ${host} -> ${after.content} by hand. If not, delete Worker ${stagingWorkerName(worker)}, if nothing else uses it`,
+      });
+      continue;
+    }
     if (detach) detach.reason += `; a proxied placeholder record (${after.type} ${host} -> ${after.content}) takes its place, so that a rule of the zone, such as a redirect, still works there`;
     ops.push({
       provider: "cloudflare", module: "workers", kind: "dns-record", key: `${after.type} ${host}`, action: "create", before: null, after, worker,
-      reason: `${host} has no record ${detach ? "once it is detached" : "since the site gave it up"}: a proxied placeholder keeps the zone's rules, such as a redirect, working there`,
+      reason: `${host} has no record ${detach ? "once" : "now that"} it is detached: a proxied placeholder keeps the zone's rules, such as a redirect, working there`,
       ids: { phase: String(PHASE.keep), zone: zoneId, ...(detach ? { deps: JSON.stringify([refOf(detach)]) } : {}) },
     });
   }

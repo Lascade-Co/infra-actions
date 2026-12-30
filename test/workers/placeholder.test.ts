@@ -204,6 +204,24 @@ describe("a second name with only a placeholder record", () => {
     expect(bare()).toHaveLength(1);
   });
 
+  it.each<[string, (posted: () => boolean) => void]>([
+    ["the name can't be read after a server error", (posted) => f.failWhen((c) => posted() && c.method === "GET" && c.path.endsWith("/dns_records"))],
+    ["someone else's record is there by then", (posted) => f.failWhen((c) => {
+      if (posted() && c.method === "GET" && !bare().length) record({ id: "theirs", content: "198.51.100.9" });
+      return false;
+    })],
+  ])("putting it back stops when %s: look first, then add it", async (_, arrange) => {
+    record();
+    f.failWhen((c) => second(c) || (c.method === "POST" && c.path.endsWith("/dns_records")));
+    const { p, observed, plan } = await setup("apply", SITE, OLD);
+    f.calls = [];
+    arrange(() => f.calls.some((c) => c.method === "POST"));
+    const result = await p.apply(plan.ops.filter((o) => isChange(o) && o.key === BARE), observed);
+    expect(calls().filter((c) => c === POST)).toHaveLength(1);
+    expect(result.failed[0]!.error).toMatch(/look .* first.*add a proxied A record/);
+    expect(bare().filter((x) => x.content === "192.0.2.1")).toEqual([]);
+  });
+
   it("is put back as it was when the attach after the delete fails, and the next run tries again", async () => {
     const before = record();
     let failing = true;
@@ -298,6 +316,7 @@ describe("a second name that is given up while its site stays", () => {
     expect(about(plan)).toEqual(["delete worker-domain", "create dns-record"]);
     expect(result.failed).toEqual([]);
     expect(bare()).toMatchObject([PLACED]);
+    expect(plan.ops.find((o) => o.key === WWW && o.action === "delete")!.reason).toContain("no record of its own then");
   });
 
   it("none when the file lists both names, or another Worker's file takes it", async () => {
@@ -336,18 +355,38 @@ describe("a second name that is given up while its site stays", () => {
     expect(domain()).toBeTruthy();
   });
 
-  it.each([["the same commits again", SITE], ["the next merge", OLD]])("a failed write is an error that names the record, and %s repairs it", async (_, base) => {
+  /** The record isn't written; returns what stops failing. */
+  const failWrite = async () => {
     let failing = true;
     f.failWhen((c) => failing && c.method === "POST" && c.path.endsWith("/dns_records"));
     const { result } = await run([OLD], [SITE]);
-    expect(result.failed.map((x) => x.error)).toEqual([expect.stringMatching(/add a proxied AAAA record example\.com -> 100:: by hand/)]);
+    expect(result.failed.map((x) => x.error)).toEqual([expect.stringMatching(/look .* first.*add a proxied AAAA record example\.com -> 100:: by hand/)]);
     expect(bare()).toEqual([]);
     failing = false;
-    const again = await run([OLD], [base]);
+  };
+
+  it("a failed write is an error that names the record, and the same commits run again repair it", async () => {
+    await failWrite();
+    const again = await run([OLD], [SITE]);
     expect(about(again.plan)).toEqual(["create dns-record"]);
     expect(again.result.failed).toEqual([]);
     expect(bare()).toMatchObject([PLACED]);
-    expect(about((await run([OLD], [OLD])).plan)).toEqual([]);
+  });
+
+  it("a later run writes nothing, but warns as long as the name answers nowhere and the staging Worker is there", async () => {
+    await failWrite();
+    const left = async () => {
+      const { plan } = await run([OLD], [OLD]);
+      expect(about(plan)).toEqual([]);
+      return plan.diagnostics.filter((d) => d.code === "worker-second-name-lost");
+    };
+    expect(await left()).toEqual([{ level: "warning", code: "worker-second-name-lost", file: "workers/site-web.yaml", message: expect.stringMatching(/add a proxied AAAA record example\.com -> 100:: by hand.*delete Worker site-web-staging/) }]);
+    record({ content: "198.51.100.1" });
+    expect(await left()).toEqual([]);
+    f.dns[Z_COM] = f.dns[Z_COM]!.filter((r) => r.name !== BARE);
+    expect(await left()).toHaveLength(1);
+    f.workers = f.workers.filter((w) => w.name !== "site-web-staging");
+    expect(await left()).toEqual([]);
   });
 
   it("is only shown for a frozen Worker", async () => {
@@ -356,9 +395,10 @@ describe("a second name that is given up while its site stays", () => {
     expect(shown.ops.filter((o) => o.action !== "report")).toEqual([]);
   });
 
-  it("a site that never had a staging Worker is not looked at", async () => {
+  it("a site that never moved gets no record, whatever Workers there are", async () => {
     f = new FakeWorkers();
     f.addWorker("site-web");
+    f.addWorker("site-web-staging");
     f.attach("site-web", WWW);
     const { plan } = await run([OLD], [OLD]);
     expect(plan.ops.filter((o) => o.kind === "dns-record")).toEqual([]);

@@ -115,9 +115,13 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     if (left) note("worker-placeholder-left", `${op.key} is attached to Worker ${op.worker}, but its old record is still there beside Cloudflare's own: delete ${left.type} ${left.name} -> ${left.content} by hand`);
   };
 
-  const byHand = (r: Pick<DnsRecord, "type" | "name" | "content">) => `add a proxied ${r.type} record ${r.name} -> ${r.content} by hand now, or the name answers nothing`;
+  const byHand = (r: Pick<DnsRecord, "type" | "name" | "content">) =>
+    `look at ${r.name} in Cloudflare first, and if it has no record, add a proxied ${r.type} record ${r.name} -> ${r.content} by hand, or the name answers nothing`;
 
-  /** Adds a record the name must not be without. A 5xx may still have added it, so the name is read before the next try. */
+  /**
+   * Adds a record the name must not be without. A 5xx may still have added it, so the name is read before the next try.
+   * No other try when that can't be read, or when the name has any other record by then.
+   */
   const addRecord = async (zone: string, record: Pick<DnsRecord, "type" | "name" | "content"> & Partial<DnsRecord>): Promise<void> => {
     const reads = new WorkersClient(logins!, ctx.account.cloudflare.account_id);
     for (let i = 0; ; i++) {
@@ -126,10 +130,10 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
         return;
       } catch (e) {
         if (!(e instanceof ApiError) || e.status < 500) throw e;
-        const landed = await reads.listRecords(zone, record.name).then((all) => all.some((r) => r.type === record.type && r.content === record.content && answersElsewhere(r)), () => false);
-        if (landed) return;
+        const found = await reads.listRecords(zone, record.name).then((all) => all.filter(answersElsewhere), () => undefined);
+        if (found?.some((r) => r.type === record.type && r.content === record.content)) return;
         const wait = RECORD_WAITS[i];
-        if (wait === undefined) throw e;
+        if (!found || found.length || wait === undefined) throw e;
         await ctx.sleep(wait);
       }
     }
