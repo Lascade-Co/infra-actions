@@ -9,7 +9,7 @@ type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 const base = { id: "e", generation: 1, service, mode: "live" as const, at };
 const client = (active = true, hosts = [service]): Symptom => ({ key: "http_4xx_spike", check: "http_4xx_spike", source: "edge", active, severity: "minor", at,
   evidence: { hosts, responses: 1825, failures: 1, app4xx: 142, minutes: 5, topRoutes: [], estimated: true, baseline: { responses: 1700, app4xx: 9 },
-    details: { minutes: 5, statuses: [{ status: 400, count: 71 }, { status: 404, count: 7 }], scan: { count: 49, clients: 2 },
+    details: { minutes: 5, statuses: [{ status: 400, count: 71 }, { status: 404, count: 7 }], scan: { count: 49, clients: 2 }, clients: 31,
       routes: [{ host: service, route: "/api/hotel/", status: 400, count: 70 }, { host: service, route: "/ships/{id}/", status: 404, count: 7 }] } } });
 const failure: Symptom = { key: "http_5xx", check: "http_5xx", source: "edge", active: true, severity: "major", at,
   evidence: { hosts: [service, "brand.example.test"], responses: 2013, failures: 124, app4xx: 3, minutes: 15, topRoutes: [],
@@ -20,8 +20,8 @@ describe("what a person reads", () => {
     const text = incidentDescription({ ...base, kind: "open", severity: "minor", signals: [client()] } as Of<"open">, "m", "g", dashboard);
     expect(text).toContain("about 142 of 1825 requests got a 4xx over 5 min (a week earlier: 9 of 1700)");
     expect(text).not.toContain("1/1825 failed");
-    expect(text).toContain("  - Most frequent in the last 5 min:\n  - **400** ×71: `/api/hotel/` ×70\n  - **404** ×7: `/ships/{id}/` ×7\n" +
-      "  - Not counted: 49 404s from 2 addresses trying many different paths, which looks like a scan");
+    expect(text).toContain("  - Most frequent in the last 5 min:\n  - **400** ×71: `/api/hotel/` ×70\n  - **404** ×7: `/ships/{id}/` ×7\n  - From at least 31 addresses\n" +
+      "  - Not counted: 49 rejected requests from 2 addresses trying many different paths, which looks like a scan");
   });
 
   it("names the host of each route when several share the service", () => {

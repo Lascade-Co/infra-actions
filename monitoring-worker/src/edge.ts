@@ -224,7 +224,8 @@ function explain(window: EdgeObservation, kind: "4xx" | "5xx", host?: string): P
   // Statuses are totals of every host, so they say nothing about one of them.
   const statuses = host === undefined ? all.statuses.filter(fits) : [];
   const scan = kind === "4xx" && all.scan ? { scan: all.scan } : {};
-  return routes.length || "scan" in scan ? { details: { minutes: all.minutes, statuses, routes, ...scan } } : {};
+  const clients = kind === "4xx" && all.clients ? { clients: all.clients } : {};
+  return routes.length || "scan" in scan ? { details: { minutes: all.minutes, statuses, routes, ...scan, ...clients } } : {};
 }
 
 /** What a check may conclude. `unsure`: the limit lies inside the range of an estimate, so the minute decides nothing. */
@@ -302,8 +303,8 @@ export function partialFailure({ lookback, latest, newest }: { lookback: Tally; 
 }
 
 /** At least ten app 4xx responses, making up at least MIN_4XX_SHARE of the traffic, at three times the baseline's rate or
- * more. The `scanned` ones, someone trying paths that don't exist, don't count. */
-function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[], scanned: number): Verdict {
+ * more. The `scanned` ones, someone trying paths instead of using the site, don't count. */
+export function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[], scanned: number): Verdict {
   const now = tally(recent), then = tally(baseline);
   const cut = Math.min(scanned, now.app4xx);
   now.app4xx -= cut;

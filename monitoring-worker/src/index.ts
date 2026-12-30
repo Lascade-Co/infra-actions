@@ -117,7 +117,7 @@ async function evaluate(env: Env & TrafficEnv, at: number, background: (work: Pr
     else if (!env.ANALYTICS_TOKEN) collection.issues.push("transport");
     else {
       collection = await collectEdge(targets, at, send);
-      if (!collection.issues.includes("rate_limited")) await describeFailures(collection.recent, targets, send);
+      if (!collection.issues.includes("rate_limited")) await describeFailures(collection.recent, targets, send, collection.baseline);
     }
   }
   const retryAt = collection.retryAfterMs === undefined ? cooldown : Math.max(cooldown, Date.now() + collection.retryAfterMs);

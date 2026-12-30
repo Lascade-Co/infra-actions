@@ -257,15 +257,16 @@
               }
             },
             "scan": {
-              "description": "404s of clients that tried many different paths, left out of the counts and of the 4xx check.",
+              "description": "Rejected requests of clients that tried many different paths, left out of the counts and of the 4xx check.",
               "type": "object",
               "additionalProperties": false,
               "required": ["count", "clients"],
               "properties": {
-                "count": {"$ref": "#/definitions/count", "description": "Their 404s."},
+                "count": {"$ref": "#/definitions/count", "description": "Their rejected requests."},
                 "clients": {"$ref": "#/definitions/count", "description": "How many such clients. Their addresses are never kept."}
               }
-            }
+            },
+            "clients": {"$ref": "#/definitions/count", "description": "How many other clients got a 4xx. Their addresses are never kept."}
           }
         }
       }
