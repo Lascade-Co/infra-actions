@@ -9,11 +9,13 @@
 //  - deletes come last, after all of those and the move, and each after the deletes above it.
 
 import { appDestinations, isLink, isOwnedWorkerApp, lc, samePolicies, sameWebApp, withPolicyIds, type WebAppBody } from "../cloudflare/bodies.js";
+import { asksForDevice, type LoginForm, loginForm, losesPage, needsPosture, PAGE_GONE, staffDevices, workerSites } from "../cloudflare/login-form.js";
 import type { AccessApp } from "../cloudflare/types.js";
 import { WORKER_APP_PREFIX } from "../core/constants.js";
 import { type DesiredAccess, type DesiredState, pathUnder } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
-import type { Json, PlanOp } from "../core/plan.js";
+import type { Json, PlanOp, RunMode } from "../core/plan.js";
+import { zoneOf } from "../core/naming.js";
 import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
 import { resolveWorkerWho } from "./desired.js";
@@ -29,6 +31,7 @@ export interface LoginInput {
   detaching: ReadonlySet<string>;
   /** "error" when the pull request introduces it and the Worker isn't frozen, else "warning". */
   level(worker: string, hostname?: string): "error" | "warning";
+  mode?: RunMode;
 }
 
 export interface LoginPlan {
@@ -45,6 +48,8 @@ export interface LoginPlan {
 interface Site {
   worker: string;
   host: string;
+  /** Every rule of the hostname. */
+  access: DesiredAccess[];
   /** The rules that make an app (all but a root open to everyone), the deepest path first. */
   rules: DesiredAccess[];
   isDev: boolean;
@@ -100,6 +105,8 @@ const appView = (a: AccessApp): Json =>
     ...(appDestinations(a).length ? { domain: appDestinations(a).join(", ") } : { destinations: a.destinations ?? [] }),
     app_launcher_visible: a.app_launcher_visible,
     session_duration: a.session_duration,
+    ...(a.service_auth_401_redirect !== undefined ? { service_auth_401_redirect: a.service_auth_401_redirect } : {}),
+    ...(a.options_preflight_bypass !== undefined ? { options_preflight_bypass: a.options_preflight_bypass } : {}),
     ...(a.allow_authenticate_via_warp !== undefined ? { allow_authenticate_via_warp: a.allow_authenticate_via_warp } : {}),
     policies: (a.policies ?? []).map((p) =>
       p.reusable
@@ -132,6 +139,8 @@ function appOp(o: {
   worker?: string;
   pending?: boolean;
   deps?: string[];
+  /** Apply builds it only while this address is on the WARP include list. */
+  warp?: string;
 }): PlanOp {
   return {
     provider: "cloudflare",
@@ -148,6 +157,7 @@ function appOp(o: {
       phase: String(o.phase),
       ...(o.existing ? { id: o.existing.id } : {}),
       ...(o.deps?.length ? { deps: JSON.stringify(o.deps) } : {}),
+      ...(o.warp ? { warp: o.warp } : {}),
     },
   };
 }
@@ -178,12 +188,14 @@ export function planLogins(input: LoginInput): LoginPlan {
 
   const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d.service]));
   const sites = new Map<string, Site>();
+  const staff = needsPosture(desired.account, workerSites(desired)) ? staffDevices(desired, workerSites(desired), observed.apps, observed.devices, input.mode ?? "check") : undefined;
+  if (staff && "problem" in staff && staff.pages) diagnostics.push({ ...staff.problem, file: "account.yaml", path: "cloudflare.login_zones" });
   for (const w of desired.workers) {
     const live = observed.workers.find((x) => x.name === w.name);
     const add = (host: string, access: DesiredAccess[], isDev: boolean) => {
       const rules = access.filter((a) => a.norm !== "" || !a.everyone).sort((a, b) => b.norm.length - a.norm.length);
       const moving = (domains.get(host) ?? w.name) !== w.name;
-      const site: Site = { worker: w.name, host, rules, isDev, pending: false, moving, building: [], first: [] };
+      const site: Site = { worker: w.name, host, access, rules, isDev, pending: false, moving, building: [], first: [] };
       sites.set(host, site);
       planSite(site, live);
     };
@@ -206,6 +218,14 @@ export function planLogins(input: LoginInput): LoginPlan {
       return;
     }
 
+    const zone = site.isDev ? undefined : zoneOf(host, desired.account.cloudflare.zones);
+    const formOf = (rule: DesiredAccess): LoginForm => (zone ? { ...loginForm(desired.account, zone, staff && "problem" in staff && staff.pages ? { ...site, login: true } : site, rule), ...(staff && "posture" in staff ? { posture: staff.posture } : {}) } : {});
+    if (staff && "problem" in staff && site.rules.some((r) => formOf(r).page === false)) {
+      held.add(worker);
+      report(staff.problem.level, staff.problem.code, `${host}: its login should go without a page, but ${staff.problem.message}. Nothing changes for Worker ${worker} until then`, worker);
+      return;
+    }
+
     const builds: Array<Parameters<typeof appOp>[0] & { rule: DesiredAccess }> = [];
     for (const rule of site.rules) {
       const key = host + rule.norm;
@@ -217,12 +237,13 @@ export function planLogins(input: LoginInput): LoginPlan {
       }
       site.pending ||= resolved.pending;
       const kind = rule.norm === "" ? "site" : rule.needsLogin ? "admin" : "exception";
-      const body = workerAppBody(kind, host, rule.path, resolved.who, staffPolicyId);
+      const body = workerAppBody(kind, host, rule.path, resolved.who, staffPolicyId, formOf(rule));
       const existing = own.get(key)?.[0];
       if (existing && sameWebApp(existing, body, key) && sameSettings(existing, body)) {
         unchanged++;
         continue;
       }
+      if (losesPage(existing, body)) report("warning", "web-login-page-gone", `${key} ${PAGE_GONE}`, worker);
       const afterMove = site.moving && rule.everyone;
       // The rules go deepest first, so every deeper build is already here. An open one is not waited
       // for: that it failed must not keep a login from going up.
@@ -236,13 +257,16 @@ export function planLogins(input: LoginInput): LoginPlan {
         key,
         phase: afterMove ? PHASE.detach : PHASE.gate,
         deps,
-        reason: site.isDev
+        reason: (site.isDev
           ? `staff login on the workers.dev name of Worker ${worker}`
           : kind === "site"
             ? `access "/": who may reach the whole of ${host}`
             : kind === "admin"
               ? `access: the path ${key} needs a login`
-              : `access: the path ${key} is open without a login (everyone, service tokens, IP ranges or droplet callers)`,
+              : `access: the path ${key} is open without a login (everyone, service tokens, IP ranges or droplet callers)`)
+          + (body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : ""),
+        // One that asks for a device already takes any change: someone may have to leave the list.
+        ...(body.service_auth_401_redirect && !(existing && asksForDevice(existing, host)) ? { warp: host } : {}),
         ...(existing ? { existing } : {}),
         body: existing ? keepPolicyIds(body, existing) : body,
         worker,

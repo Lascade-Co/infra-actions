@@ -128,7 +128,7 @@ function workerLoginHosts(desired: DesiredState, apps: readonly AccessApp[]): st
   const byFile = desired.workers.filter((w) => !w.frozen).flatMap((w) => w.hosts);
   const inFile = new Set(byFile.map((h) => h.hostname));
   const live = apps
-    .filter((a) => isOwnedWorkerApp(a) && a.policies?.some((p) => p.decision === "allow"))
+    .filter((a) => isOwnedWorkerApp(a) && a.policies?.some((p) => p.decision === "allow" || p.include?.some((r) => "device_posture" in r)))
     .flatMap((a) => appDestinations(a).filter((d) => d.includes("/")).map((d) => d.split("/")[0]!))
     .filter((h) => !inFile.has(h));
   return [...byFile.filter((h) => h.access.some((a) => a.norm !== "" && a.needsLogin)).map((h) => h.hostname), ...live];

@@ -1127,6 +1127,35 @@ access:
     expect(hostnames(w)).not.toContain("example.com");
   });
 
+  it("logins without a page: on, then an enrolment that lets in more gives the pages back while the rest applies, then off again", async () => {
+    const account = await readFile(join(EXAMPLE_DIR, "account.yaml"), "utf8");
+    const shop = await readFile(join(EXAMPLE_DIR, "droplets/shop.example.com.yaml"), "utf8");
+    const withZones = (line: string) => account.replace("cloudflare:\n", `cloudflare:\n  ${line}\n`);
+    const on = await checkouts({ head: { "account.yaml": withZones("login_zones: []") } });
+    const w = await settled(on.base);
+    const who = (include: Array<Record<string, unknown>>) => [{ id: "enrol-policy", name: "who may enrol", decision: "allow" as const, include }];
+    w.cf.apps.push({ id: "enrol", name: "Warp Login App", type: "warp", policies: who([{ email_domain: { domain: "example.com" } }]) });
+    const pageless = () => w.cf.apps.filter((a) => a.service_auth_401_redirect).length;
+    expect(reportPassed(await go(w, "apply", on.head, on.base))).toBe(true);
+    expect(pageless()).toBeGreaterThan(0);
+    expect(changesOf(await go(w, "apply", on.head, on.head))).toEqual([]);
+
+    w.cf.apps.find((a) => a.id === "enrol")!.policies = who([{ everyone: {} }]);
+    const blamed = (r: RunReport) => codes(r).filter((c) => c.endsWith("web-login-enrolment"));
+    expect(new Set(blamed(await go(w, "check", on.head, on.base)))).toEqual(new Set(["error web-login-enrolment"]));
+    const more = shop.replace("    /internal: [staff]\n", "    /internal: [staff]\n    /reports: [staff]\n");
+    await writeFile(join(on.head, "droplets/shop.example.com.yaml"), more);
+    const r = await go(w, "apply", on.head, on.head);
+    expect(reportPassed(r)).toBe(true);
+    expect(new Set(blamed(r))).toEqual(new Set(["warning web-login-enrolment"]));
+    expect(pageless()).toBe(0);
+    expect(w.cf.apps.some((a) => (a.domain ?? "").endsWith("/reports"))).toBe(true);
+    // What went onto the WARP list goes again, a Worker's address in the run after its login changed.
+    await writeFile(join(on.head, "account.yaml"), withZones("warp_zones: []"));
+    for (let i = 0; i < 2; i++) expect(reportPassed(await go(w, "apply", on.head, on.head))).toBe(true);
+    expect(w.workers.include.filter((e) => e.description === "infra-sync: login")).toEqual([]);
+  });
+
   it("a Worker's login path puts its hostname in the zone's WAF rule in the same apply", async () => {
     const { base, head } = await checkouts({ base: { [SITE_FILE]: null } });
     const w = await settled(base);

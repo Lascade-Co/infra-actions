@@ -148,6 +148,8 @@ describe("which Worker hostnames are in the rule", () => {
     // A [staff] path as Access lists it: the reusable staff policy, expanded, with its decision.
     const staff = { id: "staff-policy", name: "staff", decision: "allow" as const, include: [], reusable: true, precedence: 1 };
     expect(liveHosts([app(`${OLD}/ops`, { policies: [staff] })])).toEqual(KEPT);
+    // Also a login without a page, which lets staff in by their device.
+    expect(liveHosts([app(`${OLD}/ops`, { policies: [{ name: "d", decision: "non_identity", include: [{ device_posture: { integration_uid: "x" } }] }] })])).toEqual(KEPT);
     expect(liveHosts(apps, [], [])).toEqual(KEPT); // removed by an earlier push
     // The rule is written before the detach, which may fail.
     expect(liveHosts(apps, [], [worker("site-web", [OLD])])).toEqual(KEPT);

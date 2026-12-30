@@ -43,6 +43,13 @@ export interface AccountConfig {
     tunnels: Record<string, string>;
     /** UUID of the reusable Access policy "staff" (web apps, staff tunnel routes). */
     staff_policy_id: string;
+    /**
+     * Zones whose logins people reach over WARP: each such address is put on the WARP include list, and a browser's CORS
+     * preflight gets past its login. Absent: no address is, and the tool leaves both alone.
+     */
+    warp_zones?: string[];
+    /** Zones that keep the login page. On any other, staff get in by their device on WARP instead. Absent: every zone keeps it. */
+    login_zones?: string[];
     /** Every Access service token the files may name (`token:<name>` in a who-list), by name -> token UUID. */
     service_tokens: Record<string, string>;
     /**
@@ -164,6 +171,8 @@ export interface WebSpec {
   hostnames: string[];
   /** web.access in file order; "/" is always one of them (the loader requires it). */
   access: AccessRule[];
+  /** Keep the login page on every zone: the backend needs to know who the person is. */
+  login?: true;
 }
 
 export interface AllowDroplet {

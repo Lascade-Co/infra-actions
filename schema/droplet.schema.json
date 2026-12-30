@@ -191,6 +191,11 @@
             "$ref": "#/definitions/domain"
           }
         },
+        "login": {
+          "description": "true keeps the login page on every address of this droplet, also in a zone that is not in account.yaml cloudflare.login_zones. For a backend that needs to know who the person is: without the page it isn't told.",
+          "type": "boolean",
+          "default": false
+        },
         "access": {
           "description": "Web access rules: path -> who may reach it. A path covers everything under it (segment by segment: /admin covers /admin/x, not /administrator), the most specific path wins, and \"/\" is required. \"/\": [everyone] puts no Access app on the root; everyone elsewhere opens that path; staff, groups and emails need a login; token:<name> is Service Auth; ip:<cidr> is a Bypass for that range; droplet:<name> is a Bypass for that droplet file's public IPv4 and IPv6 (decision 39). On a site whose \"/\" is [everyone], paths that need a login answer 404 on the extra hostnames. /healthcheck/: [everyone] (CI's post-deploy check) applies on the droplet's own name only.",
           "type": "object",

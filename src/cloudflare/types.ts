@@ -1,6 +1,7 @@
 // Cloudflare API shapes, ported from infra-sync src/types.ts. They follow the Cloudflare
 // OpenAPI schema (github.com/cloudflare/api-schemas). B1 may extend them.
 
+import type { IncludeEntry, PostureCheck } from "./devices.js";
 import type { InstallerView } from "./installer-inventory.js";
 
 export interface Zone {
@@ -133,6 +134,12 @@ export interface ReadError {
   error: string;
 }
 
+/** The account's device settings, each kept as { error } when it can't be read. */
+export interface DeviceSettings {
+  posture?: PostureCheck[] | ReadError;
+  include: IncludeEntry[] | ReadError;
+}
+
 /** Everything B1 reads (the Worker's Snapshot without the droplets, which come from DesiredState). */
 export interface CloudflareObserved {
   zones: Zone[];
@@ -157,6 +164,8 @@ export interface CloudflareObserved {
    * provider was given the Monitoring state. Absent on a legacy run: the plan is exactly as before.
    */
   installer?: InstallerObserved;
+  /** Read only when account.yaml says how logins behave per zone (login-form.ts). */
+  devices?: DeviceSettings;
 }
 
 export interface InstallerObserved {

@@ -5,14 +5,16 @@
 // (code + file + path + droplet), never throw for a rule violation.
 
 import { CI_TOKEN_PREFIX, HEALTH_BYPASS_PATH, RESERVED_GROUP_NAMES } from "../core/constants.js";
-import { desiredWeb, pathUnder, type DesiredDroplet, type DesiredState } from "../core/desired.js";
+import { desiredWeb, pathUnder, type DesiredAccess, type DesiredDroplet, type DesiredState } from "../core/desired.js";
 import type { Diagnostic, Level } from "../core/diagnostics.js";
 import { ACCOUNT_FILE, DROPLETS_DIR, WORKERS_DIR } from "../core/loader.js";
 import type { DropletEntry, DropletFile, InfraConfig, WhoEntry, WorkerEntry } from "../core/model.js";
-import { flattenName, isOneLevel } from "../core/naming.js";
+import { flattenName, isOneLevel, zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { formatPort, formatWho, normPath, parseWhoEntry, ValueError } from "../core/values.js";
 import { dropletClaims, monitoringClaim, type Claim } from "./claims.js";
+import { hasLoginZones, keepsLoginPage, namesPeople } from "../cloudflare/login-form.js";
+import { desiredWorkers } from "../workers/desired.js";
 import { checkWorkerChange, checkWorkers } from "./workers.js";
 import { checkMonitoringChange } from "../monitoring/checks.js";
 import { resolveMonitoring } from "../monitoring/resolve.js";
@@ -64,6 +66,30 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
   const { account } = config;
   const zones = account.cloudflare.zones;
   const names = new Set(config.droplets.map((d) => d.file.name));
+
+  // ---------- how logins behave per zone ----------
+  for (const key of ["warp_zones", "login_zones"] as const) {
+    account.cloudflare[key]?.forEach((z, i) => {
+      if (!zones.includes(z)) out.push({ level: "error", code: "login-zone-unknown", file: ACCOUNT_FILE, path: `cloudflare.${key}[${i}]`, message: `${z} is not one of cloudflare.zones (${listNames(zones)})` });
+    });
+  }
+  const company = (at: DropletEntry | WorkerEntry, path: string, rule: DesiredAccess, hosts: readonly string[]) => {
+    const named = hosts.filter((h) => {
+      const zone = zoneOf(h, zones);
+      return zone && !keepsLoginPage(account, zone);
+    });
+    if (namesPeople(rule) && named.length) {
+      out.push(diag("warning", "web-login-names-company", at, path, `a group or a single person needs the login page, which names the company to every visitor of ${listNames(named)}. List staff instead, or keep these people to an address in cloudflare.login_zones`));
+    }
+  };
+  for (const e of config.droplets) {
+    const web = desiredWeb(e.file);
+    // On the extra hostnames of an open site such a path answers 404. web.login says that the page is meant.
+    if (web && !web.login) for (const a of web.access) company(e, dottedPath(["web", "access", a.path]), a, web.rootOpen ? [e.file.name] : web.hostnames);
+  }
+  for (const [i, w] of desiredWorkers(config).entries()) {
+    for (const h of w.hosts) for (const a of h.access) company(config.workers[i]!, "access", a, [h.hostname]);
+  }
 
   // ---------- naming ----------
   const bySsh = new Map<string, string>();
@@ -564,6 +590,12 @@ function whoNamesDroplet(v: string, name: string): boolean {
 export function checkChange(base: InfraConfig, head: InfraConfig, desired?: DesiredState): Diagnostic[] {
   const out = [...checkMonitoringChange(base, head), ...checkWorkerChange(base, head)];
   const headByName = new Map(head.droplets.map((e) => [e.file.name, e]));
+
+  // warp_zones: [] alone has nothing to clean up.
+  const { warp_zones, login_zones } = base.account.cloudflare;
+  if ((warp_zones?.length || login_zones) && !hasLoginZones(head.account)) {
+    out.push({ level: "warning", code: "login-zones-gone", file: ACCOUNT_FILE, path: "cloudflare", message: "cloudflare.warp_zones and login_zones are both gone, so the tool no longer looks at what it made for them: the WARP entries \"infra-sync: login\" stay. Keep warp_zones: [] to have them taken off" });
+  }
 
   for (const b of base.droplets) {
     const name = b.file.name;

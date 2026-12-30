@@ -49,6 +49,8 @@ export interface DesiredWeb {
   rootOpen: boolean;
   /** web.access opens /healthcheck/ to everyone: the public healthcheck app on the droplet's own name. */
   publicHealthcheck: boolean;
+  /** web.login: the login page stays on every zone. */
+  login?: true;
 }
 
 export interface DesiredDroplet {
@@ -127,6 +129,8 @@ export interface DesiredState {
   baseWorkers?: WorkerEntry[];
   /** cloudflare.protect_worker_previews in the base checkout. Absent when there is no base checkout. */
   baseProtectsPreviews?: boolean;
+  /** Where the base checkout already asks for a login without a page (login-form.ts pagelessPlaces). Absent when there is no base checkout. */
+  basePageless?: ReadonlySet<string>;
 }
 
 /**
@@ -162,6 +166,7 @@ export function desiredWeb(spec: DropletFile): DesiredWeb | undefined {
     access,
     rootOpen: !!root?.everyone,
     publicHealthcheck,
+    ...(w.login ? { login: true as const } : {}),
   };
 }
 

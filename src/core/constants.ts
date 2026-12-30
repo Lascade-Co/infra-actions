@@ -45,6 +45,8 @@ export const WORKER_APP_PREFIX = "infra-sync: worker ";
 export const STAGING_APP_PREFIX = "infra-sync: staging ";
 /** Description of the WARP include entries the tool owns. An entry with any other is never changed. */
 export const STAGING_WARP_DESCRIPTION = "infra-sync: staging";
+/** The same for addresses whose login people reach over WARP (cloudflare/login-warp.ts). */
+export const LOGIN_WARP_DESCRIPTION = "infra-sync: login";
 /**
  * Decision 21: the description of the one WAF custom rule per zone the tool owns (it blocks
  * percent-encoded slashes on hostnames with a path-level login app). Rules with any other

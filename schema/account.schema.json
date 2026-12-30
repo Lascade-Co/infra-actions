@@ -45,6 +45,22 @@
             "$ref": "#/definitions/domain"
           }
         },
+        "warp_zones": {
+          "description": "Zones whose logins people reach over WARP, without signing in. Each address there with a login on \"/\" is put on the WARP include list, unless an entry covers it already, and a browser's CORS preflight gets past its login. Leave the key out to change nothing. To undo it, empty the list rather than removing the key.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/definitions/domain"
+          }
+        },
+        "login_zones": {
+          "description": "Zones that keep the login page, such as the company's own. On every other zone, a who-list whose only people are staff has no page: a device on our WARP gets in without signing in, ip: and token: entries as usual, and anyone else gets a 401 with no redirect. Its addresses are over WARP as if listed in warp_zones. A list with a group or a single person keeps the page. Leave the key out to keep the page everywhere; an empty list keeps it nowhere.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/definitions/domain"
+          }
+        },
         "tunnels": {
           "description": "Tunnel UUID per DigitalOcean region slug.",
           "type": "object",

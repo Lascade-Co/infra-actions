@@ -28,6 +28,8 @@ export const PHASE = {
   infraApp: 0,
   target: 1,
   sshApp: 2,
+  /** An address on the WARP include list (login-warp.ts): before its login changes. */
+  loginWarp: 2.5,
   siteApp: 3,
   routeApp: 4,
   dnsDelete: 5,
@@ -44,6 +46,7 @@ export const PHASE = {
   vpcDelete: 16,
   health: 17,
   healthDelete: 18,
+  loginWarpDelete: 18.5,
   /** Unwanted infrastructure apps (the Worker's single app, unused sets): last, after every app and target op. */
   infraAppDelete: 19,
   /** WAF custom rules (decision 21, waf.ts): one per zone, independent of every other op. */
@@ -83,6 +86,8 @@ function appView(a: AccessApp): Json {
     type: a.type,
     destinations: appDestinations(a),
     ...(a.allow_authenticate_via_warp !== undefined ? { allow_authenticate_via_warp: a.allow_authenticate_via_warp } : {}),
+    ...(a.service_auth_401_redirect !== undefined ? { service_auth_401_redirect: a.service_auth_401_redirect } : {}),
+    ...(a.options_preflight_bypass !== undefined ? { options_preflight_bypass: a.options_preflight_bypass } : {}),
     ...(a.target_criteria ? { target_criteria: a.target_criteria } : {}),
     policies: (a.policies ?? []).map((p) => ({ ...pol(p), ...(p.connection_rules ? { connection_rules: p.connection_rules } : {}) })),
   });
@@ -321,11 +326,12 @@ export function toOps(plan: Plan, snap: Snapshot, desired: DesiredState): OpsRes
             before: a.existing ? appView(a.existing) : null,
             after: j(a.body),
             reason:
-              a.kind === "site"
+              (a.kind === "site"
                 ? `web.access "/": who may reach the whole site ${s.hostname}`
                 : a.kind === "admin"
                   ? `web.access: the path ${a.destination} needs a login`
-                  : `web.access: the path ${a.destination} is open without a login (everyone, service tokens, IP ranges or droplet callers)`,
+                  : `web.access: the path ${a.destination} is open without a login (everyone, service tokens, IP ranges or droplet callers)`)
+              + (a.body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : ""),
             droplet: s.name,
             ids: {
               ...(a.existingId ? { id: a.existingId } : {}),

@@ -13,7 +13,11 @@
 // rules changed since the plan fails rather than overwrite them.
 
 import type { ApplyResult, OpFailure, PlanOp } from "../core/plan.js";
+import { LOGIN_WARP_DESCRIPTION } from "../core/constants.js";
 import type { CfClient } from "./client.js";
+import { lc } from "./bodies.js";
+import { asksForDevice } from "./login-form.js";
+import { covered, DevicesClient, withHosts, withoutHosts } from "./devices.js";
 import { mergeIngress, rulesFor, sameGroup, type UpsertTarget } from "./ingress.js";
 import { PHASE } from "./ops.js";
 import { checkInstallerWrite, type InstallerAuthority, type ReadInstaller } from "./installer-access.js";
@@ -142,6 +146,40 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
     }
   };
 
+  /**
+   * The WARP entries of one phase, in one write: it replaces the whole list, so the fewer the better. From the list as it
+   * is now, not as it was planned. An entry whose address still has a login that asks for a device stays; the next run
+   * plans it again.
+   */
+  const warpPhase = async (phaseOps: PlanOp[]) => {
+    let run = phaseOps.filter(ready);
+    const hostsOf = (op: PlanOp) => ((op.action === "delete" ? op.before : op.after) as Array<{ host: string }>).map((e) => e.host);
+    const hosts = (action: PlanOp["action"]) => run.filter((op) => op.action === action).flatMap(hostsOf);
+    if (!run.length) return;
+    try {
+      if (run.some((op) => op.action === "delete")) {
+        const apps = await cf.listAccessApps(true);
+        run = run.filter((op) => {
+          const login = op.action === "delete" ? apps.find((a) => hostsOf(op).some((h) => asksForDevice(a, lc(h)))) : undefined;
+          if (!login) return true;
+          skipped.push({ op, reason: `kept for now: Access app "${login.name ?? login.id}" still asks for a device on WARP there` });
+          status.set(ref(op), "skipped");
+          return false;
+        });
+      }
+      const gone = hosts("delete"), wanted = hosts("create");
+      if (run.length) {
+        await new DevicesClient(cf, cf.accountId).changeInclude((list) => {
+          const rest = gone.length ? withoutHosts(list, gone, LOGIN_WARP_DESCRIPTION) : list;
+          return withHosts(rest, wanted.filter((h) => !covered(rest, h)), LOGIN_WARP_DESCRIPTION);
+        });
+      }
+      run.forEach(ok);
+    } catch (e) {
+      for (const op of run) fail(op, errText(e));
+    }
+  };
+
   /** One read-modify-write per tunnel for the route ops of one phase (plus fail-closed removals). */
   const tunnelPhase = async (phaseOps: PlanOp[], withFailRemoves: boolean) => {
     const byTunnel = new Map<string, PlanOp[]>();
@@ -245,6 +283,10 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
     const phaseOps = ops.filter((op) => phaseOf(op) === p);
     if (p === PHASE.ingress || p === PHASE.moved) {
       await tunnelPhase(phaseOps, p === PHASE.ingress);
+      continue;
+    }
+    if (p === PHASE.loginWarp || p === PHASE.loginWarpDelete) {
+      await warpPhase(phaseOps);
       continue;
     }
     for (const op of phaseOps) {

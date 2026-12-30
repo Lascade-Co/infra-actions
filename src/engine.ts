@@ -35,8 +35,9 @@
 // is redacted of secret values and only ever reaches the detail file, except a failed snapshot
 // write's, which is also the message of its snapshot-not-written warning.
 
+import { pagelessPlaces } from "./cloudflare/login-form.js";
 import { introducedHostnames } from "./checks/index.js";
-import { buildDesired, type DesiredState } from "./core/desired.js";
+import { buildDesired, desiredWeb, type DesiredState } from "./core/desired.js";
 import { hasBlockingErrors, NotImplementedError } from "./core/diagnostics.js";
 import type { FetchFn } from "./core/http.js";
 import { traceFetch } from "./core/trace.js";
@@ -51,7 +52,7 @@ import { monitoringWorkerOrigin } from "./monitoring/resolve.js";
 import { inDomain } from "./oneuptime/api-people.js";
 import { createModules, type Modules } from "./registry.js";
 import { buildSnapshot } from "./snapshot/index.js";
-import { frozenWorkerNames } from "./workers/desired.js";
+import { desiredWorkers, frozenWorkerNames } from "./workers/desired.js";
 import { mainHostname } from "./workers/names.js";
 import { lenientChatId, renderLoadFailure, sendLoadFailure } from "./output/load-alert.js";
 
@@ -421,6 +422,13 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     if (base) {
       desired.introducedHostnames = introducedHostnames(base, config);
       desired.baseWorkers = base.workers;
+      desired.basePageless = pagelessPlaces(base.account, [
+        ...base.droplets.flatMap(({ file }) => {
+          const web = desiredWeb(file);
+          return web ? web.hostnames.map((hostname) => ({ hostname, access: web.access, login: !!web.login })) : [];
+        }),
+        ...desiredWorkers(base).flatMap((w) => w.hosts),
+      ]);
       desired.baseProtectsPreviews = base.account.cloudflare.protect_worker_previews;
     }
     for (const provider of modules.providers) {

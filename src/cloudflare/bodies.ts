@@ -30,6 +30,7 @@ import {
 import type { EnvName, Who } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
 import { canonicalCidr } from "../core/values.js";
+import type { LoginForm } from "./login-form.js";
 import { type IngressTarget, protectedPathRegex } from "./ingress.js";
 import type { AccessApp, AccessPolicy, AccessRule, DnsRecord, InfraTarget } from "./types.js";
 
@@ -159,6 +160,10 @@ export interface WebAppBody {
   app_launcher_visible: boolean;
   session_duration: string;
   allow_authenticate_via_warp?: boolean;
+  /** Set only for an account that says how logins behave per zone (login-form.ts). */
+  options_preflight_bypass?: boolean;
+  /** true: no login page, a 401 instead. */
+  service_auth_401_redirect?: boolean;
   policies: Array<AccessPolicy | PolicyLink>;
 }
 
@@ -390,19 +395,22 @@ export interface ResolvedWho {
 export const WEB_BYPASS_POLICY = `${NAME_PREFIX} web exception`;
 export const WEB_TOKENS_POLICY = `${NAME_PREFIX} web exception service tokens`;
 export const WEB_PEOPLE_POLICY = `${NAME_PREFIX} web people`;
+export const WEB_DEVICES_POLICY = `${NAME_PREFIX} web devices`;
 export const WEB_NOBODY_POLICY = `${NAME_PREFIX} web nobody`;
 
 /**
  * The policies of a who-list, in this order: Bypass for everyone (alone), Bypass for the IP ranges,
  * Service Auth for the tokens, the reusable staff policy, one Allow policy for the groups' and
- * emails' people; a list that resolves to nobody is one Block policy for everyone. [staff] is the Worker's site/admin body; [everyone] and IP lists its exception body.
+ * emails' people. With `posture`, Service Auth for a device that passes that check stands in for the staff policy: an
+ * Allow policy would bring the login page back. A list that resolves to nobody is one Block policy for everyone. [staff] is the Worker's site/admin body; [everyone] and IP lists its exception body.
  */
-export function accessPolicies(who: ResolvedWho, staffPolicyId: string): Array<AccessPolicy | PolicyLink> {
+export function accessPolicies(who: ResolvedWho, staffPolicyId: string, posture?: string): Array<AccessPolicy | PolicyLink> {
   if (who.everyone) return [{ name: WEB_BYPASS_POLICY, decision: "bypass", include: [{ everyone: {} }], precedence: 1 }];
   const policies: Array<AccessPolicy | PolicyLink> = [];
   if (who.ips.length) policies.push({ name: WEB_BYPASS_POLICY, decision: "bypass", include: who.ips.map((ip) => ({ ip: { ip } })) });
   if (who.tokenIds.length) policies.push({ name: WEB_TOKENS_POLICY, decision: "non_identity", include: tokenRules(who.tokenIds) });
-  if (who.staff) policies.push({ id: staffPolicyId, precedence: 0 });
+  if (who.staff && posture) policies.push({ name: WEB_DEVICES_POLICY, decision: "non_identity", include: [{ device_posture: { integration_uid: posture } }] });
+  else if (who.staff) policies.push({ id: staffPolicyId, precedence: 0 });
   if (who.emails.length) policies.push({ name: WEB_PEOPLE_POLICY, decision: "allow", include: emailRules(who.emails) });
   // A list left with nobody (its only droplet callers have no address, decision 39): Block everyone,
   // so the path stays closed and an address that was in its bypass is taken out.
@@ -419,8 +427,11 @@ export function accessPolicies(who: ResolvedWho, staffPolicyId: string): Array<A
  * The path is used as written (the names of existing apps embed it). Devices enrolled in the
  * Cloudflare One client get in on their WARP session when the list has a person.
  */
-export function webAccessAppBody(kind: WebAppKind, hostname: string, path: string, who: ResolvedWho, staffPolicyId: string): WebAppBody {
-  const person = who.staff || who.emails.length > 0;
+export function webAccessAppBody(kind: WebAppKind, hostname: string, path: string, who: ResolvedWho, staffPolicyId: string, form: LoginForm = {}): WebAppBody {
+  // No list with a group or a person gets here without its page (login-form.ts), and none goes without the check.
+  const pageless = form.page === false;
+  if (pageless && !form.posture) throw new Error(`${hostname}${path}: a login without a page needs a device posture check`);
+  const person = !pageless && (who.staff || who.emails.length > 0);
   const name = kind === "site" ? WEB_APP_PREFIX + hostname : `${kind === "admin" ? WEB_ADMIN_APP_PREFIX : WEB_EXCEPTION_APP_PREFIX}${hostname}${path}`;
   return {
     name,
@@ -429,7 +440,9 @@ export function webAccessAppBody(kind: WebAppKind, hostname: string, path: strin
     app_launcher_visible: false,
     session_duration: STAFF_SESSION,
     ...(person && !who.everyone ? { allow_authenticate_via_warp: true } : {}),
-    policies: accessPolicies(who, staffPolicyId),
+    ...(form.preflight !== undefined ? { options_preflight_bypass: form.preflight } : {}),
+    ...(form.page !== undefined ? { service_auth_401_redirect: pageless } : {}),
+    policies: accessPolicies(who, staffPolicyId, pageless ? form.posture : undefined),
   };
 }
 
@@ -547,6 +560,8 @@ export function sameWebApp(existing: AccessApp, body: WebAppBody, destination: s
     // Destinations, not the raw domain: the API may drop a trailing slash.
     appDestinations(existing).join() === destination &&
     (body.allow_authenticate_via_warp === undefined || existing.allow_authenticate_via_warp === body.allow_authenticate_via_warp) &&
+    (body.options_preflight_bypass === undefined || (existing.options_preflight_bypass ?? false) === body.options_preflight_bypass) &&
+    (body.service_auth_401_redirect === undefined || (existing.service_auth_401_redirect ?? false) === body.service_auth_401_redirect) &&
     samePolicies(existing.policies, body.policies)
   );
 }
