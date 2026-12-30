@@ -101,7 +101,8 @@ export interface PlanView {
   cut?: true;
 }
 
-export const count = (n: number, word: string, many = `${word}s`): string => `${n} ${n === 1 ? word : many}`;
+const plural = (word: string): string => (/(?:s|x|ch|sh)$/.test(word) ? `${word}es` : /[^aeiou]y$/.test(word) ? `${word.slice(0, -1)}ies` : `${word}s`);
+export const count = (n: number, word: string, many = plural(word)): string => `${n} ${n === 1 ? word : many}`;
 
 /** The one line that says what merging does. The comment and the page both open with it. */
 export function headline(p: Pick<PlanView, "state" | "errors" | "cards" | "unsure">): string {

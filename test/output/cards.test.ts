@@ -4,7 +4,7 @@ import type { PlanOp } from "../../src/core/plan.js";
 import type { MonitoringDelta } from "../../src/monitoring/preview.js";
 import { buildCards } from "../../src/output/cards.js";
 import { KIND_LABEL } from "../../src/output/common.js";
-import type { Picture } from "../../src/output/plan-view.js";
+import { count, type Picture } from "../../src/output/plan-view.js";
 import { op } from "./fixtures.js";
 import { app, bypass, CHANGES, delta, firewall, NAMES, people, tcp, TOKEN } from "./plan-fixtures.js";
 
@@ -32,6 +32,13 @@ describe("cards", () => {
       expect(JSON.stringify(c)).not.toMatch(/undefined|\[object|NaN/);
       expect(c.picture.type === "fan" ? c.picture.left.length : c.picture.rows.length).toBeGreaterThan(0);
     }
+  });
+
+  it("counts several of any kind in good English", () => {
+    const several = (kind: PlanOp["kind"]) => cards([1, 2].map((i) => op({ kind, key: `x${i}`, action: "create", before: null, after: {} }))).map((c) => c.title).join();
+    expect(several("warp-include")).toBe("2 WARP addresses are created");
+    expect(["address", "policy", "key", "box", "branch", "host"].map((w) => count(2, w))).toEqual(["2 addresses", "2 policies", "2 keys", "2 boxes", "2 branches", "2 hosts"]);
+    for (const kind of Object.keys(KIND_LABEL) as Array<PlanOp["kind"]>) expect(several(kind), kind).not.toMatch(/ss?ss\b|[^aeiou]ys\b/);
   });
 
   it("is about people, not records: the SSH group, its target and its route are one card", () => {
