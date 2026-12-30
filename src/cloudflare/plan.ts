@@ -76,6 +76,7 @@ import {
   withPolicyIds,
 } from "./bodies.js";
 import { servesHost } from "../workers/hosts.js";
+import { loginForm } from "./login-form.js";
 import { findDependents, type SiteHosts } from "./dependents.js";
 import { hostnamesIn, type IngressTarget, NOT_FOUND_SERVICE } from "./ingress.js";
 import { foreignAppsByHost, isToolApp, type TakenHostname, takenHostnames } from "./taken.js";
@@ -1565,7 +1566,7 @@ export function planWeb(
         out.warn(`${h}${x.rule.path}: ${who}; its Access app is not built`, c.name);
         continue;
       }
-      addApp(x.kind, x.dest, webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId), false);
+      addApp(x.kind, x.dest, webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId, loginForm(cfg.account, zone, site.access, x.rule)), false);
     }
     // A gating app that can't be resolved blocks the hostname's new route (fail closed): the apps
     // already there stay as they are, and the route only goes up with every gating app in place.
@@ -1577,7 +1578,7 @@ export function planWeb(
         unresolved = `${h}${x.rule.path === "/" ? "" : x.rule.path}: ${who}`;
         break;
       }
-      gatingApps.push({ kind: x.kind, dest: x.dest, body: webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId) });
+      gatingApps.push({ kind: x.kind, dest: x.dest, body: webAccessAppBody(x.kind, h, x.rule.path, who, cfg.staffPolicyId, loginForm(cfg.account, zone, site.access, x.rule)) });
     }
     if (unresolved) {
       out.warn(`${unresolved}; nothing created for ${h}`, c.name);

@@ -54,6 +54,14 @@ beforeEach(() => {
 });
 
 describe("logins of a Worker's hostnames", () => {
+  it("in cloudflare.warp_zones, a preflight gets past a login on the whole address; the workers.dev login is as ever", async () => {
+    const head = [site({ "/": ["staff"], "/hooks": ["token:etl"] })];
+    const p = await plan(f, { head, base: [], account: testAccount({ warp_zones: ["example.com"] }) });
+    const flag = (key: string) => (op(p, "create", key).after as { options_preflight_bypass?: boolean }).options_preflight_bypass;
+    expect([WWW, `${WWW}/hooks`, DEV].map(flag)).toEqual([true, false, undefined]);
+    expect(JSON.stringify((await plan(f, { head, base: [] })).ops)).not.toContain("preflight");
+  });
+
   it("a public site with a login path", async () => {
     const p = await plan(f, { head: [site({ "/": ["everyone"], "/hooks": ["token:etl"], "/ops": ["staff"] })], base: [] });
     expect(opKeys(p)).toEqual([`create access-app ${WWW}/hooks`, `create access-app ${WWW}/ops`, `create access-app ${DEV}`]);

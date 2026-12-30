@@ -45,6 +45,14 @@
             "$ref": "#/definitions/domain"
           }
         },
+        "warp_zones": {
+          "description": "Zones whose logins people reach over WARP, without signing in. Each address there with a login on \"/\" is put on the WARP include list, unless an entry covers it already, and a browser's CORS preflight gets past its login. Leave the key out to change nothing. To undo it, empty the list rather than removing the key.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/definitions/domain"
+          }
+        },
         "tunnels": {
           "description": "Tunnel UUID per DigitalOcean region slug.",
           "type": "object",

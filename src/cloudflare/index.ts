@@ -9,6 +9,9 @@ import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
 import { StateBranchError, type StateBranch } from "../monitoring/state-branch.js";
 import { applyOps } from "./apply.js";
 import { CfClient } from "./client.js";
+import { DevicesClient } from "./devices.js";
+import { hasLoginZones } from "./login-form.js";
+import { planLoginWarp } from "./login-warp.js";
 import { unrecordedKeep, type ReadInstaller } from "./installer-access.js";
 import { attachmentGone, installerView, RECORD_HOLDS, type InstallerReadShare } from "./installer-inventory.js";
 import { toOps } from "./ops.js";
@@ -79,7 +82,9 @@ export async function observeCloudflare(ctx: RunContext, opts: { desired?: Desir
   } catch (e) {
     gateway = kept(e);
   }
-  return { zones, targets, apps, tunnels, dns, waf, gateway, ...(installer ? { installer } : {}) };
+  let devices: CloudflareObserved["devices"];
+  if (hasLoginZones(ctx.account)) devices = { include: await new DevicesClient(cf, ctx.account.cloudflare.account_id).listInclude().catch(kept) };
+  return { zones, targets, apps, tunnels, dns, waf, gateway, ...(devices ? { devices } : {}), ...(installer ? { installer } : {}) };
 }
 
 /** What the provider needs for installer grants (production: registry.ts). */
@@ -270,8 +275,10 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
     deletionsAllowed: plan.deletionsAllowed,
     ...(plan.deletionBlockReason ? { deletionBlockReason: plan.deletionBlockReason } : {}),
   });
-  const ops = [...built.ops, ...waf.ops, ...warp.ops];
-  const unchanged = built.unchanged + waf.unchanged + warp.unchanged;
+  // The addresses people reach over WARP, before the logins on them change.
+  const login = planLoginWarp(desired, observed, plan.web, { add: PHASE.loginWarp, remove: PHASE.loginWarpDelete });
+  const ops = [...built.ops, ...login.ops, ...waf.ops, ...warp.ops];
+  const unchanged = built.unchanged + login.unchanged + waf.unchanged + warp.unchanged;
   const sourceOf = new Map(desired.droplets.map((d) => [d.name, d.source]));
   const diagnostics: Diagnostic[] = plan.diagnostics.map((d) => ({
     level: d.level,
@@ -283,6 +290,7 @@ export function planCloudflare(desired: DesiredState, observed: CloudflareObserv
   }));
   diagnostics.push(...waf.diagnostics);
   diagnostics.push(...warp.diagnostics);
+  diagnostics.push(...login.diagnostics);
   diagnostics.push(...warpSessionReport(observed.apps));
   diagnostics.push(...hostnameTaken(desired, plan.taken));
   diagnostics.push(...installerDiagnostics(observed.installer, sourceOf));

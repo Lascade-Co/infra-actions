@@ -30,6 +30,7 @@ import {
 import type { EnvName, Who } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
 import { canonicalCidr } from "../core/values.js";
+import type { LoginForm } from "./login-form.js";
 import { type IngressTarget, protectedPathRegex } from "./ingress.js";
 import type { AccessApp, AccessPolicy, AccessRule, DnsRecord, InfraTarget } from "./types.js";
 
@@ -159,6 +160,8 @@ export interface WebAppBody {
   app_launcher_visible: boolean;
   session_duration: string;
   allow_authenticate_via_warp?: boolean;
+  /** Set only for an account that says how logins behave per zone (login-form.ts). */
+  options_preflight_bypass?: boolean;
   policies: Array<AccessPolicy | PolicyLink>;
 }
 
@@ -419,7 +422,7 @@ export function accessPolicies(who: ResolvedWho, staffPolicyId: string): Array<A
  * The path is used as written (the names of existing apps embed it). Devices enrolled in the
  * Cloudflare One client get in on their WARP session when the list has a person.
  */
-export function webAccessAppBody(kind: WebAppKind, hostname: string, path: string, who: ResolvedWho, staffPolicyId: string): WebAppBody {
+export function webAccessAppBody(kind: WebAppKind, hostname: string, path: string, who: ResolvedWho, staffPolicyId: string, form: LoginForm = {}): WebAppBody {
   const person = who.staff || who.emails.length > 0;
   const name = kind === "site" ? WEB_APP_PREFIX + hostname : `${kind === "admin" ? WEB_ADMIN_APP_PREFIX : WEB_EXCEPTION_APP_PREFIX}${hostname}${path}`;
   return {
@@ -429,6 +432,7 @@ export function webAccessAppBody(kind: WebAppKind, hostname: string, path: strin
     app_launcher_visible: false,
     session_duration: STAFF_SESSION,
     ...(person && !who.everyone ? { allow_authenticate_via_warp: true } : {}),
+    ...(form.preflight !== undefined ? { options_preflight_bypass: form.preflight } : {}),
     policies: accessPolicies(who, staffPolicyId),
   };
 }
@@ -547,6 +551,7 @@ export function sameWebApp(existing: AccessApp, body: WebAppBody, destination: s
     // Destinations, not the raw domain: the API may drop a trailing slash.
     appDestinations(existing).join() === destination &&
     (body.allow_authenticate_via_warp === undefined || existing.allow_authenticate_via_warp === body.allow_authenticate_via_warp) &&
+    (body.options_preflight_bypass === undefined || (existing.options_preflight_bypass ?? false) === body.options_preflight_bypass) &&
     samePolicies(existing.policies, body.policies)
   );
 }

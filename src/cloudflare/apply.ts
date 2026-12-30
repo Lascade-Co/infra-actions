@@ -13,7 +13,9 @@
 // rules changed since the plan fails rather than overwrite them.
 
 import type { ApplyResult, OpFailure, PlanOp } from "../core/plan.js";
+import { LOGIN_WARP_DESCRIPTION } from "../core/constants.js";
 import type { CfClient } from "./client.js";
+import { covered, DevicesClient, withHosts, withoutHosts } from "./devices.js";
 import { mergeIngress, rulesFor, sameGroup, type UpsertTarget } from "./ingress.js";
 import { PHASE } from "./ops.js";
 import { checkInstallerWrite, type InstallerAuthority, type ReadInstaller } from "./installer-access.js";
@@ -129,6 +131,14 @@ export async function applyOps(cf: CfClient, input: PlanOp[], readInstaller?: Re
           else await cf.createWafEntrypoint(zone, wafRuleBody(hosts));
         } else if (op.action === "update") await cf.updateWafRule(zone, rs, id, wafRuleBody(hosts));
         else await cf.deleteWafRule(zone, rs, id);
+        return;
+      }
+      case "warp-include": {
+        // From the list as it is now, not as it was planned: a write replaces all of it.
+        const hosts = ((op.action === "delete" ? op.before : op.after) as Array<{ host: string }>).map((e) => e.host);
+        const devices = new DevicesClient(cf, cf.accountId);
+        if (op.action === "delete") await devices.changeInclude((list) => withoutHosts(list, hosts, LOGIN_WARP_DESCRIPTION));
+        else await devices.changeInclude((list) => withHosts(list, hosts.filter((h) => !covered(list, h)), LOGIN_WARP_DESCRIPTION));
         return;
       }
       case "gateway-rule":

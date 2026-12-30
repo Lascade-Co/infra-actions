@@ -150,6 +150,9 @@ export class FakeCloudflare {
   waf: Record<string, WafRuleset> = {};
   /** The account's Gateway rules (decision 38). Like an assumed real API, two rules never share a precedence. */
   gateway: GatewayRule[] = [];
+  /** The WARP include list, with entries made by hand. */
+  include: any[] = [{ address: "10.0.0.0/8", description: "private" }, { host: "*.example.org" }];
+  posture: any[] = [{ id: "00000000-0000-4000-8000-0000000000aa", type: "gateway" }, { id: "os", type: "os_version" }];
   calls: Call[] = [];
   failers: Failer[] = [];
 
@@ -353,6 +356,11 @@ export class FakeCloudflare {
       typeof precedence === "number" && this.gateway.some((r) => r.id !== id && r.precedence === precedence)
         ? json({ success: false, errors: [{ code: 2053, message: `precedence ${precedence} is already used` }] }, 400)
         : undefined;
+    if (p === `${acct}/devices/posture`) return ok(structuredClone(this.posture), { count: this.posture.length, total_count: this.posture.length });
+    if (p === `${acct}/devices/policy/include`) {
+      if (method === "PUT") this.include = structuredClone(body);
+      return ok(structuredClone(this.include), { count: this.include.length, total_count: this.include.length });
+    }
     if (p === `${acct}/gateway/rules`) {
       if (method === "GET") {
         // Paged like the documented response (result_info without total_pages).

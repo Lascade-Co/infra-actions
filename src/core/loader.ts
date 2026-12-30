@@ -520,6 +520,7 @@ function toAccount(raw: RawAccount, ctx: FileCtx): AccountConfig {
     cloudflare: {
       ...cf,
       zones: [...cf.zones].sort(),
+      ...(cf.warp_zones ? { warp_zones: [...cf.warp_zones] } : {}),
       guards: {
         max_deletes: cf.guards?.max_deletes ?? 20,
         max_delete_fraction: cf.guards?.max_delete_fraction ?? 0.3,

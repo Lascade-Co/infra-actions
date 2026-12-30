@@ -43,6 +43,11 @@ export interface AccountConfig {
     tunnels: Record<string, string>;
     /** UUID of the reusable Access policy "staff" (web apps, staff tunnel routes). */
     staff_policy_id: string;
+    /**
+     * Zones whose logins people reach over WARP: each such address is put on the WARP include list, and a browser's CORS
+     * preflight gets past its login. Absent: no address is, and the tool leaves both alone.
+     */
+    warp_zones?: string[];
     /** Every Access service token the files may name (`token:<name>` in a who-list), by name -> token UUID. */
     service_tokens: Record<string, string>;
     /**

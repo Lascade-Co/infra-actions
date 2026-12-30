@@ -65,6 +65,11 @@ export function checkConfig(config: InfraConfig): Diagnostic[] {
   const zones = account.cloudflare.zones;
   const names = new Set(config.droplets.map((d) => d.file.name));
 
+  // ---------- how logins behave per zone ----------
+  account.cloudflare.warp_zones?.forEach((z, i) => {
+    if (!zones.includes(z)) out.push({ level: "error", code: "login-zone-unknown", file: ACCOUNT_FILE, path: `cloudflare.warp_zones[${i}]`, message: `${z} is not one of cloudflare.zones (${listNames(zones)})` });
+  });
+
   // ---------- naming ----------
   const bySsh = new Map<string, string>();
   for (const e of config.droplets) {

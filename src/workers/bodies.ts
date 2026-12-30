@@ -2,11 +2,12 @@
 // under this module's own name prefix, by which it tells its apps from everyone else's.
 
 import { type PolicyLink, webAccessAppBody, type ResolvedWho, type WebAppBody, type WebAppKind } from "../cloudflare/bodies.js";
+import type { LoginForm } from "../cloudflare/login-form.js";
 import { WORKER_APP_PREFIX } from "../core/constants.js";
 
 /** The app of one access rule on one hostname; the path is used as written. */
-export function workerAppBody(kind: WebAppKind, host: string, path: string, who: ResolvedWho, staffPolicyId: string): WebAppBody {
-  return { ...webAccessAppBody(kind, host, path, who, staffPolicyId), name: `${WORKER_APP_PREFIX}${host}${kind === "site" ? "" : path}` };
+export function workerAppBody(kind: WebAppKind, host: string, path: string, who: ResolvedWho, staffPolicyId: string, form?: LoginForm): WebAppBody {
+  return { ...webAccessAppBody(kind, host, path, who, staffPolicyId, form), name: `${WORKER_APP_PREFIX}${host}${kind === "site" ? "" : path}` };
 }
 
 export const PREVIEWS_APP_NAME = `${WORKER_APP_PREFIX}previews`;

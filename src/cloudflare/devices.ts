@@ -6,6 +6,7 @@
 // again. An entry someone adds by hand between that read and the write is lost, unnoticed: nobody
 // should edit the list while an apply runs.
 
+import { coversHost } from "../workers/hosts.js";
 import { lc } from "./bodies.js";
 import type { CfClient } from "./client.js";
 
@@ -24,6 +25,9 @@ export interface IncludeEntry {
 }
 
 export const hasHost = (list: readonly IncludeEntry[], host: string): boolean => list.some((e) => lc(e.host) === lc(host));
+
+/** An entry sends the host through WARP: its own, or a wildcard over it. */
+export const covered = (list: readonly IncludeEntry[], host: string): boolean => list.some((e) => !!e.host && coversHost(lc(e.host), lc(host)));
 
 const sameEntry = (a: IncludeEntry, b: IncludeEntry): boolean => lc(a.host) === lc(b.host) && lc(a.address) === lc(b.address) && (a.description ?? "") === (b.description ?? "");
 

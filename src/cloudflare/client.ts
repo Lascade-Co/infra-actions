@@ -17,7 +17,7 @@ interface Envelope<T> {
 export class CfClient {
   constructor(
     readonly api: ApiClient,
-    private readonly accountId: string,
+    readonly accountId: string,
   ) {}
 
   static create(opts: { token: string; accountId: string; fetch: FetchFn; allowWrites: boolean }): CfClient {

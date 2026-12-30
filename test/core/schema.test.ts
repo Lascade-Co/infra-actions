@@ -52,7 +52,7 @@ describe("schemas", () => {
     const s = readSchema("account") as { properties: Record<string, { properties?: Record<string, unknown> }> };
     expect(Object.keys(s.properties).sort()).toEqual(["cloudflare", "digitalocean", "email_domain", "external_people", "github", "groups", "ip_groups", "monitoring", "oneuptime", "ssh_config", "telegram"]);
     expect(Object.keys(s.properties.cloudflare!.properties!).sort()).toEqual(
-      ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "zones"].sort(),
+      ["account_id", "guards", "protect_worker_previews", "service_tokens", "staff_policy_id", "team_domain", "tunnels", "warp_zones", "zones"].sort(),
     );
     expect(Object.keys(s.properties.oneuptime!.properties!).sort()).toEqual(["mode", "project_id", "team_id", "url"]);
   });
