@@ -308,8 +308,8 @@ export const site = (rules: Record<string, string[]>, over: Partial<WorkerFile> 
 const entries = (files: WorkerFile[]): WorkerEntry[] => files.map((file) => ({ file, source: `workers/${file.name}.yaml` }));
 
 /** The desired state of a checkout with only these Worker files; `base` as the engine sets it from --base. */
-export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig; monitoringProfiles?: InfraConfig["monitoringProfiles"] }): DesiredState {
-  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: opts.monitoringProfiles ?? {}, agentReleases: {}, droplets: [], workers: entries(opts.workers) }, []);
+export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig; monitoringProfiles?: InfraConfig["monitoringProfiles"]; droplets?: InfraConfig["droplets"] }): DesiredState {
+  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: opts.monitoringProfiles ?? {}, agentReleases: {}, droplets: opts.droplets ?? [], workers: entries(opts.workers) }, []);
   if (opts.base) desired.baseWorkers = entries(opts.base);
   return desired;
 }

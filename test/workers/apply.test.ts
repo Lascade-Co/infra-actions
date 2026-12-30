@@ -219,7 +219,7 @@ describe("applyWorkers", () => {
   });
 
   it.each<[string, PlanOp, string]>([
-    ["an unknown kind", { ...make("access-app", HOST), kind: "dns-record" }, "does not handle dns-record"],
+    ["an unknown kind", { ...make("access-app", HOST), kind: "waf-rule" }, "does not handle waf-rule"],
     ["a domain delete with no id", make("worker-domain", HOST, { action: "delete" }), "no id"],
     ["a domain update with no id", make("worker-domain", HOST, { action: "update" }), "no id"],
     ["deps that are not JSON", { ...make("access-app", HOST), ids: { phase: "40", deps: "[" } }, "malformed deps"],

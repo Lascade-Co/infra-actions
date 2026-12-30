@@ -24,13 +24,16 @@ const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
 
 /** Hostnames and staging Workers take CF_WORKERS_TOKEN, the rest CF_API_TOKEN. */
 const WORKER_KINDS = new Set<PlanOp["kind"]>(["worker-domain", "worker"]);
-const KINDS = new Set<PlanOp["kind"]>([...WORKER_KINDS, "access-app", "warp-include"]);
+const KINDS = new Set<PlanOp["kind"]>([...WORKER_KINDS, "access-app", "warp-include", "dns-record"]);
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** Cloudflare's codes for an attach that a DNS record, or another Worker's custom domain, is in the way of. */
-const RECORD_EXISTS = 100117, OTHER_WORKER = 100116;
-const recordInTheWay = (e: unknown): boolean => e instanceof ApiError && (e.codes.includes(RECORD_EXISTS) || (e.status === 409 && !e.codes.includes(OTHER_WORKER)));
+/** Cloudflare's code for an attach that a DNS record is in the way of. Nothing else means that, not even another 409. */
+const RECORD_EXISTS = 100117;
+const recordInTheWay = (e: unknown): boolean => e instanceof ApiError && e.codes.includes(RECORD_EXISTS);
+
+/** Waits between the tries of a record that must not be missing, in ms. Only a 5xx is tried again. */
+const RECORD_WAITS = [1_000, 2_000, 4_000];
 
 /** The hosts of a WARP op's entries. */
 const warpHosts = (entries: PlanOp["after"]): string[] => (entries as Array<{ host: string }>).map((e) => e.host);
@@ -39,6 +42,7 @@ const warpHosts = (entries: PlanOp["after"]): string[] => (entries as Array<{ ho
 function checkOp(op: PlanOp): string[] {
   if (!KINDS.has(op.kind)) throw new Error(`workers apply does not handle ${op.kind}`);
   if (op.kind === "worker" && op.action === "delete") throw new Error("workers apply never deletes a Worker");
+  if (op.kind === "dns-record" && (op.action !== "create" || !op.ids?.zone)) throw new Error("workers apply only adds a placeholder record, in a zone it was given");
   // WARP entries have no id: apply finds them by host and description.
   if (op.action !== "create" && op.kind !== "warp-include" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${refOf(op)} has no id`);
   return depsOf(op);
@@ -75,15 +79,21 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     const zone = plain.zone_id;
     const reads = new WorkersClient(logins!, ctx.account.cloudflare.account_id);
     const attached = async () => (await reads.listDomains()).some((d) => d.hostname.toLowerCase() === op.key && d.service === op.worker && d.enabled);
-    const records = await reads.listRecords(zone, op.key);
-    const record = onlyPlaceholder(records);
-    if (record?.id !== op.ids!.placeholder && records.some(answersElsewhere)) throw new Error(`the DNS record of ${op.key} has changed since the plan; nothing was touched`);
+    /** The planned placeholder, or undefined when the name has no record any more. */
+    const readRecord = async (): Promise<DnsRecord | undefined> => {
+      const records = await reads.listRecords(zone, op.key);
+      const found = onlyPlaceholder(records);
+      if (found?.id !== op.ids!.placeholder && records.some(answersElsewhere)) throw new Error(`the DNS record of ${op.key} has changed since the plan; nothing was touched`);
+      return found;
+    };
+    const record = await readRecord();
     if (!record) return domains!.putDomain(plain);
     try {
       await domains!.putDomain(op.after);
     } catch (e) {
       if (!recordInTheWay(e)) throw e;
-      await logins!.deleteDns(zone, record.id);
+      // Once more, right before: it may have been edited meanwhile.
+      if (await readRecord()) await logins!.deleteDns(zone, record.id);
       try {
         await domains!.putDomain(plain);
       } catch (again) {
@@ -105,13 +115,52 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     if (left) note("worker-placeholder-left", `${op.key} is attached to Worker ${op.worker}, but its old record is still there beside Cloudflare's own: delete ${left.type} ${left.name} -> ${left.content} by hand`);
   };
 
+  const byHand = (r: Pick<DnsRecord, "type" | "name" | "content">) => `add a proxied ${r.type} record ${r.name} -> ${r.content} by hand now, or the name answers nothing`;
+
+  /** Adds a record the name must not be without. A 5xx may still have added it, so the name is read before the next try. */
+  const addRecord = async (zone: string, record: Pick<DnsRecord, "type" | "name" | "content"> & Partial<DnsRecord>): Promise<void> => {
+    const reads = new WorkersClient(logins!, ctx.account.cloudflare.account_id);
+    for (let i = 0; ; i++) {
+      try {
+        await logins!.createDns(zone, record);
+        return;
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status < 500) throw e;
+        const landed = await reads.listRecords(zone, record.name).then((all) => all.some((r) => r.type === record.type && r.content === record.content && answersElsewhere(r)), () => false);
+        if (landed) return;
+        const wait = RECORD_WAITS[i];
+        if (wait === undefined) throw e;
+        await ctx.sleep(wait);
+      }
+    }
+  };
+
+  /** The placeholder of a name that was given up, unless it has a record by now. */
+  const keepRecord = async (op: PlanOp): Promise<void> => {
+    const record = op.after as unknown as Pick<DnsRecord, "type" | "name" | "content">;
+    const zone = op.ids!.zone!;
+    const reads = new WorkersClient(logins!, ctx.account.cloudflare.account_id);
+    try {
+      // Cloudflare takes its own record away with the custom domain; until it has, another one is refused.
+      let records = await reads.listRecords(zone, record.name);
+      for (const wait of RECORD_WAITS) {
+        if (!records.some((r) => r.meta?.origin_worker_id)) break;
+        await ctx.sleep(wait);
+        records = await reads.listRecords(zone, record.name);
+      }
+      if (!records.some(answersElsewhere)) await addRecord(zone, record);
+    } catch (e) {
+      throw new Error(`${messageOf(e)}: ${byHand(record)}`);
+    }
+  };
+
   /** Always throws: `cause`, and what became of the record. */
   const putBack = async (zone: string, record: DnsRecord, cause: unknown): Promise<never> => {
     const { type, name, content, proxied, ttl, comment, tags, settings } = record;
     try {
-      await logins!.createDns(zone, { type, name, content, proxied, ttl: ttl ?? 1, ...(comment ? { comment } : {}), ...(tags?.length ? { tags } : {}), ...(settings ? { settings } : {}) });
+      await addRecord(zone, { type, name, content, proxied, ttl: ttl ?? 1, ...(comment ? { comment } : {}), ...(tags?.length ? { tags } : {}), ...(settings ? { settings } : {}) });
     } catch (e) {
-      throw new Error(`${messageOf(cause)}; and its placeholder record could not be put back (${messageOf(e)}): add a proxied ${type} record ${name} -> ${content} by hand now, or the name answers nothing`);
+      throw new Error(`${messageOf(cause)}; and its placeholder record could not be put back (${messageOf(e)}): ${byHand({ type, name, content })}`);
     }
     throw new Error(`${messageOf(cause)}; its placeholder record was put back`);
   };
@@ -130,6 +179,8 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     } else if (op.kind === "worker") {
       if (op.action !== "create") await domains!.assertNeverDeployed(id);
       await domains!.deployVersion(op.action === "create" ? await domains!.createWorker(op.after as { name: string }) : id, PLACEHOLDER_VERSION);
+    } else if (op.kind === "dns-record") {
+      await keepRecord(op);
     } else if (op.kind === "warp-include") {
       // From the list as it is now, not as it was planned: a write replaces all of it.
       if (op.action === "delete") await devices!.changeInclude((list) => withoutHosts(list, warpHosts(op.before), STAGING_WARP_DESCRIPTION));

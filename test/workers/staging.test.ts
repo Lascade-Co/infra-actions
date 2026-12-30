@@ -683,6 +683,18 @@ describe("the delete guard, at its default of 5", () => {
     expect(p.diagnostics.find((d) => d.level === "error")).toMatchObject({ code: "worker-delete-guard", message: expect.stringMatching(/\b8\b.*max_worker_deletes=5/) });
   });
 
+  it("counts a site's duplicate locks with the site", async () => {
+    const lockOne = f.apps.find((a) => a.name === LOCK)!;
+    for (const id of ["d1", "d2", "d3"]) f.apps.push({ ...structuredClone(lockOne), id });
+    const account = structuredClone(ACCOUNT);
+    account.cloudflare.guards.max_worker_deletes = 1;
+    const desired = desiredWith({ workers: NAMES.map(file), base: NAMES.map(file), account });
+    const p = createWorkersProvider(ctxFor(f, "check", account));
+    const made = p.diff(desired, await p.observe(desired));
+    expect(made.ops.map((o) => o.action)).toEqual(["delete", "delete", "delete"]);
+    expect(problems(made)).toEqual([]);
+  });
+
   it("counts proxies one by one, as every name a file lists", async () => {
     const proxies = ["a", "b", "c", "d", "e", "g"].map((x) => `${x}.example.org`.replace("example.org", "example.net"));
     const many = worker({ ...file("one"), proxies });

@@ -10,6 +10,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `names.ts` | pure: the names a file stands for, from either form of the file. Everything reads them here, for the head and the base; the UI too |
 | `staging.ts` | pure: a site's staging: its Worker, lock, WARP entries and address |
 | `settle.ts` | pure: which implied names monitoring counts |
+| `second-names.ts` | pure: the second names a site gave up, which get a placeholder record |
 | `siblings.ts` | pure: leaves out the implied names something else has |
 | `observe.ts`, `client.ts` | reads with `CF_API_TOKEN`; the domain and staging Worker writes |
 | `../cloudflare/devices.ts` | the posture checks, and the one careful write of the WARP include list |
@@ -46,9 +47,11 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 
 ### Placeholder records
 
-A redirect rule needs a proxied record on the name it redirects, usually to an address that never answers (`192.0.2.0/24` or `100::`). When such a record is the only A, AAAA or CNAME record of a name that `hostname` implies, the name counts as free, and the attach takes the record's place. Any other record, two placeholders, or one that isn't proxied, leaves the name alone.
+A zone's rules, such as a redirect, need a proxied record on their name, often to an address that never answers (`192.0.2.0/24` or `100::`). The tool reads none of these rules, so the plan says to check them for this name. When such a record is the only A, AAAA or CNAME record of a name that `hostname` implies, the name counts as free, and the attach takes the record's place. Any other record, two placeholders, or one that isn't proxied, leaves the name alone.
 
-Apply reads the record again and sends the attach once with `override_existing_dns_record: true`, never with `override_existing_origin`. Wrangler replaces a record that way, on another endpoint; for `PUT /workers/domains` the field isn't in Cloudflare's published schema. If it works, the name is never without a record. If Cloudflare answers that the record is in the way (409 or code 100117, but not 100116, another Worker's domain), apply deletes the record, attaches, and puts the record back as it was if that fails; for that moment the name has none. Any other error changes nothing further. Afterwards apply reads back that the name is attached to this Worker (an error if not) and that the old record is gone (warning `worker-placeholder-left`; `worker-placeholder-unchecked` when it can't be read). No other name is ever sent with the field. If the record can't be put back, the error says which record to add by hand; the next run attaches the name anyway, since nothing has it then. No redirect rule is ever read or written: it runs before the Worker and goes on working. Nothing can prove beforehand that the site itself redirects the name, so the plan says to make sure.
+Apply reads the record again and sends the attach once with `override_existing_dns_record: true`, never with `override_existing_origin`. Wrangler replaces a record that way, on another endpoint; for `PUT /workers/domains` the field isn't in Cloudflare's published schema. If it works, the name is never without a record. If Cloudflare answers with code 100117, that the record is in the way, apply reads the record once more, deletes it, attaches, and puts the record back as it was if that fails; for that moment the name has none. Any other error, another 409 too, changes nothing further. Putting a record back is tried again only after a 5xx, three times at most, and never after any 4xx. Afterwards apply reads back that the name is attached to this Worker (an error if not) and that the old record is gone (warning `worker-placeholder-left`; `worker-placeholder-unchecked` when it can't be read). No other name is ever sent with the field. If the record can't be put back, the error says which record to add by hand; the next run attaches the name anyway, since nothing has it then. No rule of the zone is ever read or written. Nothing can prove beforehand that the site itself redirects the name, so the plan says to make sure.
+
+**Giving a second name up.** When a file goes back to the old `hostnames`, or its main address changes, the implied name is detached while its site stays. Cloudflare's record goes with the domain, and the zone's rules with it. So a proxied placeholder (`AAAA 100::`) follows the detach. There is none when the whole site is retired, when another file takes the name, or when a record or wildcard answers there. If writing it fails, the error names the record to add by hand, and later runs repair it: the same commits run again, or any later run while the site's staging Worker exists, which shows that the file once had `hostname`. So delete that Worker only once the site is as it should be. After a change of the main address, only a re-run repairs it.
 
 ### Staging
 
@@ -78,7 +81,8 @@ Access applies the most specific path, so on each hostname:
 2. A login waits for every planned one under it that isn't open to everyone: nothing opens over a missing login. It doesn't wait for an open path, which must not stop a login from going up.
 3. While a hostname is moving between Workers, logins open to everyone wait for the move and all others go before it.
 4. Deletes wait for the hostname's creates and updates, and for its detach or move. On a hostname still in a file they go from the shortest path to the longest, each waiting for the deletes above it.
-5. A second login for the same place is deleted only once the first one is right, so in a later run when the first is still to be changed.
+5. A placeholder record waits for the detach of its name.
+6. A second login for the same place is deleted only once the first one is right, so in a later run when the first is still to be changed.
 
 A staging address goes up as Worker, lock, public paths, WARP entries, custom domain, and comes down as custom domain, WARP entries, lock. Each step waits for all the ones before it.
 

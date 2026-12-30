@@ -10,6 +10,7 @@ import type { RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { wildcardsOver } from "./hosts.js";
 import { fileHosts, stagingHostOf } from "./names.js";
+import { givenUpSecondNames } from "./second-names.js";
 
 export interface LiveWorker {
   id: string;
@@ -68,7 +69,7 @@ const isNotWorkers = (r: DnsRecord): boolean => !r.meta?.origin_worker_id;
 /** The record sends its name's traffic to something other than a Worker's custom domain. */
 export const answersElsewhere = (r: DnsRecord): boolean => ADDRESS_TYPES.has(r.type.toUpperCase()) && isNotWorkers(r);
 
-/** A proxied record to an address that never answers (192.0.2.0/24 or 100::): it is there for a redirect rule only. */
+/** A proxied record to an address that never answers (192.0.2.0/24 or 100::): nothing but the zone's rules can answer on its name. */
 export function isPlaceholder(r: DnsRecord): boolean {
   if (r.proxied !== true || !isNotWorkers(r)) return false;
   if (r.type === "A") return /^192\.0\.2\.\d{1,3}$/.test(r.content);
@@ -173,6 +174,7 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     ...hosts.filter((h) => !attached.has(lc(h.hostname))).map(async (h) => read(h.hostname, h.zone)),
     ...[...withLogin].map(readUnlisted),
     ...hosts.filter((h) => h.implied).map((h) => readUnlisted(lc(h.hostname))),
+    ...givenUpSecondNames(desired, new Set(workers.map((w) => w.name))).map((n) => readUnlisted(n.host)),
     ...stagingHosts.flatMap((h) => [readUnlisted(h), readUnder(h)]),
   ]);
   const records = await Promise.all([...reads].map(async ([name, found]): Promise<[string, DnsRecord[]]> => [name, await found]));

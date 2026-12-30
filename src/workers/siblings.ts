@@ -1,6 +1,6 @@
 // Pure: the names a hostname only implies (the other of www and bare). Such a name may have been
 // something else's long before the site moved here: another host, a hand-made record. So one that is
-// not free (a placeholder record, there only for a redirect rule, doesn't count) is left out of the plan, as if no file had asked for it. That never holds the
+// not free (a proxied placeholder record, to an address that never answers, doesn't count) is left out of the plan, as if no file had asked for it. That never holds the
 // Worker and never fails a run; drift mentions it.
 
 import { appDestinations, lc } from "../cloudflare/bodies.js";

@@ -1,12 +1,15 @@
 // The other of www and bare when its only record is a placeholder: a proxied record to an address that
-// never answers, there for a redirect rule. The attach takes its place; any other record stays.
+// never answers. The attach takes its place; any other record stays.
 import { beforeEach, describe, expect, it } from "vitest";
 import type { DnsRecord } from "../../src/cloudflare/types.js";
 import type { WorkerFile } from "../../src/core/model.js";
 import { type ApplyResult, isChange } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import { createWorkersProvider } from "../../src/workers/index.js";
-import { CF_TOKEN, Z_COM } from "../cloudflare/fake.js";
+import { loadInfraFiles } from "../../src/core/loader.js";
+import { freezeOps } from "../../src/engine.js";
+import { CF_TOKEN, Z_COM, Z_NET } from "../cloudflare/fake.js";
+import { exampleFiles } from "../helpers.js";
 import { ctxFor, desiredWith, FakeWorkers, worker, WORKERS_TOKEN } from "./fake.js";
 
 const WWW = "www.example.com", BARE = "example.com";
@@ -49,6 +52,8 @@ describe("a second name with only a placeholder record", () => {
     expect(op).toMatchObject({ action: "create", kind: "worker-domain", after: { hostname: BARE, service: "site-web" } });
     expect(op.reason).toContain("Make sure the site redirects this name");
     expect(op.reason).toContain("placeholder record");
+    expect(op.reason).toContain("Check the zone's rules for this name");
+    expect(op.reason).not.toMatch(/redirect rule/);
     expect(plan.diagnostics).toEqual([]);
     expect((await setup("drift", SITE, OLD)).plan.diagnostics.map((d) => d.code)).not.toContain("worker-sibling-elsewhere");
   });
@@ -100,7 +105,7 @@ describe("a second name with only a placeholder record", () => {
     expect((await setup("check", SITE, SITE)).plan.ops.filter((o) => o.key === BARE)).toEqual([]);
   });
 
-  it.each([["409", 409, 1], ["Cloudflare's code for an existing record, whatever the status", 400, 100117]])("%s: the record goes, then the name is attached without the field", async (_, status, code) => {
+  it.each([["409", 409, 100117], ["another status", 400, 100117]])("Cloudflare's code for an existing record (%s): the record goes, then the name is attached without the field", async (_, status, code) => {
     record();
     f.failWhen((c) => (c.method === "PUT" && c.body?.override_existing_dns_record ? { status, body: { success: false, errors: [{ code, message: "exists" }] } } : false));
     expect((await apply()).failed).toEqual([]);
@@ -110,7 +115,7 @@ describe("a second name with only a placeholder record", () => {
     expect(f.calls.some((c) => c.path.includes("rulesets") || c.path.includes("/scripts/"))).toBe(false);
   });
 
-  it.each([["a server error", 500, 10000], ["a refused token", 403, 10000], ["another Worker that has the name by now", 409, 100116]])("%s changes nothing further", async (_, status, code) => {
+  it.each([["a server error", 500, 10000], ["a refused token", 403, 10000], ["another Worker that has the name by now", 409, 100116], ["a 409 that says something else", 409, 10001]])("%s changes nothing further", async (_, status, code) => {
     record();
     f.failWhen((c) => (c.method === "PUT" ? { status, body: { success: false, errors: [{ code, message: "no" }] } } : false));
     expect((await apply()).failed).toHaveLength(1);
@@ -167,6 +172,38 @@ describe("a second name with only a placeholder record", () => {
   /** The second PUT, once the record is deleted. */
   const second = (c: { method: string; path: string; body?: any }) => c.method === "PUT" && c.path.endsWith("/workers/domains") && !c.body.override_existing_dns_record;
 
+  it("a record edited between the refused request and the delete is not deleted", async () => {
+    record();
+    f.failWhen((c) => {
+      if (c.method === "PUT" && c.body?.override_existing_dns_record) f.dns[Z_COM]!.find((r) => r.id === "hand")!.content = "198.51.100.1";
+      return false;
+    });
+    expect((await apply()).failed.map((x) => x.error)).toEqual([expect.stringContaining("has changed since the plan")]);
+    expect(calls()).toEqual([PUT]);
+    expect(bare()).toMatchObject([{ content: "198.51.100.1" }]);
+  });
+
+  it.each([["a server error is tried again until it works", 503, 3, 4], ["a server error is given up after four tries", 503, 9, 4], ["a refusal is never repeated", 400, 9, 1], ["nor is being asked to slow down", 429, 9, 1]])("putting it back: %s", async (_, status, failures, tries) => {
+    record();
+    let left = failures;
+    f.failWhen((c) => (second(c) ? true : c.method === "POST" && c.path.endsWith("/dns_records") && left-- > 0 ? { status } : false));
+    const result = await apply();
+    expect(calls().filter((c) => c === POST)).toHaveLength(tries);
+    expect(result.failed[0]!.error).toContain(failures < tries ? "was put back" : "could not be put back");
+  });
+
+  it("doesn't add it twice when the answer was lost", async () => {
+    record();
+    f.failWhen((c) => {
+      if (second(c)) return true;
+      if (c.method !== "POST" || !c.path.endsWith("/dns_records") || bare().length) return false;
+      f.addDns({ ...c.body, id: "landed", zone_id: Z_COM });
+      return true;
+    });
+    expect((await apply()).failed[0]!.error).toContain("was put back");
+    expect(bare()).toHaveLength(1);
+  });
+
   it("is put back as it was when the attach after the delete fails, and the next run tries again", async () => {
     const before = record();
     let failing = true;
@@ -219,5 +256,111 @@ describe("a second name with only a placeholder record", () => {
     expect((await apply()).failed).toHaveLength(1);
     expect(calls()).toEqual([PUT, DELETE]);
     expect(bare()).toHaveLength(1);
+  });
+});
+
+describe("a second name that is given up while its site stays", () => {
+  const OLD_BOTH = worker({ hostnames: [WWW, BARE] });
+  const PLACED = { type: "AAAA", name: BARE, content: "100::", proxied: true };
+  /** Plans and applies all of it, as the engine does. */
+  const run = async (head: WorkerFile[], base: WorkerFile[], droplets?: Parameters<typeof desiredWith>[0]["droplets"]) => {
+    const desired = desiredWith({ workers: head, base, ...(droplets ? { droplets } : {}) });
+    const p = createWorkersProvider({ ...ctxFor(f, "apply"), secrets: new Secrets({ CF_API_TOKEN: CF_TOKEN, CF_WORKERS_TOKEN: WORKERS_TOKEN }) });
+    const observed = await p.observe(desired);
+    const plan = p.diff(desired, observed);
+    f.calls = [];
+    return { plan, result: await p.apply(plan.ops.filter((o) => isChange(o)), observed) };
+  };
+  const about = (plan: Awaited<ReturnType<typeof run>>["plan"]) => plan.ops.filter((o) => o.key.split(" ").at(-1) === BARE).map((o) => `${o.action} ${o.kind}`);
+  beforeEach(async () => {
+    record();
+    expect((await run([SITE], [OLD])).result.failed).toEqual([]);
+    expect(domain()).toBeTruthy();
+    expect(bare().every((r) => r.meta?.origin_worker_id)).toBe(true);
+  });
+
+  it("gets a proxied placeholder after its detach, and the plan says so", async () => {
+    const { plan, result } = await run([OLD], [SITE]);
+    expect(about(plan)).toEqual(["delete worker-domain", "create dns-record"]);
+    expect(plan.ops.find((o) => o.key === BARE)!.reason).toContain("placeholder record");
+    expect(plan.ops.find((o) => o.kind === "dns-record")).toMatchObject({ key: `AAAA ${BARE}`, worker: "site-web", after: PLACED });
+    expect(result.failed).toEqual([]);
+    expect(domain()).toBeUndefined();
+    expect(bare()).toMatchObject([PLACED]);
+    // Settled, and the next move to hostname takes it over again.
+    expect(about((await run([OLD], [OLD])).plan)).toEqual([]);
+    expect((await run([SITE], [OLD])).result.failed).toEqual([]);
+    expect(domain()).toBeTruthy();
+  });
+
+  it("also when the site's main address changes", async () => {
+    const { plan, result } = await run([worker({ hostname: "www.example.net" })], [SITE]);
+    expect(about(plan)).toEqual(["delete worker-domain", "create dns-record"]);
+    expect(result.failed).toEqual([]);
+    expect(bare()).toMatchObject([PLACED]);
+  });
+
+  it("none when the file lists both names, or another Worker's file takes it", async () => {
+    expect(about((await run([OLD_BOTH], [SITE])).plan)).toEqual([]);
+    f.addWorker("other");
+    expect(about((await run([OLD, worker({ name: "other", hostnames: [BARE] })], [SITE])).plan)).toEqual(["update worker-domain"]);
+  });
+
+  it("none when a droplet takes it", async () => {
+    const { config } = loadInfraFiles(await exampleFiles());
+    const [droplet] = config!.droplets;
+    const { plan } = await run([OLD], [SITE], [{ ...droplet!, file: { ...droplet!.file, name: BARE } }]);
+    expect(about(plan)).toEqual(["delete worker-domain"]);
+  });
+
+  it("none when the whole site is retired", async () => {
+    f.workers = f.workers.filter((w) => w.name !== "site-web");
+    const { plan } = await run([], [SITE]);
+    expect(about(plan)).toEqual(["delete worker-domain"]);
+  });
+
+  it("none when a wildcard record answers on it then", async () => {
+    record({ id: "wild", name: "*.example.net", zone_id: Z_NET });
+    f.domains = [];
+    f.dns[Z_NET] = f.dns[Z_NET]!.filter((r) => r.id === "wild");
+    f.attach("site-web", "example.net");
+    f.attach("site-web", "www.example.net");
+    const { plan } = await run([worker({ hostnames: ["example.net"] })], [worker({ hostname: "example.net" })]);
+    expect(plan.ops.filter((o) => o.kind === "dns-record")).toEqual([]);
+  });
+
+  it("isn't written when the detach fails", async () => {
+    f.failWhen((c) => c.method === "DELETE" && c.path.includes("/workers/domains/") && c.path.endsWith(domain()!.id));
+    const { result } = await run([OLD], [SITE]);
+    expect(result.skipped.map((x) => x.op.kind)).toContain("dns-record");
+    expect(domain()).toBeTruthy();
+  });
+
+  it.each([["the same commits again", SITE], ["the next merge", OLD]])("a failed write is an error that names the record, and %s repairs it", async (_, base) => {
+    let failing = true;
+    f.failWhen((c) => failing && c.method === "POST" && c.path.endsWith("/dns_records"));
+    const { result } = await run([OLD], [SITE]);
+    expect(result.failed.map((x) => x.error)).toEqual([expect.stringMatching(/add a proxied AAAA record example\.com -> 100:: by hand/)]);
+    expect(bare()).toEqual([]);
+    failing = false;
+    const again = await run([OLD], [base]);
+    expect(about(again.plan)).toEqual(["create dns-record"]);
+    expect(again.result.failed).toEqual([]);
+    expect(bare()).toMatchObject([PLACED]);
+    expect(about((await run([OLD], [OLD])).plan)).toEqual([]);
+  });
+
+  it("is only shown for a frozen Worker", async () => {
+    const { plan } = await run([{ ...OLD, frozen: true }], [SITE]);
+    const shown = freezeOps(plan, new Set(), new Set(["site-web"]));
+    expect(shown.ops.filter((o) => o.action !== "report")).toEqual([]);
+  });
+
+  it("a site that never had a staging Worker is not looked at", async () => {
+    f = new FakeWorkers();
+    f.addWorker("site-web");
+    f.attach("site-web", WWW);
+    const { plan } = await run([OLD], [OLD]);
+    expect(plan.ops.filter((o) => o.kind === "dns-record")).toEqual([]);
   });
 });

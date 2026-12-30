@@ -16,8 +16,9 @@ import { hostPart, servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
 import { fileHosts, stagingHostOf } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
-import { answersElsewhere, onlyPlaceholder, type WorkerDomain, type WorkersObserved } from "./observe.js";
+import { answersElsewhere, onlyPlaceholder, recordsBehind, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
+import { givenUpSecondNames, placeholderBody } from "./second-names.js";
 import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
@@ -57,7 +58,7 @@ function guardUnits(desired: DesiredState, staging: readonly PlanOp[]): (ops: re
   }
   const ofStaging = new Set(staging);
   return (ops) => new Set(ops.map((op) => {
-    const host = hostPart(op.key).replace(/ \(duplicate$/, "");
+    const host = hostPart(op.key.replace(/ \(duplicate .*\)$/, ""));
     return site.get(host) ?? (ofStaging.has(op) ? host : op);
   })).size;
 }
@@ -189,7 +190,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
         const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
         const records = observed.records[hostname];
         if (!zoneId || !records) throw new Error(`the zone or DNS records of ${h} were not read; refusing to plan`);
-        // Only for a name the file doesn't list: the record a redirect rule needs, which the attach replaces.
+        // Only for a name the file doesn't list: a record that only the zone's rules can answer for, which the attach replaces.
         const placeholder = implied && onlyPlaceholder(records);
         const taken = placeholder ? [] : records.filter(answersElsewhere);
         if (taken.length) {
@@ -200,7 +201,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
         }
         // No override_existing_origin: Cloudflare then refuses a name attached after this plan.
         const instead = placeholder
-          ? ` in place of its placeholder record (${placeholder.type} ${h} -> ${placeholder.content}). Make sure the site redirects this name to its main address itself; a redirect rule of the zone is not changed and goes on working`
+          ? ` in place of its proxied placeholder record (${placeholder.type} ${h} -> ${placeholder.content}). Check the zone's rules for this name, which the tool neither reads nor changes. Make sure the site redirects this name to its main address itself`
           : "";
         // The field is Wrangler's, and not in the published schema of this request: apply.ts says what if it isn't honoured.
         const after = { ...body(zoneId), ...(placeholder ? { override_existing_dns_record: true } : {}) };
@@ -258,6 +259,22 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
     }
   }
 
+  // Nor may a second name end without a record while its site stays (second-names.ts).
+  for (const { host, zone, worker } of givenUpSecondNames(wanted, live)) {
+    const domain = domains.get(host);
+    const detach = ops.find((op) => op.action === "delete" && op.key === host);
+    const behind = recordsBehind(observed.records, host);
+    const zoneId = observed.zones.find((z) => lc(z.name) === zone)?.id;
+    if ((domain && !detach) || !zoneId || !behind || behind.records.some(answersElsewhere)) continue;
+    const after = placeholderBody(host);
+    if (detach) detach.reason += `; a proxied placeholder record (${after.type} ${host} -> ${after.content}) takes its place, so that a rule of the zone, such as a redirect, still works there`;
+    ops.push({
+      provider: "cloudflare", module: "workers", kind: "dns-record", key: `${after.type} ${host}`, action: "create", before: null, after, worker,
+      reason: `${host} has no record ${detach ? "once it is detached" : "since the site gave it up"}: a proxied placeholder keeps the zone's rules, such as a redirect, working there`,
+      ids: { phase: String(PHASE.keep), zone: zoneId, ...(detach ? { deps: JSON.stringify([refOf(detach)]) } : {}) },
+    });
+  }
+
   // 4. The logins, then what each op waits for.
   const detaching = new Set(ops.filter((op) => op.action === "delete" && !held.has(op.worker!)).map((op) => op.key));
   const login = logins({ desired, observed, detaching, level });
@@ -266,6 +283,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const staging = planStaging(desired, observed, mode);
   const loginRefs = new Map(login.ops.map((op) => [refOf(op), op]));
   for (const op of ops) {
+    if (op.kind === "dns-record") continue;
     const waits = op.action === "delete" ? [] : (login.waitFor.get(op.key) ?? []);
     if (!waits.length) continue;
     op.ids = { ...op.ids, deps: JSON.stringify(waits) };
@@ -280,7 +298,7 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const dropped = new Set(all.filter(isHeld).map(refOf));
   const changesHeld: Diagnostic[] = [];
   // An older problem is a warning, so without this the pull request would pass and its change not happen.
-  for (const op of [...ops, ...staging.ops.filter((o) => o.kind === "worker-domain" && o.action === "delete")]) {
+  for (const op of [...ops.filter((o) => o.kind !== "dns-record"), ...staging.ops.filter((o) => o.kind === "worker-domain" && o.action === "delete")]) {
     const worker = op.worker!;
     // Detaches are planned only from the base, so one is always this pull request's.
     const asked = op.action === "delete" ? !isFrozen(worker) : level(worker, op.key) === "error";

@@ -30,7 +30,7 @@ export type ModuleName = "droplets" | "cloudflare" | "firewall" | "oneuptime" | 
  *  cloudflare   infra-app         Access app name
  *  cloudflare   access-app        Access app destination (host or host/path, lowercase)
  *  cloudflare   tunnel-ingress    "<tunnel id> <hostname>[ <path>]"
- *  cloudflare   dns-record        "<type> <name>"
+ *  cloudflare   dns-record        "<type> <name>" (from the workers module: a placeholder on a name a site gave up)
  *  cloudflare   waf-rule          zone name (the zone's one "infra-sync: block encoded slashes" custom rule, decision 21)
  *  cloudflare   gateway-rule      rule name, "infra-sync: warp <droplet> <port>/<protocol>" (decision 38)
  *  cloudflare   worker            Worker name (a staging Worker, made with a placeholder; never changed or deleted)

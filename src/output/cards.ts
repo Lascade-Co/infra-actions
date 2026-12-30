@@ -297,6 +297,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
       const moved = /from Worker (\S+) to (\S+)$/.exec(op.reason);
       return `Worker ${side === "before" && moved ? moved[1] : str(obj(op.after).service) || (op.worker ?? "")}`.trim();
     }
+    if (op.kind === "dns-record" && op.module === "workers") return "a placeholder record, for the zone's own rules";
     if (op.kind === "dns-record") return n.address(str(obj(op[side]).content));
     // Rules for one path of the site come before the one for the site itself.
     const rules = list(obj(op[side]).rules).map(obj), rule = rules.find((x) => !x.path) ?? rules[0] ?? obj(op[side]);
@@ -310,7 +311,9 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
       continue;
     }
     const has = (a: Change) => lead.some((op) => op.action === a);
-    const to = lead.find((op) => op.action !== "delete"), from = lead.find((op) => op.before !== null);
+    // A name a Worker gives up while its site stays keeps a record (workers/second-names.ts), so it doesn't go offline.
+    const kept = dns.find((op) => op.module === "workers" && op.action === "create");
+    const to = lead.find((op) => op.action !== "delete") ?? kept, from = lead.find((op) => op.before !== null);
     // A record alone going or coming is a DNS change: the route may well answer still.
     const how = !routes.length ? "dns" : has("delete") && !to ? "gone" : has("create") && !from ? "live" : "moves";
     const front = apps.find((op) => op.action !== "delete" && op.key === host);
