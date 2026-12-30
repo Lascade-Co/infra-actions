@@ -8,7 +8,8 @@
 //        re-observe them and re-plan the rest (new droplets now have IPs), stopping if that plan
 //        has errors; apply each module's changes in registry order. The first module that fails
 //        stops the run: the modules after it are skipped and reported as skipped, except that a failed
-//        monitoring apply doesn't stop workers (INDEPENDENT_OF). The run still fails.
+//        oneuptime, sshconfig or monitoring doesn't stop workers (INDEPENDENT_OF), nor the logins that
+//        wait for a key workers made. The run still fails.
 //        The one exception: a deferred error (Diagnostic.deferred, a failure contained to one node)
 //        blocks no write. It fails the run, whether found by the plan or raised by a module's apply
 //        (ApplyResult.diagnostics, added to the report), and the modules after it still apply. It
@@ -278,10 +279,13 @@ export function inviteSettingsChange(base: AccountConfig | undefined, head: Acco
 }
 
 /**
- * A module that still applies after the named earlier module failed, because it needs nothing from it.
+ * A module that still applies after one of the named earlier modules failed, because it needs nothing from them.
  * One stuck server agent must not hold up every Worker's logins and hostnames.
  */
-const INDEPENDENT_OF: Partial<Record<ModuleName, ModuleName>> = { workers: "monitoring" };
+const INDEPENDENT_OF: Partial<Record<ModuleName, readonly ModuleName[]>> = { workers: ["oneuptime", "sshconfig", "monitoring"] };
+
+/** The modules that write logins: all that adding a new key's token needs. */
+const LOGIN_MODULES: readonly ModuleName[] = ["cloudflare", "workers"];
 
 interface Planned {
   provider: Provider<unknown>;
@@ -416,7 +420,8 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
   // 3. Observe the droplets and build the desired state.
   /** The droplets of the last successful "observe droplets" (the re-observed ones after a re-plan). */
   let lastObserved: ObservedDroplet[] | undefined;
-  const plans = async (): Promise<{ desired: DesiredState; droplets: Planned; others: Planned[] } | undefined> => {
+  /** `only`: read and plan just these modules, and the droplets every plan is made from. */
+  const plans = async (only?: readonly ModuleName[]): Promise<{ desired: DesiredState; droplets: Planned; others: Planned[] } | undefined> => {
     const obs = await stages.run("observe droplets", () => modules.droplets.observeDroplets());
     if (!obs.ok) return undefined;
     lastObserved = obs.value.droplets;
@@ -448,7 +453,7 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const dp = await stages.run("plan droplets", () => modules.droplets.diff(desired, obs.value));
     if (dp.ok) droplets.plan = observeModeOps(freezeOps(dp.value, frozen, frozenWorkers), config.account);
     const others: Planned[] = [];
-    for (const provider of modules.providers) {
+    for (const provider of modules.providers.filter((x) => !only || only.includes(x.module))) {
       const p: Planned = { provider };
       if (provider.module === "oneuptime" && ouUntrusted) {
         // The pull request adds or moves the OneUptime url: its credentials go nowhere it names.
@@ -593,20 +598,27 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
      * A staging Worker's key is made last, and a login takes its token only once the Worker has it. So the logins are planned
      * once more, held to the same rules. Of that plan only the updates are applied that let in a new key's token, change
      * nothing else, and were in the first plan as waiting. Anything else it finds is for the next run: nobody has seen it.
+     * It needs nothing from oneuptime, sshconfig or monitoring, so it neither waits for them nor reads them again. It comes
+     * after them all the same: monitoring uses what the first cloudflare apply published. Returns why a login still waits.
      */
-    const applyNewKeys = async (made: ReadonlySet<string>): Promise<void> => {
+    const applyNewKeys = async (made: ReadonlySet<string>): Promise<string> => {
+      const FAILED = "the second look at the logins failed";
       const WHY = "a staging Worker's new key is not in the logins yet; the next apply adds it";
       const announced = new Set(state!.others.flatMap((p) => p.plan?.ops ?? []).filter((op) => isChange(op) && waitsForKeys(op).some((w) => made.has(w))).map((op) => `${op.module} ${op.key}`));
-      if (!announced.size) return;
+      if (!announced.size) return "";
       const firstStage = report.stages.length;
-      const again = await plans();
-      if (!again) return stages.skip("apply", `reading everything again failed: ${WHY}`);
+      const again = await plans(LOGIN_MODULES);
+      if (!again) {
+        stages.skip("apply", `reading the logins again failed: ${WHY}`);
+        return FAILED;
+      }
       // The report keeps the first plan, which people reviewed; of this one only what stops it.
       const found = [...again.desired.diagnostics, ...[again.droplets, ...again.others].flatMap((p) => p.plan?.diagnostics ?? [])];
       const broken = report.stages.slice(firstStage).some((st) => st.status === "failed" || st.status === "not-implemented");
       if (broken || hasBlockingErrors(found)) {
         report.diagnostics.push(...found.filter((d) => d.level === "error"));
-        return stages.skip("apply", `the plan made again after a new key has errors or failed stages: ${WHY}`);
+        stages.skip("apply", `the plan made again after a new key has errors or failed stages: ${WHY}`);
+        return FAILED;
       }
       const tokens = [...made].flatMap((w) => again.desired.workerKeys?.get(w)?.tokenId ?? []);
       for (const p of again.others) {
@@ -617,25 +629,38 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         const ok = await applyOne({ ...p, plan: { ...p.plan!, ops: alone } });
         const done = new Set(report.applied.at(-1)!.applied.filter((op) => waitsForKeys(op).length).map((op) => `${op.module} ${op.key}`));
         for (const a of report.applied) a.skipped = a.skipped.filter(({ op }) => !(waitsForKeys(op).length && op.pending && done.has(`${op.module} ${op.key}`)));
-        if (!ok) return stages.skip("apply", `applying ${p.provider.module} again failed: ${WHY}`);
+        if (!ok) {
+          stages.skip("apply", `applying ${p.provider.module} again failed: ${WHY}`);
+          return `applying ${p.provider.module} again failed`;
+        }
+      }
+      return "it is not what the plan showed any more";
+    };
+    /** Applies what waits for a new key, and says of every login that still waits why. */
+    const finishKeys = async (tried: boolean): Promise<void> => {
+      const made = new Set(report.applied.flatMap((a) => a.newKeys ?? []));
+      const why = !made.size ? "" : tried ? await applyNewKeys(made) : "applying workers failed";
+      for (const s of report.applied.flatMap((a) => a.skipped)) {
+        const keys = s.op.pending ? waitsForKeys(s.op) : [];
+        if (keys.length) s.reason += ` (${keys.every((k) => made.has(k)) ? why : "the key was not made in this run"})`;
       }
     };
     for (const [i, p] of state.others.entries()) {
       if (await applyOne(p)) continue;
       const rest = state.others.slice(i + 1);
       const failed = p.provider.module;
-      const independent = rest.filter((x) => INDEPENDENT_OF[x.provider.module] === failed);
+      const independent = rest.filter((x) => INDEPENDENT_OF[x.provider.module]?.includes(failed));
       if (!independent.length) {
         stop(rest, `applying ${failed} failed; nothing after it was applied`);
-        return;
+        return finishKeys(false);
       }
       const names = independent.map((x) => x.provider.module).join(", ");
       stop(rest.filter((x) => !independent.includes(x)), `applying ${failed} failed; after it, only ${names} (which doesn't depend on it) was tried`);
-      for (const x of independent) await applyOne(x);
-      return;
+      let ok = true;
+      for (const x of independent) ok = (await applyOne(x)) && ok;
+      return finishKeys(ok);
     }
-    const made = new Set(report.applied.flatMap((a) => a.newKeys ?? []));
-    if (made.size) await applyNewKeys(made);
+    await finishKeys(true);
   };
   await planAndApply();
 
