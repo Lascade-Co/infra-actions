@@ -25,7 +25,9 @@ import {
   NOT_NEEDED, NOT_WANTED, reconcileChanges, resumeActivations, TRACES_HELD, transportEnrollment, trustedAllowlist, workerBundle, workerPreflight,
 } from "../../src/monitoring/production.js";
 import { canonicalJson } from "../../src/monitoring/canonical.js";
-import { serviceContent } from "../../src/monitoring/worker-config.js";
+import { resolveMonitoring } from "../../src/monitoring/resolve.js";
+import { desiredEdgeContent, serviceContent } from "../../src/monitoring/worker-config.js";
+import { workerService } from "../../src/monitoring/worker-contract.js";
 import { MONITORING_STATE_BRANCH } from "../../src/monitoring/state-branch.js";
 import { access, config, desiredOf, enrolled, expected, fixture, now, sha, shop, tokenId, workerName } from "./fake-transport.js";
 import { INSTALLER_HOLDS } from "../../src/cloudflare/installer-inventory.js";
@@ -1203,6 +1205,32 @@ describe("dueWork: the applier-only work no agent change op triggers (U3)", () =
     expect(dueWork({ intent: intent(), base: edge, head: edge, pending: [], committed: new Map([[shop, "a".repeat(64)]]), content }).worker)
       .toEqual(new Map([[shop, DUE.differs]]));
     // An unpublished service has no desired content (desiredEdgeContent, worker-config.test.ts), so it is never compared.
+  });
+
+  it("a site's second name is due only when it really starts or stops being counted", () => {
+    const service = workerService("site-web");
+    const site = (over: object) => {
+      const c = config(1);
+      c.workers = [{ source: "workers/site-web.yaml", file: { name: "site-web", repo: "https://github.com/example-org/app", owners: c.droplets[0]!.file.owners!, proxies: [], hostnames: [], frozen: false,
+        access: [{ pattern: "*", rules: [{ path: "/", who: ["everyone"] }] }], monitoring: { profile: "site", mode: "shadow" }, ...over } }];
+      delete c.droplets[0]!.file.monitoring;
+      c.monitoringProfiles["site"] = { name: "site", checks: { http_unavailable: { enabled: true, severity: "critical", duration_minutes: 2 } }, diagnostics: {}, incident: { recovery_minutes: 30 } };
+      return c;
+    };
+    const both = site({ hostnames: ["www.example.com", "example.com"] }), www = site({ hostnames: ["www.example.com"] }), next = site({ hostname: "www.example.com" });
+    expect(resolveMonitoring(www).diagnostics).toEqual([]);
+    const node = resolveMonitoring(www).workers.get(service)!;
+    const counting = (...hosts: string[]) => ({ ...node, hosts });
+    const contentOf = (...hosts: string[]) => desiredEdgeContent(service, [counting(...hosts)])!;
+    const due = (base: InfraConfig, now: string[], live: string[]) => dueWork({ intent: intent(), base, head: next, pending: [], committed: new Map([[service, "a".repeat(64)]]),
+      content: new Map([[service, contentOf(...now)]]), workers: new Map([[service, counting(...live)]]) }).worker;
+    // Both counted before and after: no work, on the pull request that moves the file and on every run after it.
+    for (const base of [both, next]) expect(due(base, ["www.example.com", "example.com"], ["www.example.com", "example.com"])).toEqual(new Map());
+    // Only www before; the bare name is someone else's: none either.
+    for (const base of [www, next]) expect(due(base, ["www.example.com"], ["www.example.com"])).toEqual(new Map());
+    // The bare name gets attached, or is lost.
+    for (const base of [www, next]) expect(due(base, ["www.example.com"], ["www.example.com", "example.com"])).toEqual(new Map([[service, DUE.differs]]));
+    expect(due(next, ["www.example.com", "example.com"], ["www.example.com"])).toEqual(new Map([[service, DUE.differs]]));
   });
 
   it("never compares the committed content of a service with an agent (its agent changes carry it), nor without a base", () => {

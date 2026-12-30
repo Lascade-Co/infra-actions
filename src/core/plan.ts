@@ -277,6 +277,11 @@ export class RunResults implements RunResultsReader, RunResultsWriter {
  */
 export interface Provider<O> {
   readonly module: ModuleName;
+  /**
+   * Called before any module observes: fills in what the files leave open and only this module's live state tells, for
+   * every module. Makes no request when nothing is open.
+   */
+  settle?(desired: DesiredState): Promise<DesiredState>;
   observe(desired: DesiredState): Promise<O>;
   diff(desired: DesiredState, observed: O): ModulePlan;
   apply(ops: PlanOp[], observed: O): Promise<ApplyResult>;

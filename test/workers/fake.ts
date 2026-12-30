@@ -6,7 +6,7 @@
 
 import type { AccessApp, DnsRecord, Zone } from "../../src/cloudflare/types.js";
 import { buildDesired, type DesiredState } from "../../src/core/desired.js";
-import type { AccountConfig, WorkerEntry, WorkerFile } from "../../src/core/model.js";
+import type { AccountConfig, InfraConfig, WorkerEntry, WorkerFile } from "../../src/core/model.js";
 import type { RunContext, RunMode } from "../../src/core/plan.js";
 import { workerAppBody } from "../../src/workers/bodies.js";
 import type { WorkerDomain } from "../../src/workers/observe.js";
@@ -278,8 +278,8 @@ export const site = (rules: Record<string, string[]>, over: Partial<WorkerFile> 
 const entries = (files: WorkerFile[]): WorkerEntry[] => files.map((file) => ({ file, source: `workers/${file.name}.yaml` }));
 
 /** The desired state of a checkout with only these Worker files; `base` as the engine sets it from --base. */
-export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig }): DesiredState {
-  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: entries(opts.workers) }, []);
+export function desiredWith(opts: { workers: WorkerFile[]; base?: WorkerFile[]; account?: AccountConfig; monitoringProfiles?: InfraConfig["monitoringProfiles"] }): DesiredState {
+  const desired = buildDesired({ account: opts.account ?? testAccount(), profiles: {}, monitoringProfiles: opts.monitoringProfiles ?? {}, agentReleases: {}, droplets: [], workers: entries(opts.workers) }, []);
   if (opts.base) desired.baseWorkers = entries(opts.base);
   return desired;
 }

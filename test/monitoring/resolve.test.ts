@@ -572,9 +572,12 @@ describe("Worker files", () => {
     rejected(c, worker, "monitoring.service");
   });
 
-  it("counts the address, the other of www and bare, and the proxies; never staging", () => {
+  it("counts the address and the proxies, keeps the other of www and bare apart, and never counts staging", () => {
     const c = withWorker({ hostname: "www.example.com", hostnames: [], proxies: ["config.example.net"], staging: { tokens: ["etl"], public_paths: [] } });
-    expect([...resolveMonitoring(c).workers.values()].map((w) => w.hosts)).toEqual([["www.example.com", "example.com", "config.example.net"]]);
+    expect([...resolveMonitoring(c).workers.values()]).toMatchObject([{ hosts: ["www.example.com", "config.example.net"], impliedHost: "example.com" }]);
+    const old = withWorker({ hostnames: ["www.example.com", "example.com"] });
+    expect([...resolveMonitoring(old).workers.values()][0]).toMatchObject({ hosts: ["www.example.com", "example.com"] });
+    expect([...resolveMonitoring(old).workers.values()][0]).not.toHaveProperty("impliedHost");
   });
 
   it("changing a Worker's owners between base and head gives the monitoring-audience warning", () => {

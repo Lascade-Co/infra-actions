@@ -47,8 +47,13 @@ export interface EffectiveNode {
   workloads: string[];
   /** The expanded service owner's peopleSetId, not a grant to the node. */
   ownerSetId: string;
-  /** The web root's own name and configured web.hostnames; empty on a linked node. For a Cloudflare Worker, its file's hostnames. */
+  /** The web root's own name and configured web.hostnames; empty on a linked node. For a Cloudflare Worker, the names its file lists. */
   hosts: string[];
+  /**
+   * A Worker's name that its hostname only implies (the other of www and bare). Whether this Worker serves it is not in the
+   * files, so it is not in `hosts`: its traffic may be someone else's. workers/settle.ts adds it once the account says so.
+   */
+  impliedHost?: string;
 }
 
 type Report = (code: string, path: string, message: string, level?: Level) => void;
@@ -230,7 +235,7 @@ function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagn
   // Cloudflare takes a name such as "mail-", but the monitoring Worker would refuse its whole configuration over it.
   const service = workerService(name);
   if (!monitoringDomain.test(service)) report("monitoring-domain", "name", "Monitoring requires a Worker name that starts and ends with a letter or digit");
-  // Its address, the other of www and bare, and the proxies; never its staging.
+  // Its address, the other of www and bare (checked here, counted only once it is attached) and the proxies; never its staging.
   const hosts = hostsIn(config, file);
   if (hosts.length > maxHosts) report("monitoring-host-limit", file.hostname === undefined ? "hostnames" : "proxies", `Monitoring permits at most ${maxHosts} hosts`);
   else {
@@ -246,7 +251,19 @@ function resolveWorker(config: InfraConfig, { file, source }: WorkerEntry, diagn
   if (!owners) report("monitoring-owners", "owners", "Monitoring requires a service owner set of known groups or internal email addresses");
   if (!hosts.length) dropEdgeChecks(settings, input, "hostnames in the Worker's file", report);
   if (invalid || !owners) return undefined;
-  return { node: service, service, mode: input.mode ?? "live", settings, needsAgent: false, workloads: [], ownerSetId: peopleSetId(owners), hosts: hosts.map((h) => h.hostname) };
+  const implied = hosts.find((h) => h.implied)?.hostname;
+  return { node: service, service, mode: input.mode ?? "live", settings, needsAgent: false, workloads: [], ownerSetId: peopleSetId(owners),
+    hosts: hosts.filter((h) => !h.implied).map((h) => h.hostname), ...(implied === undefined ? {} : { impliedHost: implied }) };
+}
+
+/**
+ * Whether two checkouts ask for the same hostnames, as far as the files tell: a name only one of them implies may or may
+ * not be counted there, which the live account decides.
+ */
+export function sameHosts(a: Pick<EffectiveNode, "hosts" | "impliedHost"> | undefined, b: Pick<EffectiveNode, "hosts" | "impliedHost"> | undefined): boolean {
+  const of = (x: typeof a) => x?.hosts ?? [], implied = (x: typeof a) => x?.impliedHost;
+  if (implied(a) === undefined && implied(b) === undefined) return JSON.stringify(of(a)) === JSON.stringify(of(b));
+  return of(a).every((h) => of(b).includes(h) || h === implied(b)) && of(b).every((h) => of(a).includes(h) || h === implied(a));
 }
 
 /**

@@ -1,6 +1,6 @@
 // Offline comparison of intent, never observed state or an instruction to grant access.
 import type { DropletFile, EnvName, InfraConfig, WorkerFile } from "../core/model.js";
-import { INSTALLER_TOKEN, resolveMonitoring, type EffectiveNode } from "./resolve.js";
+import { INSTALLER_TOKEN, resolveMonitoring, sameHosts, type EffectiveNode } from "./resolve.js";
 import type { MonitoringMode, Severity } from "./types.js";
 import { workerService } from "./worker-contract.js";
 
@@ -127,9 +127,8 @@ function compare(base: InfraConfig | undefined, head: InfraConfig, previous: Rea
       if (pinned(before, oldFile) !== overridden) changedPaths.push("agent.override");
       if (oldEnv !== newEnv) changedPaths.push("env");
       if (before && after && oldFile?.frozen !== frozen) changedPaths.push("frozen");
-      for (const key of ["hosts", "workloads"] as const) {
-        if (JSON.stringify(before?.[key] ?? []) !== JSON.stringify(after?.[key] ?? [])) changedPaths.push(key);
-      }
+      if (!sameHosts(before, after)) changedPaths.push("hosts");
+      if (JSON.stringify(before?.workloads ?? []) !== JSON.stringify(after?.workloads ?? [])) changedPaths.push("workloads");
       if (!changedPaths.length && !(fleetChanged && overridden)) continue;
     }
     deltas.push({

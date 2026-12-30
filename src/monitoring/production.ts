@@ -40,7 +40,7 @@ export { HEARTBEAT_POLL_MS };
 import { installerFile, parseInstallerRecord, putDetachingRecord, readInstallerRecords, type InstallerRecord } from "./installer-records.js";
 import { describeOp, PENDING_DUE, PLAN_MISMATCH, RETIRE_CLOSING_OUT, RETIRE_DUE, RETIRED_NOTE, WITHDRAW_DUE, WITHDRAWN_NOTE, SWITCHED_DUE, removalUnderWay, retainedOnly, serviceOfOp, type AgentAccess, type AgentDue, type AgentGate } from "./plan.js";
 import { createSshRemote, type SshRemote, type SshRemoteOptions } from "./remote.js";
-import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, type EffectiveNode } from "./resolve.js";
+import { INSTALLER_TOKEN, monitoringWorkerOrigin, resolveMonitoring, sameHosts, type EffectiveNode } from "./resolve.js";
 import { openRolloutJournal, type RolloutService, type RolloutStorage } from "./rollout-journal.js";
 import { openStateBranch, ROLLOUT_PREFIX, rolloutFile, rolloutStorage, StateBranchError, versionJournal, type StateBranch } from "./state-branch.js";
 import type { AgentArch, ReleaseManifest } from "./types.js";
@@ -958,7 +958,7 @@ async function approvedIntent(o: {
   if (first.status === "held") return first;
   const due = (intent: ReadyIntent) => dueWork({ intent, ...(o.base ? { base: o.base } : {}), head: o.head, pending: pendingRows,
     committed: session?.committed ?? new Map(), content: session?.committedContent ?? new Map(), retiring: session?.retiring ?? new Map(),
-    withWorkers: withWorkers(roster) });
+    withWorkers: withWorkers(roster), workers: new Map(desired.workers.flatMap(({ monitoring: m }) => (m ? [[m.service, m] as const] : []))) });
   return { status: "ready", intent: first.intent, inputs, roster, rederive: derive, due, ...(session ? { session } : {}) };
 }
 
@@ -1006,7 +1006,9 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
   /** service -> the journal's write-ahead retirement mark (a retirement not yet recorded or withdrawn). */
   retiring?: ReadonlyMap<string, number>;
   /** withWorkers(roster): services with agents are compared with their committed content too. */
-  withWorkers?: boolean }): AgentDue {
+  withWorkers?: boolean;
+  /** Cloudflare Workers' services as this run publishes them: with the name their hostname implies, if they serve it. */
+  workers?: ReadonlyMap<string, EffectiveNode> }): AgentDue {
   const { intent } = o;
   const worker = new Map<string, string>();
   for (const p of o.pending) worker.set(p.service, DUE.pending(p.generation));
@@ -1040,14 +1042,22 @@ export function dueWork(o: { intent: ReadyIntent; base?: InfraConfig; head: Infr
     const retires = !a && o.committed.has(service) && !enrolled.has(service);
     // Head publishes it again over a retirement that never landed nor was withdrawn: state-based, whatever base was.
     const withdraws = !!a && !!o.retiring?.has(service);
-    const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).slice().sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
+    const nodeOf = (x: typeof a) => x?.nodes[0] as EffectiveNode | undefined;
+    // The files can't tell whether a name that a hostname only implies is counted; the committed content below can.
+    const onlyImplied = !!o.content?.has(service) && workerOf(service) !== undefined && !!nodeOf(a) && !!nodeOf(b) && sameHosts(nodeOf(b), nodeOf(a));
+    const key = (x: typeof a) => canonicalJson((x?.nodes ?? []).map((n) => {
+      if (!onlyImplied) return n;
+      const { hosts: _hosts, impliedHost: _implied, ...rest } = n as EffectiveNode;
+      return rest;
+    }).sort((p, q) => byCodePoint((p as { node: string }).node, (q as { node: string }).node)));
     let change: string | undefined;
     if (a && o.base && key(b) !== key(a)) change = DUE.worker;
     else if (a && !a.agents && !o.committed.has(service)) change = DUE.first;
     // An edge-only service whose last committed Worker config (recorded from the slot it activated) is not what head asks
     // for: an earlier update failed before its activation was journaled. Read-only: the journal and the checkout.
     else if (o.base && a && !a.agents && o.content?.has(service)) {
-      const want = desiredEdgeContent(service, a.nodes as EffectiveNode[]);
+      const settled = o.workers?.get(service);
+      const want = desiredEdgeContent(service, settled ? [settled] : a.nodes as EffectiveNode[]);
       // Only a service head publishes: one it does not (say set to off) is not compared, so it never triggers forever.
       if (want !== undefined && want !== o.content.get(service)) change = DUE.differs;
     }

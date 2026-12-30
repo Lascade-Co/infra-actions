@@ -326,6 +326,17 @@ describe("monitoring preview", () => {
       expect(previewMonitoring(withWorker(), withWorker())).toEqual([]);
     });
 
+    it("says nothing of a name only a hostname implies: the files don't tell whether it is counted", () => {
+      const both = withWorker({ hostnames: ["www.example.com", "example.com"] }), www = withWorker({ hostnames: ["www.example.com"] });
+      const next = withWorker({ hostname: "www.example.com" });
+      expect(previewMonitoring(both, next)).toEqual([]);
+      expect(previewMonitoring(www, next)).toEqual([]);
+      expect(previewMonitoring(next, next)).toEqual([]);
+      expect(previewMonitoring(next, withWorker({ hostname: "www.example.com", proxies: ["config.example.net"] }))).toMatchObject([{ kind: "changed", changedPaths: ["hosts"] }]);
+      expect(previewMonitoring(withWorker({ hostnames: ["www.example.com", "qa.example.com"] }), next)).toMatchObject([{ changedPaths: ["hosts"] }]);
+      expect(previewMonitoring(both, www)).toMatchObject([{ changedPaths: ["hosts"] }]);
+    });
+
     it("shows a changed setting, and a frozen file as held", () => {
       const head = withWorker({ frozen: true, monitoring: { profile: "web", mode: "shadow", checks: { http_unavailable: { enabled: false } } } });
       expect(previewMonitoring(withWorker(), head)).toMatchObject([{ kind: "changed", changedPaths: ["frozen", "mode"], frozen: true }]);

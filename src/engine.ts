@@ -417,11 +417,20 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
     const obs = await stages.run("observe droplets", () => modules.droplets.observeDroplets());
     if (!obs.ok) return undefined;
     lastObserved = obs.value.droplets;
-    const desired = buildDesired(config, obs.value.droplets);
+    let desired = buildDesired(config, obs.value.droplets);
     if (base) {
       desired.introducedHostnames = introducedHostnames(base, config);
       desired.baseWorkers = base.workers;
       desired.baseProtectsPreviews = base.account.cloudflare.protect_worker_previews;
+    }
+    for (const provider of modules.providers) {
+      if (!provider.settle) continue;
+      // On a failure the state stays as the files say, and the failed stage stops an apply.
+      try {
+        desired = await provider.settle(desired);
+      } catch (e) {
+        await stages.run(`settle ${provider.module}`, () => Promise.reject(e));
+      }
     }
     const frozen = new Set(desired.droplets.filter((d) => d.frozen).map((d) => d.name));
     const frozenWorkers = frozenWorkerNames(config, base);

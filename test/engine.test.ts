@@ -661,6 +661,34 @@ describe("engine: monitoring agents (offline, report-only)", () => {
   });
 });
 
+describe("engine: settle", () => {
+  const run = async (settle: Provider<unknown>["settle"]) => {
+    const f = fakeModules({ droplets: EXISTING });
+    const seen: DesiredState[] = [], applied: string[] = [];
+    const stub = (module: "monitoring" | "workers", extra: Partial<Provider<unknown>> = {}): Provider<unknown> => ({
+      module, observe: async (d) => { seen.push(d); return {}; }, diff: () => ({ module, ops: [], unchanged: 0, diagnostics: [] }),
+      apply: async () => { applied.push(module); return { module, applied: [], failed: [], skipped: [] }; }, ...extra });
+    const report = await runEngine({ mode: "apply", infraDir: EXAMPLE_DIR, env: {}, fetch: noFetch, now: () => new Date("2026-11-19T00:00:00Z"), sleep: async () => {},
+      modules: (ctx) => ({ ...f.modules(ctx), providers: [stub("monitoring"), stub("workers", { settle: settle! })] }) });
+    return { report, seen };
+  };
+
+  it("what the last module settles, the first one sees", async () => {
+    const { report, seen } = await run(async (d) => ({ ...d, workers: [] }));
+    expect(reportPassed(report)).toBe(true);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const d of seen) expect(d.workers).toEqual([]);
+    expect(report.stages.some((s) => s.stage.startsWith("settle"))).toBe(false);
+  });
+
+  it("a failure is a failed stage, so nothing is applied", async () => {
+    const { report } = await run(async () => { throw new Error("no answer"); });
+    expect(report.stages).toContainEqual(expect.objectContaining({ stage: "settle workers", status: "failed", error: expect.stringContaining("no answer") }));
+    expect(report.applied).toEqual([]);
+    expect(reportPassed(report)).toBe(false);
+  });
+});
+
 describe("engine: run inputs for the monitoring module", () => {
   /** Records ctx.run and ctx.results as a provider last in the registry sees them when it observes (or applies). */
   const spying = (f: ReturnType<typeof fakeModules>, seen: Array<{ at: string; run: unknown; results: unknown }>): EngineOptions["modules"] => (ctx) => {
