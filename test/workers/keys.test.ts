@@ -227,6 +227,14 @@ describe("a key that is there", () => {
     expect(loginTokens()).toEqual([f.serviceTokens[0]!.id]);
   });
 
+  it("whatever is left of an old key is taken out before a new token is made", async () => {
+    f.serviceTokens = [];
+    await run([siteFile, api()]);
+    const first = f.writes().filter((c) => c.path.includes("/secrets/") || c.path.includes("service_tokens"));
+    expect(first.slice(0, 4).map((c) => `${c.method} ${c.path.split("/").at(-1)}`)).toEqual(["DELETE STAGING_KEY_HOSTS", "DELETE STAGING_KEY_SECRET", "DELETE STAGING_KEY_ID", "POST service_tokens"]);
+    expectKey([API]);
+  });
+
   it("goes when no list names the Worker: the login first, then the hosts, the rest, the token", async () => {
     const id = f.serviceTokens[0]!.id;
     const r = await run([siteFile, api(["staff"])]);
