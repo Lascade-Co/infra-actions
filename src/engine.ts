@@ -620,7 +620,15 @@ export async function runEngine(opts: EngineOptions): Promise<RunReport> {
         stages.skip("apply", `the plan made again after a new key has errors or failed stages: ${WHY}`);
         return FAILED;
       }
-      const tokens = [...made].flatMap((w) => again.desired.workerKeys?.get(w)?.tokenId ?? []);
+      const keys = again.desired.workerKeys;
+      const unseen = [...made].filter((w) => !keys?.get(w)?.tokenId);
+      if (unseen.length) {
+        const why = unseen.map((w) => `${w} (${keys?.get(w)?.unread ?? "its key does not read as complete"})`).join(", ");
+        report.diagnostics.push({ level: "error", code: "worker-key-unread", message: `the key just made can't be found again for ${why}, so no login takes it in this run; the next apply adds it` });
+        stages.skip("apply", `a key just made can't be read back: ${WHY}`);
+        return FAILED;
+      }
+      const tokens = [...made].map((w) => keys!.get(w)!.tokenId!);
       for (const p of again.others) {
         const ops = (p.plan?.ops ?? []).filter((op) => announced.has(`${op.module} ${op.key}`) && addsOnlyTokens(op, tokens));
         if (!ops.length) continue;

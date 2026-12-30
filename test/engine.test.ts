@@ -12,6 +12,7 @@ import { observeDrift, type MonitoringDrift } from "../src/monitoring/drift.js";
 import { createMonitoringProvider } from "../src/monitoring/index.js";
 import { renderLogLine, renderTelegram } from "../src/output/index.js";
 import { renderApplySummary, renderDriftReport, renderPrComment } from "../src/output/markdown.js";
+import { applyStopped } from "../src/output/common.js";
 import { fakeModules, type FakeOptions } from "./fakes.js";
 import { EXAMPLE_DIR, observedDroplet, tempDir } from "./helpers.js";
 import { config as monitoringConfig, shop } from "./monitoring/fake-transport.js";
@@ -294,13 +295,13 @@ describe("engine: apply", () => {
     const SECOND: Partial<Record<Mod, PlanOp[]>> = { cloudflare: [login("api", "t1"), ...surprise], sshconfig: [login("ssh", "t1")], workers: surprise };
 
     /** `fails`: what goes wrong per module, in its first apply or (again) in the second look. */
-    const passes = async (fails: Partial<Record<Mod, "op" | "op, key made" | "throws" | "again: read" | "again: error">> = {}) => {
+    const passes = async (fails: Partial<Record<Mod, "op" | "op, key made" | "throws" | "again: read" | "again: error" | "again: no token">> = {}) => {
       const f = fakeModules({ droplets: EXISTING });
       const applied: string[] = [];
       let made = false;
       const provider = (module: Mod): Provider<unknown> => ({
         module,
-        ...(module === "workers" ? { settle: async (d) => ({ ...d, workerKeys: new Map([["a-staging", { worker: "a-staging", hosts: [], ...(made ? { tokenId: "t1" } : { coming: true as const }) }]]) }) } : {}),
+        ...(module === "workers" ? { settle: async (d) => ({ ...d, workerKeys: new Map([["a-staging", { worker: "a-staging", hosts: [], ...(made ? (fails.workers === "again: no token" ? { unread: "HTTP 403" } : { tokenId: "t1" }) : { coming: true as const }) }]]) }) } : {}),
         observe: async () => {
           if (made && fails[module] === "again: read") throw new Error("HTTP 503");
           return {};
@@ -363,7 +364,24 @@ describe("engine: apply", () => {
       expect(waiting).toEqual(["api", "other"].map((k) => `${k}: waiting for the key of a-staging; the next apply adds it (applying workers failed)`));
     });
 
-    it.each([["cloudflare", "again: read"], ["workers", "again: error"]] as const)("a second look at %s that fails (%s) stops it, and every login says why it waits", async (module, how) => {
+    it("after an unrelated failure, a failed workers that had made the key stops it as well", async () => {
+      const { report, applied, waiting } = await passes({ monitoring: "op", workers: "op, key made" });
+      expect(applied.at(-1)).toBe(KEY);
+      expect(waiting).toEqual(["api", "other"].map((k) => `${k}: waiting for the key of a-staging; the next apply adds it (applying workers failed)`));
+      expect(reportPassed(report)).toBe(false);
+    });
+
+    it("a second look that fails after another failure: the headline names both", async () => {
+      const { report } = await passes({ monitoring: "op", cloudflare: "again: read" });
+      const { reason } = applyStopped(report)!;
+      expect(reason).toContain("applying monitoring failed");
+      expect(reason).toContain("the plan made again after a new key has errors or failed stages");
+      const md = renderApplySummary(report);
+      expect(md).toContain("applying monitoring failed");
+      expect(md).toContain("the plan made again after a new key has errors or failed stages");
+    });
+
+    it.each([["cloudflare", "again: read"], ["workers", "again: error"], ["workers", "again: no token"]] as const)("a second look at %s that fails (%s) stops it, and every login says why it waits", async (module, how) => {
       const { report, applied, waiting } = await passes({ [module]: how });
       expect(applied).not.toContain(PASS);
       expect(waiting).toEqual(["api", "other"].map((k) => `${k}: waiting for the key of a-staging; the next apply adds it (the second look at the logins failed)`));
