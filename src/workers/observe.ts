@@ -110,7 +110,8 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     return found;
   };
   const hosts = desired.workers.flatMap((w) => w.hosts);
-  const listed = new Set(hosts.map((h) => lc(h.hostname)));
+  // A name a file only implies is taken when nothing answers there, so it is read as one no file lists.
+  const listed = new Set(hosts.filter((h) => !h.implied).map((h) => lc(h.hostname)));
   const inBase = new Set((desired.baseWorkers ?? []).flatMap((b) => (b.file.frozen ? [] : fileHosts(b.file, desired.account.cloudflare.zones).map((h) => lc(h.hostname)))));
   // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
   // that isn't attached, or that this run may detach. So what answers then is read too: the name's own
@@ -127,6 +128,7 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
   await Promise.all([
     ...hosts.filter((h) => !attached.has(lc(h.hostname))).map(async (h) => read(h.hostname, h.zone)),
     ...[...withLogin].map(readUnlisted),
+    ...hosts.filter((h) => h.implied).map((h) => readUnlisted(lc(h.hostname))),
   ]);
   const records = await Promise.all([...reads].map(async ([name, found]): Promise<[string, DnsRecord[]]> => [name, await found]));
 

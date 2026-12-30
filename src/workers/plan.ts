@@ -18,6 +18,7 @@ import { fileHosts } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
+import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
 const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off"]);
@@ -40,13 +41,14 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
 }
 
-export function planWorkers(desired: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
+export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mode: RunMode, logins: typeof planLogins = planLogins): ModulePlan {
+  const { desired, left, notes } = withoutTakenSiblings(wanted, observed);
   const head = new Map(desired.workers.map((w) => [w.name, w]));
   const base = new Map((desired.baseWorkers ?? []).map((w) => [w.file.name, w]));
   const live = new Set(observed.workers.map((w) => w.name));
   const domains = new Map(observed.domains.map((d) => [lc(d.hostname), d]));
-  /** Every hostname a Worker file lists now. */
-  const listed = new Set(desired.workers.flatMap((w) => w.hosts.map((h) => lc(h.hostname))));
+  /** Every hostname a Worker file stands for now, those left alone too: none of them is detached. */
+  const listed = new Set(wanted.workers.flatMap((w) => w.hosts.map((h) => lc(h.hostname))));
 
   const baseNames = (worker: string): string[] => {
     const file = base.get(worker)?.file;
@@ -73,7 +75,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   };
 
   const ops: PlanOp[] = [];
-  const diagnostics: Diagnostic[] = [];
+  const diagnostics: Diagnostic[] = mode === "drift" ? [...notes] : [];
   const held = new Set<string>();
   let unchanged = 0;
 
@@ -118,10 +120,14 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       });
     }
 
-    w.hosts.forEach(({ hostname, zone, previews, path }) => {
+    w.hosts.forEach(({ hostname, zone, previews, path, implied }) => {
       const h = lc(hostname);
       const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path, message });
       const domain = domains.get(h);
+      if (implied && domain?.service === w.name) {
+        unchanged++;
+        return;
+      }
       // First of all: a move or an update would turn the preview domain into a production one.
       if (domain?.previews_enabled && !(previews && domain.enabled && domain.service === w.name)) {
         hold(w.name, { level: previewsLevel(w.name, h), code: "worker-preview-domain", file: w.source, path, message: previewDomain(domain, w.name) });
@@ -171,7 +177,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
         add({ key: h, action: "create", after: body(zoneId), reason: `attach ${h} to Worker ${w.name}`, worker: w.name }, PHASE.attach);
       } else if (domain.service !== w.name) {
         const from = domain.service;
-        if (!baseLists(from, h) || headLists(from, h) || base.get(from)?.file.frozen || isFrozen(from)) {
+        if (!givesUp(desired, from, h)) {
           const inItsFile = head.has(from) && (headLists(from, h) || baseLists(from, h));
           problem(
             "worker-hostname-elsewhere",
@@ -190,7 +196,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
 
     // 2. What is attached to the Worker but not in its file.
     for (const [h, domain] of domains) {
-      if (domain.service !== w.name || headLists(w.name, h)) continue;
+      if (domain.service !== w.name || headLists(w.name, h) || left.has(h)) continue;
       if (domain.previews_enabled) hold(w.name, { level: level(w.name, h), code: "worker-preview-domain", file: w.source, message: previewDomain(domain, w.name) });
       if (domain.previews_enabled && !domain.enabled) continue;
       const unlisted: Omit<Diagnostic, "level"> = {
@@ -265,7 +271,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
   // leftover, planned again on every run, and an error would block every later pull request. A
   // frozen Worker's deletes don't count: apply skips them.
   const max = desired.account.cloudflare.guards.max_worker_deletes;
-  const isCaused = causedLoginDelete(desired);
+  const isCaused = causedLoginDelete(wanted);
   const deletes = kept.filter((op) => op.action === "delete" && !(op.worker && isFrozen(op.worker)));
   const leftovers = new Set(deletes.filter((op) => op.kind === "access-app" && !isCaused(op.key)));
   const caused = deletes.length - leftovers.size;
