@@ -274,6 +274,8 @@ export interface WorkerFile {
   owners: string[];
   /** Custom domains to attach; [] when the file has none. */
   hostnames: string[];
+  /** The hostnames that may also serve the Worker's previews, one label under them. */
+  previews?: string[];
   /** In file order; [] when the file has no access (it must have one when it has hostnames). */
   access: WorkerAccessBlock[];
   /** The plan shows this Worker's changes, but apply skips them. */

@@ -33,12 +33,13 @@ interface Worker {
   hostnames?: string[];
   /** pattern -> who may reach "/". */
   access?: Record<string, string[]>;
+  previews?: string[];
 }
 
 /** One Worker file as [path, text]. JSON is YAML. */
-function worker({ name = "api", owners = ["admins"], hostnames = ["api.example.com"], access = { "*": ["staff"] } }: Worker = {}): Record<string, string> {
+function worker({ name = "api", owners = ["admins"], hostnames = ["api.example.com"], access = { "*": ["staff"] }, previews }: Worker = {}): Record<string, string> {
   const blocks = Object.fromEntries(Object.entries(access).map(([p, who]) => [p, { "/": who }]));
-  return { [`workers/${name}.yaml`]: JSON.stringify({ name, repo: "https://github.com/example-org/app", owners, hostnames, access: blocks }) };
+  return { [`workers/${name}.yaml`]: JSON.stringify({ name, repo: "https://github.com/example-org/app", owners, hostnames, access: blocks, ...(previews ? { previews } : {}) }) };
 }
 
 /** Every diagnostic of the example checkout, with only these Worker files. */
@@ -134,6 +135,39 @@ describe("checkConfig on Worker files", () => {
     const [email] = await check(worker({ access: { "*": ["a@example.net"] } }));
     expect(email!.message).toContain("in access must also be in account.yaml external_people");
     expect(email!.message).not.toContain("web.access");
+  });
+});
+
+describe("previews", () => {
+  /** The example with the previews login on (or as `flag` says), and these files. */
+  const checkWith = async (files: Record<string, string>, flag = "true") => {
+    const account = (await exampleWith({}))["account.yaml"]!;
+    const text = account.replace(/^cloudflare:\n/m, `cloudflare:\n  protect_worker_previews: ${flag}\n`);
+    expect(text).not.toBe(account);
+    return onWorkers(await checkAll({ "account.yaml": text, ...files }));
+  };
+  const API_PREVIEWS = { previews: ["api.example.com"] };
+
+  it("may name a hostname of the file while the previews login is on", async () => {
+    expect(await checkWith(worker(API_PREVIEWS))).toEqual([]);
+  });
+
+  it("is refused while the previews login is off", async () => {
+    expect(pick(await checkWith(worker(API_PREVIEWS), "false"))).toEqual([error("worker-previews-no-login", "previews")]);
+    expect(pick(await check(worker(API_PREVIEWS)))).toEqual([error("worker-previews-no-login", "previews")]);
+  });
+
+  it("is refused for a name the file doesn't list", async () => {
+    expect(pick(await checkWith(worker({ previews: ["other.example.com"] })))).toEqual([error("worker-previews-unlisted", "previews[0]")]);
+  });
+
+  it("is refused while a file claims a name the previews would be served on", async () => {
+    const qa = worker({ name: "qa", hostnames: ["qa.api.example.com"] });
+    const ds = await checkWith({ ...worker(API_PREVIEWS), ...qa });
+    expect(pick(ds)).toEqual([error("worker-previews-clash", "previews[0]")]);
+    expect(ds[0]!.message).toContain("qa.api.example.com");
+    // Two labels down is no preview's name, and neither is a name that only ends the same.
+    expect(await checkWith({ ...worker(API_PREVIEWS), ...worker({ name: "qa", hostnames: ["a.b.api.example.com", "my-api.example.com"] }) })).toEqual([]);
   });
 });
 

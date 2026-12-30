@@ -359,6 +359,7 @@ description: Marketing site
 repo: https://github.com/example-org/site-web  # what its code is deployed from; required
 owners: [admins]                # who is responsible: groups and emails only; required
 hostnames: [www.example.com, example.com, qa.example.com]  # custom domains, in the account's zones
+previews: [www.example.com]     # optional: hostnames that may also serve this Worker's previews
 access:                         # host pattern -> path -> who-list; required with hostnames
   "*":
     /: [everyone]
@@ -374,7 +375,7 @@ Only `name`, `repo` and `owners` are required. A hostname may be the bare zone n
 
 **What the tool creates.**
 
-- **A custom domain** for each hostname, with preview URLs off. A hostname moved from one Worker's file to another's in one pull request is moved, not detached and attached again.
+- **A custom domain** for each hostname, with preview URLs off (see [Previews](#previews-on-a-hostname) for the exception). A hostname moved from one Worker's file to another's in one pull request is moved, not detached and attached again.
 - **One Access app per hostname and path**, `infra-sync: worker <host>` or `infra-sync: worker <host><path>`. `"/": [everyone]` makes no app on the root.
 - **A staff login on the Worker's `workers.dev` name**, for every Worker with a file, even while that name is switched off.
 - **The WAF rule** that blocks encoded slashes covers every Worker hostname with a login path below `/` (see "How Cloudflare matches paths"), at any depth; a hostname gone from the files, or a frozen Worker's, stays in it while its path login is live, so one the pull request removes leaves in the next run.
@@ -395,13 +396,36 @@ After a failed detach `drift` reports the hostname (`worker-hostname-unlisted`) 
 
 **Droplets.** A droplet site can't take a hostname while it has a Worker's custom domain or one of the tool's Worker logins: the tool makes no app, route or DNS record for it there and warns (`cloudflare-conflict`), whether or not the pull request introduced it. Remove it from the Worker first, in a pull request of its own.
 
-**Conflicts.** A hostname is not taken over when it is attached to another Worker (`worker-hostname-elsewhere`), served by a route (`worker-hostname-route`), held by an A, AAAA or CNAME record (Cloudflare's own records for a custom domain don't count) or by a hand-made Access app (`hostname-taken`; also such an app on a path under it or on the Worker's `workers.dev` name), or attached with preview URLs on (`worker-preview-domain`). A Worker that doesn't exist is `worker-not-found`, and one whose `workers.dev` name Cloudflare doesn't say is `worker-no-dev-name`. A hostname attached to the Worker but missing from its file is `worker-hostname-unlisted`. Such a problem is an error on the pull request that introduces the hostname or the Worker (the base has no file for the Worker or has it frozen, so unfreezing counts, or doesn't list the hostname), unless the Worker is frozen. Otherwise it is a warning, and no hostname or login of that Worker is changed until it is fixed (its hostnames still join the WAF rule); other Workers carry on. A pull request that attaches, moves or detaches a hostname of a Worker held by such a warning fails with `worker-change-held`, which names the hostname and what to fix first. An unlisted hostname is the exception: it is an error when the Worker's file is new in this way, and otherwise only reported, by `drift`, with the rest of the Worker still planned. A who-list that can't be resolved (a droplet caller with no address) is the warning `worker-access-unresolved`, and no hostname or login of that Worker is changed (its hostnames still join the WAF rule); `worker-change-held` applies to it too.
+**Conflicts.** A hostname is not taken over when it is attached to another Worker (`worker-hostname-elsewhere`), served by a route (`worker-hostname-route`), held by an A, AAAA or CNAME record (Cloudflare's own records for a custom domain don't count) or by a hand-made Access app (`hostname-taken`; also such an app on a path under it or on the Worker's `workers.dev` name), or attached with preview URLs on that its file doesn't ask for (`worker-preview-domain`). A Worker that doesn't exist is `worker-not-found`, and one whose `workers.dev` name Cloudflare doesn't say is `worker-no-dev-name`. A hostname attached to the Worker but missing from its file is `worker-hostname-unlisted`. Such a problem is an error on the pull request that introduces the hostname or the Worker (the base has no file for the Worker or has it frozen, so unfreezing counts, or doesn't list the hostname), unless the Worker is frozen. Otherwise it is a warning, and no hostname or login of that Worker is changed until it is fixed (its hostnames still join the WAF rule); other Workers carry on. A pull request that attaches, moves or detaches a hostname of a Worker held by such a warning fails with `worker-change-held`, which names the hostname and what to fix first. An unlisted hostname is the exception: it is an error when the Worker's file is new in this way, and otherwise only reported, by `drift`, with the rest of the Worker still planned. A who-list that can't be resolved (a droplet caller with no address) is the warning `worker-access-unresolved`, and no hostname or login of that Worker is changed (its hostnames still join the WAF rule); `worker-change-held` applies to it too.
 
 **Previews.** With `cloudflare.protect_worker_previews: true` in `account.yaml`, one Access app, `infra-sync: worker previews`, puts the staff login on every Worker preview in the account. Setting it back to `false` doesn't delete the app. It is then reported only while the repo has a Worker file; with none, the tool no longer looks at it. A hand-made app for all previews is `worker-previews-taken`: an error on the pull request that turns the flag on, and otherwise a warning, with no change to the previews login.
 
 **Drift** also warns about Workers with no file (`worker-no-file`; not the monitoring Worker), a `workers.dev` name that is on, belongs to a Worker with no file and has no login that keeps people out (`worker-dev-open`; a bypass for everyone is no login), and Pages projects (`pages-project`; `pages-unread` when they can't be listed).
 
 **Until the repo uses it.** While no Worker file exists (in the checkout or the base) and `protect_worker_previews` is off, the tool makes no Workers request, so the new permissions and `CF_WORKERS_TOKEN` aren't needed yet, and a previews app left from before isn't reported.
+
+### Previews on a hostname
+
+A custom domain can serve production at its own name and the Worker's previews one label under it: with `previews: [www.example.com]`, the preview `staging` is at `staging.www.example.com`. The file must name the hostname; the tool accepts the setting but **never switches it**, because that would be a write to the domain that serves production.
+
+To turn it on, merge `previews` first, then turn Preview on for the domain in Cloudflare (the Worker's Domains tab). To turn it off, switch it off in Cloudflare first, then take the hostname out of `previews`.
+
+| State | Result |
+|---|---|
+| on, and listed | nothing to do |
+| listed, still off | warning `worker-previews-off`; nothing is held |
+| on, not listed (also after a pull request took it out) | `worker-preview-domain`, and the Worker is held |
+| previews only (production off), or attached to another Worker | `worker-preview-domain`, listed or not |
+
+The previews stay behind the staff login on every Worker preview. `access` doesn't apply to them, not even `everyone`. So `previews` is refused:
+
+- while `cloudflare.protect_worker_previews` is off (`worker-previews-no-login`), which also stops a pull request that turns it off;
+- when another Access app can decide instead (`worker-previews-open`): Cloudflare looks at an app on a hostname first, then at one for the Worker, and at the login on all previews last. A wildcard such as `*.example.com` counts, whoever it lets in;
+- for a name the file doesn't list (`worker-previews-unlisted`), or while a file claims a name one label under it (`worker-previews-clash`). So `previews: [example.com]` is refused as soon as any file claims `www.example.com`.
+
+If that login is deleted or edited by hand, the next `apply` repairs it. The daily `drift` run only reports it, so until then the previews may be open: start `apply.yml` by hand on `main`, with `sha` = the current head of infra's `main`.
+
+[Monitoring](#monitoring-a-worker) counts only requests to the listed hostnames, so a preview is never counted as the site.
 
 ### Monitoring a Worker
 

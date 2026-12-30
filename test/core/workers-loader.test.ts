@@ -28,6 +28,15 @@ describe("workers/", () => {
       frozen: false } }]);
     expect(config!.account.cloudflare).toMatchObject({ protect_worker_previews: false, guards: { max_worker_deletes: 5 } });
   });
+  it("loads previews, and leaves the field out without it", async () => {
+    const { config } = await load({ "workers/site-web.yaml": `${FILE}previews: [www.example.com]\n` });
+    expect(config!.workers[0]!.file.previews).toEqual(["www.example.com"]);
+    expect((await load({ "workers/site-web.yaml": FILE })).config!.workers[0]!.file).not.toHaveProperty("previews");
+  });
+  it.each(["true", "[]", "[www.example.com, www.example.com]", '["*.example.com"]'])("rejects previews: %s", async (value) => {
+    const { diagnostics } = await load({ "workers/site-web.yaml": `${FILE}previews: ${value}\n` });
+    expect(diagnostics.filter((d) => d.level === "error").map((d) => d.code)).toContain("schema");
+  });
   it("workers/ is optional", async () => {
     expect((await load({ "workers/site-web.yaml": null })).config!.workers).toEqual([]);
     expect((await load({ "workers/site-web.yaml": null, "workers/README.md": "# x\n", "workers/.gitkeep": "" })).diagnostics.filter((d) => d.file?.startsWith("workers/"))).toEqual([]);

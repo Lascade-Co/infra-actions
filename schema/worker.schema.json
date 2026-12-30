@@ -42,6 +42,16 @@
         "$ref": "#/definitions/domain"
       }
     },
+    "previews": {
+      "description": "Those of the hostnames whose custom domain may also have previews on: each preview is then at <preview>.<hostname>. The tool accepts the setting but never changes it: someone turns it on in Cloudflare. Needs cloudflare.protect_worker_previews in account.yaml, which puts the staff login on every preview; access doesn't apply to previews.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-error": "previews must list at least one of the file's hostnames, each once",
+      "items": {
+        "$ref": "#/definitions/domain"
+      }
+    },
     "access": {
       "description": "Who may reach the hostnames: host pattern -> path -> who-list. A pattern is a hostname, *.<suffix> (names under it, not the suffix itself) or \"*\" (quoted). Only the most specific matching pattern applies; nothing is merged from the others. Within it, paths work as in a droplet's web.access.",
       "type": "object",

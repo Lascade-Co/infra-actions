@@ -14,8 +14,12 @@ import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
 import { servesHost } from "./hosts.js";
 import { planLogins } from "./logins.js";
+import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
+
+/** Warnings about a Worker's file that don't hold the Worker. */
+const NOT_HOLDING = new Set(["worker-login-kept", "worker-previews-off"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -55,6 +59,14 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
     return introduced && !isFrozen(worker) ? "error" : "warning";
   };
 
+  /** For a problem with the hostname's previews: also introduced by adding it to `previews`, or taking it out. */
+  const previewsLevel = (worker: string, h: string): "error" | "warning" => {
+    const before = base.get(worker);
+    const was = !!before?.file.previews?.some((p) => lc(p) === h);
+    const is = !!head.get(worker)?.hosts.some((x) => x.previews && lc(x.hostname) === h);
+    return before && was !== is && !isFrozen(worker) ? "error" : level(worker, h);
+  };
+
   const ops: PlanOp[] = [];
   const diagnostics: Diagnostic[] = [];
   const held = new Set<string>();
@@ -71,7 +83,12 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
     ops.push({ provider: "cloudflare", module: "workers", kind: "worker-domain", ...op, before, ids: { ...(domain ? { id: domain.id } : {}), phase: String(phase) } });
   };
 
-  const previewDomain = (d: WorkerDomain) => `${lc(d.hostname)} serves previews of Worker ${d.service}; preview domains are not supported, so remove it in Cloudflare first`;
+  const previewDomain = (d: WorkerDomain, worker: string) =>
+    `${lc(d.hostname)} serves previews of Worker ${d.service}, which ${
+      d.enabled && d.service === worker
+        ? "its file doesn't ask for: list the hostname under previews, or turn Preview off for it in Cloudflare first"
+        : "is supported only beside production, on a hostname of the same Worker's file; remove it in Cloudflare first"
+    }`;
 
   // 1. What the files ask for.
   for (const w of desired.workers) {
@@ -96,14 +113,36 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
       });
     }
 
-    w.hosts.forEach(({ hostname, zone }, i) => {
+    w.hosts.forEach(({ hostname, zone, previews }, i) => {
       const h = lc(hostname);
       const problem = (code: string, message: string) => hold(w.name, { level: level(w.name, h), code, file: w.source, path: `hostnames[${i}]`, message });
       const domain = domains.get(h);
       // First of all: a move or an update would turn the preview domain into a production one.
-      if (domain?.previews_enabled) {
-        problem("worker-preview-domain", previewDomain(domain));
+      if (domain?.previews_enabled && !(previews && domain.enabled && domain.service === w.name)) {
+        hold(w.name, { level: previewsLevel(w.name, h), code: "worker-preview-domain", file: w.source, path: `hostnames[${i}]`, message: previewDomain(domain, w.name) });
         return;
+      }
+      if (previews) {
+        const over = appsOverPreviews(observed, w.name, h);
+        if (over.length) {
+          hold(w.name, {
+            level: previewsLevel(w.name, h),
+            code: "worker-previews-open",
+            file: w.source,
+            path: "previews",
+            message: `previews under ${h} may not get the staff login: ${over.map((a) => `Access app "${a.name ?? a.id}"`).join(", ")} can decide who reaches them instead. Remove or narrow that app, or take ${h} out of previews`,
+          });
+        }
+        // Never switched on from here: that would write to a domain that serves production.
+        if (domain?.service === w.name && domain.enabled && !domain.previews_enabled) {
+          diagnostics.push({
+            level: "warning",
+            code: "worker-previews-off",
+            file: w.source,
+            path: "previews",
+            message: `${h} is listed under previews but its custom domain has them off; turn Preview on for it in Cloudflare (Worker ${w.name}, Domains), or take it out of previews`,
+          });
+        }
       }
 
       const patterns = [...new Set(observed.workers.flatMap((x) => x.routes).filter((p) => servesHost(p, h)))];
@@ -147,7 +186,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
     // 2. What is attached to the Worker but not in its file.
     for (const [h, domain] of domains) {
       if (domain.service !== w.name || headLists(w.name, h)) continue;
-      if (domain.previews_enabled) hold(w.name, { level: level(w.name, h), code: "worker-preview-domain", file: w.source, message: previewDomain(domain) });
+      if (domain.previews_enabled) hold(w.name, { level: level(w.name, h), code: "worker-preview-domain", file: w.source, message: previewDomain(domain, w.name) });
       if (domain.previews_enabled && !domain.enabled) continue;
       const unlisted: Omit<Diagnostic, "level"> = {
         code: "worker-hostname-unlisted",
@@ -204,7 +243,7 @@ export function planWorkers(desired: DesiredState, observed: WorkersObserved, mo
     const asked = op.action === "delete" ? !isFrozen(worker) : level(worker, op.key) === "error";
     if (!asked || !isHeld(op)) continue;
     const source = head.get(worker)?.source ?? base.get(worker)!.source;
-    const holding = diagnostics.filter((d) => d.file === source && d.code !== "worker-login-kept");
+    const holding = diagnostics.filter((d) => d.file === source && !NOT_HOLDING.has(d.code));
     if (holding.some((d) => d.level === "error")) continue; // it fails the pull request already
     const verb = op.action === "delete" ? "detached" : op.action === "create" ? "attached" : domains.get(op.key)?.service === worker ? "switched on" : "moved";
     changesHeld.push({

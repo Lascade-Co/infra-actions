@@ -29,6 +29,8 @@ export interface DesiredWorkerHost {
   zone: string;
   /** The rules of the one access block that applies to the hostname, in file order. */
   access: DesiredAccess[];
+  /** Its custom domain may also serve the Worker's previews. */
+  previews?: true;
 }
 
 export interface DesiredWorker {
@@ -54,7 +56,7 @@ export function desiredWorkers(config: InfraConfig, monitored?: ReadonlyMap<stri
       const zone = zoneOf(hostname, config.account.cloudflare.zones);
       const best = bestPattern(patterns, hostname);
       const block = file.access.find((b) => b.pattern === best);
-      return zone && block ? [{ hostname, zone, access: desiredAccess(block.rules) }] : [];
+      return zone && block ? [{ hostname, zone, access: desiredAccess(block.rules), ...(file.previews?.includes(hostname) ? { previews: true as const } : {}) }] : [];
     });
     const monitoring = monitored?.get(workerService(file.name));
     const ownerEmails = resolvePeople(config.account, parseWhoList(file.owners));

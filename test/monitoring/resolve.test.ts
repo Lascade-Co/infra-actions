@@ -437,6 +437,16 @@ describe("Worker files", () => {
     });
   });
 
+  it("previews on a hostname change nothing: only the hostnames are the site", () => {
+    const withPreviews = (previews?: string[]) => {
+      const c = withWorker(previews ? { previews } : {});
+      c.account.cloudflare.protect_worker_previews = true;
+      expect(checkConfig(c)).toEqual([]);
+      return [...valid(c).workers];
+    };
+    expect(withPreviews(["www.example.com"])).toEqual(withPreviews());
+  });
+
   it("without monitoring, a Worker is not a service", () => {
     const c = withWorker();
     delete c.workers[0]!.file.monitoring;
