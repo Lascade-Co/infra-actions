@@ -8,7 +8,7 @@ import { zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { MONITORING_WORKER } from "../monitoring/resolve.js";
 import { bestPattern } from "../workers/desired.js";
-import { baseDomain, fileHosts, stagingHost, stagingWorkerName } from "../workers/names.js";
+import { fileHosts, mainHostname, stagingHost, stagingWorkerName } from "../workers/names.js";
 import { dropletClaims, monitoringClaim } from "./claims.js";
 
 /** Cloudflare's limit for a Worker's name. */
@@ -29,6 +29,11 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
   const claims = claimedBy(config.droplets);
   /** The names a file lists. One that only its hostname implies is no claim: the tool takes it only when nothing else has it. */
   const listed = (e: WorkerEntry) => fileHosts(e.file, zones).filter((h) => !h.implied);
+  /** The name is staging.<domain> of that file's site, or under it. An old file has no staging yet, but will. */
+  const isStagingName = (host: string, e: WorkerEntry) => {
+    const main = mainHostname(e.file);
+    return main !== undefined && isUnder(host, stagingHost(main));
+  };
   /** Every name some file claims, for the ones previews would be served on. */
   const names = [...claims.keys(), ...config.workers.flatMap((w) => listed(w).map((h) => h.hostname))];
   const files = new Map(config.workers.map((w) => [w.file.name, w]));
@@ -64,8 +69,11 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
       if (rules.some((r) => r.who.some((w) => w !== "everyone"))) {
         errAt("worker-proxy-login", at, `${host} is a proxy, so every path on it must be [everyone]: a login there would name the company to its visitors. Give it an access pattern of its own`);
       }
-      const owner = config.workers.find((w) => w !== e && fileHosts(w.file, zones).some((h) => h.role === "main" && isUnder(host, baseDomain(h.hostname))));
-      if (owner) errAt("worker-proxy-domain", at, `${host} is under the domain of the site in ${owner.source}; a proxy must be on a domain no other file has`);
+      // A proxy lies on another site's domain by design. Only the names that site has are out of bounds.
+      const second = config.workers.find((w) => w !== e && fileHosts(w.file, zones).some((h) => h.implied && h.hostname === host));
+      if (second) errAt("hostname-claimed", at, `${host} comes with the hostname in ${second.source} (the other of www and bare); a name can be served by one thing only, so use another one`);
+      const site = config.workers.find((w) => isStagingName(host, w));
+      if (site) errAt("worker-proxy-staging", at, `${host} is one of the staging addresses of the site in ${site.source}; use another name`);
     }
 
     // An implied name takes the main address's rules, or those of a pattern that is exactly that name.
@@ -109,7 +117,9 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
       const first = owners.get(host);
       if (first) err("worker-staging-claimed", `${host} would be the staging address of ${first.source} too: two files can't share one domain. List this name under proxies there, or use another name`);
       else owners.set(host, e);
-      const taken = [...claims].filter(([name]) => isUnder(name, host));
+      // A proxy there is reported at the proxy.
+      const proxies = new Set(config.workers.flatMap((w) => w.file.proxies));
+      const taken = [...claims].filter(([name]) => isUnder(name, host) && !proxies.has(name));
       const reserved = config.account.monitoring?.worker?.hostname;
       if (reserved !== undefined && isUnder(reserved, host)) taken.push([reserved, "account.yaml (monitoring.worker.hostname)"]);
       if (taken.length) {

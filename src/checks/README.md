@@ -49,7 +49,7 @@ These checks are pure functions that return `Diagnostic[]`. They never throw for
 - **Hostnames** (`hostname` and `proxies`, or the old `hostnames`). Each is in an account zone (`not-in-zone`); the bare zone name and names at any depth are allowed. None starts with `ssh-` or `vpc-` (`reserved-name`). None is claimed twice: by a droplet's name, site hostname or tunnel route, or by another Worker file, where the later file by name is reported (`hostname-claimed`). No Worker file, and no droplet name, site hostname or tunnel route, claims the monitoring Worker's hostname (`monitoring.worker.hostname` in `account.yaml`; `hostname-claimed`).
 - **Access patterns** (`workers.ts`). Every hostname has a matching pattern (`worker-hostname-no-access`), and every pattern is the most specific match of at least one hostname (`worker-pattern-unused`).
 - **The other of www and bare**, which `hostname` implies, is no claim: when another file lists it, it is that file's, without an error. It has the main address's rules, or those of a pattern that is exactly that name.
-- **Proxies.** Every rule on one is `[everyone]` (`worker-proxy-login`), and none is under the domain of another Worker file, its main address without `www.` (`worker-proxy-domain`).
+- **Proxies.** Every rule on one is `[everyone]` (`worker-proxy-login`). It may be on another site's domain, which is what proxies are for, but not a name another file has as its hostname, the other of www and bare or a proxy (`hostname-claimed`), nor `staging.<domain>` of any file or a name under it (`worker-proxy-staging`), old files included.
 - **Staging.** For a file with `hostname`, no file may claim `staging.<domain>` or a name under it, nor share its domain (`worker-staging-claimed`); `<name>-staging` has no file (`worker-staging-reserved`) and is a valid Worker name (`worker-staging-name`); `staging.tokens` are keys of `cloudflare.service_tokens` (`unknown-service-token`). A file with the old `hostnames` reserves nothing.
 - **The old `hostnames`** never stands beside `hostname` (`worker-hostname-both`, from the loader).
 - **Previews.** `previews` needs `cloudflare.protect_worker_previews` (`worker-previews-no-login`), names only the file's own hostnames (`worker-previews-unlisted`), and no file claims a name one label under one of them (`worker-previews-clash`).
@@ -88,7 +88,7 @@ Swarm peers need no reference check. Membership is by cluster name, so every pee
 | `worker-reserved` | error | `name` (a Worker file named like the monitoring Worker) |
 | `not-in-zone`, `reserved-name`, `worker-hostname-no-access` (Worker files) | error | `hostname`, `proxies[i]`, `hostnames[i]` |
 | `worker-hostname-both`, `worker-hostnames-many` | error | `hostnames` |
-| `worker-proxy-login`, `worker-proxy-domain` | error | `proxies[i]` |
+| `worker-proxy-login`, `worker-proxy-staging` | error | `proxies[i]` |
 | `worker-staging-claimed` | error | `hostname` |
 | `worker-staging-reserved`, `worker-staging-name` | error | `name` |
 | `worker-previews-no-login` | error | `previews` |

@@ -248,26 +248,39 @@ describe("hostname, proxies and staging", () => {
     expect(await check(worker({ ...www, proxies: ["config.example.net"], access: { "*": ["everyone"], "www.example.com": [who] } }))).toEqual([]);
   });
 
+  const THEIRS: Array<[string, Worker]> = [["hostname", { hostname: "www.example.com" }], ["the old hostnames", { hostnames: ["www.example.com"] }]];
+  const toys = (proxy: string) => worker({ name: "toys", hostname: "toys.example.net", proxies: [proxy], access: all });
+
+  it.each(THEIRS)("a proxy may be on the domain of another file with %s: that is what proxies are for", async (_, theirs) => {
+    expect(await check({ ...toys("config.example.com"), ...worker({ name: "site", access: all, ...theirs }) })).toEqual([]);
+  });
+
+  it.each(THEIRS)("but not on or under the staging address of a file with %s", async (_, theirs) => {
+    for (const proxy of ["staging.example.com", "pr-1.staging.example.com"]) {
+      expect(pick(await check({ ...toys(proxy), ...worker({ name: "site", access: all, ...theirs }) }))).toEqual([error("worker-proxy-staging", "proxies[0]", TOYS)]);
+    }
+    expect(pick(await check(toys("a.staging.toys.example.net")))).toEqual([error("worker-proxy-staging", "proxies[0]", TOYS)]);
+  });
+
   it.each([
-    ["hostname", { hostname: "www.example.com" }],
-    ["the old hostnames", { hostnames: ["www.example.com"] }],
-  ])("refuses a proxy under the domain of another file with %s", async (_, theirs) => {
-    const toys = worker({ name: "toys", hostname: "toys.example.net", proxies: ["config.example.com"], access: all });
-    expect(pick(await check({ ...toys, ...worker({ name: "site", access: all, ...theirs }) }))).toEqual([error("worker-proxy-domain", "proxies[0]", TOYS)]);
-    expect(await check(toys)).toEqual([]);
+    ["its hostname", "www.example.com", { hostname: "www.example.com" }, TOYS, "proxies[0]"],
+    ["the other of www and bare, which its hostname implies", "example.com", { hostname: "www.example.com" }, TOYS, "proxies[0]"],
+    ["a proxy", "config.example.com", { hostname: "app.example.com", proxies: ["config.example.com"] }, TOYS, "proxies[0]"],
+    ["an old hostname", "www.example.com", { hostnames: ["www.example.com"] }, TOYS, "proxies[0]"],
+  ])("nor a name another file has as %s", async (_, proxy, theirs, file, path) => {
+    expect(pick(await check({ ...toys(proxy), ...worker({ name: "site", access: all, ...theirs }) }))).toEqual([error("hostname-claimed", path, file)]);
   });
 
   it.each([
     ["a droplet on the staging address", droplet("staging.example.com"), "staging.example.com"],
     ["a droplet's site under it", droplet("x.example.com", "web:\n  hostnames: [pr-1.staging.example.com]\n  access:\n    /: [staff]\n"), "pr-1.staging.example.com"],
     ["another Worker's old hostname", worker({ name: "toys", hostnames: ["staging.example.com"], access: all }), TOYS],
-    ["another Worker's proxy", worker({ name: "toys", hostname: "toys.example.net", proxies: ["a.staging.example.com"], access: all }), TOYS],
   ])("keeps the staging names for the site: %s", async (_, other, named) => {
-    const ds = (await check({ ...worker(www), ...other })).filter((d) => d.code !== "worker-proxy-domain");
+    const ds = await check({ ...worker(www), ...other });
     expect(pick(ds)).toEqual([error("worker-staging-claimed", "hostname", SITE)]);
     expect(ds[0]!.message).toContain(named);
     // An old file reserves nothing: it has no staging.
-    expect((await check({ ...worker({ name: "site", hostnames: ["www.example.com"], access: all }), ...other })).filter((d) => d.code !== "worker-proxy-domain")).toEqual([]);
+    expect(await check({ ...worker({ name: "site", hostnames: ["www.example.com"], access: all }), ...other })).toEqual([]);
   });
 
   it("refuses two sites on one domain, whose staging would be the same", async () => {
