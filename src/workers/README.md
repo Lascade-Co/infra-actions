@@ -48,7 +48,7 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 
 A redirect rule needs a proxied record on the name it redirects, usually to an address that never answers (`192.0.2.0/24` or `100::`). When such a record is the only A, AAAA or CNAME record of a name that `hostname` implies, the name counts as free, and the attach takes the record's place. Any other record, two placeholders, or one that isn't proxied, leaves the name alone.
 
-Cloudflare's published API has no field that lets `PUT /workers/domains` replace a record, so apply reads the record again, deletes it, attaches, and puts it back as it was if the attach fails. For that moment the name has no record. If it can't be put back, the error says which record to add by hand; the next run attaches the name anyway, since nothing has it then. No redirect rule is ever read or written: it runs before the Worker and goes on working. Nothing can prove beforehand that the site itself redirects the name, so the plan says to make sure.
+Apply reads the record again and sends the attach once with `override_existing_dns_record: true`, never with `override_existing_origin`. Wrangler replaces a record that way, on another endpoint; for `PUT /workers/domains` the field isn't in Cloudflare's published schema. If it works, the name is never without a record. If Cloudflare answers that the record is in the way (409 or code 100117, but not 100116, another Worker's domain), apply deletes the record, attaches, and puts the record back as it was if that fails; for that moment the name has none. Any other error changes nothing further. Afterwards apply reads back that the name is attached to this Worker (an error if not) and that the old record is gone (warning `worker-placeholder-left`; `worker-placeholder-unchecked` when it can't be read). No other name is ever sent with the field. If the record can't be put back, the error says which record to add by hand; the next run attaches the name anyway, since nothing has it then. No redirect rule is ever read or written: it runs before the Worker and goes on working. Nothing can prove beforehand that the site itself redirects the name, so the plan says to make sure.
 
 ### Staging
 
@@ -117,6 +117,7 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-previews-taken` | error when the pull request turns the flag on, else warning | no (no previews op) |
 | `staging-no-posture`, `staging-unread` | error in the check of the pull request that brings a staging address, else warning | only every staging |
 | `staging-lock-wrong`, `staging-warp-last` | warning | no |
+| `worker-placeholder-left`, `worker-placeholder-unchecked` | warning, from apply | no |
 | `hostname-taken`, `worker-hostname-route`, `worker-hostname-elsewhere` on a staging address | warning | only that staging |
 | `worker-staging-left` | warning | no |
 | `worker-delete-guard` | error | no |

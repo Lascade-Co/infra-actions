@@ -50,6 +50,8 @@ export class FakeWorkers {
   posture: any[] = [{ id: POSTURE, type: "gateway", name: "On our WARP" }, { id: "posture-os", type: "os_version", name: "macOS" }];
   /** The WARP include list, with entries made by hand. */
   include: any[] = [{ address: "10.0.0.0/8", description: "private" }, { host: "*.tools.example.net" }];
+  /** What a domain PUT with override_existing_dns_record does to a record on the name. Not known for the live API. */
+  overrideRecord: "refuses" | "replaces" | "leaves beside" = "refuses";
   /** Pages project names. */
   pages: string[] = [];
   calls: Call[] = [];
@@ -225,7 +227,11 @@ export class FakeWorkers {
       if (!zone || (hostname !== zone.name && !hostname.endsWith(`.${zone.name}`))) return fail(400, 10001, `${hostname} is not in zone ${zone_id}`);
       if (!this.workers.some((w) => w.name === service)) return fail(404, 10007, `no Worker ${service}`);
       if (this.workers.find((w) => w.name === service)!.version === null) return fail(400, 10001, `Worker ${service} was never deployed`);
-      if (this.allDns().some((r) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id)) return fail(409, 10001, `a DNS record already holds ${hostname}`);
+      const holds = (r: DnsRecord) => r.name === hostname && ["A", "AAAA", "CNAME"].includes(r.type) && !r.meta?.origin_worker_id;
+      if (this.allDns().some(holds)) {
+        if (body.override_existing_dns_record !== true || this.overrideRecord === "refuses") return fail(409, 100117, `${hostname} already has externally managed DNS records`);
+        if (this.overrideRecord === "replaces") this.dns[zone_id] = this.dns[zone_id]!.filter((r) => !holds(r));
+      }
       const d = this.domains.find((x) => x.hostname === hostname);
       if (!d) return ok(this.attach(service, hostname, { enabled, previews_enabled }));
       if (d.service !== service && body.override_existing_origin !== true) return fail(409, 100116, "the hostname is attached to another Worker");

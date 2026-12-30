@@ -10,6 +10,9 @@ import { CfClient } from "../cloudflare/client.js";
 import { DevicesClient, withHosts, withoutHosts } from "../cloudflare/devices.js";
 import { cloudflareClient } from "../cloudflare/index.js";
 import { STAGING_WARP_DESCRIPTION } from "../core/constants.js";
+import type { DnsRecord } from "../cloudflare/types.js";
+import type { Diagnostic } from "../core/diagnostics.js";
+import { ApiError } from "../core/http.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
@@ -22,6 +25,12 @@ const performed = (op: PlanOp) => op.action !== "report" && !op.pending;
 /** Hostnames and staging Workers take CF_WORKERS_TOKEN, the rest CF_API_TOKEN. */
 const WORKER_KINDS = new Set<PlanOp["kind"]>(["worker-domain", "worker"]);
 const KINDS = new Set<PlanOp["kind"]>([...WORKER_KINDS, "access-app", "warp-include"]);
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** Cloudflare's codes for an attach that a DNS record, or another Worker's custom domain, is in the way of. */
+const RECORD_EXISTS = 100117, OTHER_WORKER = 100116;
+const recordInTheWay = (e: unknown): boolean => e instanceof ApiError && (e.codes.includes(RECORD_EXISTS) || (e.status === 409 && !e.codes.includes(OTHER_WORKER)));
 
 /** The hosts of a WARP op's entries. */
 const warpHosts = (entries: PlanOp["after"]): string[] => (entries as Array<{ host: string }>).map((e) => e.host);
@@ -45,6 +54,7 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
   const applied: PlanOp[] = [];
   const failed: OpFailure[] = [];
   const skipped: Array<{ op: PlanOp; reason: string }> = [];
+  const diagnostics: Diagnostic[] = [];
 
   const run = ops
     .filter(performed)
@@ -56,32 +66,54 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
   const devices = logins && new DevicesClient(logins, ctx.account.cloudflare.account_id);
 
   /**
-   * Cloudflare's published API has no field that lets the attach replace a DNS record, so the placeholder goes first and
-   * comes back if the attach fails. In between the name has no record for a moment.
+   * Attaches a name whose only record is a placeholder. First one request that asks Cloudflare to replace the record, so
+   * that the name is never without one. Only if it answers that the record is in the way does the record go first, and
+   * come back if the attach then fails. Any other error leaves everything as it is.
    */
   const attachOverPlaceholder = async (op: PlanOp): Promise<void> => {
-    const zone = (op.after as { zone_id: string }).zone_id;
+    const { override_existing_dns_record: _, ...plain } = op.after as { zone_id: string; override_existing_dns_record?: boolean };
+    const zone = plain.zone_id;
     const reads = new WorkersClient(logins!, ctx.account.cloudflare.account_id);
+    const attached = async () => (await reads.listDomains()).some((d) => d.hostname.toLowerCase() === op.key && d.service === op.worker && d.enabled);
     const records = await reads.listRecords(zone, op.key);
     const record = onlyPlaceholder(records);
     if (record?.id !== op.ids!.placeholder && records.some(answersElsewhere)) throw new Error(`the DNS record of ${op.key} has changed since the plan; nothing was touched`);
-    if (record) await logins!.deleteDns(zone, record.id);
+    if (!record) return domains!.putDomain(plain);
     try {
       await domains!.putDomain(op.after);
     } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
-      // An unclear answer: it may be attached after all.
-      const domain = await reads.listDomains().then((all) => all.find((d) => d.hostname.toLowerCase() === op.key), () => undefined);
-      if (domain?.service === op.worker && domain?.enabled) return;
-      if (!record) throw e;
-      const { type, name, content, proxied, ttl, comment, tags, settings } = record;
+      if (!recordInTheWay(e)) throw e;
+      await logins!.deleteDns(zone, record.id);
       try {
-        await logins!.createDns(zone, { type, name, content, proxied, ttl: ttl ?? 1, ...(comment ? { comment } : {}), ...(tags?.length ? { tags } : {}), ...(settings ? { settings } : {}) });
+        await domains!.putDomain(plain);
       } catch (again) {
-        throw new Error(`${why}; and its placeholder record could not be put back (${again instanceof Error ? again.message : String(again)}): add a proxied ${type} record ${name} -> ${content} by hand now, or the name answers nothing`);
+        // An unclear answer: it may be attached after all.
+        if (!(await attached().catch(() => false))) await putBack(zone, record, again);
       }
-      throw new Error(`${why}; its placeholder record was put back`);
     }
+
+    // What the first request does with the record isn't documented, so look.
+    const note = (code: string, message: string) => diagnostics.push({ level: "warning", code, message });
+    let isAttached: boolean, left: DnsRecord | undefined;
+    try {
+      [isAttached, left] = await Promise.all([attached(), reads.listRecords(zone, op.key).then((all) => all.find(answersElsewhere))]);
+    } catch (e) {
+      note("worker-placeholder-unchecked", ctx.secrets.redact(`${op.key} was attached to Worker ${op.worker}, but reading it back failed (${messageOf(e)}); check in Cloudflare that its placeholder record is gone`));
+      return;
+    }
+    if (!isAttached) throw new Error(`Cloudflare accepted the request, but ${op.key} isn't attached to Worker ${op.worker}`);
+    if (left) note("worker-placeholder-left", `${op.key} is attached to Worker ${op.worker}, but its old record is still there beside Cloudflare's own: delete ${left.type} ${left.name} -> ${left.content} by hand`);
+  };
+
+  /** Always throws: `cause`, and what became of the record. */
+  const putBack = async (zone: string, record: DnsRecord, cause: unknown): Promise<never> => {
+    const { type, name, content, proxied, ttl, comment, tags, settings } = record;
+    try {
+      await logins!.createDns(zone, { type, name, content, proxied, ttl: ttl ?? 1, ...(comment ? { comment } : {}), ...(tags?.length ? { tags } : {}), ...(settings ? { settings } : {}) });
+    } catch (e) {
+      throw new Error(`${messageOf(cause)}; and its placeholder record could not be put back (${messageOf(e)}): add a proxied ${type} record ${name} -> ${content} by hand now, or the name answers nothing`);
+    }
+    throw new Error(`${messageOf(cause)}; its placeholder record was put back`);
   };
 
   const perform = async (op: PlanOp): Promise<void> => {
@@ -128,5 +160,5 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
       failed.push({ op, error: ctx.secrets.redact(e instanceof Error ? e.message : String(e)) });
     }
   }
-  return { module: "workers", applied, failed, skipped };
+  return { module: "workers", applied, failed, skipped, ...(diagnostics.length ? { diagnostics } : {}) };
 }

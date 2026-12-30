@@ -202,7 +202,9 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
         const instead = placeholder
           ? ` in place of its placeholder record (${placeholder.type} ${h} -> ${placeholder.content}). Make sure the site redirects this name to its main address itself; a redirect rule of the zone is not changed and goes on working`
           : "";
-        add({ key: h, action: "create", after: body(zoneId), reason: `attach ${h} to Worker ${w.name}${instead}`, worker: w.name }, PHASE.attach);
+        // The field is Wrangler's, and not in the published schema of this request: apply.ts says what if it isn't honoured.
+        const after = { ...body(zoneId), ...(placeholder ? { override_existing_dns_record: true } : {}) };
+        add({ key: h, action: "create", after, reason: `attach ${h} to Worker ${w.name}${instead}`, worker: w.name }, PHASE.attach);
         if (placeholder) ops.at(-1)!.ids!.placeholder = placeholder.id;
       } else if (domain.service !== w.name) {
         const from = domain.service;

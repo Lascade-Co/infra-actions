@@ -81,23 +81,99 @@ describe("a second name with only a placeholder record", () => {
     expect(plan.diagnostics.map((d) => `${d.level} ${d.code}`)).toEqual(["error hostname-taken"]);
   });
 
-  it("the record goes, then the name is attached; no rule of the zone is touched, and other records stay", async () => {
+  const puts = () => f.writes().filter((c) => c.method === "PUT").map((c) => c.body);
+  const PUT = "PUT domain workers", DELETE = "DELETE record access", POST = "POST record access";
+  const noted = (r: ApplyResult) => (r.diagnostics ?? []).map((d) => `${d.level} ${d.code}`);
+
+  it("one request when Cloudflare replaces the record itself: the name is never without one", async () => {
     record();
     f.addDns({ id: "txt", zone_id: Z_COM, name: BARE, type: "TXT", content: "v=spf1" });
-    expect((await apply()).failed).toEqual([]);
-    expect(calls()).toEqual(["DELETE record access", "PUT domain workers"]);
+    f.overrideRecord = "replaces";
+    const result = await apply();
+    expect(result.failed).toEqual([]);
+    expect(noted(result)).toEqual([]);
+    expect(calls()).toEqual([PUT]);
+    expect(puts()[0]).toMatchObject({ hostname: BARE, service: "site-web", override_existing_dns_record: true });
+    expect(puts()[0]).not.toHaveProperty("override_existing_origin");
     expect(domain()).toMatchObject({ service: "site-web", enabled: true });
     expect(f.allDns().map((r) => r.id)).toContain("txt");
-    expect(f.calls.some((c) => c.path.includes("rulesets"))).toBe(false);
     expect((await setup("check", SITE, SITE)).plan.ops.filter((o) => o.key === BARE)).toEqual([]);
   });
 
-  it("is put back as it was when the attach fails, and the next run tries again", async () => {
+  it.each([["409", 409, 1], ["Cloudflare's code for an existing record, whatever the status", 400, 100117]])("%s: the record goes, then the name is attached without the field", async (_, status, code) => {
+    record();
+    f.failWhen((c) => (c.method === "PUT" && c.body?.override_existing_dns_record ? { status, body: { success: false, errors: [{ code, message: "exists" }] } } : false));
+    expect((await apply()).failed).toEqual([]);
+    expect(calls()).toEqual([PUT, DELETE, PUT]);
+    expect(puts()[1]).not.toHaveProperty("override_existing_dns_record");
+    expect(domain()).toMatchObject({ service: "site-web", enabled: true });
+    expect(f.calls.some((c) => c.path.includes("rulesets") || c.path.includes("/scripts/"))).toBe(false);
+  });
+
+  it.each([["a server error", 500, 10000], ["a refused token", 403, 10000], ["another Worker that has the name by now", 409, 100116]])("%s changes nothing further", async (_, status, code) => {
+    record();
+    f.failWhen((c) => (c.method === "PUT" ? { status, body: { success: false, errors: [{ code, message: "no" }] } } : false));
+    expect((await apply()).failed).toHaveLength(1);
+    expect(calls()).toEqual([PUT]);
+    expect(bare()).toHaveLength(1);
+  });
+
+  it("reports a placeholder left beside Cloudflare's record", async () => {
+    record();
+    f.overrideRecord = "leaves beside";
+    const result = await apply();
+    expect(result.failed).toEqual([]);
+    expect(noted(result)).toEqual(["warning worker-placeholder-left"]);
+    expect(result.diagnostics![0]!.message).toContain("A example.com -> 192.0.2.1");
+    expect(calls()).toEqual([PUT]);
+  });
+
+  it("fails when the name isn't attached to this Worker after a success", async () => {
+    record();
+    f.failWhen((c) => (c.method === "PUT" ? { status: 200, body: { success: true, result: {} } } : false));
+    expect((await apply()).failed.map((x) => x.error)).toEqual([expect.stringContaining("isn't attached to Worker site-web")]);
+    expect(calls()).toEqual([PUT]);
+  });
+
+  it("says so when it can't read back", async () => {
+    record();
+    f.overrideRecord = "replaces";
+    f.failWhen((c) => c.method === "GET" && c.path.endsWith("/workers/domains") && !!domain());
+    const result = await apply();
+    expect(result.failed).toEqual([]);
+    expect(noted(result)).toEqual(["warning worker-placeholder-unchecked"]);
+  });
+
+  it("sends the field for no other name: not the address, a proxy or staging", async () => {
+    f.domains = [];
+    f.dns[Z_COM] = [];
+    record();
+    const { plan } = await setup("check", worker({ hostname: WWW, proxies: ["config.example.net"] }), worker());
+    const attaches = plan.ops.filter((o) => o.kind === "worker-domain");
+    expect(attaches.map((o) => o.key).sort()).toEqual(["config.example.net", BARE, "staging.example.com", WWW]);
+    expect(attaches.filter((o) => JSON.stringify(o.after).includes("override_existing_dns_record")).map((o) => o.key)).toEqual([BARE]);
+    // Nor for this name when nothing holds it.
+    f.dns[Z_COM] = [];
+    expect(JSON.stringify((await setup("check", SITE, OLD)).plan.ops)).not.toContain("override_existing_dns_record");
+  });
+
+  it("a record that is gone by then needs no field", async () => {
+    record();
+    expect((await apply(() => (f.dns[Z_COM] = f.dns[Z_COM]!.filter((r) => r.id !== "hand")))).failed).toEqual([]);
+    expect(calls()).toEqual([PUT]);
+    expect(puts()[0]).not.toHaveProperty("override_existing_dns_record");
+  });
+
+  /** The second PUT, once the record is deleted. */
+  const second = (c: { method: string; path: string; body?: any }) => c.method === "PUT" && c.path.endsWith("/workers/domains") && !c.body.override_existing_dns_record;
+
+  it("is put back as it was when the attach after the delete fails, and the next run tries again", async () => {
     const before = record();
     let failing = true;
-    f.failWhen((c) => failing && c.method === "PUT" && c.path.endsWith("/workers/domains"));
+    f.failWhen((c) => failing && second(c));
     const result = await apply();
     expect(result.failed.map((x) => x.error)).toEqual([expect.stringContaining("was put back")]);
+    expect(calls()).toEqual([PUT, DELETE, PUT, POST]);
     const { id: _id, zone_id: _zone, ...same } = before;
     expect(bare()).toEqual([expect.objectContaining(same)]);
     failing = false;
@@ -108,22 +184,22 @@ describe("a second name with only a placeholder record", () => {
   it("says what to do by hand when it can't be put back; the next run attaches the free name", async () => {
     record();
     let failing = true;
-    f.failWhen((c) => failing && ((c.method === "PUT" && c.path.endsWith("/workers/domains")) || (c.method === "POST" && c.path.endsWith("/dns_records"))));
+    f.failWhen((c) => failing && (second(c) || (c.method === "POST" && c.path.endsWith("/dns_records"))));
     expect((await apply()).failed.map((x) => x.error)).toEqual([expect.stringMatching(/could not be put back.*add a proxied A record example\.com -> 192\.0\.2\.1 by hand/)]);
     failing = false;
     expect((await apply()).failed).toEqual([]);
     expect(domain()).toBeTruthy();
   });
 
-  it("counts as done when Cloudflare attached it but its answer was an error", async () => {
+  it("counts as done when Cloudflare attached it after the delete but its answer was an error", async () => {
     record();
     f.failWhen((c) => {
-      if (c.method !== "PUT" || !c.path.endsWith("/workers/domains") || domain()) return false;
+      if (!second(c) || domain()) return false;
       f.attach("site-web", BARE);
       return true;
     });
     expect((await apply()).failed).toEqual([]);
-    expect(calls()).toEqual(["DELETE record access", "PUT domain workers"]);
+    expect(calls()).toEqual([PUT, DELETE, PUT]);
   });
 
   it.each<[string, () => void]>([
@@ -141,7 +217,7 @@ describe("a second name with only a placeholder record", () => {
     record();
     f.failWhen((c) => c.method === "DELETE");
     expect((await apply()).failed).toHaveLength(1);
-    expect(calls()).toEqual(["DELETE record access"]);
+    expect(calls()).toEqual([PUT, DELETE]);
     expect(bare()).toHaveLength(1);
   });
 });
