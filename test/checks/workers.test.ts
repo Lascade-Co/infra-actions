@@ -322,3 +322,30 @@ describe("worker-hostnames-many", () => {
     expect(await change(many, { hostname: "www.example.com", proxies: ["qa.example.net"] })).toEqual([]);
   });
 });
+
+describe("worker:<name> in a who-list", () => {
+  const SHOP = "droplets/shop.example.com.yaml";
+  const shop = (who: string, ssh = "admins") => ({ [SHOP]: `name: shop.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [${ssh}]\nweb:\n  access:\n    /: [staff]\n    /api: [${who}]\n` });
+  const about = async (files: Record<string, string>) => (await checkAll(files)).filter((d) => d.code.includes("caller") || d.code === "ssh-web-only" || d.code === "owners-not-person");
+  const site = worker({ hostname: "app.example.com", access: { "*": ["everyone"] } });
+
+  it("takes a site's staging Worker, in a droplet's lists and a Worker file's, its own too", async () => {
+    expect(await about({ ...site, ...shop("worker:api-staging") })).toEqual([]);
+    expect(await about(worker({ hostname: "app.example.com", access: { "*": ["staff", "worker:api-staging"] } }))).toEqual([]);
+  });
+
+  it.each([
+    ["a name no file stands for", "worker:other", site, /no Worker file.*worker:<name>-staging/],
+    ["a staging name no file stands for", "worker:other-staging", site, /no Worker file workers\/other\.yaml/],
+    ["the live Worker", "worker:api", site, /live Worker.*write worker:api-staging/],
+    ["a live Worker without staging", "worker:api", worker(), /live Worker.*has no staging Worker.*token:<name>/],
+    ["the staging Worker of a file that has none", "worker:api-staging", worker(), /has no staging Worker.*hostname.*token:<name>/],
+  ])("refuses %s", async (_, who, files, message) => {
+    expect(await about({ ...files, ...shop(who) })).toMatchObject([{ level: "error", code: "worker-caller", file: SHOP, path: 'web.access["/api"][0]', message: expect.stringMatching(message) }]);
+  });
+
+  it("is web only: not in ssh, not an owner", async () => {
+    expect(await about({ ...site, ...shop("staff", "admins, worker:api-staging") })).toMatchObject([{ code: "ssh-web-only", message: expect.stringContaining("token:<name>") }]);
+    expect(await about(worker({ owners: ["admins", "worker:api-staging"], hostname: "app.example.com" }))).toMatchObject([{ code: "owners-not-person" }]);
+  });
+});

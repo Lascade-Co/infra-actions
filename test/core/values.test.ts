@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { flattenName, isOneLevel } from "../../src/core/naming.js";
-import { canonicalCidr, formatPort, formatWho, formatWhoEntry, normPath, parseCidr, parsePort, parseWho, parseWhoEntry, ValueError } from "../../src/core/values.js";
+import { canonicalCidr, formatPort, formatWho, formatWhoEntry, isPersonEntry, normPath, parseCidr, parsePort, parseWho, parseWhoEntry, ValueError } from "../../src/core/values.js";
 
 const ZONES = ["example.com", "example.net", "sub.example.net"];
 
@@ -74,6 +74,17 @@ describe("parseWho", () => {
   it("refuses a droplet caller, which is web only (decision 39)", () => {
     expect(() => parseWho("droplet:worker-1.example.com")).toThrow(/web only/);
   });
+});
+
+describe("parseWhoEntry: a staging Worker", () => {
+  it("parses worker:<name>, formats it back, and needs no person", () => {
+    const w = parseWhoEntry("worker:shop-staging");
+    expect(w).toEqual({ kind: "worker", name: "shop-staging" });
+    expect(formatWhoEntry(w)).toBe("worker:shop-staging");
+    expect(isPersonEntry(w)).toBe(false);
+  });
+  it.each(["worker:", "worker:Shop", "worker:shop.example.com", "worker:-x"])("rejects %s", (v) => expect(() => parseWhoEntry(v)).toThrow(/worker: takes the name of a staging Worker/));
+  it("is refused in allow.tunnel, with what to write instead", () => expect(() => parseWho("worker:shop-staging")).toThrow(/web only.*service-token:<name>/));
 });
 
 describe("parseWhoEntry: droplet callers (decision 39)", () => {

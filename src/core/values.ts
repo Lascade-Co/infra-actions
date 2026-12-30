@@ -99,6 +99,7 @@ export function parseWho(v: string): Who {
   if (v.startsWith("droplet:")) {
     throw new ValueError(`"${v}": a droplet caller is web only; a droplet reaches a private port with allow.droplet (same VPC) or service-token:<name> through the route`);
   }
+  if (v.startsWith("worker:")) throw new ValueError(`"${v}": a staging Worker is web only; a machine reaches a private port with service-token:<name> through the route`);
   if (TOKEN_RE.test(v)) throw new ValueError(`"${v}": write service-token:${v.slice("token:".length)} in allow.tunnel`);
   if (v.includes("@")) {
     if (!EMAIL_RE.test(v)) throw new ValueError(`"${v}" is not an email address`);
@@ -132,7 +133,7 @@ const TOKEN_RE = /^token:([a-z0-9][a-z0-9_-]*)$/;
 
 /**
  * One who-list entry: `staff`, `everyone`, `token:<name>`, `ip:<address or CIDR>`, `ip:<name>` (account.yaml ip_groups),
- * `droplet:<droplet file name>` (decision 39), an email address or a group name. Throws ValueError for anything else. References (does the group or
+ * `droplet:<droplet file name>` (decision 39), `worker:<staging Worker>`, an email address or a group name. Throws ValueError for anything else. References (does the group or
  * token exist, is the email in the domain) are checked in src/checks.
  */
 export function parseWhoEntry(v: string): WhoEntry {
@@ -150,12 +151,17 @@ export function parseWhoEntry(v: string): WhoEntry {
     if (!DOMAIN_RE.test(name)) throw new ValueError(`"${v}": droplet: takes the name of a droplet file, a lowercase domain`);
     return { kind: "droplet", name };
   }
+  if (v.startsWith("worker:")) {
+    const name = v.slice("worker:".length);
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) throw new ValueError(`"${v}": worker: takes the name of a staging Worker, such as worker:shop-staging`);
+    return { kind: "worker", name };
+  }
   if (v.includes("@")) {
     if (!EMAIL_RE.test(v)) throw new ValueError(`"${v}" is not an email address`);
     return { kind: "email", email: v.toLowerCase() };
   }
   if (GROUP_RE.test(v)) return { kind: "group", name: v };
-  throw new ValueError(`"${v}" must be a group name, an email, staff, everyone, token:<name>, ip:<address or ip_groups name> or droplet:<name>`);
+  throw new ValueError(`"${v}" must be a group name, an email, staff, everyone, token:<name>, ip:<address or ip_groups name>, droplet:<name> or worker:<name>-staging`);
 }
 
 /** The entry as written in a file (an ip: entry with its normalised CIDR). */
@@ -173,6 +179,8 @@ export function formatWhoEntry(w: WhoEntry): string {
       return `ip:${w.name}`;
     case "droplet":
       return `droplet:${w.name}`;
+    case "worker":
+      return `worker:${w.name}`;
     default:
       return w.kind;
   }

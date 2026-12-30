@@ -32,6 +32,7 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   "tunnel-ingress": "Tunnel routes",
   "dns-record": "DNS records",
   worker: "Staging Workers",
+  "worker-key": "Keys of staging Workers",
   "worker-domain": "Worker hostnames",
   "warp-include": "WARP include entries",
   "waf-rule": "WAF custom rules",
@@ -185,7 +186,8 @@ export interface ApplyStop {
   notApplied: PlanOp[];
 }
 
-const opId = (op: PlanOp) => `${op.provider} ${op.kind} ${op.key}`;
+// A login that waits for a key is a second op on the same key.
+const opId = (op: PlanOp) => `${op.provider} ${op.kind} ${op.key}${op.ids?.newKeys ? " with its key" : ""}`;
 
 /** Set when the engine stopped the apply (a skipped "apply" stage): before anything, or part-way. */
 export function applyStopped(r: RunReport): ApplyStop | undefined {

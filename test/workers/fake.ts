@@ -22,6 +22,7 @@ export interface Call {
   method: string;
   path: string;
   body?: any;
+  type?: string;
   /** Which token the request carried; absent for one the fake doesn't know (it answers 403). */
   token?: "access" | "workers";
 }
@@ -36,6 +37,9 @@ export interface FakeWorker {
   previewsOn: boolean;
   /** Route patterns. */
   routes: string[];
+  /** Its secrets, and those its Previews start with, by name: the values, which the API never gives back. */
+  secrets?: Record<string, string>;
+  previewEnv?: Record<string, { type: string; text: string }>;
   /** The body of its first version, once this fake got one; null for a Worker that was never deployed. */
   version?: any;
 }
@@ -52,6 +56,8 @@ export class FakeWorkers {
   include: any[] = [{ address: "10.0.0.0/8", description: "private" }, { host: "*.tools.example.net" }];
   /** What a domain PUT with override_existing_dns_record does to a record on the name. Not known for the live API. */
   overrideRecord: "refuses" | "replaces" | "leaves beside" = "refuses";
+  /** Access service tokens, with the secret each was made with. */
+  serviceTokens: Array<{ id: string; name: string; client_id: string; secret: string; expires_at: string; enabled?: boolean }> = [];
   /** Pages project names. */
   pages: string[] = [];
   calls: Call[] = [];
@@ -70,7 +76,7 @@ export class FakeWorkers {
 
   /** The endpoints FakeCloudflare doesn't have. */
   static serves(input: string): boolean {
-    return /\/accounts\/[^/]+\/(workers|pages|devices)\//.test(new URL(input).pathname);
+    return /\/accounts\/[^/]+\/(workers|pages|devices|access\/service_tokens)(\/|$)/.test(new URL(input).pathname);
   }
 
   /** Adds records to the zone their zone_id names. */
@@ -139,7 +145,8 @@ export class FakeWorkers {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const auth = new Headers(init?.headers).get("Authorization");
     const token = auth === `Bearer ${CF_TOKEN}` ? "access" : auth === `Bearer ${WORKERS_TOKEN}` ? "workers" : undefined;
-    const call: Call = { method, path: u.pathname, body, ...(token ? { token } : {}) };
+    const type = new Headers(init?.headers).get("Content-Type") ?? undefined;
+    const call: Call = { method, path: u.pathname, body, ...(type ? { type } : {}), ...(token ? { token } : {}) };
     this.calls.push(call);
     if (!token) return fail(403, 10000, "Authentication error");
     for (const f of this.failers) {
@@ -148,10 +155,10 @@ export class FakeWorkers {
       if (r) return r.body === undefined ? fail(r.status, 10000, "injected failure") : json(r.body, r.status);
     }
     if (u.hostname !== "api.cloudflare.com") return json({ error: `unexpected host ${u.hostname}` }, 599);
-    return this.route(method, u, body);
+    return this.route(method, u, body, type);
   };
 
-  private route(method: string, u: URL, body: any): Response {
+  private route(method: string, u: URL, body: any, type?: string): Response {
     const p = u.pathname.replace(/^\/client\/v4/, "");
     const acct = `/accounts/${ACCOUNT}`;
     const ok = (result: unknown, info?: object) => json({ success: true, errors: [], messages: [], result: structuredClone(result), ...(info ? { result_info: info } : {}) });
@@ -206,6 +213,43 @@ export class FakeWorkers {
         records.splice(at, 1);
         return ok({ id: m[2] });
       }
+    }
+    // Service tokens, secrets and Preview settings: from the API's published schema, not observed live.
+    const tokens = `${acct}/access/service_tokens`;
+    if (p === tokens && method === "GET") return page(this.serviceTokens.map(({ secret: _, ...t }) => t), 50, true);
+    if (p === tokens && method === "POST") {
+      const id = newId("svc"), secret = `secret-of-${id}-0123456789`;
+      const t = { id, name: body.name, client_id: `${id}.access`, secret, expires_at: "2027-12-30T00:00:00Z" };
+      this.serviceTokens.push(t);
+      return ok({ id, name: t.name, client_id: t.client_id, client_secret: secret, duration: body.duration });
+    }
+    if ((m = p.match(new RegExp(`^${tokens}/([^/]+)(/refresh)?$`)))) {
+      const at = this.serviceTokens.findIndex((t) => t.id === m![1]);
+      if (at < 0) return fail(404, 12130, "service token not found");
+      if (method === "DELETE") this.serviceTokens.splice(at, 1);
+      else if (method === "POST" && m[2]) this.serviceTokens[at]!.expires_at = "2027-12-30T00:00:00Z";
+      else if (method === "PUT") Object.assign(this.serviceTokens[at]!, body);
+      return ok({ id: m[1] });
+    }
+    if ((m = p.match(new RegExp(`^${acct}/workers/scripts/([^/]+)/secrets(?:/([^/]+))?$`)))) {
+      const w = this.workers.find((x) => x.name === m![1]);
+      if (!w) return fail(404, 10007, "no such Worker");
+      const secrets = (w.secrets ??= {});
+      if (method === "GET") return ok(Object.keys(secrets).map((name) => ({ name, type: "secret_text" })));
+      if (method === "PUT") secrets[body.name] = body.text;
+      else if (m[2]! in secrets) delete secrets[m[2]!];
+      else return fail(404, 10056, "no such secret");
+      return ok({});
+    }
+    if ((m = p.match(new RegExp(`^${acct}/workers/workers/([^/]+)$`))) && method === "PATCH") {
+      const w = this.workers.find((x) => x.id === m![1] || x.name === m![1]);
+      if (!w) return fail(404, 10007, "no such Worker");
+      if (type !== "application/merge-patch+json") return fail(415, 10001, "a merge patch is needed");
+      for (const [name, value] of Object.entries(body.previews_base_config.env as Record<string, any>)) {
+        if (value === null) delete w.previewEnv?.[name];
+        else (w.previewEnv ??= {})[name] = value;
+      }
+      return ok(workerView(w));
     }
     // Create and first version: from the API's published schema, not observed live.
     if (p === `${acct}/workers/workers` && method === "POST") {
@@ -282,6 +326,7 @@ const workerView = (w: FakeWorker) => ({
   id: w.id,
   name: w.name,
   deployed_on: w.version === null ? null : "2026-12-01T00:00:00Z",
+  ...(w.previewEnv ? { previews_base_config: { env: Object.fromEntries(Object.entries(w.previewEnv).map(([name, { type }]) => [name, { type }])) } } : {}),
   subdomain: { enabled: w.devOn, previews_enabled: w.previewsOn, url: `https://${w.name}.team.workers.dev`, preview_url_suffix: `-${w.name}.team.workers.dev` },
 });
 

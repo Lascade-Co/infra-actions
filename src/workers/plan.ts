@@ -13,12 +13,14 @@ import type { Json, ModulePlan, PlanOp, RunMode } from "../core/plan.js";
 import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
 import { hostPart, servesHost } from "./hosts.js";
+import { planKeys } from "./keys.js";
 import { planLogins } from "./logins.js";
 import { fileHosts, stagingHostOf, stagingWorkerName } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
 import { answersElsewhere, onlyPlaceholder, recordsBehind, type WorkerDomain, type WorkersObserved } from "./observe.js";
 import { PHASE } from "./phase.js";
 import { givenUpSecondNames, placeholderBody } from "./second-names.js";
+import { anyComing, waitingLogins, withComingKeys } from "./waiting-logins.js";
 import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
@@ -356,6 +358,15 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
     });
   }
 
+  // 7. The keys. No problem of a live site holds them, and the guard doesn't count one that goes: no list needs it.
+  const keys = planKeys(desired, observed, new Map(kept.flatMap((op) => (op.kind === "worker" ? [[op.key, refOf(op)] as const] : []))));
+  kept.push(...keys.ops);
+  if (anyComing(desired.workerKeys)) {
+    const later = logins({ desired: { ...desired, workerKeys: withComingKeys(desired.workerKeys) }, observed, detaching, level, mode });
+    kept.push(...waitingLogins(login.ops, later.ops).filter((op) => !isHeld(op)));
+  }
+  diagnostics.push(...keys.diagnostics);
+
   const phaseOf = (op: PlanOp) => Number(op.ids?.phase ?? 0);
-  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged + staging.unchanged, diagnostics };
+  return { module: "workers", ops: kept.sort((a, b) => phaseOf(a) - phaseOf(b)), unchanged: unchanged + login.unchanged + staging.unchanged + keys.unchanged, diagnostics };
 }

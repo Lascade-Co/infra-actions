@@ -10,6 +10,8 @@ import { zoneOf } from "../core/naming.js";
 import type { RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { wildcardsOver } from "./hosts.js";
+import { listKeyTokens, storedNames } from "./key-store.js";
+import { type KeysObserved, parseTokenName, wantedKeys } from "./keys.js";
 import { fileHosts, stagingHostOf } from "./names.js";
 import { givenUpSecondNames } from "./second-names.js";
 
@@ -57,6 +59,8 @@ export interface WorkersObserved {
    * the tool's may be left in it.
    */
   devices?: DeviceSettings;
+  /** The keys of staging Workers. The tokens are read in every run, so that one a removal left behind is found again. */
+  keys?: KeysObserved;
   /** Pages project names; drift only. */
   pages?: string[] | ReadError;
 }
@@ -153,6 +157,16 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     ]);
     return { ...(posture ? { posture } : {}), include };
   };
+  const readKeys = async (): Promise<KeysObserved> => {
+    const named = [...wantedKeys(desired).keys()];
+    const at = ctx.now().toISOString();
+    const found = await orError(() => listKeyTokens(cf));
+    const tokens = "error" in found ? found : found.tokens;
+    const ofTokens = "error" in tokens ? [] : tokens.map((t) => parseTokenName(t.name)!.worker);
+    const exist = [...new Set([...named, ...ofTokens])].filter((name) => workers.some((w) => w.name === name));
+    const stored = await Promise.all(exist.map(async (name) => [name, await orError(() => storedNames(cf, name))] as const));
+    return { tokens, ...("error" in found || !found.others.length ? {} : { others: found.others }), stored: Object.fromEntries(stored), at };
+  };
   const under: Record<string, DnsRecord[]> = {};
   // A login may be all that protects a name once its Worker doesn't answer there: one no file lists
   // that isn't attached, or that this run may detach. So what answers then is read too: the name's own
@@ -170,8 +184,9 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     const z = zones.find((x) => lc(x.name) === zoneOf(host, zoneNames));
     if (z) under[host] = await api.listRecordsUnder(z.id, host);
   };
-  const [devices] = await Promise.all([
+  const [devices, keys] = await Promise.all([
     readDevices(),
+    readKeys(),
     ...hosts.filter((h) => !attached.has(lc(h.hostname))).map(async (h) => read(h.hostname, h.zone)),
     ...[...withLogin].map(readUnlisted),
     ...hosts.filter((h) => h.implied).map((h) => readUnlisted(lc(h.hostname))),
@@ -198,6 +213,7 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     apps,
     records: Object.fromEntries(records),
     devices,
+    keys,
     ...(stagingHosts.length ? { under } : {}),
     ...(pages ? { pages } : {}),
   };

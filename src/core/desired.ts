@@ -10,6 +10,7 @@ import type { Diagnostic } from "./diagnostics.js";
 import type { AccountConfig, DropletFile, EnvName, InfraConfig, Profile, WhoEntry, WorkerEntry } from "./model.js";
 import { flattenName, peopleSetId } from "./naming.js";
 import type { ObservedDroplet } from "./observed.js";
+import type { WorkerKey } from "./who.js";
 import { desiredAccess, parseWhoList, resolvePeople } from "./values.js";
 import { resolveMonitoring, type EffectiveNode } from "../monitoring/resolve.js";
 import { desiredWorkers, type DesiredWorker } from "../workers/desired.js";
@@ -131,6 +132,8 @@ export interface DesiredState {
   baseProtectsPreviews?: boolean;
   /** Where the base checkout already asks for a login without a page (login-form.ts pagelessPlaces). Absent when there is no base checkout. */
   basePageless?: ReadonlySet<string>;
+  /** The keys of the staging Workers a who-list names, by Worker, as the workers module read them (its settle). Absent: not read. */
+  workerKeys?: ReadonlyMap<string, WorkerKey>;
 }
 
 /**

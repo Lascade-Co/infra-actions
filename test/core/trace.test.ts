@@ -25,6 +25,12 @@ describe("traceFetch", () => {
     expect(h.lines[0]).toMatch(/ GET api\.example\.com\/v4\/x 400 10220 secrets have changed \(0 ms\)$/);
   });
 
+  it("a failed write of a key shows its codes only: the message may repeat the request", async () => {
+    const h = harness(() => json({ success: false, errors: [{ code: 10021, message: "invalid text private-value" }] }, 400));
+    for (const [method, path] of [["PUT", "workers/scripts/a/secrets"], ["PATCH", "workers/workers/a"], ["POST", "access/service_tokens"]]) await h.fetch(`https://api.example.com/v4/accounts/x/${path}`, { method: method! });
+    expect(h.lines.map((l) => l.split(" ").slice(3).join(" "))).toEqual(Array(3).fill("400 codes 10021 (0 ms)"));
+  });
+
   it("traces every request to the monitoring Worker, but no other successful read", async () => {
     const h = harness(() => json({ ok: true }));
     await h.fetch("https://api.example.com/list");

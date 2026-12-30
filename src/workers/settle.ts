@@ -7,6 +7,7 @@ import { lc } from "../cloudflare/bodies.js";
 import type { DesiredState } from "../core/desired.js";
 import type { RunMode } from "../core/plan.js";
 import type { DesiredWorker } from "./desired.js";
+import { workerKeys } from "./keys.js";
 import type { WorkersObserved } from "./observe.js";
 import { planWorkers } from "./plan.js";
 
@@ -14,6 +15,16 @@ const isOpen = (w: DesiredWorker): boolean => w.monitoring?.impliedHost !== unde
 
 /** Some monitored Worker has such a name. Never so with only the old hostnames. */
 export const needsSettling = (desired: DesiredState): boolean => desired.workers.some(isOpen);
+
+/** The keys the logins may use now, and those this plan makes. */
+export function settleKeys(desired: DesiredState, observed: WorkersObserved, mode: RunMode): DesiredState {
+  const now = workerKeys(desired, observed);
+  if (!now.size) return desired;
+  const isFrozen = new Set(desired.workers.filter((w) => w.frozen).map((w) => w.name));
+  const plan = planWorkers({ ...desired, workerKeys: now }, observed, mode);
+  const coming = new Set(plan.ops.filter((op) => op.kind === "worker-key" && op.action === "create" && !isFrozen.has(op.worker!)).map((op) => op.key));
+  return { ...desired, workerKeys: new Map([...now].map(([name, k]) => [name, coming.has(name) ? { ...k, coming: true as const } : k])) };
+}
 
 export function settleMonitoring(desired: DesiredState, observed: WorkersObserved, mode: RunMode): DesiredState {
   const plan = planWorkers(desired, observed, mode);

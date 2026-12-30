@@ -52,7 +52,8 @@ export interface StagingBody {
 export const PLACEHOLDER_TEXT = "Nothing is on staging yet.";
 /**
  * The first version of a staging Worker. The deploy runner takes a Worker over only when it is clearly this one: it
- * binds nothing, carries no message and has no schedule. So don't add any of these.
+ * binds nothing, carries no message and has no schedule. So don't add any of these. A staging Worker that a who-list names
+ * gets the three secrets of its key (keys.ts) all the same, so the runner has to accept those.
  */
 export const PLACEHOLDER_VERSION = {
   main_module: "index.js",

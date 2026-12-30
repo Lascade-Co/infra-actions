@@ -90,7 +90,7 @@ The exit code is 0 for pass, 1 for fail (errors, failed stages, failed apply ops
 | Variable | Used by | For |
 |---|---|---|
 | `CF_API_TOKEN` | cloudflare, workers | DNS, tunnels, Access apps, SSH targets, WAF custom rules, Gateway rules, the WARP include list; reading Workers, their custom domains and routes, device posture checks, and Pages projects (permissions below) |
-| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames, and making staging Workers (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
+| `CF_WORKERS_TOKEN` | workers (apply only) | attaching, moving and detaching Worker hostnames, making staging Workers, and writing their [keys](#staging) (permission "Workers Scripts Write"). Only a run with such a change needs it; `apply.yml` gives it to the Apply step only |
 | `DO_TOKEN` | droplets, firewall | droplets (create, read), tags (read), firewalls (read, `firewall:create` and `firewall:update`) |
 | `INFRA_GH_TOKEN` | sshconfig, snapshot, drift | the ssh-config and snapshot branches of the `infra` repo, and it reads and writes the `monitoring-state` branch. Not a stored secret: each workflow mints a short-lived token of the infra GitHub App (secrets `INFRA_APP_CLIENT_ID` and `INFRA_APP_PRIVATE_KEY`), limited to the `infra` repo. The App needs Contents, Pull requests and Commit statuses, read and write |
 | `ONEUPTIME_API_KEY` | oneuptime | members, invites and on-call policies (when `account.yaml` has a `oneuptime` section); a Project Admin key, since the check adds team members |
@@ -120,6 +120,8 @@ The eight `MONITORING_*` secrets live in the `production` environment, with Infi
 | Zone, all zones | Zone Read | listing the zones (and their plan, for the WAF rule limit) |
 | Zone, all zones | **Zone WAF Write** ("Zone WAF: Edit" in the dashboard) | the WAF custom rule that blocks encoded slashes (decision 21): reading each zone's `http_request_firewall_custom` entry point ruleset, adding, changing and deleting the tool's one rule. Cloudflare's docs list Zone WAF Read or Write for the read and Zone WAF Write for the writes ([custom rulesets](https://developers.cloudflare.com/waf/custom-rules/custom-rulesets/), [permission names](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)). Without it every zone's WAF read fails: an error in the check, and nothing is applied. |
 | Account | Workers Scripts Read | listing Workers, their custom domains and their routes ([Worker files](#the-worker-file)); used only once the repo has a Worker file or `protect_worker_previews` |
+| Account | **Access: Service Tokens Write** | the [keys of staging Workers](#staging) (`worker:<name>` in a who-list): listing, making, renaming, renewing and deleting the service tokens `infra-sync: worker <name>-staging (…)`. Cloudflare's API schema names it, or Zero Trust Write, for the writes, and also the Read forms for the list; not tried with the real token yet. The list is read in every run with Worker files, the rest used only for such keys. Without it those keys and the logins that name them stay as they are (`worker-key-unread`), and nothing else is held |
+| Account | Workers Scripts Read (the same) | the names of a staging Worker's secrets and Preview settings; Cloudflare gives no values back |
 | Account | Pages Read | the drift report's list of Pages projects; used only under the same condition |
 
 ## Modules
@@ -209,8 +211,9 @@ A new droplet name or site hostname must not already be in use in Cloudflare by 
 | `ip:<address or CIDR>` | callers from that range | **no** (error) | yes: a Bypass for that range | **no** (error: use `allow.ip`) |
 | `ip:<name>` | callers from the ranges listed under that name in `account.yaml` `ip_groups` | **no** (error) | yes: the same Bypass, with every range of the group | **no** (error) |
 | `droplet:<name>` | a **droplet caller**: another droplet file, by its public addresses (decision 39) | **no** (error) | yes: a Bypass for its public IPv4 (/32) and, when it has one, IPv6 (/128) | **no** (error) |
+| `worker:<name>-staging` | the staging Worker of `workers/<name>.yaml`, with a [key of its own](#staging) | **no** (error) | yes: Service Auth for its token, once the Worker has the key | **no** (error) |
 
-A group can't be named `staff` or `everyone`. The checks fail on an unknown group, IP group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone`, `ip:` or `droplet:` in `ssh:`, a `droplet:` that names no droplet file (`unknown-droplet`), and `everyone`, `ip:`, `droplet:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
+A group can't be named `staff` or `everyone`. The checks fail on an unknown group, IP group or token, an email outside `email_domain`, an empty list, `everyone` with other entries, `everyone`, `ip:`, `droplet:` or `worker:` in `ssh:`, a `droplet:` that names no droplet file (`unknown-droplet`), a `worker:` that isn't the staging Worker of a file with a `hostname` (`worker-caller`; a live Worker can't be a caller), and `everyone`, `ip:`, `droplet:`, `worker:` or an `external_people` address in `allow.tunnel` (people there come in over WARP, which only `email_domain` accounts can enroll).
 
 ### Web access rules
 
@@ -218,7 +221,7 @@ A group can't be named `staff` or `everyone`. The checks fail on an unknown grou
 
 - `"/"`: `[everyone]` means no app (a public site; it needs no path with a login: it gets its route and CNAME like any other site); anything else is the whole-site app `infra-sync: web <host>`;
 - a path whose list has a person (`staff`, a group, an email) is `infra-sync: web-admin <host><path>`, and it needs a login;
-- a path open without one (`everyone`, `token:`, `ip:`, `droplet:`) is `infra-sync: web-exception <host><path>`.
+- a path open without one (`everyone`, `token:`, `ip:`, `droplet:`, `worker:`) is `infra-sync: web-exception <host><path>`.
 
 **Droplet callers** (`droplet:<name>`, decision 39). Another droplet can call a site through Cloudflare by name. A request through Cloudflare carries the caller's public address, never its private one, so the tool puts that droplet's public IPv4, plus its public IPv6 when DigitalOcean reports one, in the path's Bypass, next to the `ip:` ranges. Only droplet files can be named. Use `ip:` for anything else. A pull request that removes a file a `web.access` still names fails (`removed-droplet-referenced`).
 - A caller the same apply creates is "known after create". The site's apps, route and CNAME wait for the re-plan after the droplets are up, so a route never goes up before its gating app.
@@ -440,12 +443,32 @@ The tool makes four things, in this order, and each waits for the ones before it
 
 1. **The Worker** `<name>-staging`, with its `workers.dev` name and preview URLs off. One that exists is used as it is: its code and settings are never written.
 2. **The lock**, the Access app `infra-sync: staging <host>` on `<host>` and `*.<host>`, and one more app for each public path. It needs exactly one device posture check of type `gateway` in the account (`staging-no-posture`). The lock is read again right before the address goes up. An edited lock is put back.
-3. **WARP**: `<host>` and `*.<host>` in the include list of the default device profile, with the description `infra-sync: staging`. An entry someone else wrote for the same host is taken as enough. The API replaces the whole list, so apply reads it right before writing, keeps every other entry in its place, and reads it again to compare. Don't edit the list while an apply runs: an entry added between that read and the write is lost, and nothing notices. A new entry takes about 30 seconds to reach a device; until then the address answers it 401 as well.
+3. **WARP**: `<host>` and `*.<host>` in the include list of the default device profile, with the description `infra-sync: staging`. An entry someone else wrote for the same host is taken as enough. The API replaces the whole list, so apply reads it right before writing, keeps every other entry in its place, and reads it again to compare. Don't edit the list while an apply runs: an entry added between that read and the write is lost, and nothing notices. A new entry takes about a minute to reach a device; until then the address answers it 401 as well.
 4. **The custom domain** on `<host>`, with previews on. Its certificate can take some minutes.
 
 **When something else has the address** (a hand-made Access app, a DNS record, a route or another Worker, on it or on any name under it), every run warns (`hostname-taken`, `worker-hostname-route`, `worker-hostname-elsewhere`) and nothing of that staging changes. The live site goes on as usual.
 
 **Taking it down.** When the site's file goes, or its domain changes, the address is detached first, then the WARP entries go, then the lock. The staging Worker stays, reported as `worker-staging-left`: delete it in Cloudflare. For `max_worker_deletes` it counts once, together with the other of www and bare.
+
+**A key for calling other sites.** A server that keeps strangers out, such as a staging backend, lets a site's staging in with `worker:<name>-staging` in a `web.access` list, or in the `access` of a Worker file:
+
+```yaml
+web:
+  access:
+    /: [staff, worker:shop-staging]
+```
+
+The tool then makes a service token for one year and writes three secrets into the staging Worker and into the settings its pull requests' Previews start from: `STAGING_KEY_ID`, `STAGING_KEY_SECRET` and `STAGING_KEY_HOSTS`, a JSON list of host names. Several servers can name one Worker, and one list several Workers.
+
+- **The list holds whole hosts.** It has every hostname whose lists name the Worker, also when only one path does: the Worker may then send its key to any path of that host, and the server's login decides per path what it opens.
+- **The secret is never shown.** It goes from Cloudflare's answer straight into those two places. If any write fails, the new token is deleted, the run fails, and the next one starts over.
+- **Order.** A login takes the token only once the Worker has the whole key. The pull request lists each such login as waiting for the key. After making it, the same apply plans once more and changes only those logins, and only if letting in the token is all that changes; anything else it finds waits for the next apply. When no list names the Worker any more, the token leaves the logins first, then the key the Worker, and then the token is deleted.
+- **Changes.** When only the lists change, only the host list is written. 60 days before its end the token is renewed for a year, with the same secret; that takes an apply, so `drift` shows it. When a part of the key is missing, it is put back, and a missing secret means a new key. The old token goes first, unless a login that can't change now still names it: then it is marked `(replaced)` and goes once that login has changed.
+- **When it can't be done now,** the logins are built without the Worker (`worker-key-waits`), or stay as they are when the key can't be read (`worker-key-unread`). A token switched off by hand is left off (`worker-key-off`).
+- **Which tokens are the tool's.** Only those named `infra-sync: worker <name>-staging` and then `(unfinished)`, `(hosts <hash>)` or `(replaced)`. Any other is never touched; `drift` reports one that looks alike (`worker-key-foreign`).
+- **Coming from a shared token** (`token:<name>`) takes two merges: first add `worker:<name>-staging` beside it, and take the shared token out in a later one, once staging works with its own key. In one merge the shared token would leave before the new key is there.
+- The new list reaches `staging.<domain>` within seconds, and a pull request's address at its next upload.
+- A key on a staging Worker needs a deploy runner that keeps these three secrets. An older one deletes them on its next deploy, or refuses a new staging Worker that has them.
 
 No other file may claim a name at or under `staging.<domain>` (`worker-staging-claimed`), and `<name>-staging` has no file (`worker-staging-reserved`). Monitoring never counts staging.
 
