@@ -37,7 +37,7 @@ export interface Modules {
    * policies, before monitoring pages them), sshconfig, monitoring (agent changes, held
    * unless MONITORING_AGENTS_ENABLED is "true"; its apply builds the agent applier for the planned changes only),
    * workers (last: nothing waits for it, so a Worker change that fails stops none of the others;
-   * still applied when monitoring failed, see INDEPENDENT_OF in engine.ts).
+   * still applied when oneuptime, sshconfig or monitoring failed, see INDEPENDENT_OF in engine.ts).
    */
   providers: Array<Provider<unknown>>;
   checks: Checks;

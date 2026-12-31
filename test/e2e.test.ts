@@ -1258,7 +1258,7 @@ access:
       afterKey(w, () => { w.cf.apps.find((a) => a.domain === JOBS)!.policies!.push({ id: "hand", name: "by hand", decision: "allow", include: [{ everyone: {} }] }); });
       const r = await go(w, "apply", head, base);
       expect(tokensOf(w, JOBS)).toEqual([]);
-      expect(r.applied.flatMap((a) => a.skipped)).toMatchObject([{ op: { key: JOBS }, reason: `waiting for the key of ${NAME}; the next apply adds it` }]);
+      expect(r.applied.flatMap((a) => a.skipped)).toMatchObject([{ op: { key: JOBS }, reason: `waiting for the key of ${NAME}; the next apply adds it (it is not what the plan showed any more)` }]);
       expect(tokensOf(w, "shop.example.net/api/jobs")).toHaveLength(1);
       await go(w, "apply", head, head);
       expect(tokensOf(w, JOBS)).toHaveLength(1);

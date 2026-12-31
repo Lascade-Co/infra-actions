@@ -191,13 +191,14 @@ const opId = (op: PlanOp) => `${op.provider} ${op.kind} ${op.key}${op.ids?.newKe
 
 /** Set when the engine stopped the apply (a skipped "apply" stage): before anything, or part-way. */
 export function applyStopped(r: RunReport): ApplyStop | undefined {
-  const s = r.stages.find((x) => x.stage === "apply" && x.status === "skipped");
-  if (!s) return undefined;
+  // Two when a second look at the logins failed after an earlier failure (engine.ts).
+  const stops = r.stages.filter((x) => x.stage === "apply" && x.status === "skipped");
+  if (!stops.length) return undefined;
   const done = new Set(r.applied.flatMap((a) => [...a.applied, ...a.failed.map((f) => f.op)]).map(opId));
   const applied = r.applied.reduce((n, a) => n + a.applied.length + a.failed.length, 0);
   const threw = r.stages.some((x) => x.stage.startsWith("apply ") && x.status === "failed");
   return {
-    reason: s.error ?? "apply was skipped",
+    reason: stops.map((s) => s.error ?? "apply was skipped").join("; and "),
     partial: applied > 0 || threw,
     notApplied: allOps(r).filter((op) => op.action !== "report" && !done.has(opId(op))),
   };
