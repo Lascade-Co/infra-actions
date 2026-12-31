@@ -20,7 +20,7 @@
 //              also needs the rows of a week earlier
 //
 // What a rehearsal can't show: the schedules never change; every read succeeds and none is sampled unless the file says
-// so; nobody acknowledges or closes an incident; and 404 scans aren't left out of the 4xx check, so it can show a 4xx
+// so; nobody acknowledges or closes an incident; and scans aren't left out of the 4xx check, so it can show a 4xx
 // alert that production wouldn't send.
 import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";

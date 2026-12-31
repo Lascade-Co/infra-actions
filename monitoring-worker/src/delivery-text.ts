@@ -36,6 +36,8 @@ const code = (v: unknown, max = 120) => `\`${String(v).replace(/[`\u0000-\u001f\
 const iso = (t: unknown) => typeof t === "number" && Number.isFinite(t) ? new Date(t).toISOString() : "unknown time";
 const MAX_SIGNALS = 12;
 
+const addresses = (n: number) => n === 1 ? "one address" : `${n} addresses`;
+
 /** What the failing requests were: one line per status with its most frequent routes. */
 function detailLines(s: Symptom): string[] {
   const d = (s.evidence as { details?: EdgeDetails }).details;
@@ -47,8 +49,10 @@ function detailLines(s: Symptom): string[] {
     return `  - **${status}**${total === undefined ? "" : ` ×${total}`}${routes.length ? `: ${routes.join(", ")}` : ""}`;
   });
   if (lines.length) lines.unshift(`  - Most frequent in the last ${d.minutes} min:`);
+  // An estimate comes from sampled requests, and an address may have made only the others.
+  if (d.clients) lines.push(`  - From ${(s.evidence as { estimated?: boolean }).estimated ? "at least " : ""}${addresses(d.clients)}`);
   if (d.scan) {
-    lines.push(`  - Not counted: ${d.scan.count} 404s from ${d.scan.clients === 1 ? "one address" : `${d.scan.clients} addresses`} trying many different paths, which looks like a scan`);
+    lines.push(`  - Not counted: ${d.scan.count} rejected requests from ${addresses(d.scan.clients)} trying many different paths, which looks like a scan`);
   }
   return lines;
 }
