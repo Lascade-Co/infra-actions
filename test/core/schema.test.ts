@@ -59,7 +59,7 @@ describe("schemas", () => {
 
   it("Worker file keys match the TypeScript model", () => {
     const s = readSchema("worker") as { properties: Record<string, unknown> };
-    expect(Object.keys(s.properties).sort()).toEqual(["access", "description", "frozen", "hostname", "hostnames", "monitoring", "name", "owners", "previews", "proxies", "repo", "staging"]);
+    expect(Object.keys(s.properties).sort()).toEqual(["access", "claude_connector", "description", "frozen", "hostname", "hostnames", "monitoring", "name", "owners", "previews", "proxies", "repo", "staging"]);
   });
 
   it("monitoring profiles, releases and events expose only the v1 data keys", () => {

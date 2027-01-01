@@ -54,6 +54,8 @@ export interface DesiredWorker {
   /** workers/<name>.yaml */
   source: string;
   frozen: boolean;
+  /** The login on the main address is also a sign-in for Claude (claude-connector.ts). */
+  connector?: true;
   /** In file order. A hostname outside every zone or without a pattern is left out (src/checks reports it). */
   hosts: DesiredWorkerHost[];
   /** Only for a file with `hostname`, in an account zone. */
@@ -86,7 +88,7 @@ export function desiredWorkers(config: InfraConfig, monitored?: ReadonlyMap<stri
     const monitoring = monitored?.get(workerService(file.name));
     const ownerEmails = resolvePeople(config.account, parseWhoList(file.owners));
     return {
-      name: file.name, source, frozen: file.frozen, hosts, ...(staging ? { staging } : {}), ...(monitoring ? { monitoring } : {}),
+      name: file.name, source, frozen: file.frozen, ...(file.claude_connector ? { connector: true as const } : {}), hosts, ...(staging ? { staging } : {}), ...(monitoring ? { monitoring } : {}),
       ownerEmails, ...(ownerEmails.length ? { ownerSetId: peopleSetId(ownerEmails) } : {}),
     };
   });

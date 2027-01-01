@@ -49,6 +49,17 @@ describe("workers/", () => {
     expect(plain).toMatchObject({ hostname: "www.example.com", proxies: [], hostnames: [] });
     expect(plain).not.toHaveProperty("staging");
   });
+  it("loads claude_connector, and leaves the field out without it", async () => {
+    expect((await load({ "workers/site-web.yaml": `${NEW}claude_connector: true\n` })).config!.workers[0]!.file.claude_connector).toBe(true);
+    expect((await load({ "workers/site-web.yaml": NEW })).config!.workers[0]!.file).not.toHaveProperty("claude_connector");
+  });
+  it.each([
+    ["proxies", `${NEW}claude_connector: true\nproxies: [config.example.net]\n`, /can't stand beside proxies/],
+    ["the old hostnames", `${FILE}claude_connector: true\n`, /needs hostname/],
+    ["false", `${NEW}claude_connector: false\n`, /must be true/],
+  ])("refuses claude_connector with %s", async (_, text, message) => {
+    expect((await load({ "workers/site-web.yaml": text })).diagnostics.filter((d) => d.level === "error").map((d) => d.message).join()).toMatch(message);
+  });
   it("refuses hostname beside the old hostnames", async () => {
     expect(await codesOf(`${NEW}hostnames: [example.com]\n`)).toEqual(["worker-hostname-both"]);
   });

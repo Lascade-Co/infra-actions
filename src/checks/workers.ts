@@ -4,10 +4,12 @@
 import { RESERVED_PREFIXES } from "../core/constants.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import type { DropletEntry, InfraConfig, WorkerEntry, WorkerFile } from "../core/model.js";
+import { pathUnder } from "../core/desired.js";
 import { zoneOf } from "../core/naming.js";
 import { dottedPath } from "../core/schema.js";
 import { MONITORING_WORKER } from "../monitoring/resolve.js";
-import { bestPattern } from "../workers/desired.js";
+import { keepsLoginPage } from "../cloudflare/login-form.js";
+import { bestPattern, desiredWorkers, type DesiredWorker } from "../workers/desired.js";
 import { fileHosts, mainHostname, stagingHost, stagingWorkerName } from "../workers/names.js";
 import { dropletClaims, monitoringClaim } from "./claims.js";
 
@@ -105,7 +107,22 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
     }
   }
   checkStaging();
+  for (const w of desiredWorkers(config)) checkConnector(w);
   return out;
+
+  /** What a sign-in for Claude needs of the file. The schema has seen to hostname and proxies. */
+  function checkConnector(w: DesiredWorker) {
+    const main = w.connector ? w.hosts.find((h) => h.role === "main") : undefined;
+    if (!main) return;
+    const err = (path: string, message: string) => out.push({ level: "error", code: "claude-connector", file: w.source, path, message });
+    if (!keepsLoginPage(config.account, main.zone)) err("claude_connector", `a sign-in for Claude shows the login page, and ${main.zone} has none: use a name in one of cloudflare.login_zones`);
+    for (const a of main.access) {
+      if (a.norm === "" && !a.needsLogin) err("access", `a sign-in for Claude is for people, so access needs staff, groups or people on "/"`);
+      if (a.norm === "") continue;
+      if (pathUnder(a.norm, "/.well-known")) err("access", `${a.path}: with claude_connector no rule may stand under /.well-known, where a client looks up the sign-in that Cloudflare answers for the whole address`);
+      else if (a.needsLogin) err("access", `${a.path} would be a login of its own, and Claude's sign-in is for the one on "/" only, so a connector couldn't get in there. Take the path out, or open it without a login (token:, ip:, everyone)`);
+    }
+  }
 
   /** staging.<domain> and every name under it belong to the site whose file has `hostname`. */
   function checkStaging() {

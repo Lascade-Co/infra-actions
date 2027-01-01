@@ -323,6 +323,26 @@ describe("worker-hostnames-many", () => {
   });
 });
 
+describe("claude_connector", () => {
+  const file = (rules: Record<string, string[]>, hostname = "tools.example.com") => ({ [API]: JSON.stringify({ name: "api", repo: "https://github.com/example-org/app", owners: ["admins"], hostname, access: { "*": rules }, claude_connector: true }) });
+  const problems = async (files: Record<string, string>) => (await check(files)).filter((d) => d.code === "claude-connector");
+  it.each([[{ "/": ["staff"] }], [{ "/": ["admins", "token:etl"] }], [{ "/": ["staff"], "/hooks": ["token:etl"], "/health": ["everyone"] }]])("accepts %j", async (rules) => {
+    expect(await problems(file(rules as unknown as Record<string, string[]>))).toEqual([]);
+  });
+  it.each([
+    ["an open root", { "/": ["everyone"] }, /staff, groups or people on "\/"/],
+    ["machines only", { "/": ["token:etl"] }, /staff, groups or people on "\/"/],
+    ["a second login on a path", { "/": ["staff"], "/admin": ["admins"] }, /\/admin.*a login of its own.*Claude's sign-in is for the one on "\/"/],
+    ["a rule where the sign-in is found", { "/": ["staff"], "/.well-known/x": ["everyone"] }, /\/\.well-known\/x.*where a client looks up the sign-in/],
+  ])("refuses %s, and says why", async (_, rules, message) => {
+    expect(await problems(file(rules as unknown as Record<string, string[]>))).toMatchObject([{ level: "error", message: expect.stringMatching(message) }]);
+  });
+  it("needs a zone that keeps the login page", async () => {
+    const account = (await exampleWith({}))["account.yaml"]!.replace("cloudflare:\n", "cloudflare:\n  login_zones: [example.net]\n");
+    expect(await problems({ ...file({ "/": ["staff"] }), "account.yaml": account })).toMatchObject([{ level: "error", message: expect.stringContaining("cloudflare.login_zones") }]);
+  });
+});
+
 describe("worker:<name> in a who-list", () => {
   const SHOP = "droplets/shop.example.com.yaml";
   const shop = (who: string, ssh = "admins") => ({ [SHOP]: `name: shop.example.com\nrepo: https://github.com/example-org/app\nenv: prod\nssh: [${ssh}]\nweb:\n  access:\n    /: [staff]\n    /api: [${who}]\n` });

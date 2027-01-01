@@ -172,7 +172,7 @@ describe("optionalKeys", () => {
   });
 
   it("offers one hostname and a list of proxies for a Worker, not the old hostnames and previews", () => {
-    expect(optionalKeys("worker", [], ["name", "repo", "owners"]).map((k) => k.key)).toEqual(["description", "hostname", "proxies", "staging", "access", "frozen", "monitoring"]);
+    expect(optionalKeys("worker", [], ["name", "repo", "owners"]).map((k) => k.key)).toEqual(["description", "hostname", "proxies", "staging", "access", "claude_connector", "frozen", "monitoring"]);
     expect(fieldAt("worker", ["hostname"])).toMatchObject({ kind: "domain", schema: { type: "string" } });
     expect(fieldAt("worker", ["proxies"])).toMatchObject({ kind: "domain", schema: { type: "array" } });
     expect(optionalKeys("worker", ["staging"], []).map((k) => k.key)).toEqual(["tokens", "public_paths"]);
