@@ -8,6 +8,7 @@ import type { RunMode } from "../../src/core/plan.js";
 import { Secrets } from "../../src/core/secrets.js";
 import { applyWorkers } from "../../src/workers/apply.js";
 import { CLAUDE_CONNECTOR } from "../../src/workers/claude-connector.js";
+import { workerDriftNotes } from "../../src/workers/drift.js";
 import { observeWorkers } from "../../src/workers/observe.js";
 import { planWorkers } from "../../src/workers/plan.js";
 import { CF_TOKEN, STAFF_POLICY, testAccount } from "../cloudflare/fake.js";
@@ -119,11 +120,94 @@ describe("taking over a login made by hand", () => {
     expect(r.text).toContain("still has to move to this Worker");
   });
 
-  it("a rule with a condition is not the same people as staff", async () => {
-    f.apps.push(hand({ policies: [{ ...domainRule, require: [{ email: { email: "a@example.com" } }] }] }));
+  const person = (who: string) => ({ email: { email: `${who}@example.com` } });
+  it.each<[string, AccessPolicy[], RegExp]>([
+    ["a block", [domainRule, { id: "d", name: "Not Sam", decision: "deny", include: [person("sam")], precedence: 2 }], /"Not Sam" keeps out sam@example\.com.*remove that policy by hand first.*list the people who may get in/],
+    ["an exception", [{ ...domainRule, exclude: [person("sam")] }], /"team" has an exception \(sam@example\.com\)/],
+    ["a condition", [{ ...domainRule, require: [person("ana")] }], /"team" has a condition \(ana@example\.com\)/],
+  ])("with %s it is not taken over: an error on the pull request that says what to do first", async (_, policies, message) => {
+    f.apps.push(hand({ policies }));
+    const before = structuredClone(f.apps);
+    // Also where the address was in the base already.
+    for (const base of [[], [file({}, { "/": ["admins"] })]]) {
+      const r = await run([file()], { base, mode: "check" });
+      expect(r.codes).toContain("error hostname-taken");
+      expect(r.text).toMatch(message);
+      expect(r.take).toBeUndefined();
+      await run([file()], { base });
+    }
+    expect(f.apps).toEqual(before);
+  });
+
+  it("names every other restriction that goes with a policy, and doesn't call it the same people then", async () => {
+    const limits = { approval_required: true, approval_groups: [{ approvals_needed: 1 }], purpose_justification_required: true, purpose_justification_prompt: "why", isolation_required: true, session_duration: "1h", mfa_config: { session_duration: "1h" }, brand_new: 3 };
+    f.apps.push(hand({ policies: [{ ...domainRule, ...limits } as AccessPolicy] }));
     const r = await run([file()], { base: [], mode: "check" });
-    expect(r.text).toContain("Gets in today: everyone at example.com (with more conditions). After: staff.");
+    expect(r.take).toBeDefined();
     expect(r.text).not.toContain("the same people");
+    for (const word of ["somebody has to approve each sign-in", "people have to say why they sign in", "it opens in an isolated browser", "its own sign-in length (1h)", "its own rule for a second factor", "brand new"]) expect(r.text).toContain(word);
+    expect(r.text).toContain('Goes with policy "team"');
+    expect(changes(r)).toContainEqual(expect.stringMatching(/^restrictions of policy "team": .*approve each sign-in.* -> none$/));
+    // At their defaults they say nothing.
+    f.apps = [hand({ policies: [{ ...domainRule, approval_required: false, isolation_required: false, mfa_config: {}, exclude: [], require: [], created_at: "x", uid: "u" } as AccessPolicy] })];
+    expect((await run([file()], { base: [], mode: "check" })).text).toContain("the same people");
+  });
+
+  it("a policy of its own on the account's staff policy stays what it is", async () => {
+    f.apps.push(hand({ policies: [{ id: STAFF_POLICY, name: "staff", decision: "allow", include: domainRule.include, exclude: [person("sam")], session_duration: "1h", reusable: true, precedence: 1 } as AccessPolicy] }));
+    const r = await run([file()], { base: [], mode: "check" });
+    expect(r.codes).toEqual(["warning worker-login-taken-over"]);
+    expect(r.text).toContain("the same people");
+  });
+
+  it("an app with SCIM settings is left alone, and nothing of them is shown", async () => {
+    f.apps.push(hand({ scim_config: { remote_uri: "https://scim.example.com", authentication: { password: "scim-password" } } } as object));
+    for (const mode of ["check", "apply"] as const) {
+      const r = await run([file()], { base: [], mode });
+      expect(r.take).toBeUndefined();
+      expect(r.text).toContain("SCIM");
+      expect(JSON.stringify([r.plan, r.result])).not.toMatch(/scim-password|scim\.example\.com/);
+    }
+    // Nor of a login that is the tool's already.
+    f.apps = [];
+    await run([file()], { base: [] });
+    Object.assign(f.apps.find((a) => a.name === NAME)!, { scim_config: { authentication: { password: "scim-password" } } });
+    const own = await run([file({}, { "/": ["admins"] })], { base: [file()] });
+    expect(JSON.stringify([own.plan, own.result])).not.toContain("scim-password");
+  });
+
+  it("not beside a login the tool has there already", async () => {
+    await run([file()], { base: [] });
+    f.apps.push(hand());
+    const before = structuredClone(f.apps);
+    const r = await run([file({}, { "/": ["admins"] })], { base: [file()], mode: "check" });
+    expect(r.codes).toContain("error hostname-taken");
+    expect(r.text).toContain("the tool has a login of its own there already");
+    await run([file({}, { "/": ["admins"] })], { base: [file()] });
+    expect(f.apps).toEqual(before);
+  });
+
+  it("only an edit by a person holds it: counts and dates that Cloudflare moves don't", async () => {
+    f.apps.push(hand());
+    const moved = () => { Object.assign(app(), { app_count: 7, updated_at: "later", uid: "other" }); Object.assign(app().policies![0]!, { app_count: 9, updated_at: "later" }); };
+    expect((await run([file()], { base: [], between: moved })).result!.failed).toEqual([]);
+    expect(app().name).toBe(NAME);
+  });
+
+  it("drift and the plan of a change name the settings someone made by hand on a login of the tool's", async () => {
+    f.apps.push(hand({ http_only_cookie_attribute: false, cors_headers: { allow_all_origins: true } } as object));
+    await run([file()], { base: [] });
+    const notes = async (head: WorkerFile[]) => {
+      const desired = desiredWith({ workers: head });
+      return workerDriftNotes(desired, await observeWorkers(ctxFor(f, "drift"), desired)).filter((d) => d.code === "worker-login-settings");
+    };
+    expect(await notes([file()])).toMatchObject([{ level: "info", message: expect.stringContaining(`${TOOLS} (cors headers, http only cookie attribute)`) }]);
+    const r = await run([file({}, { "/": ["admins"] })], { base: [file()], mode: "check" });
+    expect(r.plan.ops.find((o) => o.key === TOOLS)!.reason).toContain("keeps what was set by hand: cors headers, http only cookie attribute");
+    // What a sign-in for Claude sets itself is nobody's hand.
+    f.apps = [];
+    await run([connector()], { base: [] });
+    expect(await notes([connector()])).toEqual([]);
   });
 
   it("where the tool lets a browser's preflight past, the app's own CORS answer goes, and that is said: Cloudflare refuses both", async () => {
@@ -268,6 +352,17 @@ describe("a sign-in for Claude", () => {
     expect(r.text).toMatch(message);
     for (const opts of [{ base: [] }, {}]) expect((await run([connector()], opts)).codes).toEqual(["warning claude-connector-provider"]);
     expect(appWrites()).toEqual([]);
+  });
+
+  it("in an apply that holds only this Worker, also while its address isn't up yet", async () => {
+    f.domains = [];
+    f.failWhen((c: Call) => (c.path.endsWith("/identity_providers") ? { status: 500 } : undefined));
+    const other = worker({ name: "other", hostname: "other.example.com", access: access({ "/": ["staff"] }) });
+    f.addWorker("other");
+    const r = await run([connector(), other], { base: [] });
+    expect(r.codes).toEqual(["warning claude-connector-provider"]);
+    expect(f.domains.map((d) => d.hostname)).toContain("other.example.com");
+    expect(f.domains.map((d) => d.hostname)).not.toContain(TOOLS);
   });
 
   it("nobody reads the providers without such a file", async () => {

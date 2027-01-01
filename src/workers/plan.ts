@@ -316,8 +316,11 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
     const holding = diagnostics.filter((d) => d.file === source && !NOT_HOLDING.has(d.code));
     if (holding.some((d) => d.level === "error")) continue; // it fails the pull request already
     const verb = op.action === "delete" ? "detached" : op.action === "create" ? "attached" : domains.get(op.key)?.service === worker ? "switched on" : "moved";
+    // In an apply, a sign-in without its provider is this Worker's own business. An attach is planned again in every run.
+    const ownBusiness = mode !== "check" && holding.every((d) => d.code === "claude-connector-provider");
+    if (ownBusiness && op.action !== "delete" && verb !== "moved") continue;
     changesHeld.push({
-      level: "error",
+      level: ownBusiness ? "warning" : "error",
       code: "worker-change-held",
       file: source,
       message: `${op.key} can't be ${verb}: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first${op.action === "delete" || verb === "moved" ? ": once this is merged, no later run makes this change" : ""}`,

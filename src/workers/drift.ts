@@ -5,6 +5,8 @@ import type { AccessApp } from "../cloudflare/types.js";
 import type { DesiredState } from "../core/desired.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import { MONITORING_WORKER } from "../monitoring/resolve.js";
+import { settingNames } from "./app-settings.js";
+import { handMade, isOwnLogin } from "./logins.js";
 import { coversHost } from "./hosts.js";
 import { workersInUse, type LiveWorker, type WorkersObserved } from "./observe.js";
 
@@ -67,6 +69,12 @@ export function workerDriftNotes(desired: DesiredState, observed: WorkersObserve
 
   if (observed.keys?.others?.length) {
     warn("worker-key-foreign", `service tokens whose names look like the key of a staging Worker, but which this tool didn't make: ${list(observed.keys.others)}; they are left alone. Rename them to avoid confusion`);
+  }
+
+  const edited = observed.apps.filter(isOwnLogin).filter((a) => handMade(a).length);
+  if (edited.length) {
+    const each = edited.map((a) => `${appDestinations(a).join(", ")} (${settingNames(handMade(a))})`);
+    out.push({ level: "info", code: "worker-login-settings", message: `logins of Workers with settings that someone made by hand, which the tool keeps and doesn't check: ${list(each)}` });
   }
 
   const { pages } = observed;

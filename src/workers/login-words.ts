@@ -33,12 +33,51 @@ function ruleWords(r: Rule, account: AccountConfig, bypass: boolean): string {
 export const staffRules = (apps: readonly AccessApp[], account: AccountConfig): readonly object[] =>
   apps.flatMap((a) => a.policies ?? []).find((p) => lc(p.id) === lc(account.cloudflare.staff_policy_id) && p.include?.length)?.include ?? [];
 
+/** What a file can say of a policy, and Cloudflare's own bookkeeping. */
+const PLAIN = new Set(["id", "uid", "name", "decision", "include", "exclude", "require", "reusable", "precedence", "created_at", "updated_at", "app_count"]);
+const LIMITS: Record<string, (v: unknown) => string> = {
+  approval_required: () => "somebody has to approve each sign-in",
+  approval_groups: () => "",
+  purpose_justification_required: () => "people have to say why they sign in",
+  purpose_justification_prompt: () => "",
+  isolation_required: () => "it opens in an isolated browser",
+  session_duration: (v) => `its own sign-in length (${String(v)})`,
+  connection_rules: () => "its own connection rules",
+  mfa_config: () => "its own rule for a second factor",
+};
+
+const isAccountStaff = (p: AccessPolicy, account: AccountConfig): boolean => lc(p.id) === lc(account.cloudflare.staff_policy_id);
+
+/** Each policy's restrictions beside its rules, by its name: a who-list has none of them. The account's staff policy stays linked as it is. */
+export function restrictions(policies: readonly AccessPolicy[] | undefined, account: AccountConfig): Array<[policy: string, limits: string[]]> {
+  return (policies ?? []).flatMap((p): Array<[string, string[]]> => {
+    if (isAccountStaff(p, account)) return [];
+    const set = Object.entries(p).filter(([k, v]) => !PLAIN.has(k) && v !== undefined && v !== null && v !== false && !["\"\"", "[]", "{}"].includes(JSON.stringify(v)));
+    const limits = set.map(([k, v]) => (LIMITS[k] ? LIMITS[k](v) : `a setting this tool doesn't know (${k.replace(/_/g, " ")})`)).filter(Boolean);
+    return limits.length ? [[p.name ?? "without a name", limits]] : [];
+  });
+}
+
+const rulesOf = (rules: readonly object[], account: AccountConfig): string => and(rules.map((r) => ruleWords(r as Rule, account, false)));
+
+/** Why a who-list can't stand for these policies, and what to do by hand: one keeps people out, or asks for more than it says. */
+export function unsayable(policies: readonly AccessPolicy[] | undefined, account: AccountConfig): string | undefined {
+  for (const p of policies ?? []) {
+    if (isAccountStaff(p, account)) continue;
+    const found = p.decision === "deny" ? `keeps out ${rulesOf(p.include ?? [], account) || "someone"}`
+      : p.exclude?.length ? `has an exception (${rulesOf(p.exclude, account)})`
+      : p.require?.length ? `has a condition (${rulesOf(p.require, account)})` : undefined;
+    if (found) return `its policy "${p.name ?? p.id}" ${found}, which access can't say, so it would be lost. In Cloudflare, ${p.decision === "deny" ? "remove that policy by hand first" : "take that off the policy by hand first"}, if it isn't needed any more; if it is, list the people who may get in one by one or as a group there and in access`;
+  }
+  return undefined;
+}
+
 /**
  * The policy lets in just who `staff` does: the staff policy itself, its rules written out, or the one rule "email of the
  * company's domain".
  */
 function isStaff(p: AccessPolicy, account: AccountConfig, staff: readonly object[]): boolean {
-  if (lc(p.id) === lc(account.cloudflare.staff_policy_id)) return true;
+  if (isAccountStaff(p, account)) return true;
   if (p.decision !== "allow" || p.require?.length || p.exclude?.length || !p.include?.length) return false;
   const [only] = p.include as Array<{ email_domain?: { domain?: string } }>;
   return (p.include.length === 1 && lc(only!.email_domain?.domain) === lc(account.email_domain)) || (staff.length > 0 && JSON.stringify(p.include) === JSON.stringify(staff));

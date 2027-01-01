@@ -18,7 +18,7 @@ import type { Json, PlanOp, RunMode } from "../core/plan.js";
 import { zoneOf } from "../core/naming.js";
 import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
-import { ownSettings } from "./app-settings.js";
+import { hasScim, ownSettings, settingNames } from "./app-settings.js";
 import { CLAUDE_CONNECTOR, connectorProvider, isConnector, sameConnector } from "./claude-connector.js";
 import { asksForLogins, describeTakeOver, fingerprint, takeOverProblem } from "./take-over.js";
 import { resolveWorkerWho } from "./desired.js";
@@ -101,6 +101,10 @@ const isNamedFor = (a: AccessApp, place: string): boolean => lc(a.name).slice(WO
 /** The settings sameWebApp leaves out. */
 const sameSettings = (a: AccessApp, body: { session_duration: string; app_launcher_visible: boolean }): boolean =>
   a.session_duration === body.session_duration && a.app_launcher_visible === body.app_launcher_visible;
+
+/** The settings on a login that are nobody's but a person's: a sign-in for Claude brings two of its own. */
+export const handMade = (a: AccessApp): string[] =>
+  Object.keys(ownSettings(a)).filter((k) => !(isConnector(a) && ["allowed_idps", "auto_redirect_to_identity"].includes(k)));
 
 /** An app as the plan shows it: the fields of the body that replaces it. */
 const appView = (a: AccessApp): Json =>
@@ -254,12 +258,13 @@ export function planLogins(input: LoginInput): LoginPlan {
       : own.has(host) ? "the tool has a login of its own there already"
       : site.moving ? "the address still has to move to this Worker"
       : !site.rules.some((r) => r.norm === "") ? 'access has "/" open to everyone, so there would be no login to make of it'
-      : takeOverProblem(taken[0]!, taken, host);
+      : takeOverProblem(taken[0]!, taken, host, desired.account);
     const takeOver = asked && !refused ? taken[0]! : undefined;
     if (taken.length && !takeOver) {
       held.add(worker);
       report(
-        site.isDev ? input.level(worker) : input.level(worker, host),
+        // A change that asks for a login here hears that it gets none, also where the address is old.
+        refused && (input.mode ?? "check") === "check" ? "error" : site.isDev ? input.level(worker) : input.level(worker, host),
         "hostname-taken",
         `${host} is already covered by ${taken.map((a) => `Access app "${nameOf(a)}"`).join(", ")}, which this tool didn't create for it. Nothing changes for Worker ${worker} until that app is removed${site.isDev ? "" : " or the hostname is taken out of the file"}.${refused ? ` It can't be taken over: ${refused}.` : ""}`,
         worker,
@@ -331,6 +336,8 @@ export function planLogins(input: LoginInput): LoginPlan {
               : `access: the path ${key} is open without a login (everyone, service tokens, IP ranges or droplet callers)`)
           + (body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : "")
           + (forClaude === undefined ? "" : "; it is also the sign-in for Claude")
+          + (existing && handMade(existing).length ? `; keeps what was set by hand: ${settingNames(handMade(existing))}` : "")
+          + (existing && hasScim(existing) ? "; its SCIM settings go, since this tool neither reads nor keeps them" : "")
           + (!existing && !site.isDev && changedFiles.has(worker) ? "; the summary of the apply that makes it shows its audience id, for the service's config" : ""),
         // One that asks for a device already takes any change: someone may have to leave the list.
         ...(body.service_auth_401_redirect && !(existing && asksForDevice(existing, host)) ? { warp: host } : {}),

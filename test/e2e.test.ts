@@ -1085,7 +1085,8 @@ access:
     const w = await settled(base);
     w.cf.apps.push({ id: "hand", name: "by hand", type: "self_hosted", domain: "www.example.com/partners", policies: [] });
     const relevant = (r: RunReport) => codes(r).filter((c) => c.includes("hostname-taken") || c.startsWith("error"));
-    expect(relevant(await go(w, "check", head, base))).toEqual(["warning hostname-taken", "error worker-change-held"]);
+    // An error already, since the change asks for logins and that app can't be taken over.
+    expect(relevant(await go(w, "check", head, base))).toEqual(["error hostname-taken"]);
 
     await writeFile(join(head, SITE_FILE), file);
     await writeFile(join(head, "droplets/shop.example.com.yaml"), shop.replace("    /internal: [staff]\n", "    /internal: [staff]\n    /reports: [staff]\n"));
