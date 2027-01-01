@@ -15,7 +15,7 @@ import { loadInfraFiles } from "../src/core/loader.js";
 import { isChange, type PlanOp } from "../src/core/plan.js";
 import { reportPassed, type RunReport } from "../src/core/report.js";
 import { renderDetail, renderTelegram } from "../src/output/index.js";
-import { renderApplySummary } from "../src/output/markdown.js";
+import { renderApplySummary, renderPrComment } from "../src/output/markdown.js";
 import { headline } from "../src/output/plan-view.js";
 import { planView } from "../src/output/view.js";
 import { runEngine } from "../src/engine.js";
@@ -1157,6 +1157,27 @@ access:
     await writeFile(join(on.head, "account.yaml"), withZones("warp_zones: []"));
     for (let i = 0; i < 2; i++) expect(reportPassed(await go(w, "apply", on.head, on.head))).toBe(true);
     expect(w.workers.include.filter((e) => e.description === "infra-sync: login")).toEqual([]);
+  });
+
+  it("a hand-made login on a new file's address: a card says it is taken over, apply does it in place, and the summary shows the audience id", async () => {
+    const HOST = "console.example.com";
+    const text = `name: site-web\nrepo: https://github.com/example-org/app\nowners: [admins]\nhostname: ${HOST}\nclaude_connector: true\naccess:\n  "*":\n    /: [staff]\n`;
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: null }, head: { [SITE_FILE]: text } });
+    const w = await settled(base);
+    w.cf.apps.push({ id: "hand", aud: "aud-of-console", name: "Console login", type: "self_hosted", domain: HOST, app_launcher_visible: false, session_duration: "24h", policies: [{ id: "p", name: "team", decision: "allow", include: [{ email_domain: { domain: "example.com" } }] }] });
+    const checked = await go(w, "check", head, base);
+    expect(reportPassed(checked)).toBe(true);
+    const card = planView(checked).cards.find((c) => c.tag === "Takes over")!;
+    expect(card).toMatchObject({ title: `The tool takes over the login "Console login" of ${HOST} and keeps its id`, before: "staff", after: "staff" });
+    expect(JSON.stringify(card.picture)).toContain("Sign-in for Claude");
+    const md = renderPrComment(checked, {});
+    expect(md).toContain(`takes over the login "Console login"`);
+    expect(md).toContain("aud-of-console");
+    const r = await go(w, "apply", head, base);
+    expect(reportPassed(r)).toBe(true);
+    expect(w.cf.apps.find((a) => a.id === "hand")).toMatchObject({ aud: "aud-of-console", name: `infra-sync: worker ${HOST}`, oauth_configuration: { enabled: true } });
+    expect(renderApplySummary(r)).toContain("aud-of-console");
+    for (const mode of ["check", "apply", "drift"] as const) expect(changesOf(await go(w, mode, head, head)), mode).toEqual([]);
   });
 
   describe("a staging Worker as a caller", () => {

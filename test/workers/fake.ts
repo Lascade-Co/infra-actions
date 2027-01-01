@@ -58,6 +58,10 @@ export class FakeWorkers {
   overrideRecord: "refuses" | "replaces" | "leaves beside" = "refuses";
   /** Access service tokens, with the secret each was made with. */
   serviceTokens: Array<{ id: string; name: string; client_id: string; secret: string; expires_at: string; enabled?: boolean }> = [];
+  /** Identity providers. */
+  providers: any[] = [{ id: "idp-google", type: "google-apps", name: "Google Workspace", config: { client_secret: "never read" } }, { id: "idp-pin", type: "onetimepin", name: "" }];
+  /** Set: each new app gets an audience id, as the live API gives one. */
+  audiences = false;
   /** Pages project names. */
   pages: string[] = [];
   calls: Call[] = [];
@@ -76,7 +80,7 @@ export class FakeWorkers {
 
   /** The endpoints FakeCloudflare doesn't have. */
   static serves(input: string): boolean {
-    return /\/accounts\/[^/]+\/(workers|pages|devices|access\/service_tokens)(\/|$)/.test(new URL(input).pathname);
+    return /\/accounts\/[^/]+\/(workers|pages|devices|access\/service_tokens|access\/identity_providers)(\/|$)/.test(new URL(input).pathname);
   }
 
   /** Adds records to the zone their zone_id names. */
@@ -181,6 +185,7 @@ export class FakeWorkers {
         const w = this.workers.find((x) => x.id === m![1] || x.name === m![1]);
         return w ? ok(workerView(w)) : fail(404, 10007, "no such Worker");
       }
+      if (p === `${acct}/access/identity_providers`) return page(this.providers, 50, true);
       if (p === `${acct}/devices/posture`) return all(this.posture);
       if (p === `${acct}/devices/policy/include`) return all(this.include);
       if (p === `${acct}/workers/scripts`) {
@@ -301,7 +306,7 @@ export class FakeWorkers {
     if (p === `${acct}/access/apps`) {
       if (method === "GET") return all(this.apps);
       if (method === "POST") {
-        const a = { id: newId("app"), ...body, policies: this.expand(body.policies) };
+        const a = { id: newId("app"), ...(this.audiences ? { aud: newId("aud") } : {}), ...body, policies: this.expand(body.policies) };
         this.apps.push(a);
         return ok(a);
       }
@@ -310,7 +315,7 @@ export class FakeWorkers {
       const i = this.apps.findIndex((a) => a.id === m![1]);
       if (i < 0) return fail(404, 404, "app not found");
       if (method === "PUT") {
-        this.apps[i] = { id: m[1]!, ...body, policies: this.expand(body.policies) };
+        this.apps[i] = { id: m[1]!, ...(this.apps[i]!.aud ? { aud: this.apps[i]!.aud } : {}), ...body, policies: this.expand(body.policies) };
         return ok(this.apps[i]);
       }
       if (method === "DELETE") {

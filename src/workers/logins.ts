@@ -18,6 +18,9 @@ import type { Json, PlanOp, RunMode } from "../core/plan.js";
 import { zoneOf } from "../core/naming.js";
 import { desiredAccess } from "../core/values.js";
 import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, workerAppBody } from "./bodies.js";
+import { ownSettings } from "./app-settings.js";
+import { CLAUDE_CONNECTOR, connectorProvider, isConnector, sameConnector } from "./claude-connector.js";
+import { asksForLogins, describeTakeOver, fingerprint, takeOverProblem } from "./take-over.js";
 import { resolveWorkerWho } from "./desired.js";
 import { hostPart, servesHost } from "./hosts.js";
 import { answersElsewhere, type LiveWorker, recordsBehind, type WorkersObserved } from "./observe.js";
@@ -57,6 +60,8 @@ interface Site {
   pending: boolean;
   /** It is attached to another Worker now, and moves in this plan. */
   moving: boolean;
+  /** The main address of a Worker whose login is a sign-in for Claude too. */
+  connector: boolean;
   /** "access-app <key>" of the creates and updates planned for it. */
   building: string[];
   /** Those its attach or move waits for: all but the ones that wait for a move. */
@@ -107,6 +112,8 @@ const appView = (a: AccessApp): Json =>
     session_duration: a.session_duration,
     ...(a.service_auth_401_redirect !== undefined ? { service_auth_401_redirect: a.service_auth_401_redirect } : {}),
     ...(a.options_preflight_bypass !== undefined ? { options_preflight_bypass: a.options_preflight_bypass } : {}),
+    ...(isConnector(a) ? { oauth_configuration: a.oauth_configuration } : {}),
+    ...ownSettings(a),
     ...(a.allow_authenticate_via_warp !== undefined ? { allow_authenticate_via_warp: a.allow_authenticate_via_warp } : {}),
     policies: (a.policies ?? []).map((p) =>
       p.reusable
@@ -123,6 +130,29 @@ const appView = (a: AccessApp): Json =>
     ),
   });
 
+/**
+ * The body with what makes it a sign-in for Claude (`provider`), or takes that away, and with every setting of the app there
+ * is that the tool doesn't decide: an update replaces the whole app.
+ */
+function settled(body: WebAppBody, existing: AccessApp | undefined, provider: string | undefined): WebAppBody {
+  const kept = existing ? ownSettings(existing) : {};
+  // Cloudflare refuses the two together.
+  if (body.options_preflight_bypass) delete kept["cors_headers"];
+  if (provider === undefined) {
+    if (!isConnector(existing)) return { ...body, ...kept };
+    // What came with the sign-in goes with it. Said outright: leaving the field out isn't documented to turn it off.
+    for (const k of ["allowed_idps", "auto_redirect_to_identity"]) delete kept[k];
+    return { ...body, ...kept, oauth_configuration: { enabled: false } };
+  }
+  // Whether a WARP session is enough stays as it is: in the OAuth window of Claude's app it is the person's browser that signs in.
+  const { allow_authenticate_via_warp: _, ...rest } = body;
+  const warp = existing?.allow_authenticate_via_warp;
+  return {
+    ...rest, ...kept, ...(typeof warp === "boolean" ? { allow_authenticate_via_warp: warp } : {}),
+    ...(structuredClone(CLAUDE_CONNECTOR) as unknown as Pick<WebAppBody, "session_duration" | "oauth_configuration" | "auto_redirect_to_identity">), allowed_idps: [provider],
+  };
+}
+
 /** Inline policies keep their app-scoped ids (matched by name); a reusable one's id is never carried over. */
 function keepPolicyIds(body: WebAppBody, existing: AccessApp): WebAppBody {
   const inline = (existing.policies ?? []).filter((p) => !p.reusable);
@@ -137,6 +167,7 @@ function appOp(o: {
   existing?: AccessApp;
   body?: object;
   worker?: string;
+  ids?: Record<string, string>;
   pending?: boolean;
   deps?: string[];
   /** Apply builds it only while this address is on the WARP include list. */
@@ -158,6 +189,7 @@ function appOp(o: {
       ...(o.existing ? { id: o.existing.id } : {}),
       ...(o.deps?.length ? { deps: JSON.stringify(o.deps) } : {}),
       ...(o.warp ? { warp: o.warp } : {}),
+      ...o.ids,
     },
   };
 }
@@ -170,6 +202,8 @@ export function planLogins(input: LoginInput): LoginPlan {
   const held = new Set<string>();
   let unchanged = 0;
 
+  /** The Workers this change brings, or changes a login of. */
+  const changedFiles = new Set(desired.workers.filter((w) => asksForLogins(desired, w)).map((w) => w.name));
   const files = [...desired.workers, ...(desired.baseWorkers ?? []).map((b) => ({ name: b.file.name, source: b.source }))];
   const report = (level: Diagnostic["level"], code: string, message: string, worker?: string) => {
     const file = files.find((w) => w.name === worker)?.source;
@@ -192,27 +226,42 @@ export function planLogins(input: LoginInput): LoginPlan {
   if (staff && "problem" in staff && staff.pages) diagnostics.push({ ...staff.problem, file: "account.yaml", path: "cloudflare.login_zones" });
   for (const w of desired.workers) {
     const live = observed.workers.find((x) => x.name === w.name);
-    const add = (host: string, access: DesiredAccess[], isDev: boolean) => {
+    const add = (host: string, access: DesiredAccess[], isDev: boolean, connector = false) => {
       const rules = access.filter((a) => a.norm !== "" || !a.everyone).sort((a, b) => b.norm.length - a.norm.length);
       const moving = (domains.get(host) ?? w.name) !== w.name;
-      const site: Site = { worker: w.name, host, access, rules, isDev, pending: false, moving, building: [], first: [] };
+      const site: Site = { worker: w.name, host, access, rules, isDev, connector, pending: false, moving, building: [], first: [] };
       sites.set(host, site);
       planSite(site, live);
     };
-    for (const h of w.hosts) add(lc(h.hostname), h.access, false);
+    for (const h of w.hosts) add(lc(h.hostname), h.access, false, !!w.connector && h.role === "main");
     // A Worker that doesn't exist is the hostname planner's to report.
     if (live?.devHost) add(lc(live.devHost), STAFF_ROOT, true);
+  }
+
+  /** The provider of every sign-in for Claude in the account. */
+  function providerOf(): { id: string } | { problem: string } {
+    const all = observed.providers;
+    if (!all || "error" in all) return { problem: `the account's identity providers can't be read (${all ? all.error : "not read"})` };
+    return connectorProvider(all);
   }
 
   function planSite(site: Site, live: LiveWorker | undefined) {
     const { worker, host } = site;
     const taken = foreign.filter((a) => appDestinations(a).some((d) => servesHost(d, host)) || (live && hasDestination(a, "worker", live.id)));
-    if (taken.length) {
+    // One made by hand for just this address can become the tool's, if this change asks for a login here.
+    const asked = !site.isDev && taken.length > 0 && asksForLogins(desired, desired.workers.find((w) => w.name === worker)!);
+    const refused = !asked ? undefined
+      : own.has(host) ? "the tool has a login of its own there already"
+      : site.moving ? "the address still has to move to this Worker"
+      : !site.rules.some((r) => r.norm === "") ? 'access has "/" open to everyone, so there would be no login to make of it'
+      : takeOverProblem(taken[0]!, taken, host);
+    const takeOver = asked && !refused ? taken[0]! : undefined;
+    if (taken.length && !takeOver) {
       held.add(worker);
       report(
         site.isDev ? input.level(worker) : input.level(worker, host),
         "hostname-taken",
-        `${host} is already covered by ${taken.map((a) => `Access app "${nameOf(a)}"`).join(", ")}, which this tool didn't create for it. Nothing changes for Worker ${worker} until that app is removed${site.isDev ? "" : " or the hostname is taken out of the file"}.`,
+        `${host} is already covered by ${taken.map((a) => `Access app "${nameOf(a)}"`).join(", ")}, which this tool didn't create for it. Nothing changes for Worker ${worker} until that app is removed${site.isDev ? "" : " or the hostname is taken out of the file"}.${refused ? ` It can't be taken over: ${refused}.` : ""}`,
         worker,
       );
       return;
@@ -223,6 +272,14 @@ export function planLogins(input: LoginInput): LoginPlan {
     if (staff && "problem" in staff && site.rules.some((r) => formOf(r).page === false)) {
       held.add(worker);
       report(staff.problem.level, staff.problem.code, `${host}: its login should go without a page, but ${staff.problem.message}. Nothing changes for Worker ${worker} until then`, worker);
+      return;
+    }
+
+    const provider = site.connector ? providerOf() : undefined;
+    if (provider && "problem" in provider) {
+      held.add(worker);
+      const changed = (input.mode ?? "check") === "check" && asksForLogins(desired, desired.workers.find((w) => w.name === worker)!);
+      report(changed ? "error" : "warning", "claude-connector-provider", `${host}: a sign-in for Claude needs the one identity provider to sign in with, and ${provider.problem}. Nothing changes for Worker ${worker} until then`, worker);
       return;
     }
 
@@ -237,13 +294,20 @@ export function planLogins(input: LoginInput): LoginPlan {
       }
       site.pending ||= resolved.pending;
       const kind = rule.norm === "" ? "site" : rule.needsLogin ? "admin" : "exception";
-      const body = workerAppBody(kind, host, rule.path, resolved.who, staffPolicyId, formOf(rule));
-      const existing = own.get(key)?.[0];
-      if (existing && sameWebApp(existing, body, key) && sameSettings(existing, body)) {
+      const existing = own.get(key)?.[0] ?? (kind === "site" ? takeOver : undefined);
+      const forClaude = kind === "site" ? provider?.id : undefined;
+      const body = settled(workerAppBody(kind, host, rule.path, resolved.who, staffPolicyId, formOf(rule)), existing, forClaude);
+      if (existing?.aud && !site.isDev && changedFiles.has(worker)) report("info", "worker-login-audience", `audience id of the login on ${key}, for the service's config: ${existing.aud}`, worker);
+      if (existing && sameWebApp(existing, body, key) && sameSettings(existing, body) && sameConnector(existing, forClaude)) {
         unchanged++;
         continue;
       }
       if (losesPage(existing, body)) report("warning", "web-login-page-gone", `${key} ${PAGE_GONE}`, worker);
+      if (isConnector(existing) && forClaude === undefined) {
+        report("warning", "claude-connector-off", `${key} is no sign-in for Claude any more: its file has no claude_connector, so everyone who connected it in Claude loses access there`, worker);
+      }
+      const taking = existing && existing === takeOver ? describeTakeOver(existing, body, host, desired.account, observed.apps) : undefined;
+      if (taking) report("warning", "worker-login-taken-over", `The tool ${taking.title}. ${taking.say}`, worker);
       const afterMove = site.moving && rule.everyone;
       // The rules go deepest first, so every deeper build is already here. An open one is not waited
       // for: that it failed must not keep a login from going up.
@@ -257,14 +321,17 @@ export function planLogins(input: LoginInput): LoginPlan {
         key,
         phase: afterMove ? PHASE.detach : PHASE.gate,
         deps,
-        reason: (site.isDev
+        ...(taking ? { ids: { takeOver: fingerprint(existing!), aud: existing!.aud ?? "", about: JSON.stringify(taking) } } : {}),
+        reason: taking ? `${taking.title}. ${taking.say}` : (site.isDev
           ? `staff login on the workers.dev name of Worker ${worker}`
           : kind === "site"
             ? `access "/": who may reach the whole of ${host}`
             : kind === "admin"
               ? `access: the path ${key} needs a login`
               : `access: the path ${key} is open without a login (everyone, service tokens, IP ranges or droplet callers)`)
-          + (body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : ""),
+          + (body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : "")
+          + (forClaude === undefined ? "" : "; it is also the sign-in for Claude")
+          + (!existing && !site.isDev && changedFiles.has(worker) ? "; the summary of the apply that makes it shows its audience id, for the service's config" : ""),
         // One that asks for a device already takes any change: someone may have to leave the list.
         ...(body.service_auth_401_redirect && !(existing && asksForDevice(existing, host)) ? { warp: host } : {}),
         ...(existing ? { existing } : {}),

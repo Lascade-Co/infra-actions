@@ -60,6 +60,9 @@ export function isOneLevel(hostname: string, zoneNames: readonly string[]): bool
   return f.ok && !hostname.slice(0, hostname.length - f.zone.length - 1).includes(".");
 }
 
+/** A short hash of a text. */
+export const digest = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
 /**
  * A stable id for a set of people (lowercase, trimmed, deduplicated, sorted entries): the first 12
  * hex digits of the SHA-256 of the entries joined by newlines. SSH access sets (decision 18,

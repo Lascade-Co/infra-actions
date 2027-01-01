@@ -30,6 +30,7 @@ import {
 import type { EnvName, Who } from "../core/model.js";
 import { peopleSetId } from "../core/naming.js";
 import { canonicalCidr } from "../core/values.js";
+import type { OauthConfiguration } from "../workers/claude-connector.js";
 import type { LoginForm } from "./login-form.js";
 import { type IngressTarget, protectedPathRegex } from "./ingress.js";
 import type { AccessApp, AccessPolicy, AccessRule, DnsRecord, InfraTarget } from "./types.js";
@@ -164,6 +165,10 @@ export interface WebAppBody {
   options_preflight_bypass?: boolean;
   /** true: no login page, a 401 instead. */
   service_auth_401_redirect?: boolean;
+  /** Only for the login of a Worker that is a sign-in for Claude, or was one (workers/claude-connector.ts). */
+  oauth_configuration?: OauthConfiguration;
+  auto_redirect_to_identity?: boolean;
+  allowed_idps?: string[];
   policies: Array<AccessPolicy | PolicyLink>;
 }
 
