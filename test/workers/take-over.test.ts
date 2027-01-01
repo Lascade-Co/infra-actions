@@ -110,6 +110,30 @@ describe("taking over a login made by hand", () => {
     expect((await run([file({}, { "/": ["everyone"], "/x": ["staff"] })], { base: [], mode: "check" })).text).toContain('"/" open to everyone');
   });
 
+  it("not while the address still has to move from another Worker", async () => {
+    f.addWorker("old");
+    f.domains.find((d) => d.hostname === TOOLS)!.service = "old";
+    f.apps.push(hand());
+    const r = await run([file(), worker({ name: "old" })], { base: [file({ name: "old" })], mode: "check" });
+    expect(r.take).toBeUndefined();
+    expect(r.text).toContain("still has to move to this Worker");
+  });
+
+  it("a rule with a condition is not the same people as staff", async () => {
+    f.apps.push(hand({ policies: [{ ...domainRule, require: [{ email: { email: "a@example.com" } }] }] }));
+    const r = await run([file()], { base: [], mode: "check" });
+    expect(r.text).toContain("Gets in today: everyone at example.com (with more conditions). After: staff.");
+    expect(r.text).not.toContain("the same people");
+  });
+
+  it("where the tool lets a browser's preflight past, the app's own CORS answer goes, and that is said: Cloudflare refuses both", async () => {
+    f.apps.push(hand({ cors_headers: { allow_all_origins: true } } as object));
+    const r = await run([file()], { base: [], account: testAccount({ warp_zones: ["example.com"] }) });
+    expect(changes(r)).toEqual(expect.arrayContaining(["a browser's preflight gets past it: no -> yes", "cors headers: set -> not set"]));
+    f.include.push({ host: TOOLS });
+    expect(appWrites().find((c) => c.path.endsWith("/hand"))!.body).not.toHaveProperty("cors_headers");
+  });
+
   it("only the change that asks for it: a new file, another address or access, never an unchanged or frozen one", async () => {
     f.apps.push(hand());
     for (const base of [[], [file({ frozen: true })], [file({ hostname: "old.example.com" })], [file({}, { "/": ["admins"] })], [connector()]]) {
