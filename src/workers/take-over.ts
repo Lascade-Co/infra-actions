@@ -76,7 +76,7 @@ export function settingChanges(a: AccessApp, body: WebAppBody, account: AccountC
     changed.push(["details of the sign-in for Claude", "set by hand", "as for every connector"]);
   }
   for (const k of Object.keys(own)) if (!(k in sent) && !["allowed_idps", "auto_redirect_to_identity"].includes(k)) changed.push([k.replace(/_/g, " "), "set", "not set"]);
-  for (const [policy, limits] of restrictions(a.policies, account)) changed.push([`restrictions of policy "${policy}"`, limits.join(", "), "none"]);
+  for (const [policy, limits] of restrictions(a.policies, account, body.policies)) changed.push([`restrictions of policy "${policy}"`, limits.join(", "), "none"]);
   return changed;
 }
 
@@ -98,7 +98,7 @@ export interface TakeOver {
 export function describeTakeOver(a: AccessApp, body: WebAppBody, host: string, account: AccountConfig, apps: readonly AccessApp[]): TakeOver {
   const staff = staffRules(apps, account);
   const before = whoGetsIn(a.policies, account, staff), after = whoGetsIn(body.policies, account, staff);
-  const dropped = restrictions(a.policies, account);
+  const dropped = restrictions(a.policies, account, body.policies);
   const same = !dropped.length && JSON.stringify([...before].sort()) === JSON.stringify([...after].sort());
   const changes = settingChanges(a, body, account), unknown = unknownSettings(a), kept = Object.keys(ownSettings(a)).filter((k) => k in (body as object) && !changes.some(([w]) => w === "identity providers" || w === "straight to the identity provider"));
   const people = (xs: readonly string[]) => xs.join("; ") || "nobody";

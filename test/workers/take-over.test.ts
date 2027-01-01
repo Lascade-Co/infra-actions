@@ -160,6 +160,30 @@ describe("taking over a login made by hand", () => {
     expect(r.text).toContain("the same people");
   });
 
+  it.each<[string, AccessPolicy[] | undefined, RegExp]>([
+    ["an app without its policies", undefined, /its policies couldn't be read/],
+    ["a policy without its rules", [domainRule, { id: "p2", name: "second", decision: "allow" } as AccessPolicy], /its policy "second" couldn't be read/],
+    ["a policy without its decision", [{ id: "p2", name: "second", include: domainRule.include } as AccessPolicy], /its policy "second" couldn't be read/],
+  ])("%s is not taken over: it could keep someone out", async (_, policies, message) => {
+    f.apps.push(hand({ policies: policies as AccessPolicy[] }));
+    const before = structuredClone(f.apps);
+    const r = await run([file()], { base: [], mode: "check" });
+    expect(r.codes).toContain("error hostname-taken");
+    expect(r.text).toMatch(message);
+    await run([file()], { base: [] });
+    expect(f.apps).toEqual(before);
+  });
+
+  it("names the exception and the condition of the account's staff policy when the file doesn't link it any more", async () => {
+    const staff = { id: STAFF_POLICY, name: "staff", decision: "allow", include: domainRule.include, exclude: [person("sam")], require: [person("ana")], reusable: true, precedence: 1 } as AccessPolicy;
+    f.apps.push(hand({ policies: [staff] }));
+    const r = await run([file({}, { "/": ["admins"] })], { base: [], mode: "check" });
+    expect(r.take).toBeDefined();
+    expect(r.text).toContain('Goes with policy "staff", since access can\'t say it: an exception (sam@example.com), a condition (ana@example.com).');
+    expect(changes(r)).toContainEqual('restrictions of policy "staff": an exception (sam@example.com), a condition (ana@example.com) -> none');
+    expect((await run([file()], { base: [], mode: "check" })).text).not.toContain("Goes with policy");
+  });
+
   it("an app with SCIM settings is left alone, and nothing of them is shown", async () => {
     f.apps.push(hand({ scim_config: { remote_uri: "https://scim.example.com", authentication: { password: "scim-password" } } } as object));
     for (const mode of ["check", "apply"] as const) {

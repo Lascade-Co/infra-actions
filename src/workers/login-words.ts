@@ -48,22 +48,34 @@ const LIMITS: Record<string, (v: unknown) => string> = {
 
 const isAccountStaff = (p: AccessPolicy, account: AccountConfig): boolean => lc(p.id) === lc(account.cloudflare.staff_policy_id);
 
-/** Each policy's restrictions beside its rules, by its name: a who-list has none of them. The account's staff policy stays linked as it is. */
-export function restrictions(policies: readonly AccessPolicy[] | undefined, account: AccountConfig): Array<[policy: string, limits: string[]]> {
+const rulesOf = (rules: readonly object[], account: AccountConfig): string => and(rules.map((r) => ruleWords(r as Rule, account, false)));
+
+/**
+ * Each policy's restrictions beside its rules, by its name: a who-list has none of them. `after`: the policies that come.
+ * The account's staff policy loses nothing while it stays linked; once it isn't, what it asks for beside its rules goes too.
+ */
+export function restrictions(policies: readonly AccessPolicy[] | undefined, account: AccountConfig, after: readonly { id?: string }[]): Array<[policy: string, limits: string[]]> {
   return (policies ?? []).flatMap((p): Array<[string, string[]]> => {
-    if (isAccountStaff(p, account)) return [];
+    const isStaffPolicy = isAccountStaff(p, account);
+    if (isStaffPolicy && after.some((x) => lc(x.id) === lc(p.id))) return [];
     const set = Object.entries(p).filter(([k, v]) => !PLAIN.has(k) && v !== undefined && v !== null && v !== false && !["\"\"", "[]", "{}"].includes(JSON.stringify(v)));
-    const limits = set.map(([k, v]) => (LIMITS[k] ? LIMITS[k](v) : `a setting this tool doesn't know (${k.replace(/_/g, " ")})`)).filter(Boolean);
+    const limits = [
+      // Of any other policy these two stop the take-over (unsayable).
+      ...(isStaffPolicy && p.exclude?.length ? [`an exception (${rulesOf(p.exclude, account)})`] : []),
+      ...(isStaffPolicy && p.require?.length ? [`a condition (${rulesOf(p.require, account)})`] : []),
+      ...set.map(([k, v]) => (LIMITS[k] ? LIMITS[k](v) : `a setting this tool doesn't know (${k.replace(/_/g, " ")})`)).filter(Boolean),
+    ];
     return limits.length ? [[p.name ?? "without a name", limits]] : [];
   });
 }
 
-const rulesOf = (rules: readonly object[], account: AccountConfig): string => and(rules.map((r) => ruleWords(r as Rule, account, false)));
-
 /** Why a who-list can't stand for these policies, and what to do by hand: one keeps people out, or asks for more than it says. */
 export function unsayable(policies: readonly AccessPolicy[] | undefined, account: AccountConfig): string | undefined {
-  for (const p of policies ?? []) {
+  const unread = "couldn't be read, and may keep people out. Look at it in Cloudflare, and if all is well there, run this again";
+  if (!policies) return `its policies ${unread}`;
+  for (const p of policies) {
     if (isAccountStaff(p, account)) continue;
+    if (!p.decision || !Array.isArray(p.include)) return `its policy "${p.name ?? p.id}" ${unread}`;
     const found = p.decision === "deny" ? `keeps out ${rulesOf(p.include ?? [], account) || "someone"}`
       : p.exclude?.length ? `has an exception (${rulesOf(p.exclude, account)})`
       : p.require?.length ? `has a condition (${rulesOf(p.require, account)})` : undefined;
