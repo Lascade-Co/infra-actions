@@ -61,7 +61,21 @@ export interface Step {
 }
 
 /** Tries that are given up after: a real file needs a handful. */
-const MAX_TRIES = 20_000;
+const MAX_TRIES = 3_000;
+
+const depth = (p: string): number => p.split("/").length;
+
+/**
+ * The writes for an address, and which app becomes which login. Logins that are new or were lost always find an order: the
+ * deepest paths come first. `replace`: when the apps there stand in each other's way, such as after edits by hand, make new
+ * ones and take the old ones away after (`fresh`); their audience ids are others then.
+ */
+export function orderLogins(now: readonly Login[], wanted: readonly Login[], opts: { fixed?: readonly Login[]; moving?: boolean; replace?: boolean } = {}): { steps: Step[]; match: Array<number | undefined>; fresh?: true } | undefined {
+  const match = matchLogins(now, wanted), steps = safeSteps(now, wanted, match, opts.fixed, opts.moving);
+  if (steps) return { steps, match };
+  const none = wanted.map(() => undefined), instead = opts.replace ? safeSteps(now, wanted, none, opts.fixed, opts.moving) : undefined;
+  return instead && { steps: instead, match: none, fresh: true };
+}
 
 /**
  * The writes that lead from `now` to `wanted`, in a safe order; undefined when there is none. `fixed`: apps on the address that
@@ -97,26 +111,36 @@ export function safeSteps(now: readonly Login[], wanted: readonly Login[], match
 
   const stepOf = (s: Slot, to: Login | undefined): Step => ({ ...(s.app === undefined ? {} : { app: s.app }), ...(s.wanted === undefined ? {} : { wanted: s.wanted }), ...(to ? { to } : {}), last: same(to, s.final) });
   const present = (at: ReadonlyArray<Login | undefined>) => at.flatMap((x) => (x ? [x] : []));
-  /** Takes every app straight to its end that may go there, until none may. */
-  const straight = (at: Array<Login | undefined>, steps: Step[], mayOpen: boolean): void => {
-    for (let moved = true; moved; ) {
-      moved = false;
-      for (const [k, s] of slots.entries()) {
-        if (same(at[k], s.final)) continue;
-        const next = at.with(k, s.final);
-        if (!isSafe(present(next), mayOpen)) continue;
-        at[k] = s.final;
-        steps.push(stepOf(s, s.final));
-        moved = true;
-      }
-    }
+  /**
+   * Goes on while something may: an app straight to its end, a delete only when nothing else may; else the deepest paths an
+   * app still lacks, then the shallowest it has too many.
+   */
+  const onward = (at: Array<Login | undefined>, steps: Step[], mayOpen: boolean): void => {
+    const go = (k: number, to: Login | undefined): boolean => {
+      if (same(at[k], to) || !isSafe(present(at.with(k, to)), mayOpen)) return false;
+      at[k] = to;
+      steps.push(stepOf(slots[k]!, to));
+      return true;
+    };
+    const open = () => slots.flatMap((s, k) => (same(at[k], s.final) ? [] : [{ s, k }]));
+    const more = () => open().flatMap(({ s, k }) => {
+      const has = at[k]?.paths ?? [], lacks = s.final && (!at[k] || at[k].who === s.final.who) ? s.final.paths.filter((p) => !has.includes(p)) : [];
+      const layer = Math.max(0, ...lacks.map(depth));
+      return lacks.length ? [{ k, layer, to: { paths: [...has, ...lacks.filter((p) => depth(p) === layer)], who: s.final!.who } }] : [];
+    }).sort((x, y) => y.layer - x.layer);
+    const less = () => open().flatMap(({ s, k }) => {
+      const has = at[k]?.paths ?? [], extra = has.filter((p) => !s.final?.paths.includes(p)), layer = Math.min(...extra.map(depth));
+      const left = has.filter((p) => !extra.includes(p) || depth(p) > layer);
+      return extra.length && left.length ? [{ k, layer, to: { paths: left, who: at[k]!.who } }] : [];
+    }).sort((x, y) => x.layer - y.layer);
+    while (open().some(({ s, k }) => s.final && go(k, s.final)) || more().some((x) => go(x.k, x.to)) || open().some(({ s, k }) => !s.final && go(k, undefined)) || less().some((x) => go(x.k, x.to)));
   };
 
   const search = (start: Array<Login | undefined>, isDone: (at: ReadonlyArray<Login | undefined>) => boolean, mayOpen: boolean): { at: Array<Login | undefined>; steps: Step[] } | undefined => {
     const queue = [{ at: start, steps: [] as Step[] }], seen = new Set<string>();
     for (let tries = 0; queue.length && tries < MAX_TRIES; tries++) {
       const { at, steps } = queue.shift()!;
-      straight(at, steps, mayOpen);
+      onward(at, steps, mayOpen);
       if (isDone(at)) return { at, steps };
       const key = JSON.stringify(at);
       if (seen.has(key)) continue;

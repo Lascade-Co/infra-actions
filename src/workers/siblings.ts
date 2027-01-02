@@ -42,16 +42,16 @@ function holder(desired: DesiredState, observed: WorkersObserved, worker: string
 }
 
 /** The desired state without the implied names something else has, and a note for each. */
-export function withoutTakenSiblings(desired: DesiredState, observed: WorkersObserved): { desired: DesiredState; left: ReadonlySet<string>; notes: Diagnostic[] } {
+export function withoutTakenSiblings(desired: DesiredState, observed: WorkersObserved): { desired: DesiredState; /** Why, by name. */ left: ReadonlyMap<string, string>; notes: Diagnostic[] } {
   const live = new Set(observed.workers.map((w) => w.name));
-  const left = new Set<string>();
+  const left = new Map<string, string>();
   const notes: Diagnostic[] = [];
   for (const w of desired.workers) {
     for (const h of w.hosts) {
       const host = lc(h.hostname);
       const why = h.implied && live.has(w.name) ? holder(desired, observed, w.name, host) : undefined;
       if (!why) continue;
-      left.add(host);
+      left.set(host, why);
       notes.push({ level: "info", code: "worker-sibling-elsewhere", file: w.source, path: h.path, message: `${host} is left alone: ${why}. Worker ${w.name} serves only the names it has` });
     }
   }

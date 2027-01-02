@@ -9,7 +9,7 @@
 //  - deletes come last, after all of those and the move, and each after the deletes above it.
 
 import { appDestinations, isLink, isOwnedWorkerApp, lc, type PolicyLink, samePolicies, sameWebApp, withPolicyIds, type WebAppBody } from "../cloudflare/bodies.js";
-import { asksForDevice, type LoginForm, loginForm, losesPage, needsPosture, PAGE_GONE, staffDevices, workerSites } from "../cloudflare/login-form.js";
+import { asksForDevice, type LoginForm, loginForm, type LoginSite, losesPage, needsPosture, PAGE_GONE, staffDevices, workerSites } from "../cloudflare/login-form.js";
 import type { AccessApp, AccessPolicy } from "../cloudflare/types.js";
 import { WORKER_APP_PREFIX } from "../core/constants.js";
 import { type DesiredAccess, type DesiredState, pathUnder } from "../core/desired.js";
@@ -21,9 +21,9 @@ import { ALL_PREVIEWS, PREVIEWS_APP_NAME, previewsAppBody, sharedAppBody, shared
 import { hasScim, ownSettings, settingNames } from "./app-settings.js";
 import { CLAUDE_CONNECTOR, connectorProvider, isConnector, sameConnector } from "./claude-connector.js";
 import { asksForLogins, describeTakeOver, fingerprint, takeOverProblem } from "./take-over.js";
-import { resolveWorkerWho } from "./desired.js";
+import { desiredWorkers, resolveWorkerWho } from "./desired.js";
 import { hostPart, servesHost } from "./hosts.js";
-import { type Login, loginGroups, matchLogins, OPEN, safeSteps } from "./shared-logins.js";
+import { type Login, loginGroups, OPEN, orderLogins } from "./shared-logins.js";
 import { answersElsewhere, type LiveWorker, recordsBehind, type WorkersObserved } from "./observe.js";
 import { fileHosts } from "./names.js";
 import { PHASE } from "./phase.js";
@@ -286,7 +286,8 @@ export function planLogins(input: LoginInput): LoginPlan {
     for (const h of w.hosts) add(lc(h.hostname), h.access, false, !!w.connector && h.role === "main");
     // A login is for one address, so the same paths on a second name have one of their own.
     const several = w.hosts.filter((h) => loginGroups(h.access).some((g) => g.length > 1));
-    for (const h of changedFiles.has(w.name) ? several.slice(1) : []) {
+    const isMade = (h: string) => ops.some((o) => o.worker === w.name && o.action === "create" && loginGroups(w.hosts.find((x) => x.hostname === h)!.access).some((g) => g.length > 1 && o.key === lc(h) + g[0]!.norm));
+    for (const h of several.slice(1).filter((x) => changedFiles.has(w.name) || isMade(x.hostname))) {
       report("warning", "worker-login-second-audience", `the paths that share a login on ${several[0]!.hostname} have a login of their own on ${h.hostname}, with another audience id. A service that checks one id refuses people who come by the other name: let it accept both, or send ${h.hostname} to ${several[0]!.hostname}`, w.name);
     }
     // A Worker that doesn't exist is the hostname planner's to report.
@@ -328,8 +329,7 @@ export function planLogins(input: LoginInput): LoginPlan {
       return;
     }
 
-    const zone = site.isDev ? undefined : zoneOf(host, desired.account.cloudflare.zones);
-    const formOf = (rule: DesiredAccess): LoginForm => (zone ? { ...loginForm(desired.account, zone, staff && "problem" in staff && staff.pages ? { ...site, login: true } : site, rule), ...(staff && "posture" in staff ? { posture: staff.posture } : {}) } : {});
+    const formOf = (rule: DesiredAccess): LoginForm => (site.isDev ? {} : formFor(host, site, rule));
     if (staff && "problem" in staff && site.rules.some((r) => formOf(r).page === false)) {
       held.add(worker);
       report(staff.problem.level, staff.problem.code, `${host}: its login should go without a page, but ${staff.problem.message}. Nothing changes for Worker ${worker} until then`, worker);
@@ -416,6 +416,26 @@ export function planLogins(input: LoginInput): LoginPlan {
     return "problem" in resolved ? [] : resolved.who.tokenIds;
   }
 
+  /** The logins on the address are just those its base file asks for, with the same lists. */
+  function isAsBefore(worker: string, host: string, there: readonly AccessApp[]): boolean {
+    const file = desired.baseWorkers?.find((b) => b.file.name === worker);
+    const [was] = file ? desiredWorkers({ account: desired.account, profiles: {}, monitoringProfiles: {}, agentReleases: {}, droplets: [], workers: [file] }) : [];
+    const site = was?.hosts.find((h) => lc(h.hostname) === host);
+    const groups = site ? loginGroups(site.access.filter((a) => a.norm !== "" || !a.everyone)) : [];
+    return groups.length === there.length && groups.every((g) => {
+      const resolved = resolveWorkerWho(desired, g[0]!), paths = g.map((x) => x.norm).sort().join();
+      if ("problem" in resolved) return false;
+      const { policies } = workerAppBody("admin", host, g[0]!.path, resolved.who, staffPolicyId, formFor(host, site!, g[0]!));
+      return there.some((x) => pathsIn(x, host).join() === paths && samePolicies(x.policies, policies));
+    });
+  }
+
+  /** How a login behaves in the zone of its address. */
+  function formFor(host: string, site: LoginSite, rule: DesiredAccess): LoginForm {
+    const zone = zoneOf(host, desired.account.cloudflare.zones);
+    return zone ? { ...loginForm(desired.account, zone, staff && "problem" in staff && staff.pages ? { ...site, login: true } : site, rule), ...(staff && "posture" in staff ? { posture: staff.posture } : {}) } : {};
+  }
+
   /**
    * All logins of an address where paths share one, in the order that keeps every path behind its login (shared-logins.ts).
    * Each write waits for the one before it.
@@ -448,34 +468,46 @@ export function planLogins(input: LoginInput): LoginPlan {
     for (const a of fixed) keep(a, `it was edited and now covers ${placeOf(a)}, which no file asks for`);
 
     const now = there.map(login);
-    let match = matchLogins(now, wanted), steps = safeSteps(now, wanted, match, fixed.map(login), site.moving);
-    // A move has less room, and brings other code anyway: new logins then, and the old ones go last.
-    if (!steps && site.moving) steps = safeSteps(now, wanted, (match = wanted.map(() => undefined)), fixed.map(login), true);
-    if (!steps) {
+    // New logins in place of those there only where there is no other way, and it isn't just this change that stands in it: a
+    // move brings other code anyway, and a login that was lost or edited by hand has to be made good in any case.
+    const isLost = wanted.some((w) => w.paths.some((p) => !now.some((x) => x.paths.includes(p))));
+    const replace = site.moving || (changedFiles.has(worker) ? !isAsBefore(worker, host, there) : isLost);
+    const order = orderLogins(now, wanted, { fixed: fixed.map(login), moving: site.moving, replace });
+    if (!order) {
       held.add(worker);
       const level = (input.mode ?? "check") === "check" && changedFiles.has(worker) ? "error" : "warning";
       report(level, "worker-login-order", `the logins of ${host} can't change like this without some path letting in the wrong people on the way: paths trade lists, and the lists change too. First move the paths, and change who is in each list in a later pull request. Nothing changes for Worker ${worker} until then`, worker);
       return;
     }
 
+    const { steps, match } = order;
+    if (order.fresh && there.length) {
+      report("warning", "worker-login-replaced", `the logins on paths of ${host} can't be put right one by one without some path letting in the wrong people on the way, so new ones take their place. Each has another audience id: a service that checks it needs the new one, which the summary of the apply shows`, worker);
+    }
+
+    /** By wanted login: the op that makes it, for a later one of the same plan that changes it. */
+    const made = new Map<number, { key: string; body: object }>();
     /** By app: what it is after the ops so far. */
     const sofar = new Map<AccessApp, object>();
     const used = new Set<string>();
     let previous: string | undefined;
-    const add = (o: { existing?: AccessApp; body?: WebAppBody; key: string; paths: readonly string[]; reason: string; ids?: Record<string, string>; warp?: string; afterMove?: boolean }) => {
-      const { existing, key: name, paths, ids, afterMove, ...rest } = o;
-      const key = used.has(name) ? `${name} (step ${[...used].filter((k) => k.startsWith(name)).length + 1})` : name;
+    const add = (o: { existing?: AccessApp; body?: WebAppBody; key: string; paths: readonly string[]; reason: string; ids?: Record<string, string>; warp?: string; afterMove?: boolean; of?: number }) => {
+      const { existing, key: name, paths, ids, afterMove, of, ...rest } = o;
+      const earlier = existing || of === undefined ? undefined : made.get(of);
+      const key = used.has(name) ? `${name} (step ${[...used].filter((k) => k === name || k.startsWith(`${name} (step `)).length + 1})` : name;
       used.add(key);
-      const before = existing && sofar.get(existing);
+      const before = existing ? sofar.get(existing) : earlier?.body;
+      if (!existing && of !== undefined) made.set(of, { key: earlier?.key ?? key, body: o.body! });
       if (existing && o.body) sofar.set(existing, o.body);
       ops.push(appOp({
-        ...rest, key, action: !o.body ? "delete" : existing ? "update" : "create", phase: afterMove ? PHASE.detach : PHASE.gate, worker, pending: site.pending,
+        ...rest, key, action: !o.body ? "delete" : existing || earlier ? "update" : "create", phase: afterMove ? PHASE.detach : PHASE.gate, worker, pending: site.pending,
         ...(existing ? { existing } : {}), ...(before ? { before } : {}), deps: [...(previous ? [previous] : []), ...(afterMove ? [`worker-domain ${host}`] : [])],
-        ids: { ...(paths.length > 1 ? { paths: JSON.stringify(paths) } : {}), ...ids },
+        ids: { ...(paths.length > 1 ? { paths: JSON.stringify(paths) } : {}), ...(earlier ? { madeBy: earlier.key } : {}), ...ids },
       }));
       previous = `access-app ${key}`;
       site.building.push(previous);
-      if (!afterMove) site.first.push(previous);
+      // A delete the guard holds back must not keep the address from going up.
+      if (!afterMove && o.body) site.first.push(previous);
     };
     const named = (paths: readonly string[]) => paths.map((p) => p || "/").join(", ");
 
@@ -489,9 +521,10 @@ export function planLogins(input: LoginInput): LoginPlan {
       if (losesPage(existing, body)) report("warning", "web-login-page-gone", `${named(w.paths)} on ${host} ${PAGE_GONE}`, worker);
       const taking = existing && existing === takeOver ? describeTakeOver(existing, body, host, desired.account, observed.apps) : undefined;
       if (taking) report("warning", "worker-login-taken-over", `The tool ${taking.title}. ${taking.say}`, worker);
+      const isLater = !existing && made.has(i);
       const gone = existing ? pathsIn(existing, host).filter((p) => !w.paths.includes(p)) : [], come = existing ? w.paths.filter((p) => !pathsIn(existing, host).includes(p)) : [];
       add({
-        ...(existing ? { existing } : {}), body: existing ? keepPolicyIds(body, existing) : body, key: w.key, paths: w.paths, afterMove,
+        ...(existing ? { existing } : {}), body: existing ? keepPolicyIds(body, existing) : body, key: w.key, paths: w.paths, afterMove, of: i,
         ids: taking ? { takeOver: fingerprint(existing!), aud: existing!.aud ?? "", about: JSON.stringify(taking) } : {},
         ...(body.service_auth_401_redirect && !(existing && asksForDevice(existing, host)) ? { warp: host } : {}),
         reason: taking ? `${taking.title}. ${taking.say}` : (w.rule.norm === "" ? `access "/": who may reach the whole of ${host}`
@@ -501,7 +534,7 @@ export function planLogins(input: LoginInput): LoginPlan {
           + (body.service_auth_401_redirect ? "; staff get in with a device on our WARP, without a login page" : "")
           + (existing && handMade(existing).length ? `; keeps what was set by hand: ${settingNames(handMade(existing))}` : "")
           + (existing && hasScim(existing) ? "; its SCIM settings go, since this tool neither reads nor keeps them" : "")
-          + (!existing && changedFiles.has(worker) ? "; the summary of the apply that makes it shows its audience id, for the service's config" : ""),
+          + (!existing && !isLater && changedFiles.has(worker) ? "; the summary of the apply that makes it shows its audience id, for the service's config" : ""),
       });
     };
 
@@ -516,9 +549,11 @@ export function planLogins(input: LoginInput): LoginPlan {
         add({ existing: a, key: host + paths[0]!, paths, afterMove: !!s.afterMove, reason: `no list asks for this login any more: ${named(paths)} on ${host} ${paths.length === 1 ? "has its" : "have their"} rule elsewhere by now` });
       } else {
         // On its way: with the list it has, or the one it gets, for more or fewer paths than in the end.
-        const a = there[s.app!]!, w = wanted[s.wanted!]!;
-        const body = s.to.who === w.who ? keepPolicyIds(w.body(a), a) : asItIs(a);
-        add({ existing: a, body: sharedAppBody(body, host, s.to.paths), key: w.key, afterMove: !!s.afterMove, paths: [...s.to.paths].sort(), reason: `for a moment this login covers ${named([...s.to.paths].sort())} on ${host}, so that no path is without one while they change places` });
+        const a = s.app === undefined ? undefined : there[s.app]!, w = s.wanted === undefined ? undefined : wanted[s.wanted];
+        const body = !a ? w!.body() : w && s.to.who === w.who ? keepPolicyIds(w.body(a), a) : asItIs(a);
+        const paths = [...s.to.paths].sort();
+        add({ ...(a ? { existing: a } : {}), body: sharedAppBody(body, host, paths), key: w?.key ?? host + pathsIn(a!, host)[0]!, afterMove: !!s.afterMove, paths, ...(s.wanted === undefined ? {} : { of: s.wanted }), reason: !a || !w || s.to.paths.every((p) => w.paths.includes(p))
+          ? `first ${named(paths)} on ${host}: lists take turns down these paths, so each path gets its own before the one above it` : `for a moment this login covers ${named([...s.to.paths].sort())} on ${host}, so that no path is without one while they change places` });
       }
     }
     for (const i of wanted.keys()) if (!steps.some((s) => s.last && s.wanted === i)) finish(i, steps.some((s) => s.afterMove));

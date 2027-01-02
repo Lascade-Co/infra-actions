@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import { desiredAccess } from "../../src/core/values.js";
-import { loginGroups, matchLogins, OPEN, safeSteps, type Login } from "../../src/workers/shared-logins.js";
+import { loginGroups, matchLogins, OPEN, orderLogins, safeSteps, type Login } from "../../src/workers/shared-logins.js";
 
 const login = (who: string, ...paths: string[]): Login => ({ who, paths });
 /** The writes, as "0: /a /b [L1]" for an app there, "new: ..." and "0: gone". */
@@ -16,8 +16,8 @@ const answers = (state: Login[], path: string): string[] => {
   return deepest < 0 ? [OPEN] : over.filter(([n]) => n === deepest).map(([, w]) => w);
 };
 /** Plays the writes and looks at every path after each. */
-function play(now: Login[], wanted: Login[]): boolean {
-  const steps = safeSteps(now, wanted, matchLogins(now, wanted));
+function play(now: Login[], wanted: Login[], replace = false): boolean {
+  const steps = orderLogins(now, wanted, { replace })?.steps;
   if (!steps) return false;
   const points = [...new Set(["", ...[...now, ...wanted].flatMap((l) => l.paths)])], state = new Map(now.map((l, i) => [`${i}`, l]));
   for (const [n, s] of steps.entries()) {
@@ -75,6 +75,44 @@ describe("the order of the writes", () => {
     const now = [login("A", "/a", "/b"), login("B", "/c")], wanted = [login("A", "/b", "/d"), login(OPEN, "/a"), login(OPEN, "/c")];
     const steps = safeSteps(now, wanted, matchLogins(now, wanted), [], true)!;
     expect(steps.map((s) => `${s.app ?? "new"}: ${s.to ? [...s.to.paths].sort().join(" ") : "gone"}${s.afterMove ? " after" : ""}`)).toEqual(["0: /a /b /d", "0: /b /d after", "new: /a after", "1: /c after"]);
+  });
+
+  const NESTED = [login("O", "/a", "/a/x/y"), login("S", "/a/x", "/d")];
+  it("lists that take turns down a path: the deepest comes first, and a login gets its other paths later", () => {
+    expect(order([], NESTED)).toEqual(["new: /a/x/y [O]", "new: /a/x /d [S]", "new: /a /a/x/y [O]"]);
+    expect(order([login("R", "")], [login("R", ""), ...NESTED])).toHaveLength(3);
+    expect(order(NESTED, [])).toEqual(["0: /a/x/y [O]", "1: gone", "0: gone"]);
+  });
+
+  it("a delete comes last wherever it may", () => {
+    expect(order([login("A", "/a"), login("B", "/old"), login("A", "/b")], [login("A", "/a", "/b"), login("C", "/c")])!.slice(0, 2)).toEqual(["0: /a /b [A]", "new: /c [C]"]);
+  });
+
+  it("whatever is missing or damaged is made good, in any nesting, with new logins if there is no other way", () => {
+    let seed = 11, replaced = 0;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const all = ["", "/a", "/a/x", "/a/x/y", "/a/x/y/z", "/a/w", "/b", "/b/x", "/b/x/y", "/c"], lists = [OPEN, "A", "B", "C"];
+    for (let i = 0; i < 2500; i++) {
+      const groups = new Map<string, string[]>();
+      for (const p of all.filter((x) => x === "" || random(4))) {
+        const who = lists[random(4)]!;
+        if (p === "" && who === OPEN) continue;
+        const k = p === "" || who === OPEN ? `alone ${p}` : who;
+        groups.set(k, [...(groups.get(k) ?? []), p]);
+        groups.set(`who ${k}`, [who]);
+      }
+      const wanted = [...groups].flatMap(([k, paths]) => (k.startsWith("who ") ? [] : [login(groups.get(`who ${k}`)![0]!, ...paths)]));
+      // New, all gone, some gone, some with a path less, a list somebody edited; as shared logins or as one per path.
+      const split = random(2) ? wanted : wanted.flatMap((l) => l.paths.map((p) => login(l.who, p)));
+      const now = [() => [], () => split.filter(() => random(2)), () => split.map((l) => (random(2) && l.paths.length > 1 ? login(l.who, ...l.paths.slice(1)) : l)), () => split.filter(() => random(3)).map((l) => (random(3) ? l : login("edited", ...l.paths)))][i % 4]!();
+      if (!play(now, wanted)) {
+        replaced++;
+        // Only an edit can need it: what is merely gone comes back to the logins there are.
+        expect(i % 4).toBe(3);
+        expect(play(now, wanted, true), JSON.stringify([now, wanted])).toBe(true);
+      }
+    }
+    expect(replaced).toBeLessThan(60);
   });
 
   it("any change is safe after every write, or is refused; a change of one thing never is", () => {

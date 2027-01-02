@@ -49,7 +49,7 @@ function checkOp(op: PlanOp): string[] {
   if (op.kind === "worker" && op.action === "delete") throw new Error("workers apply never deletes a Worker");
   if (op.kind === "dns-record" && (op.action !== "create" || !op.ids?.zone)) throw new Error("workers apply only adds a placeholder record, in a zone it was given");
   // WARP entries have no id: apply finds them by host and description.
-  if (op.action !== "create" && op.kind !== "warp-include" && !op.ids?.id) throw new Error(`workers apply: ${op.action} ${refOf(op)} has no id`);
+  if (op.action !== "create" && op.kind !== "warp-include" && !op.ids?.id && !op.ids?.madeBy) throw new Error(`workers apply: ${op.action} ${refOf(op)} has no id`);
   return depsOf(op);
 }
 
@@ -186,8 +186,12 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     if (others.length) throw new Error(`Access app "${others[0]!.name ?? others[0]!.id}" covers ${op.key} too since the plan. ${again}`);
   };
 
+  /** The id of each login made in this run, by its op's key: a later op may give it the rest of its paths. */
+  const madeIds = new Map<string, string>();
+
   const perform = async (op: PlanOp): Promise<void> => {
-    const id = op.ids?.id ?? "";
+    const id = (op.ids?.madeBy ? madeIds.get(op.ids.madeBy) : op.ids?.id) ?? "";
+    if (!id && op.ids?.madeBy) throw new Error(`the login that ${op.ids.madeBy} made has no id; the next apply finishes it`);
     // The cloudflare module puts the address on the list; without that, this login would refuse our own devices.
     if (op.ids?.warp && !covered(await devices!.listInclude(), op.ids.warp)) throw new Error(`${op.ids.warp} isn't on the WARP include list, so its login can't go without a page yet; the next apply tries again`);
     if (op.kind === "worker-domain") {
@@ -210,7 +214,11 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
       // From the list as it is now, not as it was planned: a write replaces all of it.
       if (op.action === "delete") await devices!.changeInclude((list) => withoutHosts(list, warpHosts(op.before), STAGING_WARP_DESCRIPTION));
       else await devices!.changeInclude((list) => withHosts(list, warpHosts(op.after), STAGING_WARP_DESCRIPTION));
-    } else if (op.action === "create") sayAudience(op, await logins!.createApp(op.after));
+    } else if (op.action === "create") {
+      const app = await logins!.createApp(op.after);
+      if (app?.id) madeIds.set(op.key, app.id);
+      sayAudience(op, app);
+    }
     else if (op.action === "update") {
       if (op.ids?.takeOver) assertAsPlanned(await logins!.listAccessApps(true), op);
       const app = await logins!.updateApp(id, op.after);
