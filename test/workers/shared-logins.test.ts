@@ -112,6 +112,12 @@ describe("the order of the writes", () => {
     expect(play([...now, shut], moved) && play(moved, wanted)).toBe(true);
   });
 
+  it("a login made for now never takes the place of an older one", () => {
+    const shut = { ...login("S", "/a", "/c"), forNow: true as const };
+    expect(matchLogins([shut, login("A", "/b")], [login("S", "/a", "/b", "/c")])).toEqual([1]);
+    expect(matchLogins([shut], [login("S", "/a", "/b", "/c")])).toEqual([0]);
+  });
+
   it("an app that lost all its paths is known by its name", () => {
     expect(matchLogins([{ ...login("A", "/else"), name: "paths /a" }], [{ ...login("A", "/a", "/b"), name: "paths /a" }])).toEqual([0]);
     expect(matchLogins([{ ...login("A", "/else"), name: "paths /x" }], [{ ...login("A", "/a", "/b"), name: "paths /a" }])).toEqual([undefined]);
