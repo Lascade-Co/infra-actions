@@ -1452,6 +1452,33 @@ it("a missing page of a Worker's site opens one incident, and new settings don't
   });
 });
 
+it("a broken link of a Worker's own site opens one incident, at its daily look", async () => {
+  const clock = { now: start }, api = accountApi(clock), asked: string[] = [], DAILY = 18 * 60; // 04:00 UTC
+  const t = worker("live");
+  t.hosts = [{ name: "mail.example.test", zoneTag: "a".repeat(32) }];
+  t.nodes[0]!.settings.checks.http_4xx_spike = { enabled: true, severity: "minor" };
+  const site = lagging(clock, () => [[200, 20]], () => [], () => 0);
+  const pages: Record<string, string> = { "/": `<base href="/en/"><a href="about">About</a><!-- <a href="/commented">x</a> --><a rel="nofollow" href="/buy">Buy</a><a href="/it&#39;s">x</a><a>none</a>`,
+    "/en/about": `<p><a class=x href='/cookie-policy'>Cookies</a>` };
+  await runtime({ bindings: fixture([t]), schedules: (name) => api.schedules(name), sites: (req) => {
+    const { pathname } = new URL(req.url);
+    expect(req.headers.get("user-agent")).toContain("link check");
+    asked.push(pathname);
+    return pages[pathname] ? new Response(pages[pathname], { headers: { "content-type": "text/html" } }) : new Response("no", { status: 404 });
+  }, analytics: async (req) => {
+    const body = await req.clone().text();
+    if (body.includes("workersInvocations")) return api.analytics(req);
+    return /query (?:MissingPages|WorkedBefore|OwnLinks)\(/.test(body) ? Response.json({ data: { viewer: { zones: [{}] } } }) : site(req);
+  } }, async (c) => {
+    await c.activateWorker(1, at(DAILY - 10));
+    await crons(c, clock, DAILY - 9, DAILY + 45);
+    expect(asked).toEqual(["/robots.txt", "/", "/en/about", "/cookie-policy", "/cookie-policy"]);
+    expect(c.calls.filter((e) => e.kind === "open")).toMatchObject([{ severity: "minor",
+      signals: [{ key: "missing_page", evidence: { missing: [{ host: "mail.example.test", route: "/cookie-policy", from: "/en/about" }], more: 0 } }] }]);
+    expect(c.calls.map((e) => e.kind)).toContain("resolve");
+  });
+});
+
 it("new settings keep the known schedules: one removed around the switch is still reported", async () => {
   await withWorker([worker(), worker("shadow", 2)], async (c) => {
     c.api.crons = [FIVE, "0 4 * * *"];

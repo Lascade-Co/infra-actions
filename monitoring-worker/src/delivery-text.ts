@@ -79,19 +79,21 @@ function scheduleText({ removed, added }: ScheduleEvidence, active: boolean): st
 }
 
 type Missing = MissingEvidence["missing"][number];
-const why = ({ worked, linked }: Missing) => [worked ? `it last worked on ${worked}` : "", linked ? `our own site links to it (${addresses(linked)} came that way)` : ""]
+const why = ({ worked, linked, from }: Missing) => [worked ? `it last worked on ${worked}` : "", from ? `our own page ${code(from)} links to it` : "", linked ? `our own site links to it (${addresses(linked)} came that way)` : ""]
   .filter(Boolean).join(", and ");
 /** What a person does next: the page is back, sent elsewhere, or gone on purpose. */
 function missingLines(s: Symptom): string[] {
   const { missing, more } = s.evidence as MissingEvidence;
   return [...missing.map((p) => `  - ${code(`${p.host}${p.route}`, 250)}: ${why(p)}`), ...(more ? [`  - and ${more} more`] : []),
+    ...(missing.some((p) => p.from ?? p.linked) ? ["  - Where our own site links to a page, fix that link too: visitors and search engines follow it."] : []),
     "  - Each page is reported once, and this closes by itself even if the page is still missing. If you removed it on purpose, redirect it or answer 410."];
 }
 
 function evidence(s: Symptom): string {
   if (s.key === MISSING_PAGE) {
     const { missing, more } = s.evidence as MissingEvidence, n = missing.length + more;
-    return s.active ? (n === 1 ? "a page answers 404" : `${n} pages answer 404`) : "no further page is missing";
+    const answers = missing.some((p) => p.gone) ? "404 or 410" : "404";
+    return s.active ? (n === 1 ? `a page answers ${missing[0]?.gone ? 410 : 404}` : `${n} pages answer ${answers}`) : "no further page is missing";
   }
   if (s.check === "scheduled_job") return jobText(s.evidence as JobEvidence, s.active);
   if (s.check === "worker_crash") return crashText(s.evidence as CrashEvidence);
@@ -139,7 +141,7 @@ function headline(s: Symptom): string {
   const ev = s.evidence as unknown as Record<string, unknown>;
   if (s.key === MISSING_PAGE) {
     const { missing: [first], more } = s.evidence as MissingEvidence, rest = (s.evidence as MissingEvidence).missing.length - 1 + more;
-    return !first ? "missing pages" : `${first.route.slice(0, 80)} is missing (404), ${first.worked ? `it worked on ${first.worked}` : "our own site links to it"}${
+    return !first ? "missing pages" : `${first.route.slice(0, 80)} is missing (${first.gone ? 410 : 404}), ${first.from ? `our page ${first.from.slice(0, 80)} links to it` : first.worked ? `it worked on ${first.worked}` : "our own site links to it"}${
       rest ? ` (and ${rest} more page${rest > 1 ? "s" : ""})` : ""}`;
   }
   const counted = typeof ev["responses"] === "number" && typeof ev["minutes"] === "number";

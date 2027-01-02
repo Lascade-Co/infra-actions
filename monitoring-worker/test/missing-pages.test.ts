@@ -79,6 +79,13 @@ describe("which 404s count", () => {
     expect(await find({ missing: list.map((p) => [p, 1]), linked: ["192.0.2.1", "192.0.2.2"].flatMap((ip) => list.map((p): [string, string] => [p, ip])) })).toBeUndefined();
   });
 
+  it("not the files that browsers ask for by themselves, unless they used to be there", async () => {
+    const paths = ["/favicon.ico", "/apple-touch-icon-120x120-precomposed.png", "/.well-known/change-password"];
+    const site: Site = { missing: paths.map((p) => [p, 1]), linked: paths.flatMap((p): [string, string][] => [[p, "192.0.2.1"], [p, "192.0.2.2"]]) };
+    expect(await find(site)).toBeUndefined();
+    expect(await find({ ...site, before: [["/favicon.ico", "2027-01-09"]] })).toEqual([{ route: "/favicon.ico", worked: "2027-01-09" }]);
+  });
+
   it("not a build's own files, nor paths that only scans ask for", async () => {
     const paths = ["/_next/static/chunks/main-3f2a.js", "/assets/app.css", "/app.js.map", "/.env", "/index.php", "/cdn-cgi/rum"];
     const api = cloudflare({ missing: paths.map((p) => [p, 1]), before: paths.map((p) => [p, "2027-01-09"]) });
@@ -206,7 +213,7 @@ describe("reporting", () => {
     const ajv = new Ajv({ strict: false, formats: { uuid: true, "date-time": true } });
     for (const name of ["monitoring", "agent-release", "monitoring-event"]) ajv.addSchema(JSON.parse(readFileSync(`../schema/${name}.schema.json`, "utf8")), name);
     const obs = observation();
-    obs.payload.missing = [page("a", { linked: 2 })];
+    obs.payload.missing = [page("a", { linked: 2, from: "/", gone: true })];
     obs.payload.hosts[0]!.notFound = 1;
     const validate = ajv.getSchema("monitoring-event")!;
     expect(validate(obs), JSON.stringify(validate.errors)).toBe(true);

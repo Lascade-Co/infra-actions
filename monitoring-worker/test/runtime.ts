@@ -199,6 +199,8 @@ interface Options {
   schedules?: (worker: string) => Response | Promise<Response>;
   /** OneUptime itself, for a test of the production provider (with `unavailable`). */
   oneuptime?: (req: Request) => Response | Promise<Response>;
+  /** The monitored sites themselves, for the daily look at their links. Without it, a request to one is unexpected. */
+  sites?: (req: Request) => Response;
   heartbeatRedirect?: "same_origin" | "other_origin";
   unavailable?: boolean;
   /** Test-only fault injection for one named coordinator's collection RPC. */
@@ -246,6 +248,7 @@ export async function runtime(options: Options, test: (r: ReturnType<typeof clie
         const name = new RegExp(`^https://api\\.cloudflare\\.com/client/v4/accounts/${account}/workers/scripts/([^/?]+)/schedules$`).exec(req.url)?.[1];
         if (name && options.schedules && req.method === "GET" && req.headers.get("Authorization") === `Bearer ${bindings.ANALYTICS_TOKEN}`) return options.schedules(name);
         if (options.oneuptime && bindings.ONEUPTIME_ORIGIN && new URL(req.url).origin === bindings.ONEUPTIME_ORIGIN) return options.oneuptime(req);
+        if (options.sites && new URL(req.url).hostname === "mail.example.test") return options.sites(req);
         if (req.url === heartbeatUrl) {
           if (req.method !== "GET" || req.headers.get("X-Lascade-Heartbeat-Secret") !== heartbeatSecret) {
             heartbeatResponses.push(403);

@@ -522,7 +522,7 @@ If that login is deleted or edited by hand, the next `apply` repairs it. The dai
 
 ### Monitoring a Worker
 
-`monitoring:` in a Worker's file turns on health checks: its web traffic, its crashes and its scheduled jobs page its `owners` through the same incidents as a droplet's [monitoring](#monitoring). No agent is involved, and no site is probed: the checks use real requests and real runs.
+`monitoring:` in a Worker's file turns on health checks: its web traffic, its crashes and its scheduled jobs page its `owners` through the same incidents as a droplet's [monitoring](#monitoring). No agent is involved, and the checks use real requests and real runs, with one exception: once a day the tool [looks at the site's own links](#broken-links).
 
 ```yaml
 # workers/example-engine.yaml
@@ -581,9 +581,17 @@ diagnostics: {}
 **Missing pages.** On a Worker's site, a 404 is judged by its page and not by how many there are, because most come from scans for pages that never existed. `http_4xx_spike` turns this on, and still watches the other 4xx for a rise. Every 10 minutes the tool looks for pages that answered 404, whoever asked, and reports one when:
 
 - it answered 200 in the 30 days before, and doesn't now, or
-- at least 2 addresses came to it from the site itself within a day: a broken link of our own. Cloudflare has the referrer on paid plans only, so this part does nothing on a free zone.
+- at least 2 addresses came to it from the site itself within a day: a broken link of our own. Cloudflare has the referrer on paid plans only, so this part does nothing on a free zone. Files that browsers ask for by themselves (`/favicon.ico`, `/apple-touch-icon….png`, `/.well-known/`) never count as linked.
 
 Each page is reported once, and again only if it worked on a later day and broke again. The incident closes after `recovery_minutes` even if the page is still missing. Further pages found while it is open become notes in it. A page removed on purpose should redirect or answer **410**, which never alerts. A build's own files (`/_next/`, `.js`, `.css`, `.map`) don't count. Cloudflare samples busy sites, so a page with few visitors can be missed there. A page whose content expires on its own alerts like any other until it answers 410.
+
+<a id="broken-links"></a>**Broken links.** Once a day, from 04:00 UTC and one site every 5 minutes, the monitoring Worker opens each of these sites itself, starting at the home page. It follows the links between its pages and reports each one that leads to a 404 or 410 twice in a row, with the page that has the link. They arrive as missing pages, in the same Minor incident and under the same setting, and a link that stays broken is reported again after 31 days.
+
+- It opens at most 300 pages in 4 minutes, 4 at a time. A larger site gets some of every kind of page, and others each day, so a broken link on one page of thousands can take a while to show.
+- It sees links that are in the page's HTML (`<a href>`). It doesn't run scripts, send forms, or check images and other sites.
+- It leaves out addresses with a query, `/api/`, links marked `nofollow` or `sponsored`, and whatever the site's `robots.txt` asks every crawler to leave alone. So it can't start searches or purchases that are only a link away.
+- It stops after 5 errors in a row (429 or 5xx). A site that it can't read at all, for example because a login or a bot check is in front, is only noted in the monitoring Worker's log (`links_unchecked`).
+- Its requests count as the site's traffic, here and in Cloudflare's analytics. Its user agent contains `monitoring-worker link check`.
 
 All problems of one Worker share one incident, so a crash that also shows as a 5xx pages once. It closes once every problem has been clear for `recovery_minutes`; a Worker with hostnames also waits for its site to answer real requests. A Major problem that starts 3 times in 30 minutes becomes Critical (`flapping`). A removed schedule is Minor: whether it calls anyone depends on the owner's OneUptime rule for Minor.
 

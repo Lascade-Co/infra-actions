@@ -1,4 +1,4 @@
-import type { HeartbeatPayload, MonitoringMode, Receipt } from "../../src/monitoring/types.js";
+import type { HeartbeatPayload, MissingPage, MonitoringMode, Receipt } from "../../src/monitoring/types.js";
 import type { Deployment, ServiceConfig, SwitchProof } from "../../src/monitoring/worker-contract.js";
 import type { DeliveryEvent } from "./delivery.js";
 import type { Effect, ServiceState, Transition } from "./episodes.js";
@@ -52,6 +52,8 @@ export interface Active extends Prepared {
   resolvedThrough: number;
   shadow: Record<Effect["kind"], number>;
   outboundPages: number;
+  /** Our own broken links (src/links.ts), until the next minute of traffic that counts takes them along. */
+  broken?: MissingPage[];
   /** An open incident moved here from another live writer, so evidence from before this activation still counts. */
   carried?: true;
   /** A switch to shadow (candidate `generation`) or a reviewed retirement (`retiring`, tombstone `generation`),

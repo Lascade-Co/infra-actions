@@ -2,6 +2,7 @@ import { bearer, heartbeatTarget, isCommand, matches, observation, permits, read
 import type { OneUptimeEnv } from "./delivery.js";
 import { describeFailures } from "./edge-details.js";
 import { collectEdge, isDataQuality } from "./edge.js";
+import { AGENT, brokenLinks, linksDue } from "./links.js";
 import { findMissingPages } from "./missing-pages.js";
 import { collectRuns, type RunsCollection, type RunsTarget } from "./runs-collect.js";
 import { SHADOW_PAGE_SIZE } from "./storage.js";
@@ -144,10 +145,13 @@ async function evaluate(env: Env & TrafficEnv, at: number, background: (work: Pr
   }));
   // After every check has its minute, and beside what is left of this run: a slow or failed send delays nothing.
   background(sendTraffic(env, collection.recent, at).then((sent) => { if (!sent) console.warn({ event: "traffic_metrics_not_sent" }); }));
+  const due = linksDue(targets, at), site = inputs.find(({ target }) => target && target === due);
+  if (due && site) background(brokenLinks(due, at, (url, signal) => fetch(url, { headers: { "user-agent": AGENT, accept: "text/html" }, redirect: "manual", signal }))
+    .then((broken) => broken && site.stub.links(site.generation, broken)).catch(() => console.warn({ event: "links_unchecked", service: due.root })));
   const unread = (await reading)?.issues.some((issue) => !isDataQuality(issue));
   if (inputs.length < services.length || faults.length || unread ||
       recorded.some((r) => r.status !== "fulfilled" || !r.value)) return false;
-  // Independent, deployment-secret heartbeat only; never probe sites.
+  // Independent, deployment-secret heartbeat only. It says nothing about any site.
   return pingHeartbeat(env);
 }
 

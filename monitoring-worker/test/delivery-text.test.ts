@@ -191,7 +191,14 @@ describe("what a person reads about a Worker", () => {
     expect(shown[0]).toMatch(/^- `missing_page` minor, edge, active at .*: 6 pages answer 404$/);
     expect(shown.slice(1, 4)).toEqual(["  - `www.example.test/guides`: our own site links to it (3 addresses came that way)",
       "  - `www.example.test/blog/rome`: it last worked on 2027-01-09", "  - and 4 more"]);
-    expect(shown[4]).toContain("redirect it or answer 410");
+    expect(shown[4]).toContain("fix that link too");
+    expect(shown[5]).toContain("redirect it or answer 410");
+    const ours = { host: "www.example.test", route: "/cookies", from: "/", gone: true };
+    expect(incidentTitle(open(missing([ours])))).toBe("site: /cookies is missing (410), our page / links to it");
+    expect(lines(missing([ours]))[0]).toMatch(/: a page answers 410$/);
+    expect(lines(missing([{ ...ours, worked: "2027-01-09" }, old])).slice(0, 2)).toEqual([expect.stringMatching(/: 2 pages answer 404 or 410$/),
+      "  - `www.example.test/cookies`: it last worked on 2027-01-09, and our own page `/` links to it"]);
+    expect(lines(missing([old])).join()).not.toContain("fix that link");
     expect(lines(missing([], 0, false))).toEqual([expect.stringMatching(/cleared at .*: no further page is missing$/)]);
   });
 

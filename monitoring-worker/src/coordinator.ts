@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { AgentObservationV1, Receipt, RunsPayload } from "../../src/monitoring/types.js";
+import type { AgentObservationV1, MissingPage, Receipt, RunsPayload } from "../../src/monitoring/types.js";
 import { canonicalJson } from "../../src/monitoring/canonical-json.js";
 import { isCommand, MAX_CLOCK_SKEW_MS, readyFeatures, workerOf, type ActivationProof } from "../../src/monitoring/worker-contract.js";
 import { observation, permits, sha256, trust } from "./auth.js";
@@ -7,6 +7,7 @@ import { isDataQuality, SETTLE_MINUTES, settledEnd } from "./edge.js";
 import { createOneUptimeProvider, type DeliveryCode, type DeliveryEvent, type OneUptimeEnv, type ProviderFactory } from "./delivery.js";
 import { acknowledge, canCarry, closeOut, dismiss, enroll, rearm, retire, initialState, reconcileClosedNote, reduce, reduceEdgeBatch, release, sequenceOf, type Effect, type ServiceState } from "./episodes.js";
 import { carryRuns, emptyRuns, restoreRuns } from "./runs.js";
+import { mergeMissing } from "./missing-pages.js";
 import { runsTarget } from "./runs-collect.js";
 import { observeQuality } from "./shadow.js";
 import { edgeCheck, MINUTE, ordered, rank, type Symptom } from "./signals.js";
@@ -522,6 +523,12 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
         // so do the settled ones its last writer hadn't judged yet: they may hold its recovery.
         const since = a.carried ? a.state.edge.lastAt ?? a.activatedAt : a.activatedAt;
         const recent = batch.recent.filter((e) => e.payload.minute >= Math.min(since, a.activatedAt));
+        const newest = recent.reduce((i, e, j) => e.at > (recent[i]?.at ?? a.state.edge.lastAt ?? 0) ? j : i, -1);
+        if (a.broken && newest >= 0) {
+          const { payload } = recent[newest]!;
+          recent[newest] = { ...recent[newest]!, payload: { ...payload, missing: mergeMissing(payload.missing ?? [], a.broken) } };
+          delete a.broken;
+        }
         applyTransition(a, reduceEdgeBatch(a.state, { recent, baseline: batch.baseline }, root(a.config).settings, nodeSettings(a.config)),
           EDGE_RESERVE.outbox, history);
         if (history) recordQuality(history, a, at, recent);
@@ -538,6 +545,16 @@ export class Coordinator extends DurableObject<Env & OneUptimeEnv> {
       if (e instanceof CapacityError) return false; // The overlapping next collection retries these minutes.
       throw e;
     });
+  }
+
+  /** What the daily look at the site's own links found. Lost when the settings change first: the next day finds it again. */
+  async links(generation: number | null, broken: MissingPage[]): Promise<void> {
+    await transact(this.ctx.storage, Date.now(), (s) => {
+      const a = s.active;
+      if (!a || a.config.generation !== generation || !this.installed(a.config)) return;
+      if (broken.length) a.broken = broken;
+      else delete a.broken;
+    }, EDGE_RESERVE.bytes, this.stateLimit());
   }
 
   async alarm(): Promise<void> {

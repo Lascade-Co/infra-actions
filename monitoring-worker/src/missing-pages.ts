@@ -25,7 +25,10 @@ const ROWS = 2_000;
 const MAX_PATHS = 300;
 const MAX_PATH = 300;
 /** A build's own files. Each deploy replaces them, and open pages and crawlers go on asking for the old ones. */
-const ASSET = /^\/(?:_next|_astro|cdn-cgi)\/|\.(?:m?js|css|map)$/i;
+export const ASSET = /^\/(?:_next|_astro|cdn-cgi)\/|\.(?:m?js|css|map)$/i;
+
+/** Browsers and phones ask for these by themselves, whatever page is open. So no link of ours led there. */
+const UNASKED = /^\/(?:favicon\.ico|apple-touch-icon[\w-]*\.png|\.well-known\/.*)$/i;
 
 const isoMinute = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -39,9 +42,13 @@ export function readable(path: string): string {
 
 interface Site { zone: string; hosts: ServiceTarget["hosts"][number][]; /** Every host of these websites: a link may come from another zone. */ own: string[] }
 
+/** The sites whose pages are judged one by one: a Worker's, with the 4xx check on. */
+export const websites = (targets: readonly ServiceTarget[]) =>
+  targets.filter((t) => workerOf(t.root) !== undefined && t.settings.checks.http_4xx_spike?.enabled);
+
 /** The websites whose turn it is at `at`. */
 function due(targets: readonly ServiceTarget[], at: number): Site[] {
-  const sites = targets.filter((t) => workerOf(t.root) !== undefined && t.settings.checks.http_4xx_spike?.enabled);
+  const sites = websites(targets);
   const zones = [...new Set(sites.flatMap((t) => t.hosts.map((h) => h.zoneTag)))].sort();
   const turn = Math.floor(at / MINUTE) % EVERY;
   return zones.filter((_, i) => i % EVERY === turn).map((zone) => {
@@ -86,6 +93,7 @@ async function read(name: string, site: Site, lists: Lists, send: QueryGraphQL):
   }));
 }
 
+export const pageId = async (host: string, path: string) => (await sha256(`${host}${path}`)).slice(0, 16);
 const key = (r: Row) => `${r.host}${r.path}`;
 /** The newest of these times for each page. ISO times sort as text. */
 const newest = (rows: readonly Row[], time: "date" | "minute") => rows.reduce((all, r) =>
@@ -123,9 +131,9 @@ async function missing(site: Site, end: number, send: QueryGraphQL): Promise<Mis
     const answered = lately.get(key(r));
     // It works again, or both came in one minute and nobody can tell which was last: the next read shows.
     if (answered && answered >= (failed.get(key(r)) ?? "")) continue;
-    const date = answered?.slice(0, 10) ?? before.get(key(r)), linked = visitors.get(key(r))?.size ?? 0;
+    const date = answered?.slice(0, 10) ?? before.get(key(r)), linked = UNASKED.test(r.path) ? 0 : visitors.get(key(r))?.size ?? 0;
     if (!date && linked < MIN_LINKED) continue;
-    pages.push({ id: (await sha256(key(r))).slice(0, 16), host: r.host, route: readable(r.path),
+    pages.push({ id: await pageId(r.host, r.path), host: r.host, route: readable(r.path),
       ...(date ? { worked: date } : {}), ...(linked >= MIN_LINKED ? { linked } : {}) });
   }
   return pages;
@@ -147,6 +155,13 @@ export async function findMissingPages(recent: readonly EdgeObservation[], targe
 
 // ---------- what the coordinator does with them ----------
 
+/** Both lists as one: a page can be found by its visitors and by our own links (src/links.ts). */
+export function mergeMissing(...lists: (readonly MissingPage[])[]): MissingPage[] {
+  const all = new Map<string, MissingPage>();
+  for (const page of lists.flat()) all.set(page.id, { ...all.get(page.id), ...page });
+  return [...all.values()];
+}
+
 /** How long a page stays reported. Longer than it counts as a page that used to work. */
 const REPORTED = 31 * DAY;
 const MAX_REPORTED = 1_000;
@@ -160,7 +175,7 @@ export function judgeMissing(reported: ReportedPages = {}, pages: readonly Missi
   const fresh = pages.filter(({ id, worked }) => reported[id] === undefined || (worked !== undefined && worked > day(reported[id])));
   const kept = [...Object.entries(reported).filter(([id, time]) => time > at - REPORTED && !fresh.some((p) => p.id === id)),
     ...fresh.map(({ id }): [string, number] => [id, at])].slice(-MAX_REPORTED);
-  const listed = [...fresh].sort((a, b) => (b.linked ?? 0) - (a.linked ?? 0) || (b.worked ?? "").localeCompare(a.worked ?? ""));
+  const listed = [...fresh].sort((a, b) => Number(!!b.from) - Number(!!a.from) || (b.linked ?? 0) - (a.linked ?? 0) || (b.worked ?? "").localeCompare(a.worked ?? ""));
   return { reported: Object.fromEntries(kept), fresh: fresh.length
     ? { missing: listed.slice(0, MAX_LISTED).map(({ id: _id, ...page }) => page), more: Math.max(0, fresh.length - MAX_LISTED) } : null };
 }

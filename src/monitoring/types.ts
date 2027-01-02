@@ -130,6 +130,10 @@ export interface MissingPage {
   worked?: string;
   /** How many addresses came to it from our own site in the last day. */
   linked?: number;
+  /** A page of our own that links to it, as people may read its path. */
+  from?: string;
+  /** It answers 410 in place of 404. Only with `from`: visitors alone never make a removed page count. */
+  gone?: true;
 }
 /** Counts leave out scans: clients that were rejected on many different paths. Never holds a client address or a raw path. */
 export interface EdgeDetails {
