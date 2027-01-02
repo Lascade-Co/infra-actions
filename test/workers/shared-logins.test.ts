@@ -38,6 +38,15 @@ describe("which paths share a login", () => {
   });
 });
 
+describe("which app becomes which login", () => {
+  it.each<[string, Login[], Login[], Array<number | undefined>]>([
+    ["the one with most of its paths, even under another list", [login("A", "/a", "/b", "/c")], [login("A", "/c"), login("B", "/a", "/b")], [undefined, 0]],
+    ["of equals, the one that keeps its list", [login("A", "/a", "/b")], [login("B", "/a"), login("A", "/b")], [undefined, 0]],
+    ["never one that opens, while another wants it", [login("A", "/a", "/b", "/c")], [login(OPEN, "/a"), login("B", "/b")], [undefined, 0]],
+    ["none that shares no path", [login("A", "/a")], [login("A", "/b")], [undefined]],
+  ])("%s", (_, now, wanted, match) => expect(matchLogins(now, wanted)).toEqual(match));
+});
+
 describe("the order of the writes", () => {
   it.each<[string, Login[], Login[], string[]]>([
     ["new", [], [login("A", "/a", "/b")], ["new: /a /b [A]"]],
