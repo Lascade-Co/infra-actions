@@ -141,6 +141,24 @@ describe("one login for paths with one list", () => {
     expect(on()[0]!.session_duration).toBe("24h");
   });
 
+  it("deletes that the guard holds back keep neither the address nor the other logins waiting", async () => {
+    for (const p of FIVE) f.ownLogin(WWW + p);
+    f.domains = [];
+    const was = account.cloudflare.guards;
+    account.cloudflare.guards = { ...was, max_worker_deletes: 1 };
+    try {
+      const rules = { ...five(["staff"]), "/audit": OPS };
+      const r = await run([file(rules)], { base: [] });
+      expect(r.codes).toEqual(["warning worker-leftover-logins"]);
+      expect(r.result!.failed).toEqual([]);
+      expect(f.domains.map((d) => d.hostname)).toContain(WWW);
+      expect(pathsOf(on()[0]!)).toEqual(FIVE);
+      expect(appFor("/audit")).toHaveLength(1);
+    } finally {
+      account.cloudflare.guards = was;
+    }
+  });
+
   it("where Cloudflare refuses a path in two apps, or a write fails, every path keeps its login and the next run finishes", async () => {
     const from = { ...five(), "/audit": OPS }, to = { ...five(), "/tools": OPS, "/audit": OPS };
     await run([file(from)], { base: [] });
