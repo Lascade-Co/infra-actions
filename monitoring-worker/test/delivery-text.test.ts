@@ -21,7 +21,7 @@ describe("what a person reads", () => {
     expect(text).toContain("about 142 of 1825 requests got a 4xx over 5 min (a week earlier: 9 of 1700)");
     expect(text).not.toContain("1/1825 failed");
     expect(text).toContain("  - Most frequent in the last 5 min:\n  - **400** ×71: `/api/hotel/` ×70\n  - **404** ×7: `/ships/{id}/` ×7\n  - From at least 31 addresses\n" +
-      "  - Not counted: 49 rejected requests from 2 addresses trying many different paths, which looks like a scan");
+      "  - Not counted: 49 rejected requests from 2 addresses that look like scans or crawlers");
   });
 
   it("names the host of each route when several share the service", () => {

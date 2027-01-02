@@ -115,13 +115,13 @@ export interface EdgePayload {
   /** Only on the newest minute of a failing service: what the last `minutes` answered. */
   details?: EdgeDetails;
 }
-/** Counts leave out scans: clients that were rejected on many different paths. Never holds a client address or a raw path. */
+/** Counts leave out scans (clients that were rejected on many different paths) and crawlers. Never holds a client address or a raw path. */
 export interface EdgeDetails {
   minutes: number;
   statuses: { status: number; count: number }[];
   routes: { host: string; route: string; status: number; count: number }[];
   scan?: { count: number; clients: number };
-  /** How many clients, scans aside, got a 4xx. */
+  /** How many other clients got a 4xx. */
   clients?: number;
 }
 export interface TickPayload {

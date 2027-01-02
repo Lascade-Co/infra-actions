@@ -153,7 +153,7 @@
       "properties": {
         "name": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain", "description": "One approved hostname."},
         "ok": {"$ref": "#/definitions/count", "description": "Successful and redirected requests."},
-        "app4xx": {"$ref": "#/definitions/count", "description": "Application 4xx responses excluding rate limits."},
+        "app4xx": {"$ref": "#/definitions/count", "description": "Application 4xx responses excluding rate limits and pages removed on purpose (410)."},
         "blocked": {"$ref": "#/definitions/count", "description": "Requests blocked at the edge."},
         "rateLimited": {"$ref": "#/definitions/count", "description": "Rate-limited requests."},
         "aborted": {"$ref": "#/definitions/count", "description": "Aborted requests."},
@@ -218,7 +218,7 @@
           "uniqueItems": true
         },
         "details": {
-          "description": "On the newest minute of a failing service only: what the last minutes answered. Counts leave out scans.",
+          "description": "On the newest minute of a failing service only: what the last minutes answered. Counts leave out scans and crawlers.",
           "type": "object",
           "additionalProperties": false,
           "required": ["minutes", "statuses", "routes"],
@@ -257,7 +257,7 @@
               }
             },
             "scan": {
-              "description": "Rejected requests of clients that tried many different paths, left out of the counts and of the 4xx check.",
+              "description": "Rejected requests of crawlers and of clients that tried many different paths, left out of the counts and of the 4xx check.",
               "type": "object",
               "additionalProperties": false,
               "required": ["count", "clients"],

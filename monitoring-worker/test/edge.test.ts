@@ -71,7 +71,7 @@ describe("edge_classifier", () => {
     expect(classify(403, 403)).toBe("app4xx");
     expect(classify(429, 0)).toBe("rateLimited");
     expect(classify(404, 0)).toBe("app4xx");
-    expect(classify(410, 0)).toBe("app4xx");
+    expect(classify(410, 0)).toBe("ok"); // Removed on purpose.
     expect(classify(504, 0)).toBe("failed");
     expect(classify(524, 0)).toBe("failed");
     expect(classify(302, 0)).toBe("ok");
@@ -276,6 +276,17 @@ describe("edge_classifier", () => {
     expect(active(current, prior)).toEqual([]);
     expect(evaluateEdge(traffic(minute, 30, 0), rememberEdge(new Map(), [...prior, ...baseline]), settings))
       .toContainEqual(expect.objectContaining({ key: "http_4xx_spike", active: false }));
+  });
+
+  it("does not take pages removed on purpose for a 4xx spike", () => {
+    const at = (status: number, shift: number, count: number) => Array.from({ length: 5 }, (_, i) =>
+      observe(minute - shift - i * min, i ? [] : [row(root, minute - shift, 200, 50), row(root, minute - shift, status, count)]));
+    const spike = (status: number) => {
+      const [now, ...prior] = at(status, 0, 60);
+      return evaluateEdge(now!, rememberEdge(new Map(), [...prior, ...at(status, week, 1)]), settings).find((s) => s.key === "http_4xx_spike")?.active;
+    };
+    expect(spike(404)).toBe(true);
+    expect(spike(410)).toBe(false);
   });
 
   it("clears a 4xx spike once too few are left, however quiet the site or incomplete last week's data", () => {

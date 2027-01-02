@@ -57,12 +57,17 @@ export function batchSizes(zones: number): number[] {
   return tail ? [...full, tail] : full;
 }
 
+/** Counts as an answer that worked: nothing sends it by accident, as a missing page or a broken sign-in would a 404 or 401. */
+export const GONE = 410;
+
 /** Classify the response seen by the user. No origin status can also mean a cache hit. */
 export function classify(edge: number, origin: number): Exclude<keyof EdgeHost, "name" | "topRoutes" | "spread"> | "ignored" {
   if (edge === 499) return "aborted";
   if (edge === 429) return "rateLimited";
   if (edge >= 500 && edge < 600) return "failed";
   if (edge === 403 && origin === 0) return "blocked";
+  // The application says on purpose that it removed this page. Crawlers ask for such pages for months.
+  if (edge === GONE) return "ok";
   if (edge >= 400 && edge < 500) return "app4xx";
   if (edge >= 200 && edge < 400) return "ok";
   return "ignored"; // No final HTTP response (or a protocol upgrade).
@@ -303,7 +308,7 @@ export function partialFailure({ lookback, latest, newest }: { lookback: Tally; 
 }
 
 /** At least ten app 4xx responses, making up at least MIN_4XX_SHARE of the traffic, at three times the baseline's rate or
- * more. The `scanned` ones, someone trying paths instead of using the site, don't count. */
+ * more. The `scanned` ones, from scans and crawlers instead of visitors, don't count. */
 export function tripled(recent: readonly EdgeObservation[], baseline: readonly EdgeObservation[], scanned: number): Verdict {
   const now = tally(recent), then = tally(baseline);
   const cut = Math.min(scanned, now.app4xx);

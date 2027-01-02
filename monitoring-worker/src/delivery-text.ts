@@ -52,7 +52,7 @@ function detailLines(s: Symptom): string[] {
   // An estimate comes from sampled requests, and an address may have made only the others.
   if (d.clients) lines.push(`  - From ${(s.evidence as { estimated?: boolean }).estimated ? "at least " : ""}${addresses(d.clients)}`);
   if (d.scan) {
-    lines.push(`  - Not counted: ${d.scan.count} rejected requests from ${addresses(d.scan.clients)} trying many different paths, which looks like a scan`);
+    lines.push(`  - Not counted: ${d.scan.count} rejected requests from ${addresses(d.scan.clients)} that look like scans or crawlers`);
   }
   return lines;
 }
