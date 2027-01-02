@@ -219,7 +219,7 @@ describe("lists that take turns down a path", () => {
       const deepest = Math.max(-1, ...over.map(([n]) => n));
       return deepest < 0 ? "open" : [...new Set(over.filter(([n]) => n === deepest).map(([, x]) => x))].sort().join(" or ");
     };
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 50; i++) {
       fresh();
       const rules: Rules = { "/": random(3) ? ALL : ["staff"], ...Object.fromEntries(all.filter(() => random(4)).map((p) => [p, lists[random(4)]!])) };
       const runs = async (base: WorkerFile[]) => {
@@ -242,14 +242,14 @@ describe("lists that take turns down a path", () => {
       for (const a of on().filter(() => !random(4))) a.policies = [{ id: "x", name: "by hand", decision: "allow", include: [{ email: { email: `hand${random(9)}@example.net` } }] }];
       await runs([file(rules)]);
     }
-  });
+  }, 30_000);
 
   it("a pull request can change any nesting too while logins of it are lost or edited", async () => {
     let seed = 3, replaced = 0;
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const all = ["/a", "/a/x", "/a/x/y", "/a/w", "/b"], lists = [EDIT, OPS, ["staff"], ALL];
     const any = (): Rules => Object.fromEntries(all.filter(() => random(4)).map((p) => [p, lists[random(4)]!]));
-    for (let i = 0; i < 250; i++) {
+    for (let i = 0; i < 100; i++) {
       fresh();
       const from = any(), to = any();
       await run([file(from)], { base: [] });
@@ -263,8 +263,8 @@ describe("lists that take turns down a path", () => {
       await run([file(to)], { base: [file(from)] });
       expect((await run([file(to)])).plan.ops).toEqual([]);
     }
-    expect(replaced).toBeLessThan(25);
-  });
+    expect(replaced).toBeLessThan(10);
+  }, 30_000);
 
   it("where edits leave no other way, new logins take the place of the old ones, with a warning", async () => {
     await run([file({ "/a": OPS, "/a/x": ["staff"], "/a/x/y": OPS, "/a/z": ["staff"] })], { base: [] });

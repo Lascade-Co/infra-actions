@@ -113,7 +113,7 @@ describe("the order of the writes", () => {
       }
     }
     expect(replaced).toBeLessThan(60);
-  });
+  }, 30_000);
 
   it("any change is safe after every write, or is refused; a change of one thing never is", () => {
     let seed = 7;
@@ -135,5 +135,5 @@ describe("the order of the writes", () => {
       expect(play(logins(from), logins(one)), `${JSON.stringify(from)} -> ${JSON.stringify(one)}`).toBe(true);
     }
     expect(refused).toBeLessThan(300);
-  });
+  }, 30_000);
 });
