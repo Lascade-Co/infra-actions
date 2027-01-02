@@ -1,0 +1,92 @@
+// Which app serves which paths, and in what order they change: no path is ever without its login.
+
+import { describe, expect, it } from "vitest";
+import { desiredAccess } from "../../src/core/values.js";
+import { loginGroups, matchLogins, OPEN, safeSteps, type Login } from "../../src/workers/shared-logins.js";
+
+const login = (who: string, ...paths: string[]): Login => ({ who, paths });
+/** The writes, as "0: /a /b [L1]" for an app there, "new: ..." and "0: gone". */
+const order = (now: Login[], wanted: Login[], fixed: Login[] = []) =>
+  safeSteps(now, wanted, matchLogins(now, wanted), fixed)?.map((s) => `${s.app ?? "new"}: ${s.to ? `${[...s.to.paths].sort().join(" ")} [${s.to.who}]` : "gone"}`);
+
+const under = (path: string, p: string) => p === "" || path === p || path.startsWith(`${p}/`);
+const answers = (state: Login[], path: string): string[] => {
+  const over = state.flatMap((l) => l.paths.filter((p) => under(path, p)).map((p) => [p.length, l.who] as const));
+  const deepest = Math.max(-1, ...over.map(([n]) => n));
+  return deepest < 0 ? [OPEN] : over.filter(([n]) => n === deepest).map(([, w]) => w);
+};
+/** Plays the writes and looks at every path after each. */
+function play(now: Login[], wanted: Login[]): boolean {
+  const steps = safeSteps(now, wanted, matchLogins(now, wanted));
+  if (!steps) return false;
+  const points = [...new Set(["", ...[...now, ...wanted].flatMap((l) => l.paths)])], state = new Map(now.map((l, i) => [`${i}`, l]));
+  for (const [n, s] of steps.entries()) {
+    const key = s.app === undefined ? `new ${s.wanted}` : `${s.app}`;
+    if (s.to) state.set(key, s.to);
+    else state.delete(key);
+    for (const p of points) for (const who of answers([...state.values()], p)) expect([...answers(now, p), ...answers(wanted, p)], `${p} after write ${n + 1}`).toContain(who);
+  }
+  const sorted = (xs: Login[]) => xs.map((l) => JSON.stringify([l.who, [...l.paths].sort()])).sort();
+  expect(sorted([...state.values()])).toEqual(sorted(wanted));
+  return true;
+}
+
+describe("which paths share a login", () => {
+  it("those with one list, whatever its order; never / and never an open path", () => {
+    const rules = desiredAccess(Object.entries({ "/": ["staff"], "/b": ["staff", "token:etl"], "/a": ["token:etl", "staff"], "/c": ["staff"], "/d": ["everyone"], "/e": ["everyone"] }).map(([path, who]) => ({ path, who })));
+    expect(loginGroups(rules).map((g) => g.map((r) => r.path))).toEqual([["/"], ["/a", "/b"], ["/c"], ["/d"], ["/e"]]);
+  });
+});
+
+describe("the order of the writes", () => {
+  it.each<[string, Login[], Login[], string[]]>([
+    ["new", [], [login("A", "/a", "/b")], ["new: /a /b [A]"]],
+    ["a path comes", [login("A", "/a")], [login("A", "/a", "/b")], ["0: /a /b [A]"]],
+    ["a path goes", [login("A", "/a", "/b")], [login("A", "/b")], ["0: /b [A]"]],
+    ["its list changes", [login("A", "/a", "/b")], [login("B", "/a", "/b")], ["0: /a /b [B]"]],
+    ["the last path goes", [login("A", "/a", "/b")], [], ["0: gone"]],
+    ["a path gets a list of its own: it is in the new login before it leaves the old one", [login("A", "/a", "/b", "/c")], [login("A", "/a", "/b"), login("B", "/c")], ["new: /c [B]", "0: /a /b [A]"]],
+    ["a path moves to a login there is", [login("A", "/a", "/b"), login("B", "/c")], [login("A", "/a"), login("B", "/b", "/c")], ["1: /b /c [B]", "0: /a [A]"]],
+    ["logins per path become one: the others go last", [login("A", "/a"), login("A", "/b"), login("A", "/c")], [login("A", "/a", "/b", "/c")], ["0: /a /b /c [A]", "1: gone", "2: gone"]],
+    ["two lists trade all their paths: only the lists are written, and the ids stay with the paths", [login("A", "/a", "/b"), login("B", "/c", "/d")], [login("A", "/c", "/d"), login("B", "/a", "/b")], ["1: /c /d [A]", "0: /a /b [B]"]],
+    ["two lists trade one path each: one login takes both for a moment", [login("A", "/a", "/b"), login("B", "/c", "/d")], [login("A", "/a", "/c"), login("B", "/b", "/d")], ["0: /a /b /c [A]", "1: /b /d [B]", "0: /a /c [A]"]],
+  ])("%s", (_, now, wanted, steps) => expect(order(now, wanted)).toEqual(steps));
+
+  it("an open path under a login, and a login under an open path, as they come and go", () => {
+    expect(order([login("A", "/a", "/b")], [login("A", "/a", "/b"), login(OPEN, "/a/x")])).toEqual(["new: /a/x [open]"]);
+    expect(order([login(OPEN, "/a")], [login(OPEN, "/a"), login("A", "/a/x", "/b")])).toEqual(["new: /a/x /b [A]"]);
+    expect(play([login("R", ""), login(OPEN, "/a"), login("A", "/a/x", "/b")], [login("R", ""), login("A", "/a", "/b"), login(OPEN, "/a/x")])).toBe(true);
+  });
+
+  it("refuses what no order can do: two lists trade a path and both change", () => {
+    expect(order([login("A", "/a", "/b"), login("B", "/c", "/d")], [login("C", "/a", "/c"), login("D", "/b", "/d")])).toBeUndefined();
+  });
+
+  it("when the address moves too, what keeps people out comes first, and nothing opens before the move", () => {
+    const now = [login("A", "/a", "/b"), login("B", "/c")], wanted = [login("A", "/b", "/d"), login(OPEN, "/a"), login(OPEN, "/c")];
+    const steps = safeSteps(now, wanted, matchLogins(now, wanted), [], true)!;
+    expect(steps.map((s) => `${s.app ?? "new"}: ${s.to ? [...s.to.paths].sort().join(" ") : "gone"}${s.afterMove ? " after" : ""}`)).toEqual(["0: /a /b /d", "0: /b /d after", "new: /a after", "1: /c after"]);
+  });
+
+  it("any change is safe after every write, or is refused; a change of one thing never is", () => {
+    let seed = 7;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const all = ["", "/a", "/a/x", "/a/x/y", "/b", "/b/x", "/c"], lists = [OPEN, "A", "B", "C"];
+    const files = (): Record<string, string> => Object.fromEntries(all.filter((p) => p === "" || random(3)).map((p) => [p, lists[random(4)]!]));
+    const logins = (f: Record<string, string>): Login[] => {
+      const groups = new Map<string, string[]>();
+      for (const [p, who] of Object.entries(f)) if (p !== "" || who !== OPEN) { const k = p === "" || who === OPEN ? `alone ${p}` : who; groups.set(k, [...(groups.get(k) ?? []), p]); }
+      return [...groups.values()].map((paths) => login(f[paths[0]!]!, ...paths));
+    };
+    let refused = 0;
+    for (let i = 0; i < 1500; i++) {
+      const from = files(), to = files();
+      if (!play(logins(from), logins(to))) refused++;
+      const one = { ...from }, p = all[1 + random(all.length - 1)]!;
+      if (random(3)) one[p] = lists[random(4)]!;
+      else delete one[p];
+      expect(play(logins(from), logins(one)), `${JSON.stringify(from)} -> ${JSON.stringify(one)}`).toBe(true);
+    }
+    expect(refused).toBeLessThan(300);
+  });
+});
