@@ -152,12 +152,13 @@
       "required": ["name", "ok", "app4xx", "blocked", "rateLimited", "aborted", "failed", "topRoutes"],
       "properties": {
         "name": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain", "description": "One approved hostname."},
-        "ok": {"$ref": "#/definitions/count", "description": "Successful and redirected requests."},
-        "app4xx": {"$ref": "#/definitions/count", "description": "Application 4xx responses excluding rate limits and pages removed on purpose (410)."},
+        "ok": {"$ref": "#/definitions/count", "description": "Successful and redirected requests, pages removed on purpose (410) and notFound."},
+        "app4xx": {"$ref": "#/definitions/count", "description": "Application 4xx responses excluding rate limits, pages removed on purpose (410) and a Worker's 404s, which are judged page by page."},
         "blocked": {"$ref": "#/definitions/count", "description": "Requests blocked at the edge."},
         "rateLimited": {"$ref": "#/definitions/count", "description": "Rate-limited requests."},
         "aborted": {"$ref": "#/definitions/count", "description": "Aborted requests."},
         "failed": {"$ref": "#/definitions/count", "description": "Failed requests including edge timeouts."},
+        "notFound": {"$ref": "#/definitions/count", "description": "Only for a Worker's site: how many of ok were a 404."},
         "topRoutes": {
           "description": "Bounded redacted routes with failed requests.",
           "type": "array",
@@ -217,8 +218,26 @@
           "maxItems": 128,
           "uniqueItems": true
         },
+        "missing": {
+          "description": "On the newest minute of a Worker's site only: pages answering 404 that used to work, or that the site itself links to.",
+          "type": "array",
+          "maxItems": 300,
+          "items": {
+            "description": "One page.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "host", "route"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "description": "Hash of the address, to report each page once."},
+              "host": {"$ref": "https://raw.githubusercontent.com/Lascade-Co/infra-actions/main/schema/monitoring.schema.json#/definitions/domain", "description": "Its hostname."},
+              "route": {"type": "string", "maxLength": 200, "description": "Its path, with ids and tokens replaced."},
+              "worked": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "The last earlier day (UTC) on which it answered."},
+              "linked": {"$ref": "#/definitions/count", "description": "How many addresses came to it from the site itself in the last day."}
+            }
+          }
+        },
         "details": {
-          "description": "On the newest minute of a failing service only: what the last minutes answered. Counts leave out scans and crawlers.",
+          "description": "On the newest minute of a failing service only: what the last minutes answered. Counts leave out scans.",
           "type": "object",
           "additionalProperties": false,
           "required": ["minutes", "statuses", "routes"],
@@ -257,7 +276,7 @@
               }
             },
             "scan": {
-              "description": "Rejected requests of crawlers and of clients that tried many different paths, left out of the counts and of the 4xx check.",
+              "description": "Rejected requests of clients that tried many different paths, left out of the counts and of the 4xx check.",
               "type": "object",
               "additionalProperties": false,
               "required": ["count", "clients"],

@@ -12,7 +12,7 @@ const MINUTE = 60_000, SEND_MS = 4_000;
 const METRICS: Record<string, { description: string; count(h: EdgeHost): number }> = {
   "site.requests": { description: "Requests per minute", count: (h) => h.ok + h.app4xx + h.blocked + h.rateLimited + h.aborted + h.failed },
   "site.errors": { description: "Requests per minute that failed with a server error (5xx)", count: (h) => h.failed },
-  "site.rejected": { description: "Requests per minute the application rejected (4xx)", count: (h) => h.app4xx },
+  "site.rejected": { description: "Requests per minute the application rejected (4xx)", count: (h) => h.app4xx + (h.notFound ?? 0) },
 };
 
 /** The OTLP body for the minute that settled at the cron `at`, or null when it has nothing. Every host of a site that was

@@ -557,6 +557,13 @@ diagnostics: {}
 - **Schedules the tool can't read** (for example one that restricts both the day of the month and the weekday) are never judged as missed, and need 2 failures in a row unless `failures` says otherwise. The drift report counts them.
 - **Crashes** are runs that Cloudflare counts as errors, such as an uncaught exception. A visitor who leaves early is not one, and previews don't count. Scheduled runs aren't counted here: they are `scheduled_job`'s. Crashes are judged about 5 minutes late, and only once a full window has passed since the Worker's current settings went live. `window_minutes` of `worker_crash` is at most 60.
 
+**Missing pages.** On a Worker's site, a 404 is judged by its page and not by how many there are, because most come from scans for pages that never existed. `http_4xx_spike` turns this on, and still watches the other 4xx for a rise. Every 10 minutes the tool looks for pages that answered 404, whoever asked, and reports one when:
+
+- it answered 200 in the 30 days before, and doesn't now, or
+- at least 2 addresses came to it from the site itself within a day: a broken link of our own. Cloudflare has the referrer on paid plans only, so this part does nothing on a free zone.
+
+Each page is reported once, and again only if it worked on a later day and broke again. The incident closes after `recovery_minutes` even if the page is still missing. Further pages found while it is open become notes in it. A page removed on purpose should redirect or answer **410**, which never alerts. A build's own files (`/_next/`, `.js`, `.css`, `.map`) don't count. Cloudflare samples busy sites, so a page with few visitors can be missed there. A page whose content expires on its own alerts like any other until it answers 410.
+
 All problems of one Worker share one incident, so a crash that also shows as a 5xx pages once. It closes once every problem has been clear for `recovery_minutes`; a Worker with hostnames also waits for its site to answer real requests. A Major problem that starts 3 times in 30 minutes becomes Critical (`flapping`). A removed schedule is Minor: whether it calls anyone depends on the owner's OneUptime rule for Minor.
 
 **Logs.** The incident and its alerts link to the Worker's logs at Cloudflare and say what to look for there. Choose the time yourself: the link can't set it. Cloudflare keeps these logs for at most 7 days, and only if logs are on for that Worker.

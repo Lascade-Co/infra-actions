@@ -18,12 +18,7 @@ const SCAN_NAMES = 6;
 /** Or on this many paths that nobody asks for by accident. */
 const SCAN_PROBES = 2;
 /** Secrets, source control, development servers and software that we don't run. */
-const PROBE = /\/(?:\.(?:env|git|aws|svn|ssh|vscode|ds_store|htpasswd)|wp-(?:admin|content|includes|login|config)|phpmyadmin|xmlrpc|cgi-bin|@fs\/)|\.php\d?(?:\/|$)|\/etc\/passwd|\/proc\/self/i;
-/** A client that asked only for paths that a scan tried too, and for this many of them, is another address of that scan. */
-const SCAN_SHARE = 3;
-/** What search engines and other crawlers call themselves. Nearly all name a bot or give an address to read about them. A
- * script's name, such as `python-requests`, is not here: our own servers call each other with those. Cubot makes phones. */
-const CRAWLER = /(?<!cu)bot(?![a-z])|crawler|spider|slurp|\+https?:\/\//i;
+export const PROBE = /\/(?:\.(?:env|git|aws|svn|ssh|vscode|ds_store|htpasswd)|wp-(?:admin|content|includes|login|config)|phpmyadmin|xmlrpc|cgi-bin|@fs\/)|\.php\d?(?:\/|$)|\/etc\/passwd|\/proc\/self/i;
 /** A path that this many clients were rejected on is something that visitors use. */
 const SHARED = 3;
 /** A position under one parent with more names than this holds names, not endpoints. */
@@ -42,12 +37,10 @@ function plain(segment: string): string {
   return digits > 2 || digits === segment.length || segment.length > 40 || !/^[\w.~-]+$/.test(segment) ? "{id}" : segment;
 }
 
-const segments = (path: string) => path.split(/[?#]/, 1)[0]!.split("/").slice(0, 12).map(plain);
-
 /** Route templates of these paths, in order. A position that holds many different names (user names, codes) becomes
  * `{…}`, except for a name that alone makes up a tenth of the requests. The first position keeps its names. */
 export function routeTemplates(paths: readonly { path: string; count: number }[]): string[] {
-  const rows = paths.map(({ path, count }) => ({ count, parts: segments(path) }));
+  const rows = paths.map(({ path, count }) => ({ count, parts: path.split(/[?#]/, 1)[0]!.split("/").slice(0, 12).map(plain) }));
   const total = rows.reduce((n, r) => n + r.count, 0);
   for (let i = 2; i < 12; i++) {
     const parents = new Map<string, Map<string, number>>();
@@ -97,16 +90,17 @@ function chooseZones(wanted: readonly Failing[]): string[] {
   return [...new Set(ranked.sort((a, b) => a.rank - b.rank).map((z) => z.zone))].slice(0, ZONES);
 }
 
-function request(zones: [zone: string, hosts: ServiceTarget["hosts"][number][]][], start: number, end: number): GraphQLRequest {
+type Host = ServiceTarget["hosts"][number] & { website: boolean };
+function request(zones: [zone: string, hosts: Host[]][], start: number, end: number): GraphQLRequest {
   const definitions: string[] = [], fields: string[] = [], variables: Record<string, unknown> = {};
   const type = "ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!";
   zones.forEach(([zone, hosts], i) => {
     definitions.push(`$zone${i}: string`, `$routes${i}: ${type}`, `$rejected${i}: ${type}`);
     const base = { datetime_geq: isoMinute(start), datetime_lt: isoMinute(end), requestSource: "eyeball" };
-    const any = { OR: hosts.map((h) => ({ clientRequestHTTPHost: h.name,
+    const any = { OR: hosts.map((h) => ({ clientRequestHTTPHost: h.name, ...(h.website ? { edgeResponseStatus_neq: 404 } : {}),
       ...(h.probeUserAgents?.length ? { AND: h.probeUserAgents.map((ua) => ({ userAgent_neq: ua })) } : {}) })) };
     variables[`zone${i}`] = zone;
-    // The same answers classify() counts as failed or app4xx: not removed pages, rate limits, aborted requests or Cloudflare's own blocks.
+    // The same answers that count as failed or app4xx: not a website's 404s, removed pages, rate limits, aborted requests or Cloudflare's own blocks.
     const upTo = (status: number) => ({ ...base, edgeResponseStatus_geq: 400, edgeResponseStatus_lt: status, edgeResponseStatus_notin: [GONE, 429, 499],
       AND: [any, { OR: [{ edgeResponseStatus_neq: 403 }, { originResponseStatus_neq: 0 }] }] });
     variables[`routes${i}`] = upTo(600);
@@ -115,12 +109,12 @@ function request(zones: [zone: string, hosts: ServiceTarget["hosts"][number][]][
         count dimensions { clientRequestHTTPHost ${dimensions} } }`;
     // A large scan has more paths than one answer holds, so `clients` gives each client's total.
     fields.push(`z${i}: zones(filter: {zoneTag: $zone${i}}) { ${groups("routes", "routes", "clientRequestPath edgeResponseStatus")} ${
-      groups("rejected", "rejected", "clientRequestPath edgeResponseStatus clientIP userAgent")} ${groups("clients", "rejected", "clientIP")} }`);
+      groups("rejected", "rejected", "clientRequestPath edgeResponseStatus clientIP")} ${groups("clients", "rejected", "clientIP")} }`);
   });
   return { query: `query EdgeDetails(${definitions.join(", ")}) { viewer { ${fields.join("\n")} } }`, variables };
 }
 
-interface Row { host: string; path: string; count: number; status?: number; client?: string; crawler?: boolean }
+interface Row { host: string; path: string; count: number; status?: number; client?: string }
 
 function parse(groups: unknown): Row[] {
   if (!Array.isArray(groups)) return [];
@@ -128,9 +122,8 @@ function parse(groups: unknown): Row[] {
     const group = record(value), d = record(group?.["dimensions"]);
     const host = d?.["clientRequestHTTPHost"], path = d?.["clientRequestPath"] ?? "", count = group?.["count"];
     if (typeof host !== "string" || typeof path !== "string" || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return [];
-    const status = d?.["edgeResponseStatus"], client = d?.["clientIP"], agent = d?.["userAgent"];
-    return [{ host, path: path.slice(0, 2048), count, ...(typeof status === "number" ? { status } : {}), ...(typeof client === "string" ? { client } : {}),
-      ...(typeof agent === "string" && CRAWLER.test(agent) ? { crawler: true } : {}) }];
+    const status = d?.["edgeResponseStatus"], client = d?.["clientIP"];
+    return [{ host, path: path.slice(0, 2048), count, ...(typeof status === "number" ? { status } : {}), ...(typeof client === "string" ? { client } : {}) }];
   });
 }
 
@@ -140,57 +133,41 @@ function firstName(path: string): string {
   return digits > 2 || (digits && digits === name.length) || name.length > 40 ? "{id}" : name;
 }
 
-/** The clients that try paths instead of using the site. `website`: its callers are people, and nobody opens that many
- * missing pages in five minutes, even under one folder. An API's caller may ask one endpoint about many names. */
-function scanners(rejected: readonly Row[], website: boolean): Set<string> {
+/** The clients that try paths instead of using the site. */
+function scanners(rejected: readonly Row[]): Set<string> {
   const clients = new Map<string, Row[]>(), askers = new Map<string, Set<string>>();
   for (const r of rejected) if (r.client) {
     clients.set(r.client, [...(clients.get(r.client) ?? []), r]);
     askers.set(r.path, (askers.get(r.path) ?? new Set()).add(r.client));
   }
   const different = <T>(rows: readonly Row[], by: (r: Row) => T) => new Set(rows.map(by)).size;
-  const walked = new Set<string>(), found = new Set<string>();
-  for (const [client, rows] of clients) {
+  return new Set([...clients].filter(([, rows]) => {
     const alone = rows.filter((r) => askers.get(r.path)!.size < SHARED);
     // Any other status can also mean that a sign-in or a parameter broke, for everyone who uses that path.
     const templates = new Set(routeTemplates(rows.filter((r) => r.status === 404 || alone.includes(r))));
-    if (templates.size >= SCAN_TEMPLATES || different(alone, (r) => firstName(r.path)) >= SCAN_NAMES ||
-      different(rows.filter((r) => PROBE.test(r.path)), (r) => r.path) >= SCAN_PROBES) found.add(client);
-    else if (website && different(rows.filter((r) => r.status === 404), (r) => segments(r.path).join("/")) >= SCAN_TEMPLATES) walked.add(client);
-  }
-  // Some scans send part of their list from each of several addresses. Pages that a crawler merely walked through are no such
-  // list: visitors may be looking for them too.
-  const tried = new Set(rejected.filter((r) => r.client && found.has(r.client) && r.status === 404).map((r) => r.path));
-  for (const [client, rows] of clients) {
-    if (!found.has(client) && rows.every((r) => r.status === 404 && tried.has(r.path)) && different(rows, (r) => r.path) >= SCAN_SHARE) walked.add(client);
-  }
-  return new Set([...found, ...walked]);
+    return templates.size >= SCAN_TEMPLATES || different(alone, (r) => firstName(r.path)) >= SCAN_NAMES ||
+      different(rows.filter((r) => PROBE.test(r.path)), (r) => r.path) >= SCAN_PROBES;
+  }).map(([client]) => client));
 }
 
-interface Totals { responses: number; app4xx: number; minutes: number; website: boolean }
+interface Totals { responses: number; app4xx: number; minutes: number }
 
-function details(routes: readonly Row[], rejected: readonly Row[], clients: readonly Row[], { responses, app4xx, minutes, website }: Totals): EdgeDetails {
-  const found = scanners(rejected.filter((r) => !r.crawler), website);
-  const scanner = (r: Row) => r.client !== undefined && found.has(r.client);
-  // A crawler is left out by its requests, not by its address: everything that Workers fetch comes from a single one.
-  const noise = (r: Row) => r.crawler === true || scanner(r);
-  const sum = (rows: readonly Row[]) => rows.reduce((n, r) => n + r.count, 0);
-  const addresses = (rows: readonly Row[]) => new Set(rows.flatMap((r) => r.client ?? []));
-  const listed = addresses(rejected);
-  const others = addresses([...rejected.filter((r) => !noise(r)), ...clients.filter((r) => !listed.has(r.client ?? ""))]).size;
-  let left = rejected.filter(noise), count = Math.max(sum(rejected.filter(scanner)), sum(clients.filter(scanner))) + sum(left.filter((r) => !scanner(r)));
+function details(routes: readonly Row[], rejected: readonly Row[], clients: readonly Row[], { responses, app4xx, minutes }: Totals): EdgeDetails {
+  const found = scanners(rejected);
+  const everyone = new Set([...rejected, ...clients].flatMap((r) => r.client ?? []));
+  const sum = (rows: readonly Row[]) => rows.reduce((n, r) => n + (r.client && found.has(r.client) ? r.count : 0), 0);
+  let count = Math.max(sum(rejected), sum(clients));
   // Most of what the others asked for was rejected too: the site is broken, and a crawler is only its busiest visitor.
-  if (others >= SHARED && (app4xx - count) * 2 >= responses - count) { left = []; count = 0; }
-  const visitors = left.length ? others : addresses([...rejected, ...clients]).size;
+  if (everyone.size - found.size >= SHARED && (app4xx - count) * 2 >= responses - count) { found.clear(); count = 0; }
   const scanned = new Map<string, number>();
-  for (const r of left) {
+  for (const r of rejected) if (r.client && found.has(r.client)) {
     const key = `${r.status} ${r.host} ${r.path}`;
     scanned.set(key, (scanned.get(key) ?? 0) + r.count);
   }
   // Leave the scan's own requests out of the list, so it shows what real visitors met.
   const real = routes.flatMap((r) => {
-    const count = r.count - (scanned.get(`${r.status} ${r.host} ${r.path}`) ?? 0);
-    return count > 0 && r.path && r.status !== undefined ? [{ ...r, status: r.status, count }] : [];
+    const left = r.count - (scanned.get(`${r.status} ${r.host} ${r.path}`) ?? 0);
+    return left > 0 && r.path && r.status !== undefined ? [{ ...r, status: r.status, count: left }] : [];
   });
   const templates = routeTemplates(real);
   const byRoute = new Map<string, EdgeDetails["routes"][number]>(), byStatus = new Map<number, number>();
@@ -204,13 +181,13 @@ function details(routes: readonly Row[], rejected: readonly Row[], clients: read
     minutes,
     statuses: [...byStatus].map(([status, n]) => ({ status, count: n })).sort((a, b) => b.count - a.count || a.status - b.status).slice(0, MAX_STATUSES),
     routes: [...ranked.filter((r) => r.status >= 500).slice(0, MAX_ROUTES), ...ranked.filter((r) => r.status < 500).slice(0, MAX_ROUTES)],
-    ...(count ? { scan: { count, clients: addresses(left).size } } : {}),
-    ...(visitors ? { clients: visitors } : {}),
+    ...(count ? { scan: { count, clients: found.size } } : {}),
+    ...(everyone.size > found.size ? { clients: everyone.size - found.size } : {}),
   };
 }
 
 /** Cloudflare's answer, or why there is none. */
-async function ask(query: GraphQLRequest, send: QueryGraphQL): Promise<{ viewer: Record<string, unknown> } | { problem: string; retry: boolean }> {
+export async function ask(query: GraphQLRequest, send: QueryGraphQL): Promise<{ viewer: Record<string, unknown> } | { problem: string; retry: boolean }> {
   let response: Response, text: string;
   try {
     response = await send(query, AbortSignal.timeout(4_000));
@@ -233,8 +210,9 @@ export async function describeFailures(recent: readonly EdgeObservation[], targe
   try {
     const wanted = failing(recent, baseline, targets);
     if (!wanted.length) return;
-    const batch = chooseZones(wanted).map((zone): [string, ServiceTarget["hosts"][number][]] =>
-      [zone, wanted.flatMap((w) => w.target.hosts.filter((h) => h.zoneTag === zone))]);
+    const batch = chooseZones(wanted).map((zone): [string, Host[]] =>
+      [zone, wanted.flatMap((w) => w.target.hosts.filter((h) => h.zoneTag === zone)
+        .map((h) => ({ ...h, website: workerOf(w.target.root) !== undefined })))]);
     const start = Math.min(...recent.map((o) => o.payload.minute)), end = Math.max(...recent.map((o) => o.payload.minute)) + MINUTE;
     const query = request(batch, start, end);
     let answer = await ask(query, send);
@@ -248,8 +226,7 @@ export async function describeFailures(recent: readonly EdgeObservation[], targe
     const routes = rows("routes"), rejected = rows("rejected"), clients = rows("clients");
     for (const { target, newest, responses, app4xx } of wanted) {
       const own = new Set(target.hosts.map((h) => h.name)), mine = (all: readonly Row[]) => all.filter((r) => own.has(r.host));
-      const found = details(mine(routes), mine(rejected), mine(clients), { responses, app4xx, minutes: (end - start) / MINUTE,
-        website: workerOf(target.root) !== undefined });
+      const found = details(mine(routes), mine(rejected), mine(clients), { responses, app4xx, minutes: (end - start) / MINUTE });
       if (found.routes.length || found.scan) newest.payload.details = found;
     }
   } catch {

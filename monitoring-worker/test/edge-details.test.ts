@@ -24,8 +24,7 @@ function recent(ok: number, failed: number, app4xx: number, shift = 0): EdgeObse
 }
 
 type Route = [host: string, path: string, status: number, count: number];
-type Missing = [host: string, path: string, clientIP: string, count: number, status?: number, userAgent?: string];
-const browser = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0 Safari/537.36";
+type Missing = [host: string, path: string, clientIP: string, count: number, status?: number];
 /** Like Cloudflare, it returns at most `limit` rows of each list. */
 function provider(routes: Route[], missing: Missing[] = [], limit = 500) {
   const calls: GraphQLRequest[] = [];
@@ -33,8 +32,8 @@ function provider(routes: Route[], missing: Missing[] = [], limit = 500) {
     calls.push(request);
     return Response.json({ data: { viewer: { z0: [{
       routes: routes.map(([clientRequestHTTPHost, clientRequestPath, edgeResponseStatus, count]) => ({ count, dimensions: { clientRequestHTTPHost, clientRequestPath, edgeResponseStatus } })),
-      rejected: missing.slice(0, limit).map(([clientRequestHTTPHost, clientRequestPath, clientIP, count, edgeResponseStatus = 404, userAgent = browser]) =>
-        ({ count, dimensions: { clientRequestHTTPHost, clientRequestPath, clientIP, edgeResponseStatus, userAgent } })),
+      rejected: missing.slice(0, limit).map(([clientRequestHTTPHost, clientRequestPath, clientIP, count, edgeResponseStatus = 404]) =>
+        ({ count, dimensions: { clientRequestHTTPHost, clientRequestPath, clientIP, edgeResponseStatus } })),
       clients: [...new Set(missing.map(([, , ip]) => ip))].map((clientIP) =>
         ({ count: missing.reduce((n, r) => n + (r[2] === clientIP ? r[3] : 0), 0), dimensions: { clientRequestHTTPHost: root, clientIP } })),
     }] } }, errors: null });
@@ -66,6 +65,16 @@ describe("route templates", () => {
 });
 
 describe("failure details", () => {
+  it("leaves removed pages out everywhere, and 404s on a website", async () => {
+    const site: ServiceTarget = { root: "site.worker.internal", settings, hosts: [{ name: "www.example.test", zoneTag }] };
+    const five = Array.from({ length: 5 }, (_, i) => windows(i < 4 ? [] : [row("www.example.test", minute, 200, 5), row("www.example.test", minute, 503, 5)], [site], minute - (4 - i) * min, true)[0]!);
+    const api = provider([]);
+    await describeFailures([...recent(5, 5, 0), ...five], [target, site], api.send);
+    const filter = api.calls[0]!.variables["routes0"] as { edgeResponseStatus_notin: number[]; AND: [{ OR: object[] }] };
+    expect(filter.edgeResponseStatus_notin).toContain(410);
+    expect(filter.AND[0].OR.map((h) => "edgeResponseStatus_neq" in h)).toEqual([false, false, true]);
+  });
+
   it("asks once for hosts that are failing, and adds statuses and routes to the newest minute", async () => {
     const obs = recent(40, 12, 0), before = JSON.stringify(obs.slice(0, 4));
     const { calls, send } = provider([[root, "/api/v3/poll/123456", 502, 5], [root, "/api/v3/poll/98765", 502, 4], [brand, "/api/search/", 503, 3], [root, "/x", 404, 2]]);
@@ -80,7 +89,6 @@ describe("failure details", () => {
     expect(sent).toContain(new Date(minute - 4 * min).toISOString().replace(".000Z", "Z"));
     expect(sent).toContain(new Date(minute + min).toISOString().replace(".000Z", "Z"));
     expect(sent).toContain("HealthCheck/1");
-    expect(calls[0]!.variables["rejected0"]).toMatchObject({ edgeResponseStatus_notin: [410, 429, 499] });
   });
 
   it("asks nothing for a healthy service", async () => {
@@ -119,13 +127,12 @@ describe("scans", () => {
     .find((s) => s.key === "http_4xx_spike");
   const routes = (missing: Missing[], ...more: Route[]): Route[] => [...missing.map(([h, p, , n, status = 404]): Route => [h, p, status, n]), ...more];
   /** The given requests against last week's quiet minutes: whether it alerts, and what was found. */
-  async function judge(ok: number, missing: Missing[], limit?: number, service = target) {
-    const app4xx = missing.reduce((n, r) => n + r[3], 0), own = (obs: EdgeObservation[]) => obs.map((o) => ({ ...o, node: service.root, service: service.root }));
-    const obs = own(recent(ok, 0, app4xx)), lastWeek = own(recent(53, 0, 0, week));
+  async function judge(ok: number, missing: Missing[], limit?: number) {
+    const app4xx = missing.reduce((n, r) => n + r[3], 0), obs = recent(ok, 0, app4xx), lastWeek = recent(53, 0, 0, week);
     const history = () => rememberEdge(new Map(), [...obs.slice(0, 4), ...lastWeek]);
     const alerts = () => evaluateEdge(last(obs), history(), settings).find((s) => s.key === "http_4xx_spike")?.active;
     const before = alerts();
-    await describeFailures(obs, [service], provider(routes(missing), missing, limit).send, lastWeek);
+    await describeFailures(obs, [target], provider(routes(missing), missing, limit).send, lastWeek);
     return { before, after: alerts(), details: last(obs).payload.details };
   }
 
@@ -152,9 +159,7 @@ describe("scans", () => {
     expect(spike(obs)?.active).toBe(true);
   });
 
-  const from = (ip: string, paths: string[], status = 404, agent = browser): Missing[] => paths.map((p) => [root, p, ip, 1, status, agent]);
-  const names = (n: number) => Array.from({ length: n }, (_, i) => String.fromCharCode(97 + i % 26, 97 + Math.floor(i / 26)));
-  const website: ServiceTarget = { ...target, root: "site.worker.internal" };
+  const from = (ip: string, paths: string[], status = 404): Missing[] => paths.map((p) => [root, p, ip, 1, status]);
   // The next four have the shapes of real incidents. Each came from one address.
   it("leaves out a crawler that adds a character to every link", async () => {
     const pages = ["/cookie-policy%5C", "/%5C", "/flights%5C", "/privacy-policy%5C", "/hotels%5C", "/about%5C"];
@@ -181,40 +186,8 @@ describe("scans", () => {
   });
 
   it("leaves out all of a scan that has more paths than one answer holds", async () => {
-    const files = names(700).map((n) => `/x${n}.php`);
-    expect(await judge(560, from("192.0.2.7", files))).toMatchObject({ before: true, after: false, details: { scan: { count: 700, clients: 1 } } });
-  });
-
-  it("leaves out a crawler that says what it is, however many addresses it has", async () => {
-    const agents = ["Mozilla/5.0 (compatible; ExampleBot/2.1; +http://www.example.test/bot.html)", "Examplebot", "example-crawler/1.0", "ExampleSpider", "agent/1.1 (+https://example.test/about)"];
-    const missing = names(40).flatMap((n, i) => from(`192.0.2.${i % 10}`, [`/routes/${n}`], 404, agents[i % 5]));
-    expect(await judge(80, [...missing, ...from("198.51.100.1", ["/about-us"])])).toMatchObject({ before: true, after: false, details: { scan: { count: 40, clients: 10 }, clients: 1 } });
-  });
-
-  it("still counts scripts, phones named like a bot, and visitors behind a crawler's address", async () => {
-    for (const agent of ["python-requests/2.32.3", "Mozilla/5.0 (Linux; Android 14; CUBOT X70) Chrome/142.0.0.0"]) {
-      expect(await judge(80, from("192.0.2.7", Array(20).fill("/api/hotel/") as string[], 404, agent))).toMatchObject({ after: true });
-    }
-    const shared = [...from("192.0.2.7", names(5).map((n) => `/p/${n}`), 404, "ExampleBot/1.0"), ...from("192.0.2.7", Array(20).fill("/checkout") as string[])];
-    expect(await judge(80, shared)).toMatchObject({ after: true, details: { scan: { count: 5 }, routes: [{ route: "/checkout", count: 20 }], clients: 1 } });
-  });
-
-  it("leaves out one address that walks through a website's missing pages under one folder, but not an API's caller", async () => {
-    const walk = from("192.0.2.7", names(30).map((n) => `/routes/rotterdam/${n}`));
-    expect(await judge(60, walk, undefined, website)).toMatchObject({ before: true, after: false });
-    expect(await judge(60, walk)).toMatchObject({ after: true });
-  });
-
-  it("leaves out a scan whose list is split over several addresses", async () => {
-    const list = names(16).map((n) => `/${n}/logo.png`);
-    const missing = [...from("192.0.2.1", list), ...[0, 1, 2].flatMap((pass) => [0, 1].flatMap((half) => from(`192.0.2.${10 + pass * 2 + half}`, list.slice(half * 8, half * 8 + 8))))];
-    expect(await judge(100, missing)).toMatchObject({ before: true, after: false, details: { scan: { count: 64, clients: 7 } } });
-  });
-
-  it("alerts when visitors look for the pages that a crawler walked through", async () => {
-    const pages = names(16).map((n) => `/blogs/${n}`);
-    const missing = [...from("192.0.2.1", pages), ...[2, 3, 4, 5].flatMap((i) => from(`192.0.2.${i}`, pages.slice(i, i + 3)))];
-    expect(await judge(200, missing, undefined, website)).toMatchObject({ after: true, details: { clients: 4 } });
+    const names = Array.from({ length: 700 }, (_, i) => `/x${String.fromCharCode(97 + i % 26, 97 + Math.floor(i / 26))}.php`);
+    expect(await judge(560, from("192.0.2.7", names))).toMatchObject({ before: true, after: false, details: { scan: { count: 700, clients: 1 } } });
   });
 
   it("alerts when visitors meet the same missing pages", async () => {

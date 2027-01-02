@@ -21,7 +21,7 @@ describe("what a person reads", () => {
     expect(text).toContain("about 142 of 1825 requests got a 4xx over 5 min (a week earlier: 9 of 1700)");
     expect(text).not.toContain("1/1825 failed");
     expect(text).toContain("  - Most frequent in the last 5 min:\n  - **400** ×71: `/api/hotel/` ×70\n  - **404** ×7: `/ships/{id}/` ×7\n  - From at least 31 addresses\n" +
-      "  - Not counted: 49 rejected requests from 2 addresses that look like scans or crawlers");
+      "  - Not counted: 49 rejected requests from 2 addresses trying many different paths, which looks like a scan");
   });
 
   it("names the host of each route when several share the service", () => {
@@ -179,6 +179,22 @@ describe("the link to a Worker's logs", () => {
 });
 
 describe("what a person reads about a Worker", () => {
+  it("names the missing pages, why they count and what to do", () => {
+    const missing = (pages: object[], more = 0, active = true): Symptom => ({ key: "missing_page", check: "http_4xx_spike", source: "edge", active, severity: "minor", at,
+      evidence: { missing: pages, more } } as Symptom);
+    const open = (s: Symptom) => ({ ...base, service: "site.worker.internal", kind: "open", severity: "minor", signals: [s] }) as Of<"open">;
+    const lines = (s: Symptom) => incidentDescription(open(s), "m", "g", dashboard).split("\n").filter((l) => /^ *- /.test(l));
+    const old = { host: "www.example.test", route: "/blog/rome", worked: "2027-01-09" }, link = { host: "www.example.test", route: "/guides", linked: 3 };
+    expect(incidentTitle(open(missing([old])))).toBe("site: /blog/rome is missing (404), it worked on 2027-01-09");
+    expect(incidentTitle(open(missing([link, old], 4)))).toBe("site: /guides is missing (404), our own site links to it (and 5 more pages)");
+    const shown = lines(missing([link, old], 4));
+    expect(shown[0]).toMatch(/^- `missing_page` minor, edge, active at .*: 6 pages answer 404$/);
+    expect(shown.slice(1, 4)).toEqual(["  - `www.example.test/guides`: our own site links to it (3 addresses came that way)",
+      "  - `www.example.test/blog/rome`: it last worked on 2027-01-09", "  - and 4 more"]);
+    expect(shown[4]).toContain("redirect it or answer 410");
+    expect(lines(missing([], 0, false))).toEqual([expect.stringMatching(/cleared at .*: no further page is missing$/)]);
+  });
+
   const worker = "mail-engine", engine = "mail-engine.worker.internal";
   const job = (evidence: object, active = true): Symptom => ({ key: "scheduled_job:x", check: "scheduled_job", source: "runs", active, severity: "major", at,
     evidence: { worker, cron: "*/5 * * * *", failed: 0, missed: 0, due: Date.UTC(2027, 0, 1, 10, 5), ...evidence } });

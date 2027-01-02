@@ -4,7 +4,7 @@ import type { RunsState } from "./runs.js";
 import type { EdgeCollection, ObservationV1, Settings, Severity } from "./types.js";
 import {
   edgeSignals, emptySources, heartbeatSignals, hostEvidence, heartbeatDeadline, hostKey, hostSignal, MINUTE, ordered, rank,
-  recordHeartbeat, rememberAgent, runsSignals, type Sources, type Symptom,
+  missingSignals, recordHeartbeat, rememberAgent, runsSignals, type Sources, type Symptom,
 } from "./signals.js";
 
 /** A page names a few causes; the incident lists them all. */
@@ -586,6 +586,8 @@ export function reduce(state: ServiceState, input: ObservationV1, settings: Sett
     carriedClear = prior?.source === "host" && last !== undefined && input.at >= Math.max(last, prior.at, state.lastRecoveryAt ?? 0);
   }
   if (state.closedAt !== null && input.at < state.closedAt && !carriedClear) return result(s);
+  // After the fences: a page whose report was dropped must not count as reported.
+  if (input.kind === "edge") signals.push(...missingSignals(s, input, settings));
   if (input.kind === "host") {
     const key = hostKey(input);
     const local = nodes[input.node] ?? settings;

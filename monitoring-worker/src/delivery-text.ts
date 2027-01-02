@@ -2,8 +2,9 @@
 import { displayName, workerOf } from "../../src/monitoring/worker-contract.js";
 import type { CrashEvidence } from "./crashes.js";
 import type { Effect } from "./episodes.js";
+import type { MissingEvidence } from "./missing-pages.js";
 import type { JobEvidence, ScheduleEvidence } from "./runs.js";
-import { rank, type Symptom } from "./signals.js";
+import { MISSING_PAGE, rank, type Symptom } from "./signals.js";
 import type { EdgeDetails } from "./types.js";
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
@@ -52,7 +53,7 @@ function detailLines(s: Symptom): string[] {
   // An estimate comes from sampled requests, and an address may have made only the others.
   if (d.clients) lines.push(`  - From ${(s.evidence as { estimated?: boolean }).estimated ? "at least " : ""}${addresses(d.clients)}`);
   if (d.scan) {
-    lines.push(`  - Not counted: ${d.scan.count} rejected requests from ${addresses(d.scan.clients)} that look like scans or crawlers`);
+    lines.push(`  - Not counted: ${d.scan.count} rejected requests from ${addresses(d.scan.clients)} trying many different paths, which looks like a scan`);
   }
   return lines;
 }
@@ -77,7 +78,21 @@ function scheduleText({ removed, added }: ScheduleEvidence, active: boolean): st
   return `schedule removed: ${list(removed)}${added.length ? `; added: ${list(added)}` : ""}`;
 }
 
+type Missing = MissingEvidence["missing"][number];
+const why = ({ worked, linked }: Missing) => [worked ? `it last worked on ${worked}` : "", linked ? `our own site links to it (${addresses(linked)} came that way)` : ""]
+  .filter(Boolean).join(", and ");
+/** What a person does next: the page is back, sent elsewhere, or gone on purpose. */
+function missingLines(s: Symptom): string[] {
+  const { missing, more } = s.evidence as MissingEvidence;
+  return [...missing.map((p) => `  - ${code(`${p.host}${p.route}`, 250)}: ${why(p)}`), ...(more ? [`  - and ${more} more`] : []),
+    "  - Each page is reported once, and this closes by itself even if the page is still missing. If you removed it on purpose, redirect it or answer 410."];
+}
+
 function evidence(s: Symptom): string {
+  if (s.key === MISSING_PAGE) {
+    const { missing, more } = s.evidence as MissingEvidence, n = missing.length + more;
+    return s.active ? (n === 1 ? "a page answers 404" : `${n} pages answer 404`) : "no further page is missing";
+  }
   if (s.check === "scheduled_job") return jobText(s.evidence as JobEvidence, s.active);
   if (s.check === "worker_crash") return crashText(s.evidence as CrashEvidence);
   if (s.check === "schedule_removed") return scheduleText(s.evidence as ScheduleEvidence, s.active);
@@ -104,8 +119,8 @@ function evidence(s: Symptom): string {
 
 function signalLines(signals: Symptom[]): string[] {
   const lines = signals.slice(0, MAX_SIGNALS).flatMap((s) => [
-    `- ${code(s.check)} ${s.severity}, ${s.source}, ${s.active ? "active" : "cleared"}${s.uncertain ? ", evidence gap" : ""} at ${iso(s.at)}: ${evidence(s)}`,
-    ...detailLines(s)]);
+    `- ${code(s.key === MISSING_PAGE ? s.key : s.check)} ${s.severity}, ${s.source}, ${s.active ? "active" : "cleared"}${s.uncertain ? ", evidence gap" : ""} at ${iso(s.at)}: ${evidence(s)}`,
+    ...(s.key === MISSING_PAGE && s.active ? missingLines(s) : detailLines(s))]);
   if (signals.length > MAX_SIGNALS) lines.push(`- and ${signals.length - MAX_SIGNALS} more`);
   return lines;
 }
@@ -122,6 +137,11 @@ function requests(ev: Record<string, unknown>, bad: unknown, verb: string): stri
 /** One problem in plain words, for a title. Empty when there is nothing better than the check's name. */
 function headline(s: Symptom): string {
   const ev = s.evidence as unknown as Record<string, unknown>;
+  if (s.key === MISSING_PAGE) {
+    const { missing: [first], more } = s.evidence as MissingEvidence, rest = (s.evidence as MissingEvidence).missing.length - 1 + more;
+    return !first ? "missing pages" : `${first.route.slice(0, 80)} is missing (404), ${first.worked ? `it worked on ${first.worked}` : "our own site links to it"}${
+      rest ? ` (and ${rest} more page${rest > 1 ? "s" : ""})` : ""}`;
+  }
   const counted = typeof ev["responses"] === "number" && typeof ev["minutes"] === "number";
   switch (s.check) {
     case "http_4xx_spike": return counted ? requests(ev, ev["app4xx"], "rejected") : "";

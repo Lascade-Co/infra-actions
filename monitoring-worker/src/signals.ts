@@ -1,6 +1,7 @@
 import { displayName, workerOf } from "../../src/monitoring/worker-contract.js";
 import { judgeCrashes, type CrashEvidence } from "./crashes.js";
 import { inspectEdge, rememberEdge } from "./edge.js";
+import { judgeMissing, type MissingEvidence, type ReportedPages } from "./missing-pages.js";
 import { emptyRuns, judgeJobs, type JobEvidence, type RunsState, type ScheduleEvidence } from "./runs.js";
 import type { EdgeObservation, ObservationV1, SanitisedSummary, Settings, Severity } from "./types.js";
 
@@ -20,7 +21,7 @@ export interface Symptom {
   active: boolean;
   severity: Severity;
   at: number;
-  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number } | JobEvidence | ScheduleEvidence | CrashEvidence;
+  evidence: SanitisedSummary | (Host["payload"] & { node: string }) | { node: string; deadline: number } | JobEvidence | ScheduleEvidence | CrashEvidence | MissingEvidence;
   /** Retain the last known failure during an evidence gap, without paging on it. */
   uncertain?: boolean;
   /** Capacity prevented announcing this failure. Only a fresh verdict for this key can page or clear it. */
@@ -41,6 +42,8 @@ export interface Sources {
   seen: { node: string; id: string; at: number }[];
   /** Only for a Worker's service. Absent on a server's, and in old state. */
   runs?: RunsState;
+  /** A website's pages that were reported as missing. Absent until the first one. */
+  missing?: ReportedPages;
 }
 
 export function emptySources(): Sources {
@@ -174,11 +177,22 @@ export function edgeSignals(s: Sources, input: EdgeObservation, settings: Settin
   const ongoing = new Set(Object.keys(active));
   const signals = fresh ? inspectEdge(input, rememberEdge(history, baseline), settings, ongoing).signals : [];
   // Details explain the newest minute only; the stored lookback stays within its budget.
-  const { details: _details, ...payload } = input.payload;
+  const { details: _details, missing: _missing, ...payload } = input.payload;
   const next = rememberEdge(history, [{ ...input, payload }]);
   s.edge = { lastAt: through, recent: [...next.values()].filter((w) => w.at > through - length * MINUTE),
     baseline: baseline.filter((w) => w.at > through - WEEK - BASELINE * MINUTE) };
   return signals.map((signal) => ({ ...signal, source: "edge", check: edgeCheck(signal.key) }));
+}
+
+/** A website's pages that stopped working. Each is reported once, so every other minute clears the symptom, whatever traffic
+ * it had: that says only that no further page is missing. Call only for a minute whose signals count. */
+export function missingSignals(s: Sources, input: EdgeObservation, settings: Settings): Symptom[] {
+  const rule = settings.checks.http_4xx_spike;
+  if (!rule?.enabled || workerOf(input.service) === undefined) return [];
+  const { fresh, reported } = judgeMissing(s.missing, input.payload.missing, input.at);
+  if (fresh) s.missing = reported;
+  return [{ key: MISSING_PAGE, source: "edge", check: "http_4xx_spike", severity: rule.severity, active: fresh !== null, at: input.at,
+    evidence: fresh ?? { missing: [], more: 0 } }];
 }
 
 /** Judges a Worker's scheduled jobs and crashes. One that goes on is reported again on every call, so when a fence drops
@@ -200,7 +214,10 @@ export function runsSignals(s: Sources & { siteRecoveredAt?: number }, input: Ru
   return [...jobs.signals, ...crashes];
 }
 
+/** Shares the setting of the 4xx check: both are about requests for what isn't there. */
+export const MISSING_PAGE = "missing_page";
 export function edgeCheck(key: string): Symptom["check"] {
+  if (key === MISSING_PAGE) return "http_4xx_spike";
   if (key.startsWith("brand_unreachable:")) return "brand_unreachable";
   if (key === "http_5xx" || key === "http_unavailable" || key === "http_4xx_spike") return key;
   throw new Error("unknown edge check");

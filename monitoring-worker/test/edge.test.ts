@@ -289,6 +289,19 @@ describe("edge_classifier", () => {
     expect(spike(410)).toBe(false);
   });
 
+  it("leaves the 404s of a website out of the spike, however many, and not its other 4xx", () => {
+    const site: ServiceTarget = { ...target, root: "site.worker.internal" };
+    const spike = (status: number) => {
+      const five = (shift: number, count: number) => Array.from({ length: 5 }, (_, i) => windows(i ? [] :
+        [row(root, minute - shift, 200, 50), row(root, minute - shift, status, count)], [site], minute - shift - i * min, true)[0]!);
+      const [now, ...prior] = five(0, 60);
+      expect(now!.payload.hosts.find((h) => h.name === root)!.notFound).toBe(status === 404 ? 60 : undefined);
+      return evaluateEdge(now!, rememberEdge(new Map(), [...prior, ...five(week, 1)]), settings).find((s) => s.key === "http_4xx_spike")?.active;
+    };
+    expect(spike(404)).toBe(false);
+    expect(spike(403)).toBe(true);
+  });
+
   it("clears a 4xx spike once too few are left, however quiet the site or incomplete last week's data", () => {
     const quiet = (app4xx: number, ok = 5) => Array.from({ length: 5 }, (_, i) => traffic(minute - i * min, i ? 0 : ok, 0, i ? 0 : app4xx));
     const verdict = ([now, ...prior]: EdgeObservation[], baseline: EdgeObservation[] = []) =>

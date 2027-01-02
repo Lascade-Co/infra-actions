@@ -220,6 +220,8 @@ function activate(s: Snapshot, now: number, activationProofs: ReturnType<typeof 
     ? carryRuns(known, s.active.activatedAt, now) : emptyRuns();
   const initial = initialState(c.service, c.mode, hasWeb(c), runs);
   initial.generation = s.incidentGeneration;
+  // New settings don't make a page that was already reported news.
+  if (s.active?.state.missing) initial.missing = s.active.state.missing;
   const a: Active = { ...d, activatedAt: now, activationProofs, state: initial, wakeAt: null, outbox: [], links: {}, resolvedThrough: 0, shadow: counters(), outboundPages: 0 };
   for (const n of c.nodes) {
     if (n.version) applyTransition(a, enroll(a.state, n.node, d.heartbeats[n.node]!.at, n.settings));
