@@ -2,6 +2,7 @@ import { bearer, heartbeatTarget, isCommand, matches, observation, permits, read
 import type { OneUptimeEnv } from "./delivery.js";
 import { describeFailures } from "./edge-details.js";
 import { collectEdge, isDataQuality } from "./edge.js";
+import { findMissingPages } from "./missing-pages.js";
 import { collectRuns, type RunsCollection, type RunsTarget } from "./runs-collect.js";
 import { SHADOW_PAGE_SIZE } from "./storage.js";
 import { sendTraffic, type TrafficEnv } from "./traffic.js";
@@ -107,17 +108,22 @@ async function evaluate(env: Env & TrafficEnv, at: number, background: (work: Pr
   if (!inputs.some(({ generation }) => generation !== null)) return inputs.length === services.length && pingHeartbeat(env);
   const targets = inputs.flatMap(({ target }) => target ? [target] : []);
   const cooldown = Math.max(0, ...inputs.map((i) => i.cooldown));
-  const send: QueryGraphQL = (query, signal) => fetch(`${API}/graphql`, {
-    method: "POST", headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}`, "content-type": "application/json" },
+  const graphql = (headers: Record<string, string> = {}): QueryGraphQL => (query, signal) => fetch(`${API}/graphql`, {
+    method: "POST", headers: { authorization: `Bearer ${env.ANALYTICS_TOKEN}`, "content-type": "application/json", ...headers },
     body: JSON.stringify(query), signal, redirect: "manual",
   });
+  const send = graphql();
   let collection: EdgeCollection = { recent: [], baseline: [], issues: [] };
   if (targets.length) {
     if (cooldown > Date.now()) collection.issues.push("rate_limited");
     else if (!env.ANALYTICS_TOKEN) collection.issues.push("transport");
     else {
       collection = await collectEdge(targets, at, send);
-      if (!collection.issues.includes("rate_limited")) await describeFailures(collection.recent, targets, send, collection.baseline);
+      if (!collection.issues.includes("rate_limited")) await Promise.all([
+        describeFailures(collection.recent, targets, send, collection.baseline),
+        // Counted against each zone's own limit: the totals use most of the token's.
+        findMissingPages(collection.recent, targets, at, graphql({ "X-Rate-Limit-Type": "account-based" })),
+      ]);
     }
   }
   const retryAt = collection.retryAfterMs === undefined ? cooldown : Math.max(cooldown, Date.now() + collection.retryAfterMs);

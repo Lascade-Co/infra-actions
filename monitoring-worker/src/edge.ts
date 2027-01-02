@@ -1,3 +1,4 @@
+import { workerOf } from "../../src/monitoring/worker-contract.js";
 import type {
   ApprovedHost, EdgeCollection, EdgeDiagnostic, EdgeHistory, EdgeHost, EdgeIssue, EdgeObservation,
   EdgeRow, GraphQLRequest, ObservationV1, QueryGraphQL, SanitisedSummary, ServiceTarget, Settings,
@@ -57,12 +58,17 @@ export function batchSizes(zones: number): number[] {
   return tail ? [...full, tail] : full;
 }
 
+/** Counts as an answer that worked: nothing sends it by accident, as a missing page or a broken sign-in would a 404 or 401. */
+export const GONE = 410;
+
 /** Classify the response seen by the user. No origin status can also mean a cache hit. */
-export function classify(edge: number, origin: number): Exclude<keyof EdgeHost, "name" | "topRoutes" | "spread"> | "ignored" {
+export function classify(edge: number, origin: number): Exclude<keyof EdgeHost, "name" | "topRoutes" | "spread" | "notFound"> | "ignored" {
   if (edge === 499) return "aborted";
   if (edge === 429) return "rateLimited";
   if (edge >= 500 && edge < 600) return "failed";
   if (edge === 403 && origin === 0) return "blocked";
+  // The application says on purpose that it removed this page. Crawlers ask for such pages for months.
+  if (edge === GONE) return "ok";
   if (edge >= 400 && edge < 500) return "app4xx";
   if (edge >= 200 && edge < 400) return "ok";
   return "ignored"; // No final HTTP response (or a protocol upgrade).
@@ -91,7 +97,8 @@ function add<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   else map.set(key, [value]);
 }
 
-function summarizeHost(rows: EdgeRow[], approved: ApprovedHost): EdgeHost | undefined {
+/** `website`: a 404 there is judged by its page (src/missing-pages.ts). How many there are says only how many scans came by. */
+function summarizeHost(rows: EdgeRow[], approved: ApprovedHost, website: boolean): EdgeHost | undefined {
   const host = blank(approved.name);
   const buckets = new Map<string, number>();
   const paths = new Map<string, number>();
@@ -108,7 +115,8 @@ function summarizeHost(rows: EdgeRow[], approved: ApprovedHost): EdgeHost | unde
       ambiguousPaths.add(path);
       continue;
     }
-    const kind = classify(row.edgeStatus, row.originStatus);
+    const absent = website && row.edgeStatus === 404;
+    const kind = absent ? "ok" : classify(row.edgeStatus, row.originStatus);
     if (!row.count || kind === "ignored") continue;
     const key = `${row.edgeStatus}:${row.originStatus}:${path ?? ""}`;
     const prior = buckets.get(key);
@@ -121,6 +129,7 @@ function summarizeHost(rows: EdgeRow[], approved: ApprovedHost): EdgeHost | unde
     buckets.set(key, row.count);
     if (path === undefined) {
       host[kind] += row.count;
+      if (absent) host.notFound = (host.notFound ?? 0) + row.count;
       if (!isCount(host[kind])) return undefined;
       sampled ||= row.sampleInterval !== 1;
       estimated += row.count;
@@ -150,7 +159,7 @@ function makeWindows(rows: readonly EdgeRow[], targets: readonly ServiceTarget[]
     let quality: EdgeObservation["payload"]["quality"] = "unknown";
     if (target.hosts.length && covered(target)) {
       for (const host of target.hosts) {
-        const summary = summarizeHost(byHost.get(host.name) ?? [], host);
+        const summary = summarizeHost(byHost.get(host.name) ?? [], host, workerOf(target.root) !== undefined);
         if (!summary) break;
         hosts.push(summary);
       }

@@ -1,6 +1,6 @@
-import type { EdgeDetails, EdgeHost, ObservationV1, Settings, Severity } from "../../src/monitoring/types.js";
+import type { EdgeDetails, EdgeHost, MissingPage, ObservationV1, Settings, Severity } from "../../src/monitoring/types.js";
 
-export type { EdgeDetails, EdgeHost, ObservationV1, Settings, Severity };
+export type { EdgeDetails, EdgeHost, MissingPage, ObservationV1, Settings, Severity };
 export type EdgeObservation = Extract<ObservationV1, { kind: "edge" }>;
 
 export interface ApprovedHost {

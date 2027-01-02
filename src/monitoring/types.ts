@@ -102,6 +102,8 @@ export interface EdgeHost {
   aborted: number;
   failed: number;
   topRoutes: Array<{ route: string; failed: number }>;
+  /** Only for a Worker's site: how many of `ok` were a 404. Those are judged page by page (`missing`), not by their number. */
+  notFound?: number;
   /** Only when Cloudflare estimated this host's minute from sampled requests; absent, every count is exact. */
   spread?: EdgeSpread;
 }
@@ -114,6 +116,20 @@ export interface EdgePayload {
   hosts: EdgeHost[];
   /** Only on the newest minute of a failing service: what the last `minutes` answered. */
   details?: EdgeDetails;
+  /** Only on the newest minute of a website: its pages that stopped working. */
+  missing?: MissingPage[];
+}
+/** A page that visitors get a 404 for, though it used to work or our own site links to it. Never holds a raw path. */
+export interface MissingPage {
+  /** A hash of the address, to report each page once. */
+  id: string;
+  host: string;
+  /** The path as people may read it. */
+  route: string;
+  /** The last day before (UTC, YYYY-MM-DD) on which it answered. */
+  worked?: string;
+  /** How many addresses came to it from our own site in the last day. */
+  linked?: number;
 }
 /** Counts leave out scans: clients that were rejected on many different paths. Never holds a client address or a raw path. */
 export interface EdgeDetails {

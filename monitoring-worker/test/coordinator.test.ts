@@ -1422,6 +1422,36 @@ it("crashes open an incident too, and with hostnames both kinds of evidence are 
   });
 });
 
+it("a missing page of a Worker's site opens one incident, and new settings don't report it again", async () => {
+  const clock = { now: start }, api = accountApi(clock), limits: (string | null)[] = [];
+  const services = [1, 2].map((generation) => {
+    const t = worker("live", generation);
+    t.hosts = [{ name: "mail.example.test", zoneTag: "a".repeat(32) }];
+    t.nodes[0]!.settings.checks.http_4xx_spike = { enabled: true, severity: "minor" };
+    return t;
+  });
+  const site = lagging(clock, () => [[200, 20], [404, 15]], () => [], () => 0);
+  const page = (extra: object) => [{ count: 1, dimensions: { clientRequestHTTPHost: "mail.example.test", clientRequestPath: "/help", ...extra } }];
+  await runtime({ bindings: fixture(services), schedules: (name) => api.schedules(name), analytics: async (req) => {
+    const body = await req.clone().text();
+    if (body.includes("workersInvocations")) return api.analytics(req);
+    const limit = req.headers.get("X-Rate-Limit-Type");
+    if (!/query (?:MissingPages|WorkedBefore|OwnLinks)\(/.test(body)) { if (limit) throw new Error("the totals changed their limit"); return site(req); }
+    limits.push(limit);
+    return Response.json({ data: { viewer: { zones: [{ missing: page({ datetimeMinute: iso(clock.now - 4 * min) }), before: page({ date: "2026-01-01" }), lately: [], linked: [] }] } } });
+  } }, async (c) => {
+    await c.activateWorker();
+    await crons(c, clock, 1, 45);
+    expect(c.calls.filter((e) => e.kind === "open")).toMatchObject([{ severity: "minor", signals: [{ key: "missing_page", evidence: { missing: [{ route: "/help" }] } }] }]);
+    expect(c.calls.map((e) => e.kind)).toContain("resolve");
+    expect(new Set(limits)).toEqual(new Set(["account-based"]));
+    await c.activateWorker(2, at(45) + 1000);
+    await crons(c, clock, 46, 65);
+    expect(limits.length).toBeGreaterThan(15);
+    expect(c.calls.filter((e) => e.kind === "open")).toHaveLength(1);
+  });
+});
+
 it("new settings keep the known schedules: one removed around the switch is still reported", async () => {
   await withWorker([worker(), worker("shadow", 2)], async (c) => {
     c.api.crons = [FIVE, "0 4 * * *"];

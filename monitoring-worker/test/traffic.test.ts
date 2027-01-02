@@ -23,6 +23,10 @@ it("counts the requests, server errors and rejected requests of each hostname in
     [shop, "site.rejected", shop, 5, settled + min], [shop, "site.rejected", brand, 0, settled + min]]);
 });
 
+it("still counts a website's 404s as rejected", () => {
+  expect(points(trafficMetrics([seen([host(shop, { ok: 90, notFound: 60, app4xx: 5 })])], at)).map((p) => p[3])).toEqual([95, 0, 65]);
+});
+
 it("draws a quiet minute as zero and leaves one that could not be read out", () => {
   expect(points(trafficMetrics([seen([host(shop)], settled, "idle")], at)).map((p) => p[3])).toEqual([0, 0, 0]);
   expect(trafficMetrics([seen([], settled, "unknown")], at)).toBeNull();

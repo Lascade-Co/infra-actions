@@ -1,6 +1,7 @@
 // What a failing service answered: statuses, route templates and scans, for people reading the incident. Best effort
 // and separate from the totals (src/edge.ts), which decide everything except how much of a 4xx rise is a scan.
-import { tripled } from "./edge.js";
+import { workerOf } from "../../src/monitoring/worker-contract.js";
+import { GONE, tripled } from "./edge.js";
 import type { EdgeDetails, EdgeObservation, GraphQLRequest, QueryGraphQL, ServiceTarget } from "./types.js";
 
 const MINUTE = 60_000;
@@ -17,7 +18,7 @@ const SCAN_NAMES = 6;
 /** Or on this many paths that nobody asks for by accident. */
 const SCAN_PROBES = 2;
 /** Secrets, source control, development servers and software that we don't run. */
-const PROBE = /\/(?:\.(?:env|git|aws|svn|ssh|vscode|ds_store|htpasswd)|wp-(?:admin|content|includes|login|config)|phpmyadmin|xmlrpc|cgi-bin|@fs\/)|\.php\d?(?:\/|$)|\/etc\/passwd|\/proc\/self/i;
+export const PROBE = /\/(?:\.(?:env|git|aws|svn|ssh|vscode|ds_store|htpasswd)|wp-(?:admin|content|includes|login|config)|phpmyadmin|xmlrpc|cgi-bin|@fs\/)|\.php\d?(?:\/|$)|\/etc\/passwd|\/proc\/self/i;
 /** A path that this many clients were rejected on is something that visitors use. */
 const SHARED = 3;
 /** A position under one parent with more names than this holds names, not endpoints. */
@@ -89,17 +90,18 @@ function chooseZones(wanted: readonly Failing[]): string[] {
   return [...new Set(ranked.sort((a, b) => a.rank - b.rank).map((z) => z.zone))].slice(0, ZONES);
 }
 
-function request(zones: [zone: string, hosts: ServiceTarget["hosts"][number][]][], start: number, end: number): GraphQLRequest {
+type Host = ServiceTarget["hosts"][number] & { website: boolean };
+function request(zones: [zone: string, hosts: Host[]][], start: number, end: number): GraphQLRequest {
   const definitions: string[] = [], fields: string[] = [], variables: Record<string, unknown> = {};
   const type = "ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!";
   zones.forEach(([zone, hosts], i) => {
     definitions.push(`$zone${i}: string`, `$routes${i}: ${type}`, `$rejected${i}: ${type}`);
     const base = { datetime_geq: isoMinute(start), datetime_lt: isoMinute(end), requestSource: "eyeball" };
-    const any = { OR: hosts.map((h) => ({ clientRequestHTTPHost: h.name,
+    const any = { OR: hosts.map((h) => ({ clientRequestHTTPHost: h.name, ...(h.website ? { edgeResponseStatus_neq: 404 } : {}),
       ...(h.probeUserAgents?.length ? { AND: h.probeUserAgents.map((ua) => ({ userAgent_neq: ua })) } : {}) })) };
     variables[`zone${i}`] = zone;
-    // The same answers classify() counts as failed or app4xx: not rate limits, aborted requests or Cloudflare's own blocks.
-    const upTo = (status: number) => ({ ...base, edgeResponseStatus_geq: 400, edgeResponseStatus_lt: status, edgeResponseStatus_notin: [429, 499],
+    // The same answers that count as failed or app4xx: not a website's 404s, removed pages, rate limits, aborted requests or Cloudflare's own blocks.
+    const upTo = (status: number) => ({ ...base, edgeResponseStatus_geq: 400, edgeResponseStatus_lt: status, edgeResponseStatus_notin: [GONE, 429, 499],
       AND: [any, { OR: [{ edgeResponseStatus_neq: 403 }, { originResponseStatus_neq: 0 }] }] });
     variables[`routes${i}`] = upTo(600);
     variables[`rejected${i}`] = upTo(500);
@@ -185,7 +187,7 @@ function details(routes: readonly Row[], rejected: readonly Row[], clients: read
 }
 
 /** Cloudflare's answer, or why there is none. */
-async function ask(query: GraphQLRequest, send: QueryGraphQL): Promise<{ viewer: Record<string, unknown> } | { problem: string; retry: boolean }> {
+export async function ask(query: GraphQLRequest, send: QueryGraphQL): Promise<{ viewer: Record<string, unknown> } | { problem: string; retry: boolean }> {
   let response: Response, text: string;
   try {
     response = await send(query, AbortSignal.timeout(4_000));
@@ -208,8 +210,9 @@ export async function describeFailures(recent: readonly EdgeObservation[], targe
   try {
     const wanted = failing(recent, baseline, targets);
     if (!wanted.length) return;
-    const batch = chooseZones(wanted).map((zone): [string, ServiceTarget["hosts"][number][]] =>
-      [zone, wanted.flatMap((w) => w.target.hosts.filter((h) => h.zoneTag === zone))]);
+    const batch = chooseZones(wanted).map((zone): [string, Host[]] =>
+      [zone, wanted.flatMap((w) => w.target.hosts.filter((h) => h.zoneTag === zone)
+        .map((h) => ({ ...h, website: workerOf(w.target.root) !== undefined })))]);
     const start = Math.min(...recent.map((o) => o.payload.minute)), end = Math.max(...recent.map((o) => o.payload.minute)) + MINUTE;
     const query = request(batch, start, end);
     let answer = await ask(query, send);

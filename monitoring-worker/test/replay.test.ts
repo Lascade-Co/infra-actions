@@ -84,7 +84,7 @@ describe("replay", () => {
   });
 
   it("compares 4xx answers with a week earlier only when the rows reach that far back", () => {
-    const now = each(start, at(2)).flatMap((m) => [response(m, 200, 100), ...(m >= at(1) ? [response(m, 404, 80)] : [])]);
+    const now = each(start, at(2)).flatMap((m) => [response(m, 200, 100), ...(m >= at(1) ? [response(m, 400, 80)] : [])]);
     const before = each(start - week - 10 * min, at(2) - week).map((m) => response(m, 200, 100));
     const data = input({ hosts: [host], to: at(2), edge: now });
     expect(replay(data)).toEqual([]);

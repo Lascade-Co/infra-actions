@@ -65,6 +65,16 @@ describe("route templates", () => {
 });
 
 describe("failure details", () => {
+  it("leaves removed pages out everywhere, and 404s on a website", async () => {
+    const site: ServiceTarget = { root: "site.worker.internal", settings, hosts: [{ name: "www.example.test", zoneTag }] };
+    const five = Array.from({ length: 5 }, (_, i) => windows(i < 4 ? [] : [row("www.example.test", minute, 200, 5), row("www.example.test", minute, 503, 5)], [site], minute - (4 - i) * min, true)[0]!);
+    const api = provider([]);
+    await describeFailures([...recent(5, 5, 0), ...five], [target, site], api.send);
+    const filter = api.calls[0]!.variables["routes0"] as { edgeResponseStatus_notin: number[]; AND: [{ OR: object[] }] };
+    expect(filter.edgeResponseStatus_notin).toContain(410);
+    expect(filter.AND[0].OR.map((h) => "edgeResponseStatus_neq" in h)).toEqual([false, false, true]);
+  });
+
   it("asks once for hosts that are failing, and adds statuses and routes to the newest minute", async () => {
     const obs = recent(40, 12, 0), before = JSON.stringify(obs.slice(0, 4));
     const { calls, send } = provider([[root, "/api/v3/poll/123456", 502, 5], [root, "/api/v3/poll/98765", 502, 4], [brand, "/api/search/", 503, 3], [root, "/x", 404, 2]]);
