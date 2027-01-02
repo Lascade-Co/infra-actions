@@ -18,7 +18,7 @@ const SCAN_NAMES = 6;
 /** Or on this many paths that nobody asks for by accident. */
 const SCAN_PROBES = 2;
 /** Secrets, source control, development servers and software that we don't run. */
-export const PROBE = /\/(?:\.(?:env|git|aws|svn|ssh|vscode|ds_store|htpasswd)|wp-(?:admin|content|includes|login|config)|phpmyadmin|xmlrpc|cgi-bin|@fs\/)|\.php\d?(?:\/|$)|\/etc\/passwd|\/proc\/self/i;
+export const PROBE = /\/(?:\.(?:env|git|aws|svn|ssh|vscode|ds_store|htpasswd)|wp-(?:admin|content|includes|login|config|json)|phpmyadmin|xmlrpc|cgi-bin|@fs\/)|\.php\d?(?:\/|$)|\/etc\/passwd|\/proc\/self/i;
 /** A path that this many clients were rejected on is something that visitors use. */
 const SHARED = 3;
 /** A position under one parent with more names than this holds names, not endpoints. */

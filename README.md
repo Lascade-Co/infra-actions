@@ -591,8 +591,13 @@ diagnostics: {}
 
 **Missing pages.** On a Worker's site, a 404 is judged by its page and not by how many there are, because most come from scans for pages that never existed. `http_4xx_spike` turns this on, and still watches the other 4xx for a rise. Every 10 minutes the tool looks for pages that answered 404, whoever asked, and reports one when:
 
-- it answered 200 in the 30 days before, and doesn't now, or
+- it answered 200 in the 30 days before, and doesn't now (see what doesn't count below), or
 - at least 2 addresses came to it from the site itself within a day: a broken link of our own. Cloudflare has the referrer on paid plans only, so this part does nothing on a free zone. Files that browsers ask for by themselves (`/favicon.ico`, `/apple-touch-icon….png`, `/.well-known/`) never count as linked.
+
+Two kinds of 200 and 404 say nothing about a page:
+
+- **A site that answers any address.** Some sites show their home page for an address that doesn't exist, so a scan for `/wp-json` gets a 200. The tool finds the last day on which the site did that for WordPress, `.php` and similar addresses, which none of our sites has. An answer up to that day doesn't count, unless the page answered on 5 different days or more. Addresses with a dot (`/logo.webp`) and without are told apart. A site that still does this is worth fixing, as the tool can miss a page that it loses.
+- **An API's own 404.** An address under `/api/` can say "not found" on purpose. It counts only when it answered 404 in 3 different minutes of the last 20, and 200 in none.
 
 Each page is reported once, and again only if it worked on a later day and broke again. The incident closes after `recovery_minutes` even if the page is still missing. Further pages found while it is open become notes in it. A page removed on purpose should redirect or answer **410**, which never alerts. A build's own files (`/_next/`, `.js`, `.css`, `.map`) don't count. Cloudflare samples busy sites, so a page with few visitors can be missed there. A page whose content expires on its own alerts like any other until it answers 410.
 

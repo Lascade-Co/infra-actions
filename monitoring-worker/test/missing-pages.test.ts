@@ -22,12 +22,14 @@ interface Site {
   lately?: [string, number][];
   /** [path, day] */
   before?: [string, string][];
+  /** Days on which a made-up address got a page, without and with a dot in it. */
+  madeUp?: { page?: string[]; file?: string[] };
   /** [path, address] */
   linked?: [string, string][];
   /** Queries that Cloudflare refuses, by name. */
   refuse?: string[];
 }
-function cloudflare({ missing = [], lately = [], before = [], linked = [], refuse = [] }: Site) {
+function cloudflare({ missing = [], lately = [], before = [], linked = [], madeUp = {}, refuse = [] }: Site) {
   const calls: GraphQLRequest[] = [];
   const rows = <T>(list: T[], of: (v: T) => object) => list.map((v) => ({ count: 1, dimensions: { clientRequestHTTPHost: host, ...of(v) } }));
   return { calls, asked: () => calls.map((c) => /^query (\w+)/.exec(c.query)![1]), send: async (request: GraphQLRequest) => {
@@ -39,6 +41,7 @@ function cloudflare({ missing = [], lately = [], before = [], linked = [], refus
       missing: rows(missing, ([clientRequestPath, m]) => ({ clientRequestPath, datetimeMinute: ago(m) })),
       lately: rows(lately.filter(only(v["lately"])), ([clientRequestPath, m]) => ({ clientRequestPath, datetimeMinute: ago(m) })),
       before: rows(before.filter(only(v["before"])), ([clientRequestPath, date]) => ({ clientRequestPath, date })),
+      page: rows(madeUp.page ?? [], (date) => ({ date })), file: rows(madeUp.file ?? [], (date) => ({ date })),
       linked: rows(linked.filter(only(v["linked"])), ([clientRequestPath, clientIP]) => ({ clientRequestPath, clientIP })),
     }] } } });
   } };
@@ -86,8 +89,38 @@ describe("which 404s count", () => {
     expect(await find({ ...site, before: [["/favicon.ico", "2027-01-09"]] })).toEqual([{ route: "/favicon.ico", worked: "2027-01-09" }]);
   });
 
+  it("not an address that answered while the site answered made-up ones too", async () => {
+    const before: [string, string][] = [["/contact-us", "2026-12-20"], ["/old.webp", "2026-12-22"], ["/guide", "2026-12-22"]];
+    const site: Site = { missing: before.map(([p]) => [p, 1]), before };
+    expect(await find({ ...site, madeUp: { page: ["2026-12-18", "2026-12-21"], file: ["2027-01-11"] } })).toEqual([{ route: "/guide", worked: "2026-12-22" }]);
+    // The same day proves nothing either, and a made-up page says nothing about files.
+    expect(await find({ ...site, madeUp: { page: ["2026-12-22"] } })).toEqual([{ route: "/old.webp", worked: "2026-12-22" }]);
+    // Not even within these minutes.
+    expect(await find({ missing: [["/gone", 2]], lately: [["/gone", 8]], madeUp: { page: ["2027-01-12"] } })).toBeUndefined();
+    // A link of our own is a broken link all the same.
+    expect(await find({ ...site, madeUp: { page: ["2026-12-22"], file: ["2026-12-22"] }, linked: [["/guide", "192.0.2.1"], ["/guide", "192.0.2.2"]] }))
+      .toEqual([{ route: "/guide", linked: 2 }]);
+  });
+
+  it("but one that people came to on five days or more", async () => {
+    const on = (days: number) => Array.from({ length: days }, (_, i): [string, string] => ["/about", `2026-12-${15 + i}`]);
+    const madeUp = { page: ["2027-01-02"] };
+    expect(await find({ missing: [["/about", 1]], before: on(4), madeUp })).toBeUndefined();
+    expect(await find({ missing: [["/about", 1]], before: on(5), madeUp })).toEqual([{ route: "/about", worked: "2026-12-19" }]);
+  });
+
+  it("an API only when it says nothing but 404 for a while", async () => {
+    const before: [string, string][] = [["/api/extras", "2027-01-11"]];
+    const missing = (...minutes: number[]) => minutes.map((m): [string, number] => ["/api/extras", m]);
+    expect(await find({ missing: missing(1, 4), before })).toBeUndefined();
+    expect(await find({ missing: missing(1, 1, 1), before })).toBeUndefined();
+    expect(await find({ missing: missing(1, 4, 9), before, lately: [["/api/extras", 12]] })).toBeUndefined();
+    expect(await find({ missing: missing(1, 4, 9), before })).toEqual([{ route: "/api/extras", worked: "2027-01-11" }]);
+    expect(await find({ missing: missing(1, 4, 9) })).toBeUndefined();
+  });
+
   it("not a build's own files, nor paths that only scans ask for", async () => {
-    const paths = ["/_next/static/chunks/main-3f2a.js", "/assets/app.css", "/app.js.map", "/.env", "/index.php", "/cdn-cgi/rum"];
+    const paths = ["/_next/static/chunks/main-3f2a.js", "/assets/app.css", "/app.js.map", "/.env", "/index.php", "/wp-json", "/cdn-cgi/rum"];
     const api = cloudflare({ missing: paths.map((p) => [p, 1]), before: paths.map((p) => [p, "2027-01-09"]) });
     const obs = [observation()];
     await findMissingPages(obs, [target], at, api.send);
@@ -102,14 +135,28 @@ describe("what it asks Cloudflare", () => {
   it("asks for opened pages of the 20 minutes, and for their 30 days before", async () => {
     const api = cloudflare(site);
     await findMissingPages([observation()], [target], at, api.send);
-    expect(api.asked()).toEqual(["MissingPages", "WorkedBefore", "OwnLinks"]);
-    const [first, second, third] = api.calls.map((c) => c.variables as Record<string, Record<string, unknown>>);
+    expect(api.asked()).toEqual(["MissingPages", "WorkedBefore", "OwnLinks", "MadeUp"]);
+    const [first, second, third, fourth] = api.calls.map((c) => c.variables as Record<string, Record<string, unknown>>);
     const base = { requestSource: "eyeball", clientRequestHTTPMethodName: "GET", AND: [{ OR: [{ clientRequestHTTPHost: host }] }] };
     expect(first).toEqual({ zone: zoneTag, missing: { ...base, edgeResponseStatus: 404, datetime_geq: ago(20), datetime_lt: ago(0) } });
     const these = { ...base, clientRequestPath_in: ["/gone"] };
     expect(second!["before"]).toEqual({ ...these, edgeResponseStatus_in: [200, 304], datetime_geq: ago(20 + 30 * 24 * 60), datetime_lt: ago(20) });
     expect(second!["lately"]).toEqual({ ...these, edgeResponseStatus_in: [200, 304], datetime_geq: ago(20), datetime_lt: ago(0) });
     expect(third!["linked"]).toEqual({ ...these, edgeResponseStatus: 404, clientRefererHost_in: [host], datetime_geq: ago(24 * 60), datetime_lt: ago(0) });
+    const madeUp = { ...base, edgeResponseStatus: 200, datetime_geq: ago(30 * 24 * 60), datetime_lt: ago(0),
+      OR: ["/wp-admin%", "/wp-json%", "/wp-includes%", "/.env%", "/.git/%", "%.php"].map((like) => ({ clientRequestPath_like: like })) };
+    expect(fourth!["page"]).toEqual({ ...madeUp, clientRequestPath_notlike: "%.%" });
+    expect(fourth!["file"]).toEqual({ ...madeUp, clientRequestPath_like: "%.%" });
+    // Days only: a scan has more made-up addresses than one answer holds.
+    expect(api.calls[3]!.query).not.toContain("clientRequestPath");
+  });
+
+  it("asks about made-up addresses only for a page that answered before, and does without if that is refused", async () => {
+    const api = cloudflare({ missing: [["/never", 1]] });
+    await findMissingPages([observation()], [target], at, api.send);
+    expect(api.asked()).toEqual(["MissingPages", "WorkedBefore", "OwnLinks"]);
+    expect(await find({ ...site, refuse: ["MadeUp"] })).toEqual([{ route: "/gone", worked: "2027-01-09" }]);
+    expect(warnings).toEqual([{ event: "missing_pages_unavailable", part: "MadeUp", problem: "query" }]);
   });
 
   it("reads each website once in ten minutes, each in its own minute, and no server or website without the check", async () => {

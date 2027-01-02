@@ -1,5 +1,6 @@
 // Pages of our websites that stopped working. A 404 alone says little: scans ask for pages that never existed, all day. So
 // this looks at the page and not at who asked: it counts when the page used to answer, or when our own site links to it.
+// A site can also answer 200 to any address, so an answer counts for little while it did the same for made-up ones.
 // Best effort and separate from the totals (src/edge.ts). Client addresses and raw paths are used here and never returned.
 import type { MissingPage } from "../../src/monitoring/types.js";
 import { workerOf } from "../../src/monitoring/worker-contract.js";
@@ -15,6 +16,13 @@ const EVERY = 10;
 const WINDOW = 20 * MINUTE;
 /** Cloudflare keeps 31 days on every plan, and answers 30 of them at a time. */
 const MEMORY = 30 * DAY;
+/** Addresses that none of our sites has. One that answers them with a page does so for anything, "/contact-us" included. */
+const MADE_UP = ["/wp-admin%", "/wp-json%", "/wp-includes%", "/.env%", "/.git/%", "%.php"];
+/** Still, an address that answered on this many different days is one that people use. */
+const MANY_DAYS = 5;
+/** An API says 404 on purpose too ("no such search"). It is missing when it says nothing else in this many minutes. */
+const API = /^\/api\//i;
+const API_MINUTES = 3;
 /** How long requests from our own pages add up. */
 const LINKED = DAY;
 /** One address can claim to come from our site. That many are visitors. */
@@ -57,15 +65,15 @@ function due(targets: readonly ServiceTarget[], at: number): Site[] {
   });
 }
 
-type Lists = Record<string, { filter: Record<string, unknown>; dimensions: string; order: string }>;
+type Lists = Record<string, { filter: Record<string, unknown>; dimensions: string; order: string; /** Not which page. */ pathless?: true }>;
 function request(name: string, { zone, hosts }: Site, lists: Lists): GraphQLRequest {
   const entries = Object.entries(lists);
   const any = { OR: hosts.map((h) => ({ clientRequestHTTPHost: h.name,
     ...(h.probeUserAgents?.length ? { AND: h.probeUserAgents.map((ua) => ({ userAgent_neq: ua })) } : {}) })) };
   return {
     query: `query ${name}($zone: string, ${entries.map(([alias]) => `$${alias}: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!`).join(", ")}) { viewer { zones(filter: {zoneTag: $zone}) { ${
-      entries.map(([alias, { dimensions, order }]) => `${alias}: httpRequestsAdaptiveGroups(limit: ${ROWS}, filter: $${alias}, orderBy: [${order}]) {
-        count dimensions { clientRequestHTTPHost clientRequestPath ${dimensions} } }`).join("\n")} } } }`,
+      entries.map(([alias, { dimensions, order, pathless }]) => `${alias}: httpRequestsAdaptiveGroups(limit: ${ROWS}, filter: $${alias}, orderBy: [${order}]) {
+        count dimensions { clientRequestHTTPHost ${pathless ? "" : "clientRequestPath "}${dimensions} } }`).join("\n")} } } }`,
     // Only pages that were opened: a form sent to a page that doesn't take one can answer 404 too.
     variables: { zone, ...Object.fromEntries(entries.map(([alias, { filter }]) => [alias,
       { requestSource: "eyeball", clientRequestHTTPMethodName: "GET", ...filter, AND: [any] }])) },
@@ -85,7 +93,7 @@ async function read(name: string, site: Site, lists: Lists, send: QueryGraphQL):
     if (groups.length >= ROWS) console.warn({ event: "missing_pages_truncated", part: alias });
     return [alias, groups.flatMap((group): Row[] => {
       const d = record(record(group)?.["dimensions"]);
-      const host = d?.["clientRequestHTTPHost"], path = d?.["clientRequestPath"], client = d?.["clientIP"], date = d?.["date"], minute = d?.["datetimeMinute"];
+      const host = d?.["clientRequestHTTPHost"], path = lists[alias]!.pathless ? "/" : d?.["clientRequestPath"], client = d?.["clientIP"], date = d?.["date"], minute = d?.["datetimeMinute"];
       if (typeof host !== "string" || !names.has(host) || typeof path !== "string" || !path.startsWith("/")) return [];
       return [{ host, path, ...(typeof client === "string" ? { client } : {}), ...(typeof date === "string" ? { date } : {}),
         ...(typeof minute === "string" ? { minute } : {}) }];
@@ -98,6 +106,20 @@ const key = (r: Row) => `${r.host}${r.path}`;
 /** The newest of these times for each page. ISO times sort as text. */
 const newest = (rows: readonly Row[], time: "date" | "minute") => rows.reduce((all, r) =>
   (r[time] ?? "") > (all.get(key(r)) ?? "") ? all.set(key(r), r[time]!) : all, new Map<string, string>());
+
+/** `/a.php` and `/a` can take different ways through a site, and only one of them answer everything. */
+const shape = (host: string, path: string) => `${path.includes(".") ? "file" : "page"} ${host}`;
+
+/** The last day that each host answered a made-up address of each shape with a page. Scans don't come every day, so the
+ * days before it prove no more than that one. */
+async function anythingGoes(site: Site, end: number, send: QueryGraphQL): Promise<Map<string, string>> {
+  const list = (dot: Record<string, string>) => ({ dimensions: "date", order: "date_DESC", pathless: true as const,
+    filter: { datetime_geq: isoMinute(end - MEMORY), datetime_lt: isoMinute(end), edgeResponseStatus: 200,
+      OR: MADE_UP.map((like) => ({ clientRequestPath_like: like })), ...dot } });
+  // Apart from the others, so that a refusal costs only this.
+  const found = await read("MadeUp", site, { page: list({ clientRequestPath_notlike: "%.%" }), file: list({ clientRequestPath_like: "%.%" }) }, send);
+  return new Map(["page", "file"].flatMap((kind) => [...newest(found?.[kind] ?? [], "date")].map(([at, date]): [string, string] => [`${kind} ${at.slice(0, -1)}`, date])));
+}
 
 async function missing(site: Site, end: number, send: QueryGraphQL): Promise<MissingPage[]> {
   const start = end - WINDOW, span = (from: number, to: number) => ({ datetime_geq: isoMinute(from), datetime_lt: isoMinute(to) });
@@ -126,12 +148,19 @@ async function missing(site: Site, end: number, send: QueryGraphQL): Promise<Mis
   for (const r of links?.["linked"] ?? []) {
     if (r.client && tried.get(r.client)!.size <= MAX_TRIED) visitors.set(key(r), (visitors.get(key(r)) ?? new Set()).add(r.client));
   }
+  const days = new Map<string, Set<string>>(), minutes = new Map<string, Set<string>>();
+  for (const r of history["before"]!) if (r.date) days.set(key(r), (days.get(key(r)) ?? new Set()).add(r.date));
+  for (const r of asked) if (r.minute) minutes.set(key(r), (minutes.get(key(r)) ?? new Set()).add(r.minute));
+  const loose = before.size || lately.size ? await anythingGoes(site, end, send) : new Map<string, string>();
   const pages: MissingPage[] = [];
   for (const r of new Map(asked.map((r) => [key(r), r])).values()) {
     const answered = lately.get(key(r));
+    if (API.test(r.path) && (answered || (minutes.get(key(r))?.size ?? 0) < API_MINUTES)) continue;
     // It works again, or both came in one minute and nobody can tell which was last: the next read shows.
     if (answered && answered >= (failed.get(key(r)) ?? "")) continue;
-    const date = answered?.slice(0, 10) ?? before.get(key(r)), linked = UNASKED.test(r.path) ? 0 : visitors.get(key(r))?.size ?? 0;
+    const last = answered?.slice(0, 10) ?? before.get(key(r));
+    const date = last && (last > (loose.get(shape(r.host, r.path)) ?? "") || (days.get(key(r))?.size ?? 0) >= MANY_DAYS) ? last : undefined;
+    const linked = UNASKED.test(r.path) ? 0 : visitors.get(key(r))?.size ?? 0;
     if (!date && linked < MIN_LINKED) continue;
     pages.push({ id: await pageId(r.host, r.path), host: r.host, route: readable(r.path),
       ...(date ? { worked: date } : {}), ...(linked >= MIN_LINKED ? { linked } : {}) });
