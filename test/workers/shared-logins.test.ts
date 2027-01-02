@@ -15,19 +15,30 @@ const answers = (state: Login[], path: string): string[] => {
   const deepest = Math.max(-1, ...over.map(([n]) => n));
   return deepest < 0 ? [OPEN] : over.filter(([n]) => n === deepest).map(([, w]) => w);
 };
-/** Plays the writes and looks at every path after each. */
-function play(now: Login[], wanted: Login[], replace = false): boolean {
-  const steps = orderLogins(now, wanted, { replace })?.steps;
-  if (!steps) return false;
+/**
+ * Plays the writes and looks at every path after each. True: the end is as wanted. False: it is stuck, so no login that keeps
+ * anyone out was touched, and no path that shouldn't be open is.
+ */
+function play(now: Login[], wanted: Login[], moving = false): boolean {
+  const { steps, stuck } = orderLogins(now, wanted, { moving });
   const points = [...new Set(["", ...[...now, ...wanted].flatMap((l) => l.paths)])], state = new Map(now.map((l, i) => [`${i}`, l]));
   for (const [n, s] of steps.entries()) {
     const key = s.app === undefined ? `new ${s.wanted}` : `${s.app}`;
+    if (stuck && s.app !== undefined) expect(now[s.app]!.who).toBe(OPEN);
     if (s.to) state.set(key, s.to);
     else state.delete(key);
     for (const p of points) for (const who of answers([...state.values()], p)) expect([...answers(now, p), ...answers(wanted, p)], `${p} after write ${n + 1}`).toContain(who);
   }
+  const end = [...state.values()];
+  // Never one login away and another made for the same path, but where the file dropped all paths of the old one.
+  const gone = now.filter((_, i) => !state.has(`${i}`)), made = [...state].filter(([k]) => k.startsWith("new")).flatMap(([, l]) => l.paths);
+  for (const l of gone) expect(l.paths.filter((p) => made.includes(p)), JSON.stringify([now, wanted])).toEqual([]);
+  if (stuck) {
+    for (const l of wanted.filter((x) => x.who !== OPEN)) for (const p of l.paths) expect(answers(end, p), `${p} of ${JSON.stringify([now, wanted])}`).not.toContain(OPEN);
+    return false;
+  }
   const sorted = (xs: Login[]) => xs.map((l) => JSON.stringify([l.who, [...l.paths].sort()])).sort();
-  expect(sorted([...state.values()])).toEqual(sorted(wanted));
+  expect(sorted(end)).toEqual(sorted(wanted));
   return true;
 }
 
@@ -88,8 +99,26 @@ describe("the order of the writes", () => {
     expect(order([login("A", "/a"), login("B", "/old"), login("A", "/b")], [login("A", "/a", "/b"), login("C", "/c")])!.slice(0, 2)).toEqual(["0: /a /b [A]", "new: /c [C]"]);
   });
 
-  it("whatever is missing or damaged is made good, in any nesting, with new logins if there is no other way", () => {
-    let seed = 11, replaced = 0;
+  it("where no order is safe, the logins stay and only what is open is shut", () => {
+    const now = [login("E", "/a", "/b"), login("O", "/c", "/d")], wanted = [login("S", "/a", "/c", "/e"), login("X", "/b", "/d")];
+    const { steps, stuck } = orderLogins(now, wanted);
+    expect(stuck!.map((l) => l.paths)).toEqual([["/e"], []]);
+    expect(steps).toMatchObject([{ wanted: 0, to: { paths: ["/e"], who: "S" } }]);
+    // The next run finds nothing more to do, and is stuck still.
+    const shut = { ...login("S", "/e"), forNow: true as const }, later = orderLogins([...now, shut], wanted);
+    expect([later.steps, !!later.stuck]).toEqual([[], true]);
+    // The way out: the paths first, then the lists.
+    const moved = [login("E", "/a", "/c", "/e"), login("O", "/b", "/d")];
+    expect(play([...now, shut], moved) && play(moved, wanted)).toBe(true);
+  });
+
+  it("an app that lost all its paths is known by its name", () => {
+    expect(matchLogins([{ ...login("A", "/else"), name: "paths /a" }], [{ ...login("A", "/a", "/b"), name: "paths /a" }])).toEqual([0]);
+    expect(matchLogins([{ ...login("A", "/else"), name: "paths /x" }], [{ ...login("A", "/a", "/b"), name: "paths /a" }])).toEqual([undefined]);
+  });
+
+  it("whatever is missing or damaged is made good, in any nesting, or stays shut until a person acts", () => {
+    let seed = 11, stuck = 0;
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const all = ["", "/a", "/a/x", "/a/x/y", "/a/x/y/z", "/a/w", "/b", "/b/x", "/b/x/y", "/c"], lists = [OPEN, "A", "B", "C"];
     for (let i = 0; i < 2500; i++) {
@@ -104,15 +133,34 @@ describe("the order of the writes", () => {
       const wanted = [...groups].flatMap(([k, paths]) => (k.startsWith("who ") ? [] : [login(groups.get(`who ${k}`)![0]!, ...paths)]));
       // New, all gone, some gone, some with a path less, a list somebody edited; as shared logins or as one per path.
       const split = random(2) ? wanted : wanted.flatMap((l) => l.paths.map((p) => login(l.who, p)));
-      const now = [() => [], () => split.filter(() => random(2)), () => split.map((l) => (random(2) && l.paths.length > 1 ? login(l.who, ...l.paths.slice(1)) : l)), () => split.filter(() => random(3)).map((l) => (random(3) ? l : login("edited", ...l.paths)))][i % 4]!();
+      const now = [() => [], () => split.filter(() => random(2)), () => split.map((l) => (random(2) && l.paths.length > 1 ? login(l.who, ...l.paths.slice(1)) : l)), () => split.filter(() => random(3)).map((l) => (random(3) ? l : login(random(3) ? "edited" : OPEN, ...l.paths)))][i % 4]!();
       if (!play(now, wanted)) {
-        replaced++;
-        // Only an edit can need it: what is merely gone comes back to the logins there are.
+        stuck++;
+        // Only after an edit: what is merely gone always comes back.
         expect(i % 4).toBe(3);
-        expect(play(now, wanted, true), JSON.stringify([now, wanted])).toBe(true);
       }
     }
-    expect(replaced).toBeLessThan(60);
+    expect(stuck).toBeLessThan(60);
+  }, 30_000);
+
+  it("a change that is stuck stays stuck in every later run: no login is taken away, and nothing more is written", () => {
+    let seed = 23, stuck = 0;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const all = ["/a", "/a/x", "/a/x/y", "/b", "/b/x", "/c", "/d", "/e"];
+    const file = (lists: string[]) => lists.map((who) => [who, [] as string[]] as const);
+    const any = (lists: string[]): Login[] => { const g = file(lists); for (const p of all) if (random(5)) g[random(g.length)]![1].push(p); return g.flatMap(([who, paths]) => (paths.length ? [login(who, ...paths)] : [])); };
+    for (let i = 0; i < 2000; i++) {
+      const now = any(["A", "B", "C"]), wanted = any(random(2) ? ["D", "E"] : ["A", "D", "E"]);
+      const first = orderLogins(now, wanted);
+      if (!first.stuck) continue;
+      stuck++;
+      play(now, wanted);
+      const made = new Map<number, Login>();
+      for (const s of first.steps) made.set(s.wanted!, { ...s.to!, forNow: true });
+      const later = orderLogins([...now, ...made.values()], wanted);
+      expect([later.steps, !!later.stuck], JSON.stringify([now, wanted])).toEqual([[], true]);
+    }
+    expect(stuck).toBeGreaterThan(50);
   }, 30_000);
 
   it("any change is safe after every write, or is refused; a change of one thing never is", () => {

@@ -1187,6 +1187,7 @@ access:
     const { base, head } = await checkouts({ base: { [SITE_FILE]: text("") }, head: { [SITE_FILE]: text(ALL) } });
     const w = await settled(base);
     const titles = async (h: string, b: string) => planView(await go(w, "check", h, b)).cards.map((c) => c.title);
+    expect(planView(await go(w, "check", head, base)).alsoKnow).toEqual([]);
     expect(await titles(head, base)).toContain("/api/ops, /ops and /reports on console.example.com get their own access rule");
     expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
     expect(w.cf.apps.filter((a) => a.name === "infra-sync: worker console.example.com paths /api/ops")).toHaveLength(1);

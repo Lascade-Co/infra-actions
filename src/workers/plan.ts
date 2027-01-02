@@ -27,7 +27,7 @@ import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off", "worker-login-second-audience", "worker-login-second-later", "worker-login-replaced"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off", "worker-login-second-audience", "worker-login-second-later", "worker-login-edited"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -318,7 +318,8 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   // 5. A held Worker's ops go, and with them any op that waits for one: apply would block it for the
   // missing dep, so the plan shouldn't show it.
   const all = [...login.ops, ...ops, ...staging.ops];
-  const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
+  // A login that only shuts what is open to everyone goes up all the same.
+  const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker) && !op.ids?.protects;
   const dropped = new Set(all.filter(isHeld).map(refOf));
   const changesHeld: Diagnostic[] = [];
   // An older problem is a warning, so without this the pull request would pass and its change not happen.

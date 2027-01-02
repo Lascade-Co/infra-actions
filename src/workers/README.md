@@ -139,10 +139,10 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
 | `worker-login-taken-over`, `claude-connector-off` | warning | no |
-| `worker-login-order` | error in the check of a pull request that changes the Worker's logins, else warning | yes |
+| `worker-login-order` | error in the check of a pull request that changes the Worker's logins, else warning, in every run | yes, but for a login that shuts an open path (`ids.protects`) |
 | `worker-login-second-audience` | warning, in the plan of such a change and in every plan that makes the second login | no |
 | `worker-login-second-later` | info, in the plan of such a change | no |
-| `worker-login-replaced` | warning | no |
+| `worker-login-edited` | warning | no |
 | `claude-connector-provider` | error in the check of a pull request that changes the Worker's logins, else warning | yes |
 | `worker-login-audience` | info, in the plan of such a change and from apply | no |
 | `worker-login-audience-changed` | warning, from apply | no |

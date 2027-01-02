@@ -12,6 +12,8 @@ export function workerAppBody(kind: WebAppKind, host: string, path: string, who:
 
 /** The name of a login that several paths share, with its first path: two lists of one address have a login each. */
 export const sharedName = (host: string, paths: readonly string[]): string => `${sharedPrefix(host)}${[...paths].sort()[0]}`;
+/** Ends the name of a login that only shuts open paths until someone sorts out the others (shared-logins.ts). */
+export const FOR_NOW = " (for now)";
 export const sharedPrefix = (host: string): string => `${WORKER_APP_PREFIX}${host} paths `;
 
 /** One app for several paths of one address. `body`: that of any of its rules, which have one list. */

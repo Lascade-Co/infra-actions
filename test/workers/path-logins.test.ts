@@ -14,7 +14,7 @@ import { ctxFor, desiredWith, FakeWorkers, worker, WORKERS_TOKEN } from "./fake.
 
 const WWW = "www.example.com", BARE = "example.com";
 const account = testAccount();
-account.groups = { ...account.groups, editors: ["ana@example.com", "ben@example.com", "cleo@example.com", "dev@example.com"], ops: ["ana@example.com"] };
+account.groups = { ...account.groups, editors: ["ana@example.com", "ben@example.com", "cleo@example.com", "dev@example.com"], ops: ["ana@example.com", "omar@example.com"] };
 type Rules = Record<string, string[]>;
 const EDIT = ["editors"], OPS = ["ops"], ALL = ["everyone"];
 const file = (rules: Rules, over: Partial<WorkerFile> = {}) => worker({ hostname: WWW, access: [{ pattern: "*", rules: Object.entries({ "/": ALL, ...rules }).map(([path, who]) => ({ path, who })) }], ...over });
@@ -116,15 +116,50 @@ describe("one login for paths with one list", () => {
     expect(on().map((a) => a.id).sort()).toEqual([ab, cd].sort());
   });
 
-  it("refuses a change that no order makes safe, on the pull request; an apply changes nothing of the Worker", async () => {
-    const from = { "/a": EDIT, "/b": EDIT, "/c": OPS, "/d": OPS }, to = { "/a": ["staff"], "/c": ["staff"], "/b": ["admins"], "/d": ["admins"] };
-    await run([file(from)], { base: [] });
-    const before = structuredClone(f.apps);
-    const check = await run([file(to)], { base: [file(from)], mode: "check" });
-    expect(check.codes).toEqual(["error worker-login-order"]);
-    expect(check.text).toContain("First move the paths");
-    expect((await run([file(to)], { base: [file(from)] })).codes).toEqual(["warning worker-login-order"]);
-    expect(f.apps).toEqual(before);
+  describe("a change that no order makes safe: paths trade lists while the lists change", () => {
+    const from = { "/a": EDIT, "/b": EDIT, "/c": OPS, "/d": OPS }, to = { "/a": ["staff"], "/c": ["staff"], "/e": ["staff"], "/b": ["editors", "ops"], "/d": ["editors", "ops"] };
+    const shutOnly = { name: `infra-sync: worker ${WWW} paths /e (for now)`, domain: `${WWW}/e` };
+
+    it("fails its pull request, and says the way forward; merged all the same, every login stays in every run, and only the open path is shut", async () => {
+      await run([file(from)], { base: [] });
+      const before = structuredClone(f.apps), old = on().map((a) => a.id);
+      const check = await run([file(to)], { base: [file(from)], mode: "check" });
+      expect(check.codes).toEqual(["error worker-login-order"]);
+      expect(check.text).toContain("first a pull request that only moves the paths to another list, with everyone in each list as now, then one that changes who is in them");
+      expect(check.text).toContain("Only /e, open to everyone now, gets a login");
+      for (const [i, opts] of [{ base: [file(from)] }, {}, {}, { base: [file(to, { description: "another change" })] }].entries()) {
+        const r = await run([file(to)], opts);
+        expect(r.codes).toEqual(["warning worker-login-order"]);
+        expect(r.result!.failed).toEqual([]);
+        expect(r.ops).toEqual(i ? [] : [`create ${WWW}/e`]);
+        expect(f.apps.filter((a) => old.includes(a.id))).toEqual(before.filter((a) => old.includes(a.id)));
+        expect(on().filter((a) => !old.includes(a.id))).toMatchObject([shutOnly]);
+      }
+      expect((await run([file(to)], { mode: "drift" })).codes).toEqual(["warning worker-login-order"]);
+    });
+
+    it("goes through as it says: the paths first, then the lists, and the logins keep their ids", async () => {
+      await run([file(from)], { base: [] });
+      const ids = [appFor("/a")[0]!.id, appFor("/d")[0]!.id];
+      await run([file(to)], { base: [file(from)] });
+      const moved = { "/a": EDIT, "/c": EDIT, "/e": EDIT, "/b": OPS, "/d": OPS };
+      expect((await run([file(moved)], { base: [file(to)], mode: "check" })).codes).toEqual([]);
+      await change(to, moved);
+      await change(moved, to);
+      expect([appFor("/a")[0]!.id, appFor("/d")[0]!.id]).toEqual(ids);
+      expect(on()).toHaveLength(2);
+    });
+
+    it("holds the address back too while it isn't up, but not another Worker", async () => {
+      await run([file(from)], { base: [] });
+      f.domains = [];
+      f.addWorker("other");
+      const other = worker({ name: "other", hostname: "other.example.net" });
+      const r = await run([file(to), other], { base: [file(from)] });
+      expect(f.domains.map((d) => d.hostname)).toContain("other.example.net");
+      expect(f.domains.map((d) => d.hostname)).not.toContain(WWW);
+      expect(r.codes).toContain("warning worker-login-order");
+    });
   });
 
   it("takes in the logins per path that the tool made before, without a gap, and puts an edited one back", async () => {
@@ -231,8 +266,9 @@ describe("lists that take turns down a path", () => {
   it("any nesting comes up from nothing and comes back from any damage, and after each write nobody new gets in anywhere", async () => {
     let seed = 5;
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    let stuck = 0;
     const all = ["/a", "/a/x", "/a/x/y", "/a/x/y/z", "/a/w", "/b", "/b/x"], lists = [EDIT, OPS, ["staff"], ALL];
-    const who = (p: string): string => {
+    const who_ = (p: string): string => {
       const over = on().concat(f.apps.filter((a) => a.domain === WWW)).flatMap((a) => (a.domain === WWW ? [""] : pathsOf(a)).filter((q) => q === "" || p === q || p.startsWith(`${q}/`)).map((q) => [q.length, a.policies!.some((x) => x.decision === "bypass") ? "open" : JSON.stringify(a.policies!.map((x) => x.include))] as const));
       const deepest = Math.max(-1, ...over.map(([n]) => n));
       return deepest < 0 ? "open" : [...new Set(over.filter(([n]) => n === deepest).map(([, x]) => x))].sort().join(" or ");
@@ -241,18 +277,21 @@ describe("lists that take turns down a path", () => {
       fresh();
       const rules: Rules = { "/": random(3) ? ALL : ["staff"], ...Object.fromEntries(all.filter(() => random(4)).map((p) => [p, lists[random(4)]!])) };
       const runs = async (base: WorkerFile[]) => {
-        const first = new Map(all.map((p) => [p, who(p)])), seen = new Map(all.map((p) => [p, [] as string[]]));
+        const first = new Map(all.map((p) => [p, who_(p)])), seen = new Map(all.map((p) => [p, [] as string[]]));
         const answer = f.fetch;
         f.fetch = async (input, init) => {
           const r = await answer(input, init);
-          for (const p of all) seen.get(p)!.push(who(p));
+          for (const p of all) seen.get(p)!.push(who_(p));
           return r;
         };
         const r = await run([file(rules)], { base });
         f.fetch = answer;
-        expect([r.codes.filter((c) => c !== "warning worker-login-replaced"), r.result!.failed], JSON.stringify(rules)).toEqual([[], []]);
-        for (const p of all) for (const x of seen.get(p)!.flatMap((y) => y.split(" or "))) expect([...first.get(p)!.split(" or "), ...who(p).split(" or ")], `${p} of ${JSON.stringify(rules)}`).toContain(x);
+        expect(r.result!.failed).toEqual([]);
+        const open = Object.entries(rules).filter(([p, who]) => p !== "/" && who !== ALL && who_(p) === "open");
+        expect(open, JSON.stringify(rules)).toEqual([]);
+        for (const p of all) for (const x of seen.get(p)!.flatMap((y) => y.split(" or "))) expect([...first.get(p)!.split(" or "), ...who_(p).split(" or ")], `${p} of ${JSON.stringify(rules)}`).toContain(x);
         expect((await run([file(rules)])).plan.ops, JSON.stringify(rules)).toEqual([]);
+        if (r.codes.length) { stuck++; expect(r.codes).toEqual(["warning worker-login-order"]); }
       };
       await runs([]);
       f.apps = f.apps.filter(() => random(2));
@@ -260,43 +299,54 @@ describe("lists that take turns down a path", () => {
       for (const a of on().filter(() => !random(4))) a.policies = [{ id: "x", name: "by hand", decision: "allow", include: [{ email: { email: `hand${random(9)}@example.net` } }] }];
       await runs([file(rules)]);
     }
+    expect(stuck).toBeLessThan(5);
   }, 30_000);
 
-  it("a pull request can change any nesting too while logins of it are lost or edited", async () => {
-    let seed = 3, replaced = 0;
+  it("over many runs with edits, failed writes and changed files, no login is exchanged for another", async () => {
+    let seed = 3, stuck = 0;
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
-    const all = ["/a", "/a/x", "/a/x/y", "/a/w", "/b"], lists = [EDIT, OPS, ["staff"], ALL];
+    const all = ["/a", "/a/x", "/a/x/y", "/b", "/c"], lists = [EDIT, OPS, ["staff"], ALL];
     const any = (): Rules => Object.fromEntries(all.filter(() => random(4)).map((p) => [p, lists[random(4)]!]));
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 60; i++) {
       fresh();
-      const from = any(), to = any();
-      await run([file(from)], { base: [] });
-      const mine = on(), lost = mine[random(mine.length || 1)];
-      if (!lost) continue;
-      if (random(2)) f.apps.splice(f.apps.indexOf(lost), 1);
-      else lost.policies = [{ id: "x", name: "by hand", decision: "allow", include: [{ email: { email: "hand@example.net" } }] }];
-      const r = await run([file(to)], { base: [file(from)], mode: "check" });
-      expect(r.codes.filter((c) => c !== "warning worker-login-replaced"), JSON.stringify([from, to])).toEqual([]);
-      if (r.codes.length) replaced++;
-      await run([file(to)], { base: [file(from)] });
-      expect((await run([file(to)])).plan.ops).toEqual([]);
+      let now = any();
+      await run([file(now)], { base: [] });
+      for (let n = 0; n < 5; n++) {
+        const next = random(2) ? any() : now, mine = on(), edited = mine[random(mine.length || 1)];
+        if (edited && !random(3)) edited.policies = [{ id: "x", name: "by hand", decision: "allow", include: [{ email: { email: "hand@example.net" } }] }];
+        if (edited && !random(4)) Object.assign(edited, { domain: `${WWW}/else`, destinations: [] });
+        const before = new Map(on().map((a) => [a.id, pathsOf(a)]));
+        let down = random(3) ? 0 : 1 + random(3);
+        f.failWhen((c) => c.method !== "GET" && c.path.includes("/access/apps") && down > 0 && --down === 0);
+        const r = await run([file(next)], { base: [file(now)] });
+        down = 0;
+        const gone = [...before].filter(([id]) => !f.apps.some((a) => a.id === id)), made = on().filter((a) => !before.has(a.id)).flatMap((a) => pathsOf(a));
+        for (const [, paths] of gone) expect(paths.filter((p) => made.includes(p)), JSON.stringify([now, next])).toEqual([]);
+        if (r.codes.includes("warning worker-login-order")) stuck++;
+        now = next;
+      }
+      await run([file(now)]);
+      expect((await run([file(now)])).plan.ops, JSON.stringify(now)).toEqual([]);
     }
-    expect(replaced).toBeLessThan(10);
+    expect(stuck).toBeLessThan(40);
   }, 30_000);
 
-  it("where edits leave no other way, new logins take the place of the old ones, with a warning", async () => {
-    await run([file({ "/a": OPS, "/a/x": ["staff"], "/a/x/y": OPS, "/a/z": ["staff"] })], { base: [] });
-    const rules = { "/a": OPS, "/a/x": ["staff"], "/a/x/y": OPS, "/a/z": ["staff"] }, ids = on().map((a) => a.id);
-    for (const [i, a] of on().entries()) {
-      const top = pathsOf(a)[0]!;
-      Object.assign(a, { domain: WWW + top, destinations: [{ type: "public", uri: WWW + top }], policies: [{ id: "x", name: "by hand", decision: "allow", include: [{ email: { email: `hand${i}@example.net` } }] }] });
-    }
-    const r = await run([file(rules)]);
-    expect(r.codes).toEqual(["warning worker-login-replaced"]);
-    expect(r.text).toContain("another audience id");
-    expect(r.result!.failed).toEqual([]);
-    expect(on().some((a) => ids.includes(a.id))).toBe(false);
-    expect((await run([file(rules)])).plan.ops).toEqual([]);
+  it("a login that someone took all its paths off is put back, by its name; renamed as well, it is kept and named", async () => {
+    await run([file(five())], { base: [] });
+    const a = on()[0]!, { id } = a;
+    const elsewhere = () => Object.assign(a, { domain: `${WWW}/else`, destinations: [{ type: "public", uri: `${WWW}/else` }, { type: "public", uri: `${WWW}/more` }] });
+    elsewhere();
+    expect((await run([file(five())])).codes).toEqual([]);
+    expect(on()).toMatchObject([{ id }]);
+    expect(pathsOf(on()[0]!)).toEqual(FIVE);
+
+    Object.assign(f.apps.find((x) => x.id === id)!, { domain: `${WWW}/else`, destinations: [{ type: "public", uri: `${WWW}/else` }, { type: "public", uri: `${WWW}/more` }], name: `infra-sync: worker ${WWW} paths of Ana` });
+    const r = await run([file(five())]);
+    expect(r.codes).toEqual(["warning worker-login-edited"]);
+    expect(r.text).toMatch(/paths of ana|paths of Ana/);
+    expect(r.text).toContain("put those back by hand first to keep its id");
+    expect(f.apps.some((x) => x.id === id)).toBe(true);
+    expect(appFor("/tools")).toHaveLength(1);
   });
 });
 
@@ -317,7 +367,7 @@ describe("www and the bare name", () => {
 
 describe("a second name that something else has", () => {
   const notes = (r: Awaited<ReturnType<typeof run>>) => r.plan.diagnostics.filter((d) => d.code === "worker-login-second-later").map((d) => `${d.level} ${d.message}`);
-  it("is noted in the pull request, and warned about in the run that adds its login, though no file changes then", async () => {
+  it("is noted where a reader sees it, and warned about in the run that adds its login, though no file changes then", async () => {
     const check = await run([file(five())], { base: [], mode: "check" });
     expect(notes(check)).toEqual([expect.stringMatching(new RegExp(`^info ${BARE} is taken .*when it is free, infra adds a second login .*another audience id`))]);
     await run([file(five())], { base: [] });
