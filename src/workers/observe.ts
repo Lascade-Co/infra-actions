@@ -8,6 +8,7 @@ import type { AccessApp, DeviceSettings, DnsRecord, ReadError, Zone } from "../c
 import type { DesiredState } from "../core/desired.js";
 import { zoneOf } from "../core/naming.js";
 import type { RunContext } from "../core/plan.js";
+import type { IdentityProvider } from "./claude-connector.js";
 import { WorkersClient } from "./client.js";
 import { wildcardsOver } from "./hosts.js";
 import { listKeyTokens, storedNames } from "./key-store.js";
@@ -61,6 +62,8 @@ export interface WorkersObserved {
   devices?: DeviceSettings;
   /** The keys of staging Workers. The tokens are read in every run, so that one a removal left behind is found again. */
   keys?: KeysObserved;
+  /** The account's identity providers; only when a file asks for a sign-in for Claude. */
+  providers?: IdentityProvider[] | ReadError;
   /** Pages project names; drift only. */
   pages?: string[] | ReadError;
 }
@@ -120,13 +123,15 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     }
   };
   const readPages = () => orError(async () => (await api.listPagesProjects()).map((p) => p.name));
-  const [zones, workers, scripts, domains, apps, pages] = await Promise.all([
+  const readProviders = () => orError(async () => (await cf.listAll<IdentityProvider>(`/accounts/${cf.accountId}/access/identity_providers`, {}, 50, true)).map(({ id, type, name }) => ({ id, type, ...(name ? { name } : {}) })));
+  const [zones, workers, scripts, domains, apps, pages, providers] = await Promise.all([
     cf.listZones(true),
     api.listWorkers(),
     api.listScripts(),
     api.listDomains(),
     cf.listAccessApps(true),
     ctx.mode === "drift" ? readPages() : undefined,
+    desired.workers.some((w) => w.connector) ? readProviders() : undefined,
   ]);
   if (!zones.length) throw new Error("Cloudflare returned zero zones; refusing to plan");
 
@@ -216,5 +221,6 @@ export async function observeWorkers(ctx: RunContext, desired: DesiredState): Pr
     keys,
     ...(stagingHosts.length ? { under } : {}),
     ...(pages ? { pages } : {}),
+    ...(providers ? { providers } : {}),
   };
 }

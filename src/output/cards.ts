@@ -3,6 +3,7 @@
 // so a new kind of operation can look dull here but can't go missing.
 
 import type { Json, PlanOp } from "../core/plan.js";
+import type { TakeOver } from "../workers/take-over.js";
 import type { ReportNames } from "../core/report.js";
 import type { MonitoringDelta } from "../monitoring/preview.js";
 import { INSTALLER_TOKEN } from "../monitoring/resolve.js";
@@ -284,6 +285,15 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
         picture: rowsOf(some.map((x) => ({ name: x.key.replace(/^A /, ""), ...(content(x.before) ? { old: content(x.before) } : {}), now: content(x.after) || "removed", state: gone ? ("gone" as const) : ("new" as const) }))), say: sentence(op.reason),
       }, some, ["cloudflare-"]);
     }
+  }
+
+  // ---------- logins made by hand that the tool takes over ----------
+  for (const op of take((x) => !!x.ids?.takeOver && !!x.ids.about)) {
+    const t = JSON.parse(op.ids!.about!) as TakeOver;
+    add(1, {
+      tone: "access", tag: "Takes over", title: `The tool ${t.title}`, before: t.before, after: t.after,
+      picture: rowsOf(t.changes.map(([name, old, now]) => ({ name: cap(name), old, now, state: "new" as const }))), say: t.say,
+    }, [op], ["worker-login-taken-over"], [op.key]);
   }
 
   // ---------- sites and the paths on them ----------

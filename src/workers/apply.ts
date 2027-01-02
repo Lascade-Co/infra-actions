@@ -10,12 +10,16 @@ import { CfClient } from "../cloudflare/client.js";
 import { covered, DevicesClient, withHosts, withoutHosts } from "../cloudflare/devices.js";
 import { cloudflareClient } from "../cloudflare/index.js";
 import { STAGING_WARP_DESCRIPTION } from "../core/constants.js";
-import type { DnsRecord } from "../cloudflare/types.js";
+import { appDestinations } from "../cloudflare/bodies.js";
+import type { AccessApp, DnsRecord } from "../cloudflare/types.js";
 import type { Diagnostic } from "../core/diagnostics.js";
 import { ApiError } from "../core/http.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
+import { servesHost } from "./hosts.js";
+import { isOwnLogin } from "./logins.js";
+import { fingerprint } from "./take-over.js";
 import { KeptError, KeyStore } from "./key-store.js";
 import { answersElsewhere, onlyPlaceholder } from "./observe.js";
 import { lockProblem, PLACEHOLDER_VERSION, type StagingAppBody } from "./staging.js";
@@ -168,6 +172,20 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     throw new Error(`${messageOf(cause)}; its placeholder record was put back`);
   };
 
+  /** A service behind the login may check this id. It is known only now for a new login, and isn't a secret. */
+  const sayAudience = (op: PlanOp, app: AccessApp | undefined): void => {
+    if (app?.aud && !op.key.split("/")[0]!.endsWith(".workers.dev")) diagnostics.push({ level: "info", code: "worker-login-audience", message: `audience id of the login on ${op.key}, for the service's config: ${app.aud}` });
+  };
+
+  /** The last look before a login made by hand becomes the tool's. */
+  const assertAsPlanned = (apps: readonly AccessApp[], op: PlanOp): void => {
+    const again = "Nothing was changed. Run the same apply again, or change the Worker's file in a new pull request, to plan it anew";
+    const app = apps.find((a) => a.id === op.ids!.id);
+    if (!app || fingerprint(app) !== op.ids!.takeOver) throw new Error(`the login on ${op.key} was ${app ? "edited" : "deleted"} since the plan. ${again}`);
+    const others = apps.filter((a) => a.id !== app.id && !isOwnLogin(a) && appDestinations(a).some((d) => servesHost(d, op.key)));
+    if (others.length) throw new Error(`Access app "${others[0]!.name ?? others[0]!.id}" covers ${op.key} too since the plan. ${again}`);
+  };
+
   const perform = async (op: PlanOp): Promise<void> => {
     const id = op.ids?.id ?? "";
     // The cloudflare module puts the address on the list; without that, this login would refuse our own devices.
@@ -192,8 +210,15 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
       // From the list as it is now, not as it was planned: a write replaces all of it.
       if (op.action === "delete") await devices!.changeInclude((list) => withoutHosts(list, warpHosts(op.before), STAGING_WARP_DESCRIPTION));
       else await devices!.changeInclude((list) => withHosts(list, warpHosts(op.after), STAGING_WARP_DESCRIPTION));
-    } else if (op.action === "create") await logins!.createApp(op.after);
-    else if (op.action === "update") await logins!.updateApp(id, op.after);
+    } else if (op.action === "create") sayAudience(op, await logins!.createApp(op.after));
+    else if (op.action === "update") {
+      if (op.ids?.takeOver) assertAsPlanned(await logins!.listAccessApps(true), op);
+      const app = await logins!.updateApp(id, op.after);
+      if (op.ids?.aud && app?.aud && app.aud !== op.ids.aud) {
+        diagnostics.push({ level: "warning", code: "worker-login-audience-changed", message: `the login on ${op.key} was taken over, but Cloudflare gave it another audience id: put the new one into the service's config now, or it refuses everyone` });
+      }
+      sayAudience(op, app);
+    }
     else await logins!.deleteApp(id);
   };
 

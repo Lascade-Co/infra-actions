@@ -267,7 +267,7 @@ export class FakeCloudflare {
       const i = this.apps.findIndex((a) => a.id === m![1]);
       if (i < 0) return json({ success: false, errors: [{ code: 404, message: "not found" }] }, 404);
       if (method === "PUT") {
-        this.apps[i] = { id: m[1]!, ...body, policies: this.appPolicies(body.policies, true) };
+        this.apps[i] = { id: m[1]!, ...(this.apps[i]!.aud ? { aud: this.apps[i]!.aud } : {}), ...body, policies: this.appPolicies(body.policies, true) };
         return ok(this.apps[i]);
       }
       if (method === "DELETE") {

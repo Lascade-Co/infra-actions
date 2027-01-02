@@ -305,6 +305,8 @@ export interface WorkerFile {
   previews?: string[];
   /** In file order; [] when the file has no access (it must have one when it has hostnames). */
   access: WorkerAccessBlock[];
+  /** The login on `hostname` is also an OAuth sign-in for Claude (workers/claude-connector.ts). */
+  claude_connector?: true;
   /** The plan shows this Worker's changes, but apply skips them. */
   frozen: boolean;
   /** Raw opt-in monitoring settings. The schema refuses what describes a server: workloads, service, agent, diagnostics. */
