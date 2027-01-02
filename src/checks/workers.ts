@@ -10,6 +10,7 @@ import { dottedPath } from "../core/schema.js";
 import { MONITORING_WORKER } from "../monitoring/resolve.js";
 import { keepsLoginPage } from "../cloudflare/login-form.js";
 import { bestPattern, desiredWorkers, type DesiredWorker } from "../workers/desired.js";
+import { loginGroups, MAX_PATHS } from "../workers/shared-logins.js";
 import { fileHosts, mainHostname, stagingHost, stagingWorkerName } from "../workers/names.js";
 import { dropletClaims, monitoringClaim } from "./claims.js";
 
@@ -107,7 +108,14 @@ export function checkWorkers(config: InfraConfig): Diagnostic[] {
     }
   }
   checkStaging();
-  for (const w of desiredWorkers(config)) checkConnector(w);
+  for (const w of desiredWorkers(config)) {
+    checkConnector(w);
+    for (const h of w.hosts) {
+      for (const g of loginGroups(h.access).filter((x) => x.length > MAX_PATHS)) {
+        out.push({ level: "error", code: "worker-login-paths", file: w.source, path: "access", message: `${g.length} paths on ${h.hostname} have the same list and so share one login, and Cloudflare takes at most ${MAX_PATHS} in one app. List a path above them instead: a path covers everything under it` });
+      }
+    }
+  }
   return out;
 
   /** What a sign-in for Claude needs of the file. The schema has seen to hostname and proxies. */

@@ -18,6 +18,7 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `../cloudflare/devices.ts` | the posture checks, and the one careful write of the WARP include list |
 | `plan.ts` | pure: hostnames, their problems, the delete guard, and joining them with the logins |
 | `logins.ts`, `bodies.ts` | pure: the Access apps |
+| `shared-logins.ts` | pure: which paths share a login, which app becomes it, and a safe order of the writes |
 | `take-over.ts`, `app-settings.ts`, `login-words.ts` | pure: when a login made by hand becomes the tool's, the settings that are kept, and who gets in, in words |
 | `claude-connector.ts` | pure: the settings of a sign-in for Claude |
 | `previews.ts` | pure: the Access apps that go before the previews login on a hostname's previews |
@@ -78,6 +79,8 @@ A pull request that moves a file from `hostnames: [www…, bare]` to `hostname` 
 
 ## Order
 
+An address where paths share a login is planned as a whole (`planShared`), apart from the rules below: `safeSteps` tries the writes out and takes an order in which every path, after every write, lets in only who it lets in now or will in the end. Each op waits for the one before it, and a key that an app needs twice has ` (step n)`. An op that changes a login made earlier in the same plan names that op in `ids.madeBy` and gets the id from it. An address without shared logins is planned as it always was.
+
 Logins go up before their hostname is attached, and a hostname is detached before its logins are deleted. Each op carries a phase (`phase.ts`) and the ops it waits for (`ids.deps`), all planned in the same run.
 
 Access applies the most specific path, so on each hostname:
@@ -136,6 +139,10 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
 | `worker-login-taken-over`, `claude-connector-off` | warning | no |
+| `worker-login-order` | error in the check of a pull request that changes the Worker's logins, else warning, in every run | yes, but for a login that shuts an open path (`ids.protects`) |
+| `worker-login-second-audience` | warning, in the plan of such a change and in every plan that makes the second login | no |
+| `worker-login-second-later` | info, in the plan of such a change | no |
+| `worker-login-edited` | warning | no |
 | `claude-connector-provider` | error in the check of a pull request that changes the Worker's logins, else warning | yes |
 | `worker-login-audience` | info, in the plan of such a change and from apply | no |
 | `worker-login-audience-changed` | warning, from apply | no |

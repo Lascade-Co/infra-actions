@@ -323,6 +323,14 @@ describe("worker-hostnames-many", () => {
   });
 });
 
+describe("paths that share a login", () => {
+  const file = (n: number) => ({ [API]: JSON.stringify({ name: "api", repo: "https://github.com/example-org/app", owners: ["admins"], hostname: "tools.example.com", access: { "*": { "/": ["everyone"], ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`/p${i}`, ["staff"]])), "/x": ["admins"] } } }) });
+  it("are at most as many as one Access app takes", async () => {
+    expect((await check(file(50))).filter((d) => d.code === "worker-login-paths")).toEqual([]);
+    expect((await check(file(51))).filter((d) => d.code === "worker-login-paths")).toMatchObject([{ level: "error", path: "access", message: expect.stringMatching(/51 paths.*at most 50.*a path covers everything under it/) }]);
+  });
+});
+
 describe("claude_connector", () => {
   const file = (rules: Record<string, string[]>, hostname = "tools.example.com") => ({ [API]: JSON.stringify({ name: "api", repo: "https://github.com/example-org/app", owners: ["admins"], hostname, access: { "*": rules }, claude_connector: true }) });
   const problems = async (files: Record<string, string>) => (await check(files)).filter((d) => d.code === "claude-connector");

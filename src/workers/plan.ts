@@ -14,6 +14,8 @@ import { desiredWorkers, type DesiredWorker } from "./desired.js";
 import { depsOf, refOf } from "./deps.js";
 import { hostPart, servesHost } from "./hosts.js";
 import { planKeys } from "./keys.js";
+import { loginGroups } from "./shared-logins.js";
+import { asksForLogins } from "./take-over.js";
 import { planLogins } from "./logins.js";
 import { fileHosts, stagingHostOf, stagingWorkerName } from "./names.js";
 import { appsOverPreviews } from "./previews.js";
@@ -25,7 +27,7 @@ import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off", "worker-login-second-audience", "worker-login-second-later", "worker-login-edited"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -44,7 +46,10 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   const removed = new Set(base.map((w) => w.file.name).filter((name) => !inHead.has(name)));
   for (const { file } of base) for (const place of file.hostname === undefined ? [] : stagingPlaces({ host: stagingHostOf(file)!, publicPaths: file.staging?.public_paths ?? [] })) before.add(place);
   for (const w of desired.workers) for (const place of w.staging ? stagingPlaces(w.staging) : []) now.add(place);
-  return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
+  return (op) => {
+    const key = op.replace(/ \(step \d+\)$/, "");
+    return (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
+  };
 }
 
 /**
@@ -102,6 +107,16 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   const diagnostics: Diagnostic[] = mode === "drift" ? [...notes] : [];
   const held = new Set<string>();
   let unchanged = 0;
+
+  // A second name that something else has gets its login only once it is free, maybe long after this change.
+  for (const w of mode === "drift" ? [] : wanted.workers.filter((x) => asksForLogins(wanted, x))) {
+    for (const h of w.hosts.filter((x) => left.has(lc(x.hostname)) && loginGroups(x.access).some((g) => g.length > 1))) {
+      diagnostics.push({
+        level: "info", code: "worker-login-second-later", file: w.source, path: h.path,
+        message: `${h.hostname} is taken (${left.get(lc(h.hostname))}); when it is free, infra adds a second login there for the same paths, with another audience id. A service that checks the id has to accept both by then`,
+      });
+    }
+  }
 
   const hold = (worker: string, d: Diagnostic) => {
     diagnostics.push(d);
@@ -303,7 +318,8 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
   // 5. A held Worker's ops go, and with them any op that waits for one: apply would block it for the
   // missing dep, so the plan shouldn't show it.
   const all = [...login.ops, ...ops, ...staging.ops];
-  const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker);
+  // A login that only shuts what is open to everyone goes up all the same.
+  const isHeld = (op: PlanOp) => !!op.worker && held.has(op.worker) && !op.ids?.protects;
   const dropped = new Set(all.filter(isHeld).map(refOf));
   const changesHeld: Diagnostic[] = [];
   // An older problem is a warning, so without this the pull request would pass and its change not happen.
