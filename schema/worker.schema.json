@@ -121,6 +121,11 @@
         "$ref": "#/definitions/pathRules"
       }
     },
+    "claude_connector": {
+      "description": "true: the login on hostname is also an OAuth sign-in for Claude, so that the Worker can be added there as a connector. Whoever access lets in on / can connect it. Needs hostname in a zone that keeps the login page, and staff, groups or people on /. Other paths may only be open without a login, and not under /.well-known. Not with proxies. Staging keeps its own lock.",
+      "type": "boolean",
+      "const": true
+    },
     "frozen": {
       "description": "Plans show this Worker's changes, but apply skips them.",
       "type": "boolean",
@@ -178,6 +183,24 @@
           "hostname"
         ],
         "x-error": "proxies and staging need hostname, the site's main address"
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "claude_connector"
+        ]
+      },
+      "then": {
+        "required": [
+          "hostname"
+        ],
+        "not": {
+          "required": [
+            "proxies"
+          ]
+        },
+        "x-error": "claude_connector needs hostname, and can't stand beside proxies: a connector is one address with one login"
       }
     },
     {

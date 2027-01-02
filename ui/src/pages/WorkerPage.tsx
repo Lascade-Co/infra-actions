@@ -86,6 +86,7 @@ export function WorkerPage({ name, range, onRange }: { name: string; range: Rang
                 <dt>staging</dt><dd><Site host={stagingHost(file.hostname)} /></dd>
               </>
             ) : file.hostnames.length ? <><dt>hosts</dt><dd>{file.hostnames.map((h) => <div key={h}><Site host={h} /></div>)}</dd></> : null}
+            {file.claude_connector ? <><dt>Claude</dt><dd>its login is also the sign-in for a connector</dd></> : null}
             {file.access.flatMap((b) => b.rules.map((r) => <><dt key={`${b.pattern}${r.path}`}>{b.pattern === "*" ? "" : b.pattern}{r.path}</dt><dd>{r.who.join(", ")}</dd></>))}
           </dl>
         </Card>

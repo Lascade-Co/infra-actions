@@ -25,7 +25,7 @@ import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -316,8 +316,11 @@ export function planWorkers(wanted: DesiredState, observed: WorkersObserved, mod
     const holding = diagnostics.filter((d) => d.file === source && !NOT_HOLDING.has(d.code));
     if (holding.some((d) => d.level === "error")) continue; // it fails the pull request already
     const verb = op.action === "delete" ? "detached" : op.action === "create" ? "attached" : domains.get(op.key)?.service === worker ? "switched on" : "moved";
+    // In an apply, a sign-in without its provider is this Worker's own business. An attach is planned again in every run.
+    const ownBusiness = mode !== "check" && holding.every((d) => d.code === "claude-connector-provider");
+    if (ownBusiness && op.action !== "delete" && verb !== "moved") continue;
     changesHeld.push({
-      level: "error",
+      level: ownBusiness ? "warning" : "error",
       code: "worker-change-held",
       file: source,
       message: `${op.key} can't be ${verb}: nothing of Worker ${worker} changes until this is fixed: ${[...new Set(holding.map((d) => `${d.code} (${d.message})`))].join("; ")}. Fix it first${op.action === "delete" || verb === "moved" ? ": once this is merged, no later run makes this change" : ""}`,

@@ -18,6 +18,8 @@ With no Worker file in the head or the base and `protect_worker_previews` off, i
 | `../cloudflare/devices.ts` | the posture checks, and the one careful write of the WARP include list |
 | `plan.ts` | pure: hostnames, their problems, the delete guard, and joining them with the logins |
 | `logins.ts`, `bodies.ts` | pure: the Access apps |
+| `take-over.ts`, `app-settings.ts`, `login-words.ts` | pure: when a login made by hand becomes the tool's, the settings that are kept, and who gets in, in words |
+| `claude-connector.ts` | pure: the settings of a sign-in for Claude |
 | `previews.ts` | pure: the Access apps that go before the previews login on a hostname's previews |
 | `drift.ts` | pure: what only `drift` reports |
 | `hosts.ts` | pure: whether a wildcard host, an Access destination or a route covers a name |
@@ -45,6 +47,7 @@ A self-hosted Access app is the tool's when its name starts with `infra-sync: wo
 - A name that `hostname` only implies (the other of www and bare) is attached when it is free, and moves and goes with its site. It isn't free when anything else has it: an A, AAAA or CNAME record (the closest wildcard's too; a [placeholder](#placeholder-records) of its own doesn't count), another Worker's custom domain, a route, an Access app that isn't a login of the tool's, or a custom domain someone switched off. It is then left out before anything is planned, so it gets no login, no op, no hold and no error, only the note `worker-sibling-elsewhere` in `drift`. The WAF rule goes by the files alone and still counts it; monitoring doesn't (see [Monitoring](#monitoring)).
 - A hostname moved between two files is one `update`, never a detach and an attach, and only its body has `override_existing_origin`. A create never has it: Cloudflare's 409 is what stops the tool taking a name attached after the plan.
 - `previews_enabled` is only ever written as `false`, on a domain that has it off already or is being attached. A domain with preview URLs on is never touched: it is accepted when it serves production too, belongs to the Worker and is in its file's `previews`, and refused otherwise.
+- A hand-made app on an address is taken over (one update, `ids.takeOver` with a hash of what people can edit of the app, as planned) only when `asksForLogins` proves from the base that this change asks for a login there. Apply reads the apps again first. Every update of a login sends back the settings in `app-settings.ts` that someone set, because Cloudflare replaces the whole app; one without any is written as before.
 - The delete guard counts detaches and login deletions that the pull request causes; what comes with a site's `hostname` without being listed (the implied name and the staging, with their logins and WARP entries) counts once per site. Deletions left over from earlier that would go over `guards.max_worker_deletes` are reported, not performed (`worker-leftover-logins`), so they can't block later pull requests.
 
 ### Placeholder records
@@ -116,6 +119,7 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 - `worker-no-file`: live Workers with no file, except the monitoring Worker, which may not have one (`worker-reserved`), and the staging Workers of sites with a file;
 - `worker-dev-on`: live Workers whose staging Worker exists while their own `workers.dev` name or preview URLs are on;
 - `worker-dev-open`: live Workers with no file, the monitoring Worker included, whose `workers.dev` name is on, with no login that keeps people out. The most specific app that covers the whole name decides (the name itself, then the longest wildcard, then an app for that Worker), and a bypass for everyone is no login;
+- `worker-login-settings` (a note, no warning): logins of the tool's with settings someone made by hand, which it keeps (`app-settings.ts`);
 - `worker-key-foreign`: service tokens whose names look like a staging Worker's key but aren't the tool's;
 - `pages-project`: Pages projects, which the tool doesn't manage; `pages-unread` when they couldn't be listed.
 
@@ -131,11 +135,15 @@ Besides the plan (and `worker-hostname-unlisted`, which `plan.ts` reports), each
 | `worker-sibling-elsewhere` | info, `drift` only | no |
 | `worker-hostname-unlisted` | error when the Worker is new; else a warning in `drift` only | only as an error |
 | `worker-access-unresolved` | warning | yes |
+| `worker-login-taken-over`, `claude-connector-off` | warning | no |
+| `claude-connector-provider` | error in the check of a pull request that changes the Worker's logins, else warning | yes |
+| `worker-login-audience` | info, in the plan of such a change and from apply | no |
+| `worker-login-audience-changed` | warning, from apply | no |
 | `web-login-enrolment` | error on the pull request that takes a page away, else warning | only while the enrolment can't be read |
 | `web-login-held` | warning | yes |
 | `web-login-page-gone` | warning | no |
 | `removed-worker-exists` | error; warning when the base file is frozen | yes |
-| `worker-change-held` | error | it is held already |
+| `worker-change-held` | error; in apply a warning when only `claude-connector-provider` holds the Worker, and nothing for an attach, which is planned again | it is held already |
 | `worker-login-kept`, `worker-leftover-logins` | warning | no |
 | `worker-key-unread`, `worker-key-waits`, `worker-key-off` | warning | no; a login that names an unread key holds its Worker (`worker-access-unresolved`) |
 | `worker-previews-taken` | error when the pull request turns the flag on, else warning | no (no previews op) |

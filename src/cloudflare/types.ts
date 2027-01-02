@@ -3,6 +3,7 @@
 
 import type { IncludeEntry, PostureCheck } from "./devices.js";
 import type { InstallerView } from "./installer-inventory.js";
+import type { OauthConfiguration } from "../workers/claude-connector.js";
 
 export interface Zone {
   id: string;
@@ -81,7 +82,7 @@ export interface AccessApp {
   domain?: string;
   self_hosted_domains?: string[];
   /** worker_id: a Worker destination's (`worker`, `preview_worker`). */
-  destinations?: Array<{ type?: string; uri?: string; hostname?: string; worker_id?: string }>;
+  destinations?: Array<{ type?: string; uri?: string; hostname?: string; worker_id?: string; overrides?: Array<{ behavior?: string; path_pattern?: string }> }>;
   session_duration?: string;
   app_launcher_visible?: boolean;
   allow_authenticate_via_warp?: boolean;
@@ -89,6 +90,12 @@ export interface AccessApp {
   service_auth_401_redirect?: boolean;
   /** Lets CORS preflight requests past the app. */
   options_preflight_bypass?: boolean;
+  /** The app is an OAuth server too (workers/claude-connector.ts). */
+  oauth_configuration?: OauthConfiguration | null;
+  auto_redirect_to_identity?: boolean;
+  allowed_idps?: string[];
+  /** The audience id, which a service behind the app checks in its tokens. Cloudflare gives it when it makes the app. */
+  aud?: string;
   policies?: AccessPolicy[];
   target_criteria?: unknown[];
 }
