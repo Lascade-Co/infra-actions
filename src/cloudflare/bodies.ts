@@ -158,6 +158,8 @@ export interface WebAppBody {
   name: string;
   type: "self_hosted";
   domain: string;
+  /** Only for the login that several paths of a Worker share (workers/shared-logins.ts): every one of them. */
+  destinations?: Array<{ type: "public"; uri: string }>;
   app_launcher_visible: boolean;
   session_duration: string;
   allow_authenticate_via_warp?: boolean;
@@ -562,6 +564,7 @@ function sameMixedPolicies(existing: AccessPolicy[] | undefined, desired: Array<
 export function sameWebApp(existing: AccessApp, body: WebAppBody, destination: string): boolean {
   return (
     existing.name === body.name &&
+    !body.destinations &&
     // Destinations, not the raw domain: the API may drop a trailing slash.
     appDestinations(existing).join() === destination &&
     (body.allow_authenticate_via_warp === undefined || existing.allow_authenticate_via_warp === body.allow_authenticate_via_warp) &&

@@ -25,7 +25,7 @@ import { lockWrong, planStaging, stagingPlaces } from "./staging.js";
 import { givesUp, withoutTakenSiblings } from "./siblings.js";
 
 /** Warnings about a Worker's file that don't hold the Worker. */
-const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off"]);
+const NOT_HOLDING = new Set(["worker-login-kept", "web-login-page-gone", "worker-previews-off", "worker-second-name-lost", "worker-login-taken-over", "worker-login-audience", "claude-connector-off", "worker-login-second-audience"]);
 
 /** Where these files want a login of its own: host or host/path, the key of its op. A root open to everyone has none. */
 const loginPlaces = (workers: readonly DesiredWorker[]): Set<string> =>
@@ -44,7 +44,10 @@ function causedLoginDelete(desired: DesiredState): (key: string) => boolean {
   const removed = new Set(base.map((w) => w.file.name).filter((name) => !inHead.has(name)));
   for (const { file } of base) for (const place of file.hostname === undefined ? [] : stagingPlaces({ host: stagingHostOf(file)!, publicPaths: file.staging?.public_paths ?? [] })) before.add(place);
   for (const w of desired.workers) for (const place of w.staging ? stagingPlaces(w.staging) : []) now.add(place);
-  return (key) => (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
+  return (op) => {
+    const key = op.replace(/ \(step \d+\)$/, "");
+    return (before.has(key) && !now.has(key)) || (key.endsWith(".workers.dev") && removed.has(key.split(".")[0]!));
+  };
 }
 
 /**

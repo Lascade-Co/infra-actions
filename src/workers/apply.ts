@@ -17,7 +17,7 @@ import { ApiError } from "../core/http.js";
 import type { ApplyResult, OpFailure, PlanOp, RunContext } from "../core/plan.js";
 import { WorkersClient } from "./client.js";
 import { depsOf, refOf } from "./deps.js";
-import { servesHost } from "./hosts.js";
+import { hostPart, servesHost } from "./hosts.js";
 import { isOwnLogin } from "./logins.js";
 import { fingerprint } from "./take-over.js";
 import { KeptError, KeyStore } from "./key-store.js";
@@ -174,7 +174,7 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
 
   /** A service behind the login may check this id. It is known only now for a new login, and isn't a secret. */
   const sayAudience = (op: PlanOp, app: AccessApp | undefined): void => {
-    if (app?.aud && !op.key.split("/")[0]!.endsWith(".workers.dev")) diagnostics.push({ level: "info", code: "worker-login-audience", message: `audience id of the login on ${op.key}, for the service's config: ${app.aud}` });
+    if (app?.aud && !op.key.includes(" (step ") && !op.key.split("/")[0]!.endsWith(".workers.dev")) diagnostics.push({ level: "info", code: "worker-login-audience", message: `audience id of the login on ${op.key}, for the service's config: ${app.aud}` });
   };
 
   /** The last look before a login made by hand becomes the tool's. */
@@ -182,7 +182,7 @@ export async function applyWorkers(ctx: RunContext, ops: PlanOp[]): Promise<Appl
     const again = "Nothing was changed. Run the same apply again, or change the Worker's file in a new pull request, to plan it anew";
     const app = apps.find((a) => a.id === op.ids!.id);
     if (!app || fingerprint(app) !== op.ids!.takeOver) throw new Error(`the login on ${op.key} was ${app ? "edited" : "deleted"} since the plan. ${again}`);
-    const others = apps.filter((a) => a.id !== app.id && !isOwnLogin(a) && appDestinations(a).some((d) => servesHost(d, op.key)));
+    const others = apps.filter((a) => a.id !== app.id && !isOwnLogin(a) && appDestinations(a).some((d) => servesHost(d, hostPart(op.key))));
     if (others.length) throw new Error(`Access app "${others[0]!.name ?? others[0]!.id}" covers ${op.key} too since the plan. ${again}`);
   };
 
