@@ -111,6 +111,14 @@ function policyWords(p: AccessPolicy, account: AccountConfig, staff: readonly ob
 export const whoGetsIn = (policies: readonly unknown[] | undefined, account: AccountConfig, staff: readonly object[]): string[] =>
   policies ? [...new Set((policies as AccessPolicy[]).flatMap((p) => policyWords(p, account, staff)))] : ["people Cloudflare doesn't name here"];
 
+/** The same one by one, to compare two logins: who comes in, who no longer does. */
+export function eachWho(policies: readonly unknown[] | undefined, account: AccountConfig, staff: readonly object[]): string[] {
+  return [...new Set((policies as AccessPolicy[] | undefined ?? []).flatMap((p) => {
+    const plain = p.decision !== "deny" && p.decision !== "bypass" && Array.isArray(p.include) && !p.require?.length && !p.exclude?.length && !isStaff(p, account, staff);
+    return plain ? p.include.map((r) => ruleWords(r as Rule, account, false)) : policyWords(p, account, staff);
+  }))].sort();
+}
+
 /** Written out, though the same people as staff. */
 export const staffWrittenOut = (policies: readonly unknown[] | undefined, account: AccountConfig, staff: readonly object[]): boolean =>
   !!(policies as AccessPolicy[] | undefined)?.some((p) => lc(p.id) !== lc(account.cloudflare.staff_policy_id) && isStaff(p, account, staff));

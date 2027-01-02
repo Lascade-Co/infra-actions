@@ -103,6 +103,7 @@ export function planView(r: RunReport): PlanView {
     unmanaged: r.unmanaged.map(({ id, name, region }) => ({ id, name, region })),
     ...(unknown ? { unsure: true as const } : {}),
     alsoKnow: [
+      ...diagnostics.filter((d) => d.code === "worker-login-second-later").map((d) => d.message),
       ...(unknown ? [`Monitoring today can't be read for ${count(unknown, "service")}, so what changes there isn't known.`] : []),
       ...(r.oneuptime?.mode === "observe" ? ["OneUptime is in observe mode: nothing is written there and nobody is invited."] : []),
       ...(sent ? [`This check invited ${and(invites!.applied.map((op) => op.key))} to OneUptime. They are paged once they accept.`] : []),

@@ -179,8 +179,15 @@ it("holds for changes of three nested paths, whichever call fails, and a second 
     for (const from of files) {
       for (const to of files) {
         if (!(isPlain(from) && isPlain(to)) && random() > SAMPLE) continue;
-        const { f, result, head } = await change({ from, to, move });
+        const { f, plan, result, head } = await change({ from, to, move });
         expect(result.failed).toEqual([]);
+        if (plan.diagnostics.some((d) => d.code === "worker-login-order")) {
+          // Two paths share a login, one of them opens and the other changes its list, all while the address moves: that
+          // would take a second login, so nothing changes, the move included.
+          expect([move, from["/api"]], JSON.stringify([from, to])).toEqual([true, from["/api/admin"]]);
+          expect([f.writes(), f.domains.map((d) => d.service)]).toEqual([[], ["site-web"]]);
+          continue;
+        }
         for (const p of ["", "/api", "/api/admin"]) expect(liveAccess(f, p)).toEqual(allowedBy(to, p));
         const writes = f.writes().length;
         expect((await run(f, head, head)).plan.ops).toEqual([]);

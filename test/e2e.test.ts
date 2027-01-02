@@ -1181,6 +1181,25 @@ access:
     for (const mode of ["check", "apply", "drift"] as const) expect(changesOf(await go(w, mode, head, head)), mode).toEqual([]);
   });
 
+  it("paths with one list: the card names each, one app serves them, and a path that moves is one card per login", async () => {
+    const text = (rules: string) => `name: site-web\nrepo: https://github.com/example-org/app\nowners: [admins]\nhostname: console.example.com\naccess:\n  "*":\n    /: [everyone]\n${rules}`;
+    const ALL = "    /ops: [staff]\n    /api/ops: [staff]\n    /reports: [staff]\n";
+    const { base, head } = await checkouts({ base: { [SITE_FILE]: text("") }, head: { [SITE_FILE]: text(ALL) } });
+    const w = await settled(base);
+    const titles = async (h: string, b: string) => planView(await go(w, "check", h, b)).cards.map((c) => c.title);
+    expect(planView(await go(w, "check", head, base)).alsoKnow).toEqual([]);
+    expect(await titles(head, base)).toContain("/api/ops, /ops and /reports on console.example.com get their own access rule");
+    expect(reportPassed(await go(w, "apply", head, base))).toBe(true);
+    expect(w.cf.apps.filter((a) => a.name === "infra-sync: worker console.example.com paths /api/ops")).toHaveLength(1);
+    for (const mode of ["check", "apply", "drift"] as const) expect(changesOf(await go(w, mode, head, head)), mode).toEqual([]);
+    await cp(head, join(tmp!, "before"), { recursive: true });
+    await writeFile(join(head, SITE_FILE), text(ALL.replace("/ops: [staff]\n    /api", "/ops: [admins]\n    /api")));
+    const moved = await go(w, "check", head, join(tmp!, "before"));
+    expect(planView(moved).cards.map((c) => c.title)).toEqual(expect.arrayContaining(["console.example.com/ops gets its own access rule", "The paths of a login on console.example.com change"]));
+    expect(reportPassed(await go(w, "apply", head, join(tmp!, "before")))).toBe(true);
+    expect(w.cf.apps.filter((a) => a.name?.startsWith("infra-sync: worker console.example.com")).map((a) => a.name).sort()).toEqual(["infra-sync: worker console.example.com paths /api/ops", "infra-sync: worker console.example.com/ops"]);
+  });
+
   describe("a staging Worker as a caller", () => {
     const NAME = "site-web-staging", JOBS = "shop.example.com/api/jobs";
     const files = async (who = `droplet:worker.example.com, worker:${NAME}`) => {

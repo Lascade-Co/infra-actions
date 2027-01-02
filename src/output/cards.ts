@@ -297,7 +297,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
   }
 
   // ---------- sites and the paths on them ----------
-  const hostOf = (op: PlanOp): string => (op.kind === "access-app" ? op.key.replace(/ \((?:duplicate|beyond) .*\)$/, "").split("/")[0]! : op.key.replace(/ \(duplicate .*\)$/, "").split(" ")[op.kind === "worker-domain" ? 0 : 1] ?? op.key);
+  const hostOf = (op: PlanOp): string => (op.kind === "access-app" ? op.key.replace(/ \((?:duplicate|beyond|step) .*\)$/, "").split("/")[0]! : op.key.replace(/ \(duplicate .*\)$/, "").split(" ")[op.kind === "worker-domain" ? 0 : 1] ?? op.key);
   const siteOps = groupBy(take((op) => ["access-app", "tunnel-ingress", "dns-record", "worker-domain"].includes(op.kind)), hostOf);
   type Site = { host: string; ops: PlanOp[]; how: "gone" | "live" | "moves" | "dns"; where: string; from: string; front?: Audience; open: string[] };
   const sites: Site[] = [];
@@ -317,7 +317,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
     const routes = its.filter((op) => op.kind === "tunnel-ingress" || op.kind === "worker-domain"), dns = its.filter((op) => op.kind === "dns-record"), apps = its.filter((op) => op.kind === "access-app");
     const lead = routes.length ? routes : dns;
     if (!lead.length) {
-      for (const [where, xs] of groupBy(apps, (op) => op.key.replace(/ \((?:duplicate|beyond) .*\)$/, ""))) paths.push([where, xs]);
+      for (const [where, xs] of groupBy(apps, (op) => op.key.replace(/ \((?:duplicate|beyond|step) .*\)$/, ""))) paths.push([where, xs]);
       continue;
     }
     const has = (a: Change) => lead.some((op) => op.action === a);
@@ -375,23 +375,27 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
       }, its, ["cloudflare-", "hostname-", "worker-"], some.map((x) => x.host));
     }
   }
-  type Path = { where: string; ops: PlanOp[]; is: PlanOp | undefined; was: Audience; now: Audience };
+  /** `all`: every address of a login that several paths share. */
+  type Path = { where: string; all: string[]; ops: PlanOp[]; is: PlanOp | undefined; was: Audience; now: Audience };
   const rules = paths.map(([where, its]): Path => {
     // A login that also waits for a key has a second op, with who gets in at the end.
     const is = its.find((op) => op.action !== "delete"), last = its.findLast((op) => op.action !== "delete");
-    return { where, ops: its, is, was: audience((is ?? its[0]!).before, n), now: audience(last?.after ?? null, n, is?.reason) };
+    const shared = last?.ids?.paths ?? its.find((op) => op.ids?.paths)?.ids?.paths, host = where.split("/")[0]!;
+    return { where, all: shared ? (JSON.parse(shared) as string[]).map((p) => host + p) : [where], ops: its, is, was: audience((is ?? its[0]!).before, n), now: audience(last?.after ?? null, n, is?.reason) };
   });
   for (const group of groupBy(rules, (x) => JSON.stringify([!x.is, x.is?.before === null, x.was, x.now])).values()) {
     // As with sites: from three on, the same rule on many addresses is one decision.
     for (const some of group.length > 2 ? [group] : group.map((x) => [x])) {
       const { is, was, now } = some[0]!, its = some.flatMap((x) => x.ops), op = is ?? its[0]!, many = some.length > 1;
-      const hosts = uniq(some.map((x) => x.where.split("/")[0]!)), ends = uniq(some.map((x) => pathOf(x.where)));
-      const where = !many ? some[0]!.where : hosts.length === 1 ? `${some.length} paths on ${hosts[0]}` : ends.length === 1 && ends[0]!.startsWith("/") ? `${ends[0]} on ${hosts.length} sites` : `${some.length} addresses`;
+      const addresses = some.flatMap((x) => x.all), hosts = uniq(addresses.map((x) => x.split("/")[0]!)), ends = uniq(addresses.map(pathOf));
+      // One login for several paths reads as they do, each by its name.
+      const alone = !many && some[0]!.all.length > 1;
+      const where = alone ? `${and(ends)} on ${hosts[0]}` : !many ? some[0]!.where : hosts.length === 1 ? `${addresses.length} paths on ${hosts[0]}` : ends.length === 1 && ends[0]!.startsWith("/") ? `${ends[0]} on ${hosts.length} sites` : `${addresses.length} addresses`;
       const gone = minus(was.who, now.who), added = minus(now.who, was.who), kept = minus(now.who, added);
-      const create = !!is && op.before === null, end = pathOf(where), v = many ? "" : "s", ends_ = many && ends.length > 1;
-      const right = (state?: "risk" | "gone") => ({ name: many ? `${some.length} addresses` : end === where ? where.split(".")[0]! : lastPart(end), sub: !is ? "no rule of its own" : now.open ? "no login" : now.noLogin ? "some skip the login" : "login needed", icon: now.open ? ("open" as const) : ("lock" as const), ...(state ? { state } : {}) });
-      const facts = many ? { facts: [["Addresses", and(some.map((x) => x.where))] as [string, string]] } : {};
-      const subjects = [...hosts, ...some.map((x) => x.where)];
+      const create = !!is && op.before === null, end = alone ? `${ends.length} paths` : pathOf(where), v = many || alone ? "" : "s", ends_ = (many || alone) && ends.length > 1;
+      const right = (state?: "risk" | "gone") => ({ name: many ? `${addresses.length} addresses` : end === where ? where.split(".")[0]! : lastPart(end), sub: !is ? "no rule of its own" : now.open ? "no login" : now.noLogin ? "some skip the login" : "login needed", icon: now.open ? ("open" as const) : ("lock" as const), ...(state ? { state } : {}) });
+      const facts = many ? { facts: [["Addresses", and(addresses)] as [string, string]] } : {};
+      const subjects = [...hosts, ...addresses];
       if (is && now.open && !was.open) {
         add(1, {
           tone: "access", tag: "Opens up", title: `Anyone can open ${where}, with no login`, before: create ? "The site's own rules" : few(was.who) || "Nobody", after: "Everyone, no login",
@@ -400,11 +404,13 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
         }, its, ["cloudflare-", "worker-"], subjects);
         continue;
       }
+      // Only which paths it is for, not who gets in (workers/logins.ts planShared).
+      const regroups = !many && !!is && its.some((x) => / (?:comes?|leaves?) (?:to )?it/.test(x.reason));
       const title = !is ? (was.open ? `${where} ${ends_ ? "are" : "is"} no longer open to everyone by ${ends_ ? "their" : "its"} own rule` : `${where} lose${ends_ ? "" : "s"} ${ends_ ? "their" : "its"} own access rule`)
         : create ? (now.who.length ? `${where} get${ends_ ? "" : "s"} ${ends_ ? "their" : "its"} own access rule` : `Nobody can open ${where}`)
         : was.open ? `${where} need${ends_ ? "" : v || "s"} a login after this`
         : gone.length && added.length ? `${people(gone)} can't open ${where} any more, and ${people(added)} can`
-        : added.length ? `${people(added)} can open ${where}` : gone.length ? `${people(gone)} can't open ${where} any more` : `The access rule of ${where} is put back as the files say`;
+        : added.length ? `${people(added)} can open ${where}` : gone.length ? `${people(gone)} can't open ${where} any more` : regroups ? `The paths of a login on ${hosts[0]} change` : `The access rule of ${where} is put back as the files say`;
       const rows = fieldRows(op);
       add(2, {
         tone: "access", tag: "Access", title,
@@ -412,7 +418,7 @@ export function buildCards(ops: readonly PlanOp[], deltas: readonly MonitoringDe
         picture: !is ? { type: "fan", left: was.who.length ? fanLeft([], was.who, [], iconOf(n)) : [{ name: "Its rule", icon: "lock", state: "gone" }], right: right("gone") }
           : now.who.length || gone.length ? { type: "fan", left: fanLeft(kept, gone, added, iconOf(n)), right: right() } : rowsOf(rows.length ? rows : [{ name: where, now: "changed", state: "new" }]),
         say: !is ? "The rules for the rest of the site decide who gets through after this."
-          : [kept.length && !create ? `${few(kept, 8)} keep${s(kept)} access.` : "", cutAndLet(gone, added, "can't get through any more", create ? "can get through" : "can get through after this")].filter(Boolean).join(" ") || sentence(op.reason),
+          : [kept.length && !create ? `${few(kept, 8)} keep${s(kept)} access.` : "", cutAndLet(gone, added, "can't get through any more", create ? "can get through" : "can get through after this")].filter(Boolean).join(" ") + (regroups ? ` ${sentence(its.findLast((x) => x.action !== "delete")!.reason)}` : "") || sentence(op.reason),
         ...facts,
       }, its, ["cloudflare-", "worker-"], subjects);
     }
